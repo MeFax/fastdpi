@@ -1,0 +1,46 @@
+[package]
+name = "fastdpi"
+description = "Fast, profile-driven, pluggable DPI circumvention engine for Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "fastdpi"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+crossbeam-channel.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+owo-colors.workspace = true
+comfy-table.workspace = true
+ctrlc.workspace = true
+fastdpi-packet.workspace = true
+fastdpi-proto.workspace = true
+fastdpi-hostlist.workspace = true
+fastdpi-desync.workspace = true
+fastdpi-config.workspace = true
+fastdpi-plugin.workspace = true
+fastdpi-check.workspace = true
+fastdpi-windivert.workspace = true
+fastdpi-sys.workspace = true
+fastdpi-policy.workspace = true
+fastdpi-engine.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-service.workspace = true

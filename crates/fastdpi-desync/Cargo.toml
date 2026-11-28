@@ -1,0 +1,15 @@
+[package]
+name = "fastdpi-desync"
+description = "DPI desynchronization strategy language and packet planner for fastdpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+fastdpi-packet.workspace = true
+fastdpi-proto.workspace = true

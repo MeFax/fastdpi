@@ -1,0 +1,12 @@
+[package]
+name = "fastdpi-packet"
+description = "IPv4/IPv6 TCP/UDP packet parsing, mutation and construction for fastdpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true

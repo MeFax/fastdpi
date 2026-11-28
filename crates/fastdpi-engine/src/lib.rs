@@ -1,0 +1,243 @@
+//! fastdpi packet engine runtime (Windows, WinDivert).
+//!
+//! # Threads
+//!
+//! * **workers** (`advanced.workers`, default 2) – `recv` on the *divert*
+//!   handle, classify with `fastdpi_proto::inspect`, resolve the sending
+//!   process (only when the profile needs it), ask the policy, let plugins
+//!   override, plan with `fastdpi_desync::apply`, and `send` the result. Every
+//!   packet is processed inside `catch_unwind`; on panic or any error the
+//!   original packet is re-injected unchanged, so the engine can never black
+//!   hole traffic. Outbound DNS queries / inbound DNS replies are handled by
+//!   the DNS redirector instead of the policy.
+//! * **sniffer** – `recv` on the *sniff* handle (SNIFF|RECV_ONLY): SYN-ACK
+//!   TTLs → `Policy::record_synack_ttl`, RST / ServerHello / HTTP response →
+//!   `Policy::on_signal`.
+//! * **socket tracker** – only when `needs_process_info`: SOCKET layer
+//!   CONNECT/BIND/CLOSE events → `(protocol, local port) → pid` table. Misses
+//!   fall back to `fastdpi_sys::netstat`.
+//! * **maintenance** – every second: `Policy::tick`, periodic
+//!   `save_learned` (every 30 s when dirty), DNS map expiry.
+//! * **anti-cheat guard** – every 2 s (when `anticheat.mode = pause`):
+//!   process snapshot; while a listed process runs the engine is *paused*
+//!   (all WinDivert handles closed; with `unload-driver` the `WinDivert`
+//!   service is stopped so the kernel driver is unloaded). Resumes
+//!   `resume-delay` seconds after the last one exits.
+//!
+//! # Sending
+//!
+//! Every packet the engine emits has had its checksums computed in software
+//! (`fastdpi-packet`), so the address must be marked with
+//! `Address::set_checksums_valid()` before `send` – otherwise checksum
+//! offload would "repair" deliberately broken `badsum` fakes.
+//!
+//! # Toggling
+//!
+//! `set_enabled(false)` shuts down and closes every handle (traffic flows
+//! natively, the kernel driver stays loaded so re-enabling is instant);
+//! `set_enabled(true)` re-opens them. `reload` swaps the compiled policy
+//! atomically and re-opens handles only when the generated filters changed.
+
+use fastdpi_config::{Paths, Profile};
+use fastdpi_policy::LearnedEntry;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub mod dns;
+pub mod flows;
+
+/// Engine errors.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    WinDivert(#[from] fastdpi_windivert::Error),
+    #[error(transparent)]
+    Policy(#[from] fastdpi_policy::PolicyError),
+    #[error(transparent)]
+    Config(#[from] fastdpi_config::ConfigError),
+    #[error("plugin error: {0}")]
+    Plugin(String),
+    #[error("administrator privileges are required")]
+    NotElevated,
+    #[error("engine is stopped")]
+    Stopped,
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Options for [`Engine::start`].
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub profile: Profile,
+    pub paths: Paths,
+    /// Load plugins listed in the profile.
+    pub plugins: bool,
+    /// Tuner mode: only this PID is in scope and the given strategy (if any)
+    /// is forced; learning is not persisted and the anti-cheat guard is off.
+    pub pid_scope: Option<u32>,
+    pub strategy_override: Option<String>,
+    /// Start enabled (true) or opened-but-disabled.
+    pub enabled: bool,
+    /// Capacity of each subscriber channel.
+    pub event_buffer: usize,
+}
+
+impl EngineOptions {
+    pub fn new(profile: Profile, paths: Paths) -> Self {
+        Self { profile, paths, plugins: true, pid_scope: None, strategy_override: None, enabled: true, event_buffer: 1024 }
+    }
+}
+
+/// Coarse engine state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "state")]
+pub enum EngineState {
+    /// Intercepting and bypassing.
+    Running,
+    /// Turned off by the user (handles closed).
+    Disabled,
+    /// Paused automatically (anti-cheat guard).
+    Paused { reason: String },
+    /// Fatal error; handles closed.
+    Failed { error: String },
+    Stopped,
+}
+
+/// Counters (monotonic since start).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    pub diverted: u64,
+    pub passed: u64,
+    pub desynced: u64,
+    pub dropped: u64,
+    pub injected: u64,
+    pub fakes: u64,
+    pub dns_redirected: u64,
+    pub tls: u64,
+    pub http: u64,
+    pub quic: u64,
+    pub voice: u64,
+    pub errors: u64,
+    pub panics: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub escalations: u64,
+    pub tracked_flows: u64,
+    pub learned_hosts: u64,
+}
+
+/// Snapshot returned by [`Engine::status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStatus {
+    #[serde(flatten)]
+    pub state: EngineState,
+    pub profile: String,
+    pub uptime_secs: u64,
+    pub stats: Stats,
+    /// Loaded WinDivert.dll path.
+    pub windivert: Option<String>,
+    pub plugins: Vec<String>,
+    pub workers: usize,
+}
+
+/// Live event for `fastdpi run` / `fastdpi logs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineEvent {
+    /// Milliseconds since the Unix epoch.
+    pub ts_ms: u64,
+    pub kind: EventKind,
+    pub protocol: Option<String>,
+    pub host: Option<String>,
+    pub app: Option<String>,
+    pub strategy: Option<String>,
+    pub level: Option<usize>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventKind {
+    Desync,
+    Drop,
+    DnsRedirect,
+    Success,
+    Failure,
+    Escalated,
+    AutoListed,
+    Enabled,
+    Disabled,
+    Paused,
+    Resumed,
+    Reloaded,
+    PluginError,
+    Error,
+}
+
+/// Handle to a running engine. Cheap to clone; all methods are thread-safe.
+#[derive(Clone)]
+pub struct Engine {
+    // implementation-defined: Arc<Inner>
+    _inner: Arc<()>,
+}
+
+impl Engine {
+    /// Requires elevation (`EngineError::NotElevated` otherwise). Loads
+    /// WinDivert (search dirs incl. `paths.driver_dir()`), compiles the
+    /// policy, loads plugins, validates the filters, opens handles (when
+    /// `enabled`) and spawns the threads.
+    pub fn start(opts: EngineOptions) -> Result<Engine, EngineError> {
+        let _ = opts;
+        todo!("fastdpi-engine: Engine::start")
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        todo!("fastdpi-engine: Engine::status")
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        todo!("fastdpi-engine: Engine::is_enabled")
+    }
+
+    /// Instant on/off (see crate docs). Idempotent.
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
+        let _ = enabled;
+        todo!("fastdpi-engine: Engine::set_enabled")
+    }
+
+    /// Switches to another profile without dropping traffic.
+    pub fn reload(&self, profile: Profile) -> Result<(), EngineError> {
+        let _ = profile;
+        todo!("fastdpi-engine: Engine::reload")
+    }
+
+    /// Forces a strategy for in-scope TLS/HTTP (tuner); None clears it.
+    pub fn set_strategy_override(&self, strategy: Option<&str>) -> Result<(), EngineError> {
+        let _ = strategy;
+        todo!("fastdpi-engine: Engine::set_strategy_override")
+    }
+
+    /// New event subscriber (bounded, lossy: slow consumers miss events).
+    pub fn subscribe(&self) -> crossbeam_channel::Receiver<EngineEvent> {
+        todo!("fastdpi-engine: Engine::subscribe")
+    }
+
+    pub fn learned(&self) -> Vec<LearnedEntry> {
+        todo!("fastdpi-engine: Engine::learned")
+    }
+
+    pub fn forget(&self, host: Option<&str>) -> usize {
+        let _ = host;
+        todo!("fastdpi-engine: Engine::forget")
+    }
+
+    /// Disables the engine and stops the WinDivert driver service.
+    pub fn unload_driver(&self) -> Result<bool, EngineError> {
+        todo!("fastdpi-engine: Engine::unload_driver")
+    }
+
+    /// Stops all threads, closes handles, saves learned state. Idempotent;
+    /// other clones observe `EngineState::Stopped`.
+    pub fn shutdown(&self) -> Result<(), EngineError> {
+        todo!("fastdpi-engine: Engine::shutdown")
+    }
+}

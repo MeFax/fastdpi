@@ -1,0 +1,13 @@
+[package]
+name = "fastdpi-proto"
+description = "TLS, HTTP, QUIC and DNS first-flight parsers and fake payload builders for fastdpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+ring.workspace = true

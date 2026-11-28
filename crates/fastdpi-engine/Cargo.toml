@@ -1,0 +1,27 @@
+[package]
+name = "fastdpi-engine"
+description = "Packet engine runtime (WinDivert loop, flow tracking, DNS redirect, anti-cheat guard) for fastdpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+fastdpi-packet.workspace = true
+fastdpi-proto.workspace = true
+fastdpi-hostlist.workspace = true
+fastdpi-desync.workspace = true
+fastdpi-config.workspace = true
+fastdpi-plugin.workspace = true
+fastdpi-policy.workspace = true
+fastdpi-windivert.workspace = true
+fastdpi-sys.workspace = true

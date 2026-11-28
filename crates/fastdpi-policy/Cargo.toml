@@ -1,0 +1,22 @@
+[package]
+name = "fastdpi-policy"
+description = "Decision engine: scoping, targeting, adaptive strategy escalation and learning for fastdpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+arc-swap.workspace = true
+fastdpi-packet.workspace = true
+fastdpi-proto.workspace = true
+fastdpi-hostlist.workspace = true
+fastdpi-desync.workspace = true
+fastdpi-config.workspace = true

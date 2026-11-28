@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/fastdpi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MeFax/fastdpi"
+homepage = "https://github.com/MeFax/fastdpi"
+authors = ["MeFax"]
+keywords = ["dpi", "censorship", "windivert", "networking", "bypass"]
+categories = ["network-programming", "command-line-utilities"]
+
+[workspace.dependencies]
+# internal crates
+fastdpi-packet = { path = "crates/fastdpi-packet", version = "0.1.0" }
+fastdpi-proto = { path = "crates/fastdpi-proto", version = "0.1.0" }
+fastdpi-hostlist = { path = "crates/fastdpi-hostlist", version = "0.1.0" }
+fastdpi-desync = { path = "crates/fastdpi-desync", version = "0.1.0" }
+fastdpi-config = { path = "crates/fastdpi-config", version = "0.1.0" }
+fastdpi-plugin = { path = "crates/fastdpi-plugin", version = "0.1.0" }
+fastdpi-check = { path = "crates/fastdpi-check", version = "0.1.0" }
+fastdpi-windivert = { path = "crates/fastdpi-windivert", version = "0.1.0" }
+fastdpi-sys = { path = "crates/fastdpi-sys", version = "0.1.0" }
+fastdpi-policy = { path = "crates/fastdpi-policy", version = "0.1.0" }
+fastdpi-engine = { path = "crates/fastdpi-engine", version = "0.1.0" }
+
+# third party
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+parking_lot = "0.12"
+arc-swap = "1"
+crossbeam-channel = "0.5"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+sha2 = "0.10"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+libloading = "0.8"
+mlua = { version = "0.11", features = ["lua54", "vendored", "send"] }
+clap = { version = "4", features = ["derive", "wrap_help", "env"] }
+clap_complete = "4"
+owo-colors = { version = "4", features = ["supports-colors"] }
+comfy-table = "7"
+ctrlc = "3"
+windows-service = "0.8"
+windows-sys = "0.61"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# Keep unwinding: a panic while handling one packet must never take the
+# engine down; workers catch it and re-inject the original packet.
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 2
