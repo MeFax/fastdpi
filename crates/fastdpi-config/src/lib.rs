@@ -737,8 +737,14 @@ impl GeneralConfig {
             None => Ok(Self::default()),
         }
     }
+    /// Writes `path` atomically, without following or being redirected by
+    /// links on the way from its folder ([`fastdpi_sys::datadir::DataRoot`]).
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
         let text = toml::to_string_pretty(self).expect("general config serializes to TOML");
-        fsutil::write_atomic(path, &text)
+        let folder = match path.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
+            _ => std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default(),
+        };
+        fsutil::write_atomic(&folder, path, &text)
     }
 }

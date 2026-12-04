@@ -3,9 +3,11 @@
 //! User profile files are only read and written when no junction, symbolic
 //! link or other reparse point lies between the data root and the file
 //! ([`Paths::check_no_links`]): the elevated engine loads them, and a link
-//! would let whoever made it choose what it loads.
+//! would let whoever made it choose what it loads. Writes and deletes go
+//! through [`fastdpi_sys::datadir::DataRoot`] besides, so a link swapped in
+//! after that check does not redirect them either.
 
-use crate::fsutil::{io_error, read_optional, write_atomic};
+use crate::fsutil::{self, io_error, read_optional};
 use crate::{ConfigError, Paths, Profile, builtin, from_table, is_valid_name, merge, parse_error, template};
 use std::path::PathBuf;
 
@@ -125,7 +127,7 @@ impl ProfileStore {
         profile.validate()?;
         let path = self.paths.profile_file(&profile.name);
         self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
-        write_atomic(&path, &profile.to_toml())?;
+        fsutil::write_atomic(&self.paths.root, &path, &profile.to_toml())?;
         Ok(path)
     }
 
@@ -142,18 +144,10 @@ impl ProfileStore {
         self.load(base)?;
 
         let path = self.paths.profile_file(name);
-        let dir = self.paths.profiles_dir();
         self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
-        std::fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
         let text = template::new_profile(name, base, description);
-        // create_new: never overwrite a profile that appeared meanwhile.
-        let write = || -> std::io::Result<()> {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        };
-        write().map_err(|e| io_error(&path, e))?;
+        // Never overwrites a profile that appeared meanwhile.
+        fsutil::create_new(&self.paths.root, &path, &text)?;
         Ok(path)
     }
 
@@ -166,16 +160,12 @@ impl ProfileStore {
         }
         let path = self.paths.profile_file(name);
         self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if builtin::get(name).is_some() {
-                    Err(ConfigError::BuiltinReadOnly(name.to_string()))
-                } else {
-                    Err(ConfigError::NotFound(name.to_string()))
-                }
-            }
-            Err(e) => Err(io_error(&path, e)),
+        if fsutil::remove(&self.paths.root, &path)? {
+            Ok(())
+        } else if builtin::get(name).is_some() {
+            Err(ConfigError::BuiltinReadOnly(name.to_string()))
+        } else {
+            Err(ConfigError::NotFound(name.to_string()))
         }
     }
 
@@ -371,6 +361,41 @@ mod tests {
         assert!(is_link_refusal(&store.load("minimal").unwrap_err()));
         assert!(Paths::with_root(&root).ensure().is_err());
         assert!(std::fs::read_dir(&target).unwrap().count() == 1, "nothing was created through the link");
+    }
+
+    #[test]
+    fn writes_replace_names_and_leave_nothing_behind() {
+        let home = TempRoot::new("writes");
+        let paths = Paths::with_root(home.0.join("fastdpi"));
+        let store = ProfileStore::new(paths.clone());
+        // The root and the profiles folder are created as needed.
+        store.create("mine", "minimal", "").unwrap();
+        assert!(matches!(
+            store.create("mine", "minimal", ""),
+            Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        // A second name of a file elsewhere: saving replaces the name, the
+        // file elsewhere keeps its contents.
+        let outside = home.0.join("outside.toml");
+        std::fs::write(&outside, "keep me").unwrap();
+        std::fs::hard_link(&outside, paths.profile_file("linked")).unwrap();
+        let builtin = ProfileStore::new(Paths::with_root(home.0.join("other"))).load("minimal").unwrap();
+        store.save(&Profile { name: "linked".into(), ..builtin }).unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+        assert_eq!(store.load("linked").unwrap().name, "linked");
+        let mut names: Vec<String> = std::fs::read_dir(paths.profiles_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["linked.toml", "mine.toml"], "no temporary file is left");
+        store.delete("linked").unwrap();
+        assert!(matches!(store.delete("linked"), Err(ConfigError::NotFound(_))));
+        assert!(matches!(store.delete("minimal"), Err(ConfigError::BuiltinReadOnly(_))));
+
+        let config = paths.config_file();
+        crate::GeneralConfig { default_profile: "mine".into(), ..Default::default() }.save(&config).unwrap();
+        assert_eq!(crate::GeneralConfig::load(&config).unwrap().default_profile, "mine");
     }
 
     #[test]

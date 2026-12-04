@@ -17,5 +17,6 @@ fastdpi-desync.workspace = true
 fastdpi-hostlist.workspace = true
 
 [target."cfg(windows)".dependencies]
-# Where %ProgramData% really is (not what the environment says).
+# Where %ProgramData% really is (not what the environment says), and
+# writes that links cannot redirect.
 fastdpi-sys.workspace = true
