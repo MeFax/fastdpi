@@ -51,6 +51,7 @@ Structural rules, checked when a profile is loaded:
 | `drop` and `pass` stand alone | `'drop' must be the only action` |
 | At most one `ipfrag`, with exactly one position | `only one ipfrag is allowed` |
 | At most one `seqovl`, only together with `split` | `seqovl needs a split action (...)` |
+| At most one `cutoff`, with exactly one limit of at least 2 | `only one cutoff is allowed`, `cutoff d1 never applies: ...` |
 | A fake needs a fooling method; `repeat` is 1..=20 | `fake needs at least one fooling method` |
 
 Errors point at a column (`invalid strategy at column 6: ...`) and, inside a
@@ -66,7 +67,8 @@ appears as `fake disorder(2)` in logs and `fastdpi learned`.
 For each first-flight packet a strategy applies to, the planner works in
 this order:
 
-1. `drop` drops the packet; `pass` (or an empty strategy) leaves it alone.
+1. Past the strategy's `cutoff` the packet goes out unchanged. `drop`
+   drops the packet; `pass` (or an empty strategy) leaves it alone.
 2. HTTP only: `hostcase`, `hostmixcase` and `hostspace` edit the request,
    in the order written. They never change its length.
 3. Every `fake` action sends its fake packets, in order, before any real
@@ -104,6 +106,7 @@ largest original packet.
 | `hostcase` | none | HTTP: `Host:` becomes `host:` |
 | `hostmixcase` | none | HTTP: the Host value's letters alternate case (`eXaMpLe.CoM`) |
 | `hostspace` | none | HTTP: the space after `Host:` moves behind the value (`Host:a.com `) |
+| `cutoff(dN)`, `cutoff(sN)` | one limit | TCP: apply the strategy only near the start of a connection |
 | `drop` | none | the packet is dropped |
 | `pass` | none | nothing is done |
 
@@ -141,6 +144,27 @@ of overlapping out-of-order data they keep. A popular value is `681`.
 **HTTP edits** keep the request valid for real servers (header names are
 case-insensitive and optional whitespace may sit on either side of a value)
 but break naive DPI matching. They run only for plain HTTP, never for TLS.
+
+**`cutoff(dN)` and `cutoff(sN)`** (zapret's `--dpi-desync-cutoff`) limit a
+strategy to the start of a TCP connection. The engine plans a connection's
+first flight again when the client sends it again (a retransmission), and
+plans every new request on a kept-alive HTTP connection; past the cutoff
+those go out unchanged. Both count from 1 and mean "less than N", as in
+zapret:
+
+- `cutoff(dN)`, or just `cutoff(N)`: flights that start with one of the
+  first N-1 data packets the client sent on the connection. `cutoff(d2)`
+  touches only the first flight; a resent hello is a new data packet and
+  goes out unchanged.
+- `cutoff(sN)`: flights that start before byte N of the client's stream,
+  its first byte being 1. A resent first flight starts at byte 1 again and
+  is desynced again; requests that start at byte N or later are not.
+
+N must be at least 2. zapret's `n` (every packet) is refused: the engine
+does not see the client's packets that carry no data. One `cutoff` is
+allowed per strategy, anywhere in it; a strategy that is only a `cutoff`
+does nothing, like `pass`. UDP packets (QUIC, voice) have no position in a
+connection, so `cutoff` does not limit them.
 
 ## Positions and markers
 
@@ -201,19 +225,39 @@ options means `fake(ttl=auto, fooling=ttl, repeat=1, payload=auto)`.
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
-| `ttl` | `auto`, `auto:<delta>:<min>:<max>`, `1`..`255` | `auto` when `fooling` has `ttl` | TTL (hop limit) of the fakes |
+| `ttl` | `auto`, `autoscale`, `auto:<delta>:<min>:<max>`, `1`..`255` | `auto` when `fooling` has `ttl` | TTL (hop limit) of the fakes |
 | `fooling` | `ttl`, `badsum`, `badseq`, `md5sig`, `datanoack`, `ts`, joined with `\|` | `ttl` | how the server is made to reject the fake |
 | `repeat` | `1`..`20` | `1` | copies of each fake |
 | `payload` | `auto`, `random`, `zero`, `sni:<host>`, `hex:<bytes>` | `auto` | content of the fake |
 | `tlsmod` | `rnd`, `rndsni`, `dupsid`, `padencap`, joined with `\|` | none | changes to fake TLS hellos |
 | `tlsrec` | a position | none | split the fake TLS hello into two records there |
 
-**`ttl`**. `auto` is `auto:-1:3:20`: the measured hop count to the server
-minus one, clamped to 3..20. The hop count comes from the TTL of the
-server's SYN-ACK (the initial TTL being the smallest of 64, 128 and 255 that
-is not below it). When it is not known yet, `advanced.fallback-ttl`
-(default 5) is used. A fixed value is used as is. Setting `ttl=` implies
-`ttl` fooling; `fooling=ttl` without `ttl=` means `ttl=auto`.
+**`ttl`**. The automatic forms start from the hop count to the server:
+
+| Value | TTL of the fake |
+|---|---|
+| `auto` | the hop count minus 1, at most 20; no TTL is trusted for a server closer than 3 hops |
+| `autoscale` | GoodbyeDPI's `--auto-ttl 1-4-10`: the hop count minus a margin that grows with the distance (1 hop at 3 hops, 2 at 4 to 6, 3 at 7, 4 from 8 on), at most 10; no TTL is trusted for a server closer than 3 hops |
+| `auto:<delta>:<min>:<max>` | the hop count plus `delta` (-128..=127), clamped to `min..=max` (1..=255) |
+| `1`..`255` | this TTL, used as is |
+
+The hop count comes from the TTL of the server's SYN-ACK: the initial TTL
+is taken to be 64 or 128, whichever is the smaller one not below the
+observed value, and, as in GoodbyeDPI, only distances up to 29 hops are
+trusted. Any other TTL (one that starts from 255, say) leaves the distance
+unknown. The engine holds each SYN-ACK from a TLS or HTTP port until it has
+read its TTL, so the client cannot send its hello before the distance is
+known; that costs one diverted packet per connection. While the distance is
+unknown, every automatic form uses `advanced.fallback-ttl` (default 5).
+Setting `ttl=` implies `ttl` fooling; `fooling=ttl` without `ttl=` means
+`ttl=auto`.
+
+The distance is measured on the way back, and routes are often
+asymmetric: a fake can still reach a server whose way there is shorter.
+`autoscale` leaves a wider margin for that, but its fakes can also expire
+before they reach the DPI box (they did in a field test in Turkey). `auto`
+keeps the margin at one hop: when one of its fakes reaches the server
+anyway, the engine notices it and adjusts (see [Session IDs](#session-ids)).
 
 **`payload`**. See [Fake payloads](#fake-payloads). `sni:<host>` keeps the
 automatic fake but names `<host>`; `hex:` takes up to 1400 bytes.
@@ -224,11 +268,32 @@ automatic fake but names `<host>`; `hex:` takes up to 1400 bytes.
 |---|---|
 | `rnd` | fresh random and session ID on every fake, so fakes differ between connections |
 | `rndsni` | the server name replaced by random letters of the same length and dot positions |
-| `dupsid` | the real hello's session ID copied into the fake, for DPI that ties the two together by it |
+| `dupsid` | the real hello's session ID copied into the fake, for DPI that ties the two together by it; turns off the check below |
 | `padencap` | the padding extension lengthened to cover the real hello that follows at the same sequence number, so a reassembling DPI reads the real hello as padding (only when padding is the last extension) |
 
 **`tlsrec=<pos>`** splits the fake hello into two TLS records at `pos`
 (`tlsrec=sni`, `tlsrec=midsld`), resolved against the fake itself.
+
+### Session IDs
+
+Every fake TLS hello gets a fresh session ID of the same length as the
+real hello's, unless `tlsmod=dupsid` copies the real one. A TLS 1.3 server
+echoes the session ID of the hello it answers, so a ServerHello that
+echoes a fake's ID shows that the fake reached the server and was taken
+for the real hello. Then:
+
+- auto mode counts a failure, `fake reached the server` (with `(ttl N)`
+  when the TTL was all that should have stopped it);
+- if the TTL was all that should have stopped it (no `badseq`, `badsum`
+  or other fooling the server rejects on any path), the engine lowers its
+  hop estimate for that address below that TTL, so later automatic TTLs
+  to it are smaller;
+- `fastdpi status` counts it in the `fakes` row as `reached the server`.
+
+The check works only for fakes whose session ID the real hello does not
+have. It is off with `dupsid`, when the real hello has an empty session
+ID, for `payload=random` and `payload=zero`, and against TLS 1.2 servers,
+which answer with a session ID of their own.
 
 ## Fooling methods and when a fake is sent
 
@@ -245,12 +310,14 @@ automatic fake but names `<host>`; `hex:` takes up to 1400 bytes.
 would corrupt the stream, so fastdpi sends a TCP fake only when the server
 is certain to reject it:
 
-- A `ttl` fake is *safe* when the hop count is known, the server is more
-  than one hop away and the fake's TTL is not larger than the hop count. A
-  packet with TTL `t` crosses `t - 1` routers, so it reaches a server `hops`
-  routers away exactly when `t > hops`.
-- When the hop count is unknown, the TTL is a guess; when the server is one
-  hop away or the TTL would reach it, no TTL is trusted. In both cases the
+- A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
+  not larger than the hop count. A packet with TTL `t` crosses `t - 1`
+  routers, so it reaches a server `hops` routers away exactly when
+  `t > hops`. `ttl=auto` and `ttl=autoscale` trust no TTL for a server
+  closer than 3 hops, the other forms none for a server one hop away or
+  closer.
+- When the hop count is unknown, the TTL is a guess; when the server is too
+  close or the TTL would reach it, no TTL is trusted. In both cases the
   fake gets `badseq` as a backup, unless another rejecting method
   (`badsum`, `md5sig`, `datanoack`, `ts`) already applies.
 - `badseq` is applied only to fakes shorter than 10000 bytes; `md5sig` only
@@ -281,7 +348,7 @@ skipped.
 |---|---|---|
 | `tls`, `rules[].tls` | TCP, first ClientHello of a connection | everything |
 | `http`, `rules[].http` | TCP, an HTTP request head | everything; `hostcase`, `hostmixcase`, `hostspace` only here |
-| `quic.strategy`, `rules[].quic.strategy` | UDP, QUIC Initial (`action = "desync"`) | `fake`, `ipfrag`, `drop`, `pass`; segmentation and `seqovl` are ignored |
+| `quic.strategy`, `rules[].quic.strategy` | UDP, QUIC Initial (`action = "desync"`) | `fake`, `ipfrag`, `drop`, `pass`; segmentation, `seqovl` and `cutoff` are ignored |
 | `voice.strategy` | UDP, Discord IP discovery or STUN | as for QUIC; fakes carry zeros unless `payload=` says otherwise |
 
 ## Examples
@@ -290,6 +357,7 @@ skipped.
 split(1)                                   cut after the first byte; no fakes at all
 disorder(1, midsld)                        three segments, sent last to first, one cut inside the site name
 fake(ttl=auto) disorder(2)                 low-TTL fake hello, then the real one split at byte 2, reversed
+fake(ttl=autoscale) disorder(2)            the same with GoodbyeDPI's TTL margin
 fake(fooling=badseq|badsum) disorder(2)    fakes that every server rejects, regardless of the path
 fake(fooling=badseq, repeat=3) disorder(1, midsni)
                                            three fakes, then the real hello in three reversed pieces
@@ -298,6 +366,8 @@ fakedsplit(midsld, fooling=badseq)         the same, in order, cut inside the si
 split(1) seqovl(681)                       first segment starts 681 bytes early with decoy bytes
 fake(fooling=badseq, tlsmod=rnd|dupsid) split(1)
                                            a fresh fake per connection that shares the real session ID
+fake(fooling=badseq) disorder(1, midsld) cutoff(d2)
+                                           only the first flight; a resent hello goes out unchanged
 fake(fooling=badseq, tlsrec=sni) disorder(1)
                                            the fake hello split into two TLS records at the name
 fake(repeat=3) split(1) ipfrag(sni)        fakes, a split, and the name cut by IP fragmentation
@@ -314,7 +384,8 @@ Rough equivalents; the built-in profiles use the first group.
 
 | Elsewhere | fastdpi |
 |---|---|
-| GoodbyeDPI `-5` (auto-TTL fake, split, reverse) | `fake(ttl=auto) disorder(2)` |
+| GoodbyeDPI `-5` (auto-TTL fake, split, reverse) | `fake(ttl=auto) disorder(2)`; `ttl=autoscale` for GoodbyeDPI's own TTL margin |
+| GoodbyeDPI `--auto-ttl` (default `1-4-10`) | `ttl=autoscale` |
 | GoodbyeDPI `-6` (wrong-seq fake) | `fake(fooling=badseq) disorder(2)` |
 | GoodbyeDPI `-7` (wrong-checksum fake) | `fake(fooling=badsum) disorder(2)` |
 | GoodbyeDPI `-9` (both) | `fake(fooling=badseq\|badsum) disorder(2)` |
@@ -326,6 +397,7 @@ Rough equivalents; the built-in profiles use the first group.
 | zapret `--dpi-desync-repeats=6` | `repeat=6` |
 | zapret `--dpi-desync-autottl` / `--dpi-desync-ttl=5` | `ttl=auto` / `ttl=5` |
 | zapret `--dpi-desync-fake-tls-mod=rnd,dupsid` | `tlsmod=rnd\|dupsid` |
+| zapret `--dpi-desync-cutoff=d3` / `=s1000` | `cutoff(d3)` / `cutoff(s1000)` (`n` is not supported) |
 | zapret `--dpi-desync=ipfrag2` | `ipfrag(...)` |
 | zapret `--new` profiles | `[[rules]]` in a profile, see [profiles.md](profiles.md#rules) |
 

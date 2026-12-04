@@ -45,7 +45,7 @@ changes:
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
 | `[tls]` | GoodbyeDPI `-5` first, then `-9`, `-6`, `-7` and stronger fakes | the modes Turkish users of GoodbyeDPI rely on |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
-| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253`, `only-targets = false` | see above |
+| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false` | see above |
 | `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
 
 Inherited from `default`: every program is in scope, QUIC to targeted

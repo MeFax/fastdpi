@@ -321,11 +321,21 @@ Redirect sends plain DNS to a resolver on another port instead.
 |---|---|---|
 | `mode` | `"off"` | `"redirect"` rewrites outgoing UDP/53 queries to `upstream` and the answers back |
 | `upstream` | `"77.88.8.8:1253"` | IPv4 resolver (address and port) |
-| `upstream-v6` | none | IPv6 resolver, e.g. `"[2a02:6b8::feed:ff]:1253"`; IPv6 queries pass untouched when unset |
+| `upstream-v6` | none | IPv6 resolver, e.g. `"[2a02:6b8::feed:ff]:1253"`; IPv6 queries pass untouched when unset or unreachable |
 | `only-targets` | `true` | only queries for targeted (or auto-listed) hosts |
 
 `upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
 one. Programs that use DNS-over-HTTPS (browsers can) are not affected.
+
+IPv6 queries go to `upstream-v6` only while it is reachable. When the
+engine starts or the `[dns]` settings change, and every 30 seconds after,
+the engine checks that this machine has a route to it from a global IPv6
+address (a link-local or unique-local one does not count); the check sends
+nothing. After three redirected IPv6 queries in a row get no answer within
+10 seconds, IPv6 queries go to the system's server for ten minutes.
+Whenever IPv6 redirection is off, IPv6 queries pass untouched to the
+server the system asked, so a machine without IPv6 Internet access does
+not wait for lost answers.
 
 ## `[auto]`
 
@@ -338,19 +348,41 @@ Auto mode watches how targeted connections end and climbs a host's chain
 | `learn` | `true` | | persist learned levels in `state\learned.json` |
 | `fail-threshold` | `2` | 1..=100 | failures within `window` before a host moves up one level |
 | `window` | `120` | 1..=86400 s | how long failures are counted |
-| `reset-is-failure` | `true` | | a TCP reset before the server's answer is a failure |
+| `reset-is-failure` | `true` | | a TCP reset before the server's answer (or before `success-bytes` came back) is a failure |
 | `retransmit-is-failure` | `true` | | a retransmitted ClientHello or request is a failure |
+| `success-bytes` | `32768` | 0 or 1024..=16777216 | bytes a desynced TLS connection must receive, counted from the ServerHello, before it counts as a success; `0`: the ServerHello is enough |
 | `decay-after` | `86400` | 0 or 60..=31536000 s | quiet period after which a level drops by one |
 | `decay-successes` | `3` | 1..=1000 | successes needed during that period |
 | `hostlist-expire` | `2592000` | 0 or 60..=31536000 s | an auto-listed host leaves the list after this long without failures |
 | `forget-after` | `7776000` | 0 or 60..=31536000 s | entries neither reached nor failed for this long are deleted |
 
-**Success and failure.** A TLS ServerHello is a success, and so is an HTTP
-response that is not a block. Failures are: no answer within 5 seconds,
-a reset before the answer (`reset-is-failure`), a retransmitted first
-packet (`retransmit-is-failure`), HTTP 451, and a redirect that leaves the
-site for something that looks like a block page (an IP address, a known
-block page host, a host or path that names the block).
+**Success and failure.** An HTTP response that is not a block is a
+success. For TLS, the ServerHello is a success when `success-bytes` is 0,
+and for hosts auto mode only observes for the automatic host list. A
+desynced TLS connection must also receive `success-bytes` from the server,
+counted from its ServerHello, or be closed by the server, because some
+DPI lets the handshake through and freezes the connection after about
+16 KB. Failures are:
+
+- no answer within 5 seconds;
+- a reset before the answer (`reset-is-failure`);
+- a retransmitted first packet (`retransmit-is-failure`);
+- HTTP 451, and a redirect that leaves the site for something that looks
+  like a block page (an IP address, a known block page host, a host or
+  path that names the block);
+- a ServerHello that answers one of the fakes instead of the real hello:
+  the fake reached the server (`fake reached the server`, see
+  [strategies.md](strategies.md#session-ids));
+- with `success-bytes`: a connection that goes quiet for 15 seconds below
+  it while still open (`stalled after N bytes`), or that is reset after the
+  answer (`connection reset after N bytes`, with `reset-is-failure`).
+
+A connection the client closes before `success-bytes` came back (an
+unused connection a browser opened in advance, for example), or that is
+still receiving 45 seconds after the answer, counts neither way. The
+engine follows the server's progress from the sequence numbers of a sample
+of its packets: those that end a write, its FIN, and about one in sixteen
+of the rest, which the kernel copies to the engine without holding them.
 
 **Escalation.** After `fail-threshold` failures within `window` a targeted
 host moves one level up its chain, until the last level. Successes reset
@@ -359,8 +391,10 @@ the rule's level.
 
 **Automatic host list.** With `targets.auto-hostlist`, a host that is not
 targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
-Redirects alone never auto-list a host: at least one failure must be a
-timeout, reset, retransmission or HTTP 451.
+Redirects and stalls alone never auto-list a host: at least one failure
+must be a timeout, a reset before the answer, a retransmission or HTTP
+451. Stalls and resets after the answer still count towards escalating a
+targeted host.
 
 **Decay.** One bad evening should not pin a host to an aggressive strategy
 or the automatic list forever:
@@ -430,7 +464,7 @@ Settings for a plugin that is not enabled produce a warning. See
 | `workers` | `2` | 1..=16 | packet worker threads |
 | `queue-length` | `8192` | 32..=16384 | WinDivert queue length (packets) |
 | `queue-time` | `2000` | 100..=16000 ms | WinDivert queue time |
-| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto` fakes while the hop count to a server is unknown |
+| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto`, `autoscale` and `auto:...` fakes while the hop count to a server is unknown (no SYN-ACK seen, or an implausible TTL); the guess gets `badseq` as a backup |
 | `max-flows` | `65536` | 256..=4194304 | tracked connections (oldest evicted first) |
 | `priority` | `0` | -30000..=30000 | WinDivert handle priority |
 | `drop-passive-dpi` | `false` | | drop TCP resets and HTTP 302 redirects that passive DPI injects (IPv4 ID 0..=15, GoodbyeDPI `-p`); legitimate packets with such an ID are dropped too |

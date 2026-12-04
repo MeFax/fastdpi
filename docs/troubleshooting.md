@@ -183,29 +183,39 @@ own profile, or tune with a base without rules.
 `fastdpi status` shows the state (`on`, `off`, `paused (reason)`,
 `failed: error`, `stopped`), profile, uptime and PID, then:
 
-- `traffic`: packets diverted to the engine; first flights `desynced`,
-  `passed` unchanged or `dropped` on purpose (QUIC blocking, plugins);
-  `fakes` sent.
+- `traffic`: packets `diverted` to the engine, including one SYN-ACK per
+  TLS and HTTP connection (its TTL gives the distance for automatic fake
+  TTLs; it goes on unchanged); first flights `desynced`, `passed` unchanged
+  or `dropped` on purpose (QUIC blocking, plugins); packets `injected`;
+  and, once it happens, `passive DPI dropped` (`advanced.drop-passive-dpi`).
+- `fakes`: fakes `sent`, and fakes that `reached the server` (a TLS 1.3
+  server answered the fake instead of the real hello, see
+  [strategies.md](strategies.md#session-ids)).
 - `protocols`: first flights per protocol (QUIC per datagram), DNS queries
   redirected.
-- `auto`: successes, failures, escalations, learned hosts, tracked flows;
-  then errors (when non-zero), plugins and the WinDivert DLL in use.
+- `reassembly`, once it happens: first flights put together from several
+  packets, and those whose rest `timed out` and went out unchanged.
+- `auto`: successes, failures, `stalls` (desynced TLS connections that went
+  quiet below `auto.success-bytes`), escalations and de-escalations.
+- `learned`: learned hosts, `unlisted` hosts, tracked flows; then errors
+  (when non-zero), plugins and the WinDivert DLL in use.
 
-`status --json` adds `reassembled`, `hold_timeouts`, `passive_dropped`,
-`deescalations` and `unlisted`. If `desynced` stays at 0 while you load a
-blocked site, see [A site is not targeted](#a-site-is-not-targeted).
+`status --json` has the same counters. If `desynced` stays at 0 while you
+load a blocked site, see [A site is not targeted](#a-site-is-not-targeted).
 
 `fastdpi logs` streams live events; `--kind a,b` filters, `--json` prints
-JSON lines. The stream is lossy: a slow terminal misses events rather than
-slowing traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
+JSON lines. Events name the hosts being connected to, so only an elevated
+terminal or the account that started the engine may watch them. The
+stream is lossy: a slow terminal misses events rather than slowing
+traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
 
 | Kind | Meaning |
 |---|---|
 | `desync` | A first flight was rewritten: `N packets, K fake` |
 | `drop` | A packet was dropped on purpose (QUIC block, a plugin) |
 | `dns-redirect` | `query sent to IP:PORT` (the upstream) |
-| `success` | The server answered: `handshake completed` |
-| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect |
+| `success` | The server answered: `handshake completed` (for a desynced TLS connection, once `auto.success-bytes` came back or the server closed it) |
+| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `stalled after N bytes`, `connection reset after N bytes` |
 | `escalated` | The host moved up its chain: `level 0 -> 1` |
 | `auto-listed` | A host outside the target lists failed and is now targeted |
 | `deescalated` | `level 2 -> 1 after a quiet period` |
@@ -249,14 +259,24 @@ passes it to the daemon.
 A host's **level** is its position in `[strategy, fallback...]`; 0 is the
 primary strategy. A failure is a reset before the ServerHello
 (`auto.reset-is-failure`), a retransmitted ClientHello
-(`auto.retransmit-is-failure`), no answer within 5 seconds, or for plain
-HTTP a 451 or block-page redirect. A success resets the failure count.
+(`auto.retransmit-is-failure`), no answer within 5 seconds, a ServerHello
+that answers a fake (`fake reached the server`), or for plain HTTP a 451 or
+block-page redirect. A success resets the failure count.
+
+A desynced TLS connection only succeeds once `auto.success-bytes` (32768
+bytes) came back from the server, or the server closed it. One that goes
+quiet for 15 seconds below that while still open fails as `stalled after
+N bytes`, which catches DPI that lets the handshake through and freezes
+the connection after about 16 KB. If a site works but its hosts keep
+escalating on stalls (a server that keeps a quiet connection open after a
+short answer, say), lower `success-bytes` or set it to 0 to count the
+ServerHello alone. Details in [profiles.md](profiles.md#auto).
 
 - **Escalated**: `auto.fail-threshold` (2) failures within `auto.window`
   (120 s) move the host one level up, up to the end of the chain.
 - **Auto-listed**: with `targets.auto-hostlist`, a host that is not targeted
-  but fails the same way becomes targeted at level 0. Redirects alone never
-  list a host.
+  but fails the same way becomes targeted at level 0. Redirects and stalls
+  alone never list a host.
 - **Decay**: after `auto.decay-after` (a day) without failures and with
   `auto.decay-successes` (3) successes, the level drops by one. A failure at
   the lower level returns at once (logged as `escalated`) and doubles the
@@ -512,7 +532,11 @@ disabled protocol).
 - Only plain DNS to UDP port 53 is rewritten: encrypted DNS (DoH or DoT in
   Windows or the browser) never passes through it.
 - Queries to an IPv6 DNS server pass untouched unless `dns.upstream-v6` is
-  set (`turkey` sets `[2a02:6b8::feed:ff]:1253`).
+  set (`turkey` sets `[2a02:6b8::feed:ff]:1253`) and this machine has a
+  route to it from a global IPv6 address. The engine checks that every 30
+  seconds, and after three IPv6 queries in a row go unanswered it leaves
+  IPv6 queries alone for ten minutes (see [profiles.md](profiles.md#dns)).
+  The log file says when IPv6 redirection pauses.
 - Windows may have cached answers from before the engine started:
   `ipconfig /flushdns`. `fastdpi logs --kind dns-redirect` shows each query.
 
@@ -549,8 +573,9 @@ segments, the server name possibly in the second; QUIC Initials span
 datagrams the same way. The engine holds the first packet up to 150 ms
 until the whole hello is in, then decides once. If the rest is late, the
 held packets go out unchanged and that connection gets no bypass
-(`hold_timeouts` in `fastdpi status --json`). Connections whose name cannot
-be read can still be targeted by address with `targets.ips`.
+(`timed out` in the `reassembly` row of `fastdpi status`, `hold_timeouts`
+in `--json`). Connections whose name cannot be read can still be targeted
+by address with `targets.ips`.
 
 ## More help
 
