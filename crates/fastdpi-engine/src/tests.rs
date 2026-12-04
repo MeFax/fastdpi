@@ -924,6 +924,79 @@ fn nothing_is_held_that_cannot_complete() {
     assert!(matches!(run(&pipeline, &request[0], now + Duration::from_secs(300)), Action::Hold));
 }
 
+/// An HTTP request head of `len` bytes that has neither a Host line nor
+/// its end yet: incomplete, so it would be held.
+fn endless_head(len: usize) -> Vec<u8> {
+    let mut head = b"GET / HTTP/1.1\r\nX-Filler: ".to_vec();
+    head.resize(len, b'a');
+    head
+}
+
+fn http_segment(client_port: u16, seq: u32, payload: &[u8]) -> Packet {
+    TcpPacketBuilder::new(addr(&format!("10.0.0.2:{client_port}")), addr("162.159.135.232:80"))
+        .seq(seq)
+        .ack(77)
+        .flags(TcpFlags(TcpFlags::ACK))
+        .payload(payload)
+        .build()
+}
+
+#[test]
+fn a_first_segment_too_large_to_hold_goes_out_unchanged() {
+    // A 64 KB send before segmentation offload, starting a request head
+    // longer than any flight held: holding it could only end in a release.
+    let pipeline = pipeline_with(Profile::default(), None);
+    let now = Instant::now();
+    let big = http_segment(40000, 5000, &endless_head(crate::reasm::MAX_HELD_PER_FLIGHT + 1));
+    assert!(matches!(run(&pipeline, &big, now), Action::Reinject));
+    assert_eq!((pipeline.flights.held(), pipeline.flights.held_bytes()), (0, 0));
+    // The flow is past its first flight: what follows is passed at once.
+    let next = http_segment(40000, 5000 + big.payload().len() as u32, b"more");
+    assert!(matches!(run(&pipeline, &next, now), Action::Reinject));
+}
+
+#[test]
+fn a_flight_is_released_once_its_held_packets_reach_the_cap() {
+    // Retransmissions that repeat what is held and add one byte each keep
+    // the stream short, but every copy is held in full.
+    let pipeline = pipeline_with(Profile::default(), None);
+    let now = Instant::now();
+    let head = endless_head(4000);
+    let mut sent_count = 0;
+    let released = loop {
+        let segment = http_segment(40001, 9000, &head[..1000 + sent_count]);
+        sent_count += 1;
+        match run(&pipeline, &segment, now) {
+            Action::Hold => assert!(pipeline.flights.held_bytes() <= crate::reasm::MAX_HELD_PER_FLIGHT),
+            action => break sends(action, &segment),
+        }
+    };
+    assert!(sent_count < 32, "the byte cap, not the segment cap, ended it ({sent_count} segments)");
+    assert_eq!(released.len(), sent_count, "every original, unchanged and in order");
+    assert!(released.windows(2).all(|w| w[0].payload().len() < w[1].payload().len()));
+    assert_eq!((pipeline.flights.held(), pipeline.flights.held_bytes()), (0, 0));
+}
+
+#[test]
+fn held_bytes_are_capped_in_total() {
+    let pipeline = pipeline_with(Profile::default(), None);
+    let now = Instant::now();
+    let head = endless_head(crate::reasm::MAX_FLIGHT);
+    let (mut held, mut alone) = (0, 0);
+    for port in 0..2000u16 {
+        match run(&pipeline, &http_segment(20000 + port, 1, &head), now) {
+            Action::Hold => held += 1,
+            _ => alone += 1,
+        }
+        assert!(pipeline.flights.held_bytes() <= 16 * crate::reasm::SHARD_HELD_BUDGET);
+    }
+    assert!(held > 500 && alone > 0, "held {held}, decided alone {alone}");
+    let mut released = 0;
+    pipeline.flush(&mut |originals| released += originals.len());
+    assert_eq!(released, held);
+    assert_eq!(pipeline.flights.held_bytes(), 0);
+}
+
 #[test]
 fn http_request_head_split_before_the_host_is_reassembled() {
     let mut p = Profile::default();

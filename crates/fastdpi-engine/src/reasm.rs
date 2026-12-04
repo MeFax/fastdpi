@@ -12,6 +12,13 @@
 //!   segments are held behind it until the hello is complete (for HTTP: the
 //!   Host header or the end of the head is in), [`HOLD_TIMEOUT`] passes or a
 //!   cap is hit;
+//! * **caps**: a flight holds at most [`MAX_FLIGHT`] bytes of stream,
+//!   [`MAX_SEGMENTS`] segments and [`MAX_HELD_PER_FLIGHT`] bytes of
+//!   original packets (a first segment larger than that is not held at
+//!   all); past a cap its originals go out unchanged. A shard holds at most
+//!   [`MAX_HOLDS`] flights and [`SHARD_HELD_BUDGET`] bytes of packets; a new
+//!   flight beyond that is decided on its first segment alone, as without
+//!   reassembly, and one that would grow past it is released unchanged;
 //! * anything else → [`Step::Pass`] after one hash lookup (the fast path).
 //!
 //! A complete flight is decided on as a whole and planned on a combined
@@ -60,11 +67,22 @@ pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_millis(150);
 pub(crate) const MAX_FLIGHT: usize = 16 * 1024 + 1024;
 /// Most segments held for one flight.
 const MAX_SEGMENTS: usize = 32;
+/// Most bytes of original packets held for one flight: a whole flight and
+/// the IP and TCP headers of its segments. Segments that overlap what is
+/// held (retransmissions with more data) count in full, so this bounds a
+/// flight's memory where [`MAX_FLIGHT`] alone does not; and a first
+/// segment longer than this (a 64 KB send before segmentation offload) is
+/// not held at all.
+pub(crate) const MAX_HELD_PER_FLIGHT: usize = MAX_FLIGHT + 4096;
 /// Shards of the flow table (by flow hash), to keep worker contention low.
 const SHARDS: usize = 16;
 /// Most flights held at once per shard; a new one beyond that is decided on
 /// its first segment alone, as without reassembly.
 const MAX_HOLDS: usize = 256;
+/// Most bytes of original packets held at once per shard (16 MiB in all):
+/// room for hundreds of post-quantum hellos (about 2 KB each), while a
+/// flood of large incomplete flights cannot take more.
+pub(crate) const SHARD_HELD_BUDGET: usize = 1024 * 1024;
 /// Most finished flows remembered per shard (the cutoff marks).
 const MAX_DONE: usize = 4096;
 /// Bytes of finished flights kept per shard for retransmissions.
@@ -210,6 +228,8 @@ struct Hold {
     stream: Vec<u8>,
     bounds: Vec<usize>,
     segments: Vec<Held>,
+    /// Bytes of `segments`.
+    held_bytes: usize,
     max_len: usize,
     deadline: Instant,
 }
@@ -240,6 +260,8 @@ struct Memory {
 #[derive(Default)]
 struct Shard {
     holds: HashMap<FlowKey, Hold>,
+    /// Bytes of original packets in `holds`.
+    held_bytes: usize,
     done: HashMap<FlowKey, Done>,
     /// Bytes in `done[..].memory`.
     memory_bytes: usize,
@@ -336,7 +358,7 @@ impl Flights {
             let mut shard = shard.lock();
             let keys: Vec<FlowKey> = shard.holds.iter().filter(|(_, h)| due(h)).map(|(k, _)| *k).collect();
             for key in keys {
-                if let Some(hold) = shard.holds.remove(&key) {
+                if let Some(hold) = shard.take_hold(&key) {
                     let (len, count) = (hold.stream.len(), hold.count);
                     shard.mark_done(key, hold.kind, hold.start_seq, len, count, None, hold.deadline);
                     released += 1;
@@ -370,6 +392,19 @@ impl Flights {
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.shards.iter().map(|s| s.lock().holds.len()).sum()
+    }
+
+    /// Bytes of original packets currently held (tests).
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| {
+                let shard = s.lock();
+                debug_assert_eq!(shard.held_bytes, shard.holds.values().map(|h| h.held_bytes).sum::<usize>());
+                shard.held_bytes
+            })
+            .sum()
     }
 }
 
@@ -408,7 +443,16 @@ impl Shard {
             }
             // Not what it looked like; nothing to hold or decide.
             Progress::Invalid => Step::Pass,
-            Progress::Incomplete if self.holds.len() >= MAX_HOLDS => {
+            // Larger than any flight held: it cannot complete within the
+            // caps, so it goes out unchanged at once instead of after the
+            // next segment.
+            Progress::Incomplete if seg.bytes.len() > MAX_HELD_PER_FLIGHT || seg.payload.len() > MAX_FLIGHT => {
+                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                Step::Pass
+            }
+            Progress::Incomplete
+                if self.holds.len() >= MAX_HOLDS || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET =>
+            {
                 self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
                 Step::Whole(position)
             }
@@ -421,9 +465,11 @@ impl Shard {
                     stream: seg.payload.to_vec(),
                     bounds: vec![seg.payload.len()],
                     segments: vec![seg.held()],
+                    held_bytes: seg.bytes.len(),
                     max_len: seg.bytes.len(),
                     deadline: now + HOLD_TIMEOUT,
                 };
+                self.held_bytes += hold.held_bytes;
                 self.holds.insert(key, hold);
                 Step::Held
             }
@@ -451,22 +497,28 @@ impl Shard {
             return self.give_up(key, seg, now);
         }
         let new = &seg.payload[(held - start) as usize..];
-        if hold.stream.len() + new.len() > MAX_FLIGHT || hold.segments.len() >= MAX_SEGMENTS {
+        if hold.stream.len() + new.len() > MAX_FLIGHT
+            || hold.segments.len() >= MAX_SEGMENTS
+            || hold.held_bytes + seg.bytes.len() > MAX_HELD_PER_FLIGHT
+            || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET
+        {
             return self.give_up(key, seg, now);
         }
         hold.stream.extend_from_slice(new);
         hold.bounds.push(hold.stream.len());
         hold.segments.push(seg.held());
+        hold.held_bytes += seg.bytes.len();
         hold.max_len = hold.max_len.max(seg.bytes.len());
+        self.held_bytes += seg.bytes.len();
         match progress(hold.kind, &hold.stream) {
             Progress::Incomplete => Step::Held,
             Progress::Invalid => {
-                let hold = self.holds.remove(&key).expect("held above");
+                let hold = self.take_hold(&key).expect("held above");
                 self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
                 Step::Release(hold.release())
             }
             Progress::Complete => {
-                let hold = self.holds.remove(&key).expect("held above");
+                let hold = self.take_hold(&key).expect("held above");
                 let memory =
                     Memory { stream: hold.stream.clone(), bounds: hold.bounds.clone(), max_len: hold.max_len, at: now };
                 let len = hold.stream.len();
@@ -484,8 +536,15 @@ impl Shard {
         }
     }
 
+    /// Removes the flight held for `key`, keeping the byte count.
+    fn take_hold(&mut self, key: &FlowKey) -> Option<Hold> {
+        let hold = self.holds.remove(key)?;
+        self.held_bytes -= hold.held_bytes;
+        Some(hold)
+    }
+
     fn give_up(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
-        let Some(hold) = self.holds.remove(&key) else { return Step::Pass };
+        let Some(hold) = self.take_hold(&key) else { return Step::Pass };
         self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
         let mut originals = hold.release();
         originals.push(seg.held());

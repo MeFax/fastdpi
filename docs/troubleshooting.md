@@ -680,8 +680,11 @@ datagrams the same way. The engine holds the first packet up to 150 ms
 until the whole hello is in, then decides once. If the rest is late, the
 held packets go out unchanged and that connection gets no bypass
 (`timed out` in the `reassembly` row of `fastdpi status`, `hold_timeouts`
-in `--json`). Connections whose name cannot be read can still be targeted
-by address with `targets.ips`.
+in `--json`). Holding is capped: one hello is at most about 17 KB (a full
+TLS record), and no more than 1 MiB of packets is held per table shard
+(16 MiB in all); past a cap the packets go out unchanged, or a new hello
+is decided on its first packet alone. Connections whose name cannot be
+read can still be targeted by address with `targets.ips`.
 
 ## More help
 
