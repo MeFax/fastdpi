@@ -35,8 +35,8 @@ lookups of private addresses, and queries sent through a VPN adapter (see
 [profiles.md](profiles.md#dns)).
 
 `fastdpi check SITE` tells these cases apart: it compares the system DNS
-answer with DNS-over-HTTPS, then tries TLS and HTTP to the real address
-and names the kind of blocking it found (see
+answer with DNS-over-HTTPS, then tries TLS (and, with `--http`, plain
+HTTP) to the real address and names the kind of blocking it found (see
 [troubleshooting.md](troubleshooting.md)).
 
 ## The `turkey` profile
@@ -79,9 +79,10 @@ roblox    fake(fooling=md5sig) split(1)
 
 Their hosts no longer climb the general chain, built for the rest of
 `tr-blocked`, level by level before reaching something that suits them.
-Auto mode keeps their levels per rule: in `fastdpi learned` they appear as
-`discord.com#discord`, `www.roblox.com#roblox` and so on, and a level
-learned under a rule is never applied to another chain. HTTP and QUIC for
+Auto mode keeps their levels per rule, under keys such as
+`discord.com#discord` and `www.roblox.com#roblox` (`fastdpi learned` shows
+the host, with the rule in its Rule column), and a level learned under a
+rule is never applied to another chain. HTTP and QUIC for
 both come from the profile.
 
 ## Field notes
@@ -111,7 +112,8 @@ From tests on a Türk Telekom line in December 2026, with this profile:
 
 1. **Diagnose.** `fastdpi check discord.com roblox.com` without admin
    rights. "DNS poisoning" means the redirect is needed; "DPI: TLS reset",
-   "DPI: TLS blackhole" or "HTTP block page" mean a strategy is needed;
+   "DPI: TLS blackhole" or (with `--http`) "HTTP block page" mean a
+   strategy is needed;
    "IP block" is beyond fastdpi.
 2. **Start.** `fastdpi on -p turkey`, then open the site. Close and reopen
    the browser (or wait a minute) so it forgets connections and DNS answers

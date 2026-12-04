@@ -87,10 +87,12 @@ counts). `check` exits 0 whatever the verdicts; use `--json` in scripts.
   post-quantum hellos of about 2 KB over two TCP segments, which some DPI
   boxes treat differently. `fastdpi auto` probes with a browser-sized hello
   (2015 bytes), so trust its baseline for browsers.
-- **Redirects with `--http`.** Any redirect to a different domain (compared
-  by the last two labels) is reported as a block page, so a short-link
-  domain that sends plain HTTP elsewhere shows `HTTP block page`. Read the
-  `redirect to ...` target before acting on it.
+- **Redirects with `--http`.** A redirect counts as a block page only when
+  it leaves the site (compared by registrable domain, with the Public Suffix
+  List) for an IP address, a known block-page host, or a host name or path
+  that names the block; an ordinary redirect elsewhere, such as a short
+  link's, does not. The reason names which, as in
+  `redirected to a block page (an IP address): 198.51.100.7`.
 
 ## Checking the setup: `fastdpi doctor`
 
@@ -115,9 +117,9 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 
 `conflicts` matches `goodbyedpi.exe`, `winws.exe` (zapret) and any process
 whose name starts with `zapret` or `spoofdpi`. A different WinDivert version
-loaded by another tool also shows up as WinDivert code 654 (see below). The
-`engine` line is ok whenever the engine answers, even if its detail ends in
-`failed`; `fastdpi status` shows the error then.
+loaded by another tool also shows up as WinDivert code 654 (see below). An
+engine that answers but has failed makes the `engine` line a failure,
+`failed: <error> (pid N, profile P)`, and `doctor` exits with 1.
 
 ## Finding a strategy: `fastdpi auto`
 

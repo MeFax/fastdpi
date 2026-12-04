@@ -15,9 +15,10 @@ Quick start:
 
 Who controls the running engine:
   status works for every user signed in to this PC. What names the hosts being
-  visited (logs, learned) and changing the engine (on, off, toggle, use, reload,
-  stop, learned --forget, driver unload) need an elevated terminal or the account
-  that started it (with `on` or `service install`).";
+  visited (logs, learned) and changing the engine (on, off [--unload], toggle, use,
+  reload, stop, learned --forget) need an elevated terminal or the account that
+  started it (with `on` or `service install`); driver unload always needs an
+  elevated terminal.";
 
 #[derive(Debug, Parser)]
 #[command(

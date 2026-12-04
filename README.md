@@ -18,7 +18,8 @@ of a few server packets, such as resets and ServerHellos, without holding
 them).
 
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
-  silent drops, IP blocks and HTTP block pages apart, without admin rights.
+  silent drops, IP blocks and (with `--http`) HTTP block pages apart,
+  without admin rights.
 - **Tune automatically:** `fastdpi auto` tries curated strategies against
   your own network and saves the first one that works (the least
   invasive; with `--full`, the fastest) as a profile.
@@ -122,9 +123,9 @@ rights, so keep it where only administrators can change it:
   from an elevated terminal, so that no other account ever had it open.
 - Every user signed in to the PC can see `status`. Seeing which hosts the
   engine handles (`logs`, and `learned` while it runs) and changing it
-  (`on`, `off`, `toggle`, `use`, `reload`, `stop`, `learned --forget`,
-  `driver unload`) takes an elevated terminal or the account that started
-  it. Only SYSTEM and elevated administrators can create the control pipe,
+  (`on`, `off` with or without `--unload`, `toggle`, `use`, `reload`,
+  `stop`, `learned --forget`) takes an elevated terminal or the account
+  that started it; `driver unload` always takes an elevated terminal. Only SYSTEM and elevated administrators can create the control pipe,
   `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
   checks who serves it before it believes an answer. Those authorized
   clients use a second pipe, `...\fastdpi-authorized`, which Windows opens
@@ -139,9 +140,9 @@ rights, so keep it where only administrators can change it:
 | `status`, `logs [--kind K,...]` | engine state and counters; live event stream (elevated, or the account that started the engine) |
 | `use NAME`, `reload`, `stop` | switch profile, re-read profile and plugins, stop the engine |
 | `run` | foreground engine with live events (`--strategy`, `--profile-file`, `--compact`, `--no-plugins`) |
-| `check DOMAINS [--list L]` | DNS / TLS / HTTP diagnosis per domain |
+| `check DOMAINS [--list L]` | DNS / TLS diagnosis per domain (`--http` adds plain HTTP) |
 | `auto [DOMAINS]` | strategy tuner; saves the winner into the chain (rule or profile level) the domains use (`--full`, `--protocol http`, `--save-as`, `--base`, `--dry-run`, `--apply`) |
-| `profile list\|show\|new\|edit\|delete\|validate\|default` | profiles (built-in ones are read-only; copy them with `profile new X --from NAME`) |
+| `profile list\|show\|new\|edit\|delete\|validate\|default` | profiles (built-in ones are read-only; `profile new X --from NAME` makes one that extends NAME) |
 | `plugin list\|new\|enable\|disable\|test` | Lua plugins in the data directory |
 | `list show\|cat\|match` | host lists; `match HOST\|IP [--ip IP]` explains why a host is (not) targeted, by which list or rule, and with which chain |
 | `learned [--forget HOST [--rule RULE] \| --all]` | what auto mode learned per host and rule |
@@ -155,7 +156,7 @@ Global flags: `--home DIR` (or `FASTDPI_HOME`) for the data directory
 `NO_COLOR`) and `--json` for machine-readable output.
 
 Exit codes: `0` success, `1` error, `2` usage error, `3` the engine is not
-running (control commands).
+running (control commands), `130` interrupted with Ctrl+C (`auto`).
 
 ## Profiles and strategies
 

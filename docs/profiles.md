@@ -104,7 +104,7 @@ do nothing.
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | file name | set from the file name when loaded |
-| `description` | `""` | shown by `profile list` |
+| `description` | the base's (`extends`), else the `default` profile's | shown by `profile list` |
 | `extends` | none | base profile |
 
 ## `[scope]`
@@ -428,7 +428,7 @@ Auto mode watches how targeted connections end and climbs a host's chain
 | `learn` | `true` | | persist learned levels in `state\learned.json` |
 | `fail-threshold` | `2` | 1..=100 | failures within `window` before a host moves up one level |
 | `window` | `120` | 1..=86400 s | how long failures are counted |
-| `dwell` | `5` | 0..=600 s | least time on a level before the host can move up again; doubled after each restart, up to 16 times |
+| `dwell` | `5` | 0..=600 s | least time on a level before the host can move up again; doubled after each restart, at most four times (16 times as long) |
 | `reset-is-failure` | `true` | | a TCP reset before the server's answer (or before `success-bytes` came back) is a failure |
 | `retransmit-is-failure` | `true` | | a retransmitted ClientHello or request is a failure |
 | `success-bytes` | `32768` | 0 or 1024..=16777216 | bytes a desynced TLS connection must receive, counted from the ServerHello, before it counts as a success; `0`: the ServerHello is enough |
@@ -482,8 +482,8 @@ level.
 **The end of the chain.** When the last level fails the same way, every
 level has: the host starts over at level 0 (logged as `escalated`,
 `level N -> 0`) rather than staying on a level that keeps failing. Each
-such restart doubles `dwell` for that host, up to 16 times (80 seconds with
-the default), so a host that nothing works for is retried ever more
+such restart doubles `dwell` for that host, at most four times (16 times
+as long: 80 seconds with the default), so a host that nothing works for is retried ever more
 slowly; a success ends the doubling. A host whose level comes from its
 longer TLS chain does not restart when its shorter HTTP chain runs out.
 

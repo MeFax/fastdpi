@@ -34,7 +34,8 @@ cannot express:
 There are limits to what a plugin sees:
 
 - **Only traffic the profile diverts.** The kernel filter is built from the profile
-  alone. With `quic.action = "pass"` no QUIC packet reaches the engine. With
+  alone. With `quic.enabled = false`, or `quic.action = "pass"` and no rule with
+  another QUIC action, no QUIC packet reaches the engine. With
   `voice.enabled = false` no voice packet reaches it. TLS and HTTP are diverted
   only on the profile's `tls.ports` and `http.ports`, and only while those sections
   are enabled.
@@ -103,8 +104,9 @@ hosts = ["googlevideo.com", "*.ytimg.com"]
   plugins that were disabled after errors come back. Edits to a plugin file take
   effect at the next reload.
 - Loading is all or nothing. If any listed plugin fails to load, none of the list
-  is loaded, and the start or reload fails with
-  `plugin error: plugin '<name>' failed to load: ...`. A failed reload leaves the
+  is loaded, and the start or reload fails with a `plugin error: ...` that names
+  the plugin, such as `plugin error: plugin '<name>' failed to load: ...`,
+  `... is invalid: ...` or `... not found`. A failed reload leaves the
   running profile and its plugins in place.
 - `fastdpi run --no-plugins` loads no plugins, on reloads too. `fastdpi auto` never
   loads plugins.
@@ -251,7 +253,7 @@ longer: the packet gets the policy's decision without the plugins, and the
 | Field | Type | Value |
 |---|---|---|
 | `protocol` | string | `"tls"`, `"http"`, `"quic"`, `"discord"` (voice IP discovery) or `"stun"`; `"unknown"` if the packet could not be classified |
-| `host` | string or nil | Server name from the TLS or QUIC SNI or the HTTP `Host` header, as sent (case is not normalized); nil when there is none, always for `discord` and `stun` |
+| `host` | string or nil | Server name from the TLS or QUIC SNI or the HTTP `Host` header, lowercased (HTTP: without the port); nil when there is none or it is not printable ASCII, and always for `discord` and `stun` |
 | `app` | string or nil | Executable file name of the sender, such as `chrome.exe`; nil when unknown |
 | `pid` | integer or nil | Process ID of the sender; nil when unknown |
 | `remote_ip` | string | Destination address, such as `203.0.113.7` or `2001:db8::1` |

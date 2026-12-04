@@ -12,8 +12,9 @@ fake(fooling=badseq) disorder(1, midsld)
 ```
 
 Strategies appear in profiles (`tls.strategy`, `tls.fallback`,
-`http.strategy`, `http.fallback`, `quic.strategy`, `voice.strategy` and the
-same keys inside `[[rules]]`, see [profiles.md](profiles.md)), in
+`http.strategy`, `http.fallback`, `quic.strategy`, `voice.strategy`, and
+the `tls`, `http` and `quic` keys inside `[[rules]]`, see
+[profiles.md](profiles.md)), in
 `fastdpi run --strategy "..."`, in the answers of [plugins](plugins.md), and
 in the candidate lists `fastdpi auto` tries.
 
@@ -440,7 +441,7 @@ Rough equivalents; the built-in profiles use the first group.
 | zapret `--dpi-desync=fakeddisorder --dpi-desync-split-pos=midsld` | `fakeddisorder(midsld)` |
 | zapret `--dpi-desync-split-seqovl=681` | `seqovl(681)` with `split` |
 | zapret `--dpi-desync-repeats=6` | `repeat=6` |
-| zapret `--dpi-desync-autottl` / `--dpi-desync-ttl=5` | `ttl=auto` / `ttl=5` |
+| zapret `--dpi-desync-autottl` / `--dpi-desync-ttl=5` | `ttl=auto:-1:3:20` / `ttl=5` |
 | zapret `--dpi-desync-fake-tls-mod=rnd,dupsid` | `tlsmod=rnd\|dupsid` |
 | zapret `--dpi-desync-cutoff=d3` / `=s1000` | `cutoff(d3)` / `cutoff(s1000)` (`n` is not supported) |
 | zapret `--dpi-desync=ipfrag2` | `ipfrag(...)` |
