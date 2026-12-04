@@ -1,0 +1,349 @@
+mod common;
+
+use common::*;
+use fastdpi_proto::ProtoError;
+use fastdpi_proto::tls::{
+    ClientHelloInfo, FakeClientHelloOptions, SniInfo, build_client_hello, is_client_hello, is_server_hello,
+    parse_client_hello, parse_client_hello_handshake, replace_sni, split_record,
+};
+
+struct Expected {
+    payload: &'static [u8],
+    record_len: usize,
+    handshake_len: usize,
+    host: &'static str,
+    offset: usize,
+    ext_offset: usize,
+    alpn: &'static [&'static str],
+    ech: bool,
+}
+
+/// Values computed with an independent parser (see tests/common).
+const EXPECTED: [Expected; 5] = [
+    Expected {
+        payload: RFC8448_CLIENT_HELLO,
+        record_len: 196,
+        handshake_len: 192,
+        host: "server",
+        offset: 65,
+        ext_offset: 56,
+        alpn: &[],
+        ech: false,
+    },
+    Expected {
+        payload: TLS_FIREFOX_GOOGLE,
+        record_len: 676,
+        handshake_len: 672,
+        host: "www.google.com",
+        offset: 125,
+        ext_offset: 116,
+        alpn: &["h2", "http/1.1"],
+        ech: true,
+    },
+    Expected {
+        payload: TLS_IANA,
+        record_len: 512,
+        handshake_len: 508,
+        host: "iana.org",
+        offset: 153,
+        ext_offset: 144,
+        alpn: &["h2", "http/1.1"],
+        ech: false,
+    },
+    Expected {
+        payload: TLS_CHROME_KYBER_VK,
+        record_len: 1807,
+        handshake_len: 1803,
+        host: "vk.com",
+        offset: 218,
+        ext_offset: 209,
+        alpn: &["h2", "http/1.1"],
+        ech: true,
+    },
+    Expected {
+        payload: TLS_CHROME_KYBER_RUTRACKER,
+        record_len: 1782,
+        handshake_len: 1778,
+        host: "rutracker.org",
+        offset: 444,
+        ext_offset: 435,
+        alpn: &["h2", "http/1.1"],
+        ech: true,
+    },
+];
+
+fn sni(info: &ClientHelloInfo) -> &SniInfo {
+    info.sni.as_ref().expect("sni")
+}
+
+#[test]
+fn real_hellos_parse_with_exact_offsets() {
+    for e in &EXPECTED {
+        assert!(is_client_hello(e.payload));
+        assert!(!is_server_hello(e.payload));
+        let info = parse_client_hello(e.payload).unwrap();
+        assert_eq!(info.record_version, 0x0301, "{}", e.host);
+        assert_eq!(info.record_len, e.record_len, "{}", e.host);
+        assert_eq!(info.handshake_len, e.handshake_len, "{}", e.host);
+        assert!(info.complete, "{}", e.host);
+        let s = sni(&info);
+        assert_eq!((s.host.as_str(), s.offset, s.len, s.ext_offset), (e.host, e.offset, e.host.len(), e.ext_offset));
+        assert_eq!(&e.payload[s.offset..s.offset + s.len], e.host.as_bytes());
+        assert_eq!(&e.payload[s.ext_offset..s.ext_offset + 2], [0, 0]);
+        assert_eq!(info.alpn, e.alpn, "{}", e.host);
+        assert_eq!(info.has_ech, e.ech, "{}", e.host);
+    }
+}
+
+#[test]
+fn bare_handshake_offsets_are_relative_to_the_message() {
+    for e in &EXPECTED {
+        let info = parse_client_hello_handshake(&e.payload[5..]).unwrap();
+        assert_eq!((info.record_version, info.record_len), (0, 0));
+        assert_eq!(sni(&info).offset, e.offset - 5);
+        assert_eq!(sni(&info).ext_offset, e.ext_offset - 5);
+        assert!(info.complete);
+    }
+}
+
+/// A ClientHello cut at any point (e.g. by the TCP segment boundary) reports
+/// what is there; the SNI appears exactly once its last byte is captured.
+#[test]
+fn every_truncation_reports_a_consistent_prefix() {
+    for e in &EXPECTED {
+        let full = parse_client_hello(e.payload).unwrap();
+        for cut in 6..e.payload.len() {
+            let info =
+                parse_client_hello(&e.payload[..cut]).unwrap_or_else(|err| panic!("{} cut {cut}: {err}", e.host));
+            assert!(!info.complete);
+            assert_eq!(info.record_len, e.record_len);
+            if cut >= 9 {
+                assert_eq!(info.handshake_len, e.handshake_len);
+            }
+            match &info.sni {
+                Some(s) => assert_eq!(s, sni(&full), "{} cut {cut}", e.host),
+                None => assert!(cut < e.offset + e.host.len(), "{} cut {cut}", e.host),
+            }
+            assert!(full.alpn.starts_with(&info.alpn));
+            assert!(!info.has_ech || full.has_ech);
+        }
+    }
+}
+
+#[test]
+fn kyber_hello_split_at_mss_keeps_sni() {
+    // 1812 bytes do not fit one 1460-byte segment.
+    let info = parse_client_hello(&TLS_CHROME_KYBER_VK[..1460]).unwrap();
+    assert!(!info.complete);
+    assert_eq!(sni(&info).host, "vk.com");
+    assert_eq!(sni(&info).offset, 218);
+}
+
+#[test]
+fn split_record_output_still_parses_with_payload_offsets() {
+    for e in &EXPECTED {
+        let record_end = 5 + e.record_len;
+        let candidates =
+            [6, 7, 8, 9, 10, e.ext_offset, e.offset, e.offset + 1, e.offset + e.host.len() / 2, record_end - 1];
+        for at in candidates {
+            let split = split_record(e.payload, at).unwrap();
+            assert_eq!(split.len(), e.payload.len() + 5);
+            assert_eq!(&split[..3], &e.payload[..3]);
+            assert_eq!(usize::from(u16::from_be_bytes([split[3], split[4]])), at - 5);
+            assert_eq!(&split[at..at + 3], &[0x16, 0x03, 0x01]);
+
+            let info = parse_client_hello(&split).unwrap_or_else(|err| panic!("{} at {at}: {err}", e.host));
+            assert!(info.complete, "{} at {at}", e.host);
+            assert_eq!(info.record_len, at - 5);
+            assert_eq!(info.handshake_len, e.handshake_len);
+            assert_eq!(info.alpn, e.alpn);
+            let s = sni(&info);
+            assert_eq!(s.host, e.host);
+            // Offsets point into the split payload, skipping the new header.
+            let shift = |off: usize| if off >= at { off + 5 } else { off };
+            assert_eq!(s.offset, shift(e.offset), "{} at {at}", e.host);
+            assert_eq!(s.ext_offset, shift(e.ext_offset), "{} at {at}", e.host);
+            if !(e.offset < at && at < e.offset + e.host.len()) {
+                assert_eq!(&split[s.offset..s.offset + s.len], e.host.as_bytes());
+            }
+
+            // rustls reassembles handshake messages across records too.
+            assert_eq!(rustls_view(&split).unwrap().0.as_deref(), Some(e.host), "{} at {at}", e.host);
+        }
+    }
+}
+
+#[test]
+fn split_record_twice() {
+    let once = split_record(TLS_IANA, 100).unwrap();
+    let twice = split_record(&once, 50).unwrap();
+    let info = parse_client_hello(&twice).unwrap();
+    assert!(info.complete);
+    assert_eq!(sni(&info).host, "iana.org");
+    assert_eq!(sni(&info).offset, 153 + 10);
+    // A hello truncated inside a later record is still reported; the
+    // hostname (now at 163..171) counts once its last byte is in.
+    let info = parse_client_hello(&twice[..171]).unwrap();
+    assert!(!info.complete);
+    assert_eq!(sni(&info).host, "iana.org");
+    assert_eq!(parse_client_hello(&twice[..170]).unwrap().sni, None);
+}
+
+#[test]
+fn split_record_rejects_bad_positions() {
+    let end = 5 + 512;
+    for at in [0, 5, end, end + 1, usize::MAX] {
+        assert!(matches!(split_record(TLS_IANA, at), Err(ProtoError::Unsupported(_))), "at {at}");
+    }
+    assert_eq!(split_record(&TLS_IANA[..300], 100), Err(ProtoError::Truncated));
+    assert_eq!(split_record(b"GET / HTTP/1.1\r\n", 7), Err(ProtoError::NotMatching("TLS ClientHello")));
+}
+
+#[test]
+fn replace_sni_rewrites_every_enclosing_length() {
+    for e in &EXPECTED {
+        for new_host in ["a.io", "www.example.com", "a-much-longer-hostname.subdomain.example.net"] {
+            let out = replace_sni(e.payload, new_host).unwrap();
+            let delta = new_host.len() as isize - e.host.len() as isize;
+            assert_eq!(out.len() as isize, e.payload.len() as isize + delta);
+            let info = parse_client_hello(&out).unwrap();
+            assert!(info.complete);
+            assert_eq!(info.record_len as isize, e.record_len as isize + delta);
+            assert_eq!(info.handshake_len as isize, e.handshake_len as isize + delta);
+            assert_eq!(info.alpn, e.alpn);
+            assert_eq!(info.has_ech, e.ech);
+            let s = sni(&info);
+            assert_eq!((s.host.as_str(), s.offset, s.ext_offset), (new_host, e.offset, e.ext_offset));
+            // Everything after the hostname is byte-identical.
+            assert_eq!(&out[s.offset + s.len..], &e.payload[e.offset + e.host.len()..]);
+            assert_eq!(rustls_view(&out).unwrap().0.as_deref(), Some(new_host), "{} -> {new_host}", e.host);
+        }
+    }
+}
+
+#[test]
+fn replace_sni_errors() {
+    assert_eq!(replace_sni(&TLS_IANA[..400], "x.com"), Err(ProtoError::Truncated));
+    assert!(matches!(replace_sni(TLS_IANA, ""), Err(ProtoError::Unsupported(_))));
+    let split = split_record(TLS_IANA, 100).unwrap();
+    assert!(matches!(replace_sni(&split, "x.com"), Err(ProtoError::Unsupported(_))));
+    let no_sni = build_client_hello(&FakeClientHelloOptions { sni: String::new(), ..Default::default() });
+    assert!(matches!(replace_sni(&no_sni, "x.com"), Err(ProtoError::Unsupported(_))));
+    let huge = "a".repeat(20_000);
+    assert!(matches!(replace_sni(TLS_IANA, &huge), Err(ProtoError::Unsupported(_))));
+}
+
+#[test]
+fn fake_hello_defaults_look_like_chrome() {
+    let hello = build_client_hello(&FakeClientHelloOptions::default());
+    assert_eq!(hello.len(), 517, "Chrome's classic padded size");
+    let info = parse_client_hello(&hello).unwrap();
+    assert!(info.complete);
+    assert_eq!(info.record_version, 0x0301);
+    assert_eq!(info.record_len, 512);
+    assert_eq!(sni(&info).host, "www.google.com");
+    assert_eq!(&hello[sni(&info).offset..sni(&info).offset + 14], b"www.google.com");
+    assert_eq!(info.alpn, ["h2", "http/1.1"]);
+    assert!(!info.has_ech);
+    let (server_name, alpn) = rustls_view(&hello).unwrap();
+    assert_eq!(server_name.as_deref(), Some("www.google.com"));
+    assert_eq!(alpn, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+}
+
+#[test]
+fn fake_hello_options() {
+    let build = |sni: &str, seed, pad_to| build_client_hello(&FakeClientHelloOptions { sni: sni.into(), seed, pad_to });
+    assert_eq!(build("a.b", 1, Some(517)), build("a.b", 1, Some(517)), "deterministic");
+    assert_ne!(build("a.b", 1, Some(517)), build("a.b", 2, Some(517)), "seeded");
+    let unpadded = build("a.b", 1, None);
+    assert!(unpadded.len() < 517);
+    assert_eq!(build("a.b", 1, Some(10)), unpadded, "small targets add nothing");
+    assert_eq!(build("a.b", 1, Some(unpadded.len() + 4)).len(), unpadded.len() + 4);
+    // Padding needs 4 bytes of extension header, so tiny gaps overshoot.
+    assert_eq!(build("a.b", 1, Some(unpadded.len() + 1)).len(), unpadded.len() + 4);
+    assert_eq!(build("a.b", 1, Some(1_000_000)).len(), 5 + 16384);
+    assert_eq!(build("a.b", 1, Some(2000)).len(), 2000);
+
+    let mixed = build("Mixed.Example.COM", 0, Some(517));
+    let info = parse_client_hello(&mixed).unwrap();
+    assert_eq!(sni(&info).host, "mixed.example.com");
+    assert_eq!(&mixed[sni(&info).offset..sni(&info).offset + 17], b"Mixed.Example.COM");
+
+    let none = build("", 0, Some(517));
+    assert_eq!(none.len(), 517);
+    assert_eq!(parse_client_hello(&none).unwrap().sni, None);
+
+    let long = build(&"x".repeat(300), 0, None);
+    assert_eq!(sni(&parse_client_hello(&long).unwrap()).len, 253);
+
+    for (sni_name, pad) in [("example.org", None), ("example.org", Some(1400)), ("", Some(600)), ("x.y", Some(16389))] {
+        let hello = build(sni_name, 9, pad);
+        let expected = (!sni_name.is_empty()).then(|| sni_name.to_owned());
+        assert_eq!(rustls_view(&hello).unwrap().0, expected, "{sni_name} {pad:?}");
+    }
+}
+
+#[test]
+fn rejects_non_hellos() {
+    let server_hello = [0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00];
+    assert!(is_server_hello(&server_hello));
+    assert!(!is_client_hello(&server_hello));
+    assert_eq!(parse_client_hello(&server_hello), Err(ProtoError::NotMatching("TLS ClientHello")));
+    assert_eq!(parse_client_hello(&[0x16, 0x03, 0x01, 0x02]), Err(ProtoError::Truncated));
+    assert_eq!(
+        parse_client_hello(&[0x17, 0x03, 0x03, 0x00, 0x10, 0x01]),
+        Err(ProtoError::NotMatching("TLS ClientHello"))
+    );
+    assert_eq!(parse_client_hello_handshake(&[0x02, 0, 0, 0]), Err(ProtoError::NotMatching("TLS ClientHello")));
+}
+
+#[test]
+fn grease_and_unusual_extensions_are_skipped() {
+    // Hand-built hello: GREASE extension first, empty-name ALPN entry, a
+    // server_name list whose first entry is not a host_name.
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&[0x3a, 0x3a, 0x00, 0x01, 0x00]); // GREASE ext with 1 byte
+    ext.extend_from_slice(&[0x00, 0x10, 0x00, 0x07, 0x00, 0x05, 0x00, 0x03, b'h', b'2', b'c']); // ALPN with empty name
+    ext.extend_from_slice(&[0x00, 0x00, 0x00, 0x0c, 0x00, 0x0a]);
+    ext.extend_from_slice(&[0x07, 0x00, 0x01, b'z']); // unknown name type
+    ext.extend_from_slice(&[0x00, 0x00, 0x03, b'A', b'.', b'b']);
+    ext.extend_from_slice(&[0xfe, 0x0d, 0x00, 0x00]); // ECH (empty)
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x11; 32]);
+    body.extend_from_slice(&[0x00, 0x00, 0x02, 0x1a, 0x1a, 0x01, 0x00]);
+    body.extend_from_slice(&u16::try_from(ext.len()).unwrap().to_be_bytes());
+    body.extend_from_slice(&ext);
+    let mut msg = vec![0x01, 0x00];
+    msg.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
+    msg.extend_from_slice(&body);
+    let record = as_record(&msg);
+
+    let info = parse_client_hello(&record).unwrap();
+    assert!(info.complete);
+    assert_eq!(info.alpn, ["h2c"]);
+    assert!(info.has_ech);
+    let s = sni(&info);
+    assert_eq!(s.host, "a.b");
+    assert_eq!(&record[s.offset..s.offset + 3], b"A.b");
+}
+
+#[test]
+fn hello_without_extensions() {
+    // TLS 1.2-style: nothing after compression methods.
+    let mut msg = vec![0x01, 0x00, 0x00, 0x29, 0x03, 0x03];
+    msg.extend_from_slice(&[0x22; 32]);
+    msg.extend_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x2f, 0x01, 0x00]);
+    let info = parse_client_hello(&as_record(&msg)).unwrap();
+    assert!(info.complete);
+    assert_eq!(info.sni, None);
+    assert!(info.alpn.is_empty());
+}
+
+#[test]
+fn non_ascii_sni_is_ignored() {
+    let mut payload = TLS_IANA.to_vec();
+    payload[153] = 0xC3; // UTF-8 lead byte inside "iana.org"
+    let info = parse_client_hello(&payload).unwrap();
+    assert!(info.complete);
+    assert_eq!(info.sni, None);
+}

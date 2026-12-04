@@ -9,11 +9,19 @@
 //! Offsets reported by parsers are always relative to the start of the given
 //! payload slice.
 
+// Parsers see attacker-controlled bytes, so every slice access goes through
+// `get` and friends; a panic here would take a packet worker down.
+#![deny(clippy::indexing_slicing)]
+#![forbid(unsafe_code)]
+
 pub mod dns;
 pub mod http;
 pub mod l7;
 pub mod quic;
 pub mod tls;
+
+mod rng;
+mod wire;
 
 pub use l7::{L7, Protocol, inspect};
 

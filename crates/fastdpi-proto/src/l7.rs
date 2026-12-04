@@ -1,9 +1,12 @@
 //! Protocol classification of first-flight payloads.
 
-use crate::dns::DnsQuestion;
-use crate::http::HttpRequestInfo;
-use crate::quic::QuicInitialInfo;
-use crate::tls::ClientHelloInfo;
+use crate::dns::{self, DnsQuestion};
+use crate::http::{self, HttpRequestInfo};
+use crate::quic::{self, QuicInitialInfo};
+use crate::tls::{self, ClientHelloInfo};
+
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
 
 /// Application protocol families fastdpi knows how to handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,8 +23,15 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 7] =
-        [Protocol::Tls, Protocol::Http, Protocol::Quic, Protocol::Dns, Protocol::DiscordVoice, Protocol::Stun, Protocol::Unknown];
+    pub const ALL: [Protocol; 7] = [
+        Protocol::Tls,
+        Protocol::Http,
+        Protocol::Quic,
+        Protocol::Dns,
+        Protocol::DiscordVoice,
+        Protocol::Stun,
+        Protocol::Unknown,
+    ];
 
     /// Lowercase identifier: "tls", "http", "quic", "dns", "discord", "stun", "unknown".
     pub fn as_str(&self) -> &'static str {
@@ -92,12 +102,12 @@ impl L7 {
 
 /// Discord voice IP discovery request: exactly 74 bytes starting 00 01 00 46.
 pub fn is_discord_ip_discovery(payload: &[u8]) -> bool {
-    payload.len() == 74 && payload[..4] == [0x00, 0x01, 0x00, 0x46]
+    payload.len() == 74 && payload.starts_with(&[0x00, 0x01, 0x00, 0x46])
 }
 
 /// STUN message: >= 20 bytes, top two bits zero, magic cookie at offset 4.
 pub fn is_stun(payload: &[u8]) -> bool {
-    payload.len() >= 20 && payload[0] & 0xC0 == 0 && payload[4..8] == [0x21, 0x12, 0xA4, 0x42]
+    matches!(payload, [first, _, _, _, 0x21, 0x12, 0xA4, 0x42, ..] if payload.len() >= 20 && first & 0xC0 == 0)
 }
 
 /// Classifies a payload. `protocol` is the IP protocol number (6/17),
@@ -107,7 +117,50 @@ pub fn is_stun(payload: &[u8]) -> bool {
 /// `dst_port == 53`, QUIC Initial (decrypted for SNI; decrypt failure still
 /// yields `L7::Quic` with `sni: None`), Discord IP discovery, STUN.
 /// Anything else is `L7::Unknown`.
+///
+/// A payload that only *starts* like a protocol but fails to parse (say a
+/// ClientHello with contradictory length fields) moves on to the next check
+/// instead of being reported half-parsed. QUIC is the exception: once the
+/// connection IDs are readable it stays `L7::Quic`, because Initials that
+/// cannot be decrypted (e.g. a later packet of the flight) are still QUIC.
 pub fn inspect(protocol: u8, dst_port: u16, payload: &[u8]) -> L7 {
-    let _ = (protocol, dst_port, payload);
-    todo!("fastdpi-proto: l7::inspect")
+    match protocol {
+        IPPROTO_TCP => inspect_tcp(payload),
+        IPPROTO_UDP => inspect_udp(dst_port, payload),
+        _ => L7::Unknown,
+    }
+}
+
+fn inspect_tcp(payload: &[u8]) -> L7 {
+    if tls::is_client_hello(payload)
+        && let Ok(hello) = tls::parse_client_hello(payload)
+    {
+        return L7::Tls(hello);
+    }
+    if http::is_http_request(payload)
+        && let Ok(request) = http::parse_request(payload)
+    {
+        return L7::Http(request);
+    }
+    L7::Unknown
+}
+
+fn inspect_udp(dst_port: u16, payload: &[u8]) -> L7 {
+    if dst_port == 53
+        && let Ok(question) = dns::parse_query(payload)
+    {
+        return L7::Dns(question);
+    }
+    if quic::is_initial(payload)
+        && let Some(initial) = quic::inspect_initial(payload)
+    {
+        return L7::Quic(initial);
+    }
+    if is_discord_ip_discovery(payload) {
+        return L7::DiscordVoice;
+    }
+    if is_stun(payload) {
+        return L7::Stun;
+    }
+    L7::Unknown
 }

@@ -11,3 +11,7 @@ authors.workspace = true
 [dependencies]
 thiserror.workspace = true
 ring.workspace = true
+
+[dev-dependencies]
+# A real TLS stack, to check that synthesized ClientHellos are well-formed.
+rustls.workspace = true

@@ -1,0 +1,2 @@
+# Wire captures and RFC vectors: never normalize line endings.
+*.bin binary
