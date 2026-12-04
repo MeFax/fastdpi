@@ -9,7 +9,7 @@
 use crate::Strategy;
 
 /// TLS (HTTPS over TCP) candidates. Should include, among others, plain
-/// splits/disorders at 1, 2, sni+1, midsni; ttl-fooled fakes with fixed TTLs
+/// splits/disorders at 1, 2, sni+1, midsni, midsld; ttl-fooled fakes with fixed TTLs
 /// 3..8 and auto; badsum / badseq / md5sig / datanoack fakes; faked splits;
 /// and ipfrag variants. 25-45 entries.
 pub fn tls_candidates() -> Vec<Strategy> {
@@ -25,6 +25,9 @@ pub fn tls_candidates() -> Vec<Strategy> {
         "disorder(sni+1)",
         "disorder(midsni)",
         "disorder(1, midsni)",
+        // Cut inside the second-level domain (zapret's `1,midsld`), so no
+        // segment carries the registered name whole.
+        "disorder(1, midsld)",
         // Sequence overlap: decoy bytes before the window, discarded by the
         // server (zapret's split-seqovl; 681 is a common choice there).
         "split(1) seqovl(1)",
@@ -55,6 +58,7 @@ pub fn tls_candidates() -> Vec<Strategy> {
         // Every real segment shadowed by a fake one.
         "fakedsplit(1, fooling=badseq)",
         "fakedsplit(midsni, fooling=md5sig)",
+        "fakedsplit(midsld, fooling=badseq)",
         "fakeddisorder(1, fooling=badseq)",
         "fakeddisorder(midsni)",
         "fake(fooling=badseq, repeat=6) fakeddisorder(sni+1, fooling=badseq)",
@@ -77,6 +81,7 @@ pub fn http_candidates() -> Vec<Strategy> {
         "split(host+1) seqovl(20)",
         "hostcase split(host+1)",
         "hostcase hostspace split(midhost)",
+        "hostcase split(midsld)",
         "disorder(host+1)",
         "disorder(method+2, midhost)",
         "fake(fooling=badseq) split(host+1)",
