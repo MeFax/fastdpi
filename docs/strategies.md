@@ -80,6 +80,12 @@ this order:
    fragments.
 6. If the result is the original packet, it is passed unchanged.
 
+A hello that rides on a SYN (TCP Fast Open) goes out unchanged, whatever
+the strategy: cut up, every piece would be a SYN of its own, and a fake
+would be another connection attempt. If the server does not take the
+data with the SYN, the client sends it again after the handshake, and
+that copy is desynced like any other hello.
+
 Real packets keep their TTL, valid checksums and the original bytes: the TCP
 stream the server receives is never changed. Only fakes (which the server
 discards) and the `seqovl` decoy bytes (which lie before the server's

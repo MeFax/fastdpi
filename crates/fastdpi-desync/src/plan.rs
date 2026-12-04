@@ -87,8 +87,13 @@ const BADSEQ_ACK_DELTA: u32 = 66_000;
 /// * If the plan ends up identical to the original, return `Verdict::Pass`.
 ///
 /// Packets without payload, IP fragments and non-TCP/UDP packets always
-/// pass. A TCP fake whose fooling could not be applied (e.g. `md5sig` when
-/// the header has no room left) is not sent: the server would accept it as
+/// pass. So does a SYN carrying data (TCP Fast Open): every segment of a
+/// split would be a SYN of its own, and a fake SYN is a connection attempt
+/// rather than stream data. The data goes out with the SYN unchanged; when
+/// the server does not take it, the client sends it again after the
+/// handshake, as an ordinary segment that is planned like any other. A
+/// TCP fake whose fooling could not be applied (e.g. `md5sig` when the
+/// header has no room left) is not sent: the server would accept it as
 /// stream data.
 pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext) -> Verdict {
     plan_packet(strategy, packet, l7, ctx).verdict
@@ -107,7 +112,8 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
     }
     let info = packet.info();
     let tcp = info.is_tcp();
-    if strategy.is_noop() || !(tcp || info.is_udp()) || info.is_fragment || info.payload_len == 0 {
+    let syn = info.tcp().is_some_and(|t| t.flags.syn());
+    if strategy.is_noop() || !(tcp || info.is_udp()) || info.is_fragment || info.payload_len == 0 || syn {
         return verdict(Verdict::Pass);
     }
 

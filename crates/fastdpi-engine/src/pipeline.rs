@@ -260,10 +260,16 @@ impl Pipeline {
             self.single(&packet, &l7, addr, Some(position), now)
         };
         if tcp.flags.syn() {
-            // Data on a SYN (TCP Fast Open): the rest cannot follow before
-            // the handshake completes, so holding it would only stall.
-            let first = FlowPosition { data_packet: 1, rel_seq: 1 };
-            return if kind.is_some() { decide_alone(first) } else { Action::Reinject };
+            // Data on a SYN (TCP Fast Open) goes out unchanged: split, every
+            // piece would be a SYN, and a fake would be another connection
+            // attempt (the planner refuses it too). When the server does not
+            // take the data, the client sends it again after the handshake,
+            // and that segment is handled like any first flight.
+            if kind.is_some() {
+                bump(&self.counters.passed);
+                tracing::debug!(flow = %FlowKey::from_info(info, true), "first flight on a SYN (TCP Fast Open): passed");
+            }
+            return Action::Reinject;
         }
         let key = FlowKey::from_info(info, true);
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };

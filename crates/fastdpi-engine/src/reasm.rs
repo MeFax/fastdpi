@@ -601,8 +601,9 @@ pub(crate) const MIN_PATH_MTU: usize = 1280;
 /// than the original, or than [`MIN_PATH_MTU`] if that is more: the plan
 /// for a small hello, which no path is too narrow for, keeps its shape.
 ///
-/// A SYN carrying data (TCP Fast Open) is left alone: its pieces would
-/// all be SYNs.
+/// A SYN carrying data (TCP Fast Open) is never planned (the engine and
+/// the planner pass it); should a plan for one turn up, it is left alone,
+/// since cutting it would make every piece a SYN.
 pub(crate) fn fit_single(packets: Vec<Packet>, original: &Packet) -> Vec<Packet> {
     match original.tcp() {
         Some(tcp) if !tcp.flags.syn() => {

@@ -252,6 +252,32 @@ fn targeted_tls_is_desynced_and_the_stream_survives() {
     assert_eq!(event.strategy.as_deref(), Some("fake(fooling=badseq) split(1)"));
 }
 
+#[test]
+fn a_targeted_hello_on_a_syn_goes_out_unchanged() {
+    // TCP Fast Open with a hello the profile targets: planned, the split
+    // would turn it into two SYNs (seq=1000 len=1, seq=1001 len=516).
+    let mut p = profile();
+    p.tls.strategy = "split(1)".into();
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let syn = TcpPacketBuilder::new(addr("10.0.0.2:50000"), addr("162.159.135.232:443"))
+        .seq(999)
+        .flags(TcpFlags(TcpFlags::SYN))
+        .ttl(128)
+        .payload(original.payload().to_vec())
+        .build();
+    assert!(matches!(run(&pipeline, &syn, now), Action::Reinject));
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.passed, stats.desynced, stats.fakes), (1, 0, 0));
+    // When the server did not take the data, the client sends it again
+    // after the handshake, and that is desynced as usual.
+    let packets = sent(run(&pipeline, &original, now));
+    assert_eq!(packets.len(), 2);
+    assert!(packets.iter().all(|p| !p.tcp().unwrap().flags.syn()));
+    assert_eq!(pipeline.counters.snapshot().desynced, 1);
+}
+
 /// A hello to discord.com padded to `len` bytes, in one segment.
 fn hello_of(len: usize) -> Packet {
     let payload = fastdpi_proto::tls::build_client_hello(&FakeClientHelloOptions {
@@ -884,9 +910,8 @@ fn nothing_is_held_that_cannot_complete() {
         .flags(TcpFlags(TcpFlags::SYN))
         .payload(&TLS_EDGE_YOUTUBE[..MSS])
         .build();
-    assert!(matches!(run(&pipeline, &syn, now), Action::Reinject), "no name in it, so passed");
+    assert!(matches!(run(&pipeline, &syn, now), Action::Reinject), "passed");
     assert_eq!(pipeline.flights.held(), 0);
-    assert_eq!(pipeline.counters.snapshot().tls, 1, "decided on alone");
 
     // A chunk of an upload that happens to start like a request.
     let body = b"GET ready, set, go!\r\nthe rest of the file...".repeat(3);

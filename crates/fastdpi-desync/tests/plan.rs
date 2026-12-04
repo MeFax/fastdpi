@@ -2,7 +2,7 @@ use fastdpi_desync::{
     DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, FlowPosition, Marker, Pos, Strategy, TtlSpec, Verdict,
     apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, plan_packet, presets, resolve_pos,
 };
-use fastdpi_packet::{Packet, TcpPacketBuilder, UdpPacketBuilder};
+use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
 use fastdpi_proto::{L7, http, quic};
 use std::net::SocketAddr;
@@ -119,6 +119,31 @@ fn verdicts_for_trivial_strategies() {
     assert_eq!(apply(&"fake split(1)".parse().unwrap(), &syn, &L7::Unknown, &ctx), Verdict::Pass);
     // Drop applies to anything.
     assert_eq!(apply(&"drop".parse().unwrap(), &syn, &L7::Unknown, &ctx), Verdict::Drop);
+}
+
+#[test]
+fn a_syn_carrying_a_hello_passes_unchanged() {
+    // TCP Fast Open: the hello rides on the SYN. Split, every piece would
+    // be a SYN (seq=S len=1, then seq=S+1 len=516); a fake would be another
+    // connection attempt.
+    let (packet, l7) = tls_case();
+    let hello = packet.payload().to_vec();
+    let syn = TcpPacketBuilder::new(addr("10.0.0.2:50000"), addr("203.0.113.9:443"))
+        .seq(SEQ)
+        .flags(TcpFlags(TcpFlags::SYN))
+        .ttl(TTL)
+        .payload(hello)
+        .build();
+    let ctx = DesyncContext { hops: Some(12), ..DesyncContext::default() };
+    for strategy in
+        ["split(1)", "disorder(1, midsni)", "fake split(1)", "fakedsplit(midsni)", "seqovl(5) split(2)", "ipfrag(8)"]
+    {
+        let plan = plan_packet(&strategy.parse().unwrap(), &syn, &l7, &ctx);
+        assert_eq!(plan.verdict, Verdict::Pass, "{strategy}");
+        assert!(plan.fakes.is_empty(), "{strategy}");
+    }
+    // The same hello after the handshake is planned as usual.
+    assert!(matches!(apply(&"split(1)".parse().unwrap(), &packet, &l7, &ctx), Verdict::Replace(p) if p.len() == 2));
 }
 
 #[test]
