@@ -260,8 +260,24 @@ known; that costs one diverted packet per connection. The TTL counts only
 once the client's hello answers that SYN-ACK (its sequence and
 acknowledgment numbers match it), which is checked right before the hello
 is planned: a SYN-ACK forged in the server's name, which would otherwise
-set the TTL of every fake to that server, is ignored. While the distance
-is unknown, every automatic form uses `advanced.fallback-ttl` (default 5).
+set the TTL of every fake to that server, is ignored.
+
+While the distance to an address is unknown, the automatic forms are
+computed from the distance of its neighbours instead: the address in the
+same /24 (IPv4) or /48 (IPv6) whose SYN-ACK was confirmed last. Only when
+no neighbour is known either do they use `advanced.fallback-ttl` (default
+5). Either way the TTL is a guess, so TCP fakes get `badseq` as a backup
+(see [the safety rule](#fooling-methods-and-when-a-fake-is-sent)).
+
+Distances come from TCP connections to TLS and HTTP ports, so **voice**
+and QUIC servers, which are reached over UDP, have one only when the
+client also opened such a connection to the same address or a neighbour
+(a voice gateway next to its media servers, say). Otherwise their fakes
+go out with `fallback-ttl`, which stops short of a DPI farther away than
+that: about 8 hops out on some Turkish ISPs. A UDP fake that reaches the
+server is harmless (it is discarded there), so in that case raise
+`advanced.fallback-ttl`, or give `voice.strategy` a fixed TTL past the
+DPI, such as `fake(repeat=6, ttl=12)`.
 Setting `ttl=` implies `ttl` fooling; `fooling=ttl` without `ttl=` means
 `ttl=auto`.
 

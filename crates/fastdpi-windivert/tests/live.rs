@@ -107,7 +107,12 @@ fn live_test_harness_works_without_the_driver() {
 /// The context hellos are planned with: the first flight of a connection,
 /// hop count unknown.
 fn planning_context() -> DesyncContext {
-    DesyncContext { hops: None, fallback_ttl: 5, seed: 1, position: Some(FlowPosition { data_packet: 1, rel_seq: 1 }) }
+    DesyncContext {
+        fallback_ttl: 5,
+        seed: 1,
+        position: Some(FlowPosition { data_packet: 1, rel_seq: 1 }),
+        ..DesyncContext::default()
+    }
 }
 
 /// The driver, from the folders the engine searches.

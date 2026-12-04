@@ -52,10 +52,13 @@ struct Pending {
 }
 
 /// Bounded map remote address → last confirmed SYN-ACK TTL and learned
-/// bound, and the SYN-ACKs still waiting for confirmation.
+/// bound, the same per neighbourhood (see [`neighbourhood`]), and the
+/// SYN-ACKs still waiting for confirmation.
 #[derive(Debug, Default)]
 pub(crate) struct HopCache {
     entries: HashMap<IpAddr, Entry>,
+    /// Neighbourhood → hop count of its latest confirmed address.
+    nearby: HashMap<IpAddr, u8>,
     pending: HashMap<FlowKey, Pending>,
 }
 
@@ -110,6 +113,20 @@ impl HopCache {
         }
         self.make_room(remote);
         self.entries.entry(remote).and_modify(|e| e.ttl = ttl).or_insert(Entry { ttl, bound: None });
+        if let Some(hops) = self.hops(remote) {
+            if self.nearby.len() >= CAPACITY {
+                self.nearby.clear();
+            }
+            self.nearby.insert(neighbourhood(remote), hops);
+        }
+    }
+
+    /// The estimate for a neighbour of `remote`: the latest confirmed
+    /// address in its /24 (IPv4) or /48 (IPv6). Servers that close together
+    /// sit in one network, about as far away. Only a guess: for addresses
+    /// no TCP connection reached, such as voice servers.
+    pub(crate) fn nearby(&self, remote: IpAddr) -> Option<u8> {
+        self.nearby.get(&neighbourhood(remote)).copied()
     }
 
     /// Estimated distance: the observed TTL's distance (if plausible), never
@@ -134,6 +151,15 @@ impl HopCache {
         if self.entries.len() >= CAPACITY && !self.entries.contains_key(&remote) {
             self.entries.clear();
         }
+    }
+}
+
+/// The network `ip` is in, for [`HopCache::nearby`]: its /24 (IPv4) or
+/// /48 (IPv6), the smallest blocks routed on their own.
+fn neighbourhood(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & 0xFFFF_FF00).into()),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !((1u128 << 80) - 1)).into()),
     }
 }
 
@@ -233,6 +259,24 @@ mod tests {
             assert!(cache.pending.len() <= PENDING_CAPACITY);
         }
         assert!(cache.entries.is_empty(), "nothing confirmed, nothing learned");
+    }
+
+    #[test]
+    fn neighbours_share_a_guess() {
+        let mut cache = HopCache::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        cache.record(ip("66.22.196.10"), 116);
+        assert_eq!(cache.nearby(ip("66.22.196.200")), Some(12));
+        assert_eq!(cache.nearby(ip("66.22.197.10")), None, "another /24");
+        assert_eq!(cache.hops(ip("66.22.196.200")), None, "a guess, not an estimate");
+        cache.record(ip("66.22.196.11"), 118);
+        assert_eq!(cache.nearby(ip("66.22.196.200")), Some(10), "the latest one");
+        cache.record(ip("66.22.196.12"), 250);
+        assert_eq!(cache.nearby(ip("66.22.196.200")), Some(10), "an implausible TTL says nothing");
+
+        cache.record(ip("2606:4700:1:2::1"), 50);
+        assert_eq!(cache.nearby(ip("2606:4700:1:ffff::9")), Some(14));
+        assert_eq!(cache.nearby(ip("2606:4700:2::1")), None, "another /48");
     }
 
     #[test]

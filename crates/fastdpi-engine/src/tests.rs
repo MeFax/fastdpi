@@ -1374,6 +1374,38 @@ fn forged_synacks_do_not_steer_the_fake_ttl() {
 }
 
 #[test]
+fn voice_fakes_use_the_hop_count_of_the_server_or_its_neighbours() {
+    let mut p = profile();
+    p.voice.enabled = true;
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let discovery = |dst: &str| {
+        let mut payload = vec![0u8; 74];
+        payload[..4].copy_from_slice(&[0x00, 0x01, 0x00, 0x46]);
+        UdpPacketBuilder::new(addr("10.0.0.2:61000"), addr(dst)).ttl(128).payload(payload).build()
+    };
+    let fake_ttls = |packet: &Packet| -> Vec<u8> {
+        let packets = sent(run(&pipeline, packet, now));
+        packets.iter().filter(|q| q.payload() != packet.payload()).map(|q| q.info().ttl).collect()
+    };
+    // Nothing known about the voice server: the fallback TTL, 5, which
+    // stops short of a DPI about 8 hops out.
+    assert_eq!(fake_ttls(&discovery("66.22.196.10:50005")), [5; 6]);
+
+    // A TLS connection to a neighbour (the voice gateway, say) 12 hops away.
+    let mut gateway = hello("discord.com");
+    gateway.set_dst(addr("66.22.196.20:443")).unwrap();
+    pipeline.process(synack(&gateway, 116).as_bytes(), inbound(), now);
+    let _ = run(&pipeline, &gateway, now);
+    assert_eq!(pipeline.policy.hop_estimate("66.22.196.10".parse().unwrap()), (None, Some(12)));
+    assert_eq!(fake_ttls(&discovery("66.22.196.10:50005")), [8; 6], "12 hops less a margin of 4");
+    // The server's own address, when a TCP connection reached it, wins.
+    assert_eq!(fake_ttls(&discovery("66.22.196.20:50005")), [8; 6]);
+    // Another network learns nothing from it.
+    assert_eq!(fake_ttls(&discovery("66.22.197.10:50005")), [5; 6]);
+}
+
+#[test]
 fn a_fake_that_reached_the_server_lowers_the_next_fake_ttl() {
     let mut p = profile();
     p.tls.strategy = "fake disorder(2)".into();

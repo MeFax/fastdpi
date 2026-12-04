@@ -1,6 +1,6 @@
 use fastdpi_desync::{
     DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, FlowPosition, Marker, Pos, Strategy, TtlSpec, Verdict,
-    apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, plan_packet, presets, resolve_pos,
+    apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, guessed_ttl, plan_packet, presets, resolve_pos,
 };
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
@@ -528,6 +528,41 @@ fn ttl_fakes_that_could_reach_the_server_get_badseq() {
     let fake = &plan_with("fake(fooling=ttl|badsum) disorder(1)", &packet, &l7, Some(2))[0];
     assert_eq!(fake.tcp().unwrap().seq, SEQ);
     assert!(!fake.verify_checksums());
+}
+
+#[test]
+fn a_neighbours_hop_count_is_a_better_guess_than_the_fallback() {
+    let auto = TtlSpec::AUTO;
+    assert_eq!(guessed_ttl(auto, Some(12), 5), 8);
+    assert_eq!(guessed_ttl(auto, Some(2), 5), 5, "too close to trust: the fallback");
+    assert_eq!(guessed_ttl(auto, None, 5), 5);
+    assert_eq!(guessed_ttl(TtlSpec::AutoDelta { delta: -1, min: 3, max: 20 }, Some(12), 5), 11);
+    assert_eq!(guessed_ttl(TtlSpec::Fixed(4), Some(12), 5), 4);
+
+    // A voice packet to a server never seen over TCP, whose neighbour in
+    // the same /24 is 12 hops away: the fakes pass a DPI 8 hops out.
+    let voice = UdpPacketBuilder::new(addr("10.0.0.2:50000"), addr("66.22.196.10:50005"))
+        .ttl(TTL)
+        .payload(vec![0u8; 74])
+        .build();
+    let strategy: Strategy = "fake(repeat=6, ttl=auto)".parse().unwrap();
+    let ctx = |nearby_hops| DesyncContext { nearby_hops, ..DesyncContext::default() };
+    let Verdict::Replace(parts) = apply(&strategy, &voice, &L7::Unknown, &ctx(Some(12))) else { panic!() };
+    assert_eq!(parts.len(), 7);
+    assert!(parts[..6].iter().all(|p| p.info().ttl == 8));
+    let Verdict::Replace(parts) = apply(&strategy, &voice, &L7::Unknown, &ctx(None)) else { panic!() };
+    assert!(parts[..6].iter().all(|p| p.info().ttl == 5), "the fallback without a neighbour");
+
+    // For TCP the guess is still only a guess: badseq backs it up, and the
+    // address's own hop count wins over it.
+    let (packet, l7) = tls_case();
+    let Verdict::Replace(parts) = apply(&"fake disorder(1)".parse().unwrap(), &packet, &l7, &ctx(Some(12))) else {
+        panic!()
+    };
+    assert_eq!((parts[0].info().ttl, parts[0].tcp().unwrap().seq), (8, SEQ - 10_000));
+    let known = DesyncContext { hops: Some(16), nearby_hops: Some(4), ..DesyncContext::default() };
+    let Verdict::Replace(parts) = apply(&"fake disorder(1)".parse().unwrap(), &packet, &l7, &known) else { panic!() };
+    assert_eq!((parts[0].info().ttl, parts[0].tcp().unwrap().seq), (10, SEQ));
 }
 
 #[test]

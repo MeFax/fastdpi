@@ -570,7 +570,7 @@ Settings for a plugin that is not enabled produce a warning. See
 | `workers` | `2` | 1..=16 | packet worker threads |
 | `queue-length` | `8192` | 32..=16384 | WinDivert queue length (packets) |
 | `queue-time` | `2000` | 100..=16000 ms | WinDivert queue time |
-| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto` and `auto:...` fakes while the hop count to a server is unknown (no SYN-ACK seen, or an implausible TTL); the guess gets `badseq` as a backup |
+| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto` and `auto:...` fakes while the hop count to a server is unknown (no confirmed SYN-ACK from it or from an address in its /24 or /48, or an implausible TTL); the guess gets `badseq` as a backup. Voice servers are often in that case: raise it when the DPI is farther away (see [strategies.md](strategies.md#fake-options)) |
 | `max-flows` | `65536` | 256..=4194304 | tracked connections (oldest evicted first) |
 | `priority` | `0` | -30000..=30000 | WinDivert handle priority |
 | `drop-passive-dpi` | `false` | | drop TCP resets and HTTP 302 redirects that passive DPI injects (IPv4 ID 0..=15, GoodbyeDPI `-p`); legitimate packets with such an ID are dropped too |

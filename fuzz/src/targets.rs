@@ -722,6 +722,7 @@ impl Shape {
             seed: self.seed,
             position: (self.data_packet != 0)
                 .then_some(FlowPosition { data_packet: self.data_packet, rel_seq: self.rel_seq }),
+            ..DesyncContext::default()
         };
         (packet, ctx)
     }

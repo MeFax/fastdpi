@@ -147,6 +147,13 @@ From tests on a Türk Telekom line in December 2026, with this profile:
 
 **Other tips**
 
+- Voice fakes take their TTL from the distance to the voice server's
+  network, which the engine knows only when a TLS connection went there
+  too; otherwise they use `advanced.fallback-ttl` (5) and stop short of a
+  DPI about 8 hops out. If voice still hangs on "RTC connecting", give the
+  fakes a fixed TTL past it: `strategy = "fake(repeat=6, ttl=12)"` under
+  `[voice]`. A voice fake that reaches the server does no harm.
+
 - Browsers with "secure DNS" (DNS-over-HTTPS) enabled bypass the DNS
   hijacking on their own; the redirect still helps every other program,
   such as the Discord and Roblox apps.

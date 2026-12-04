@@ -470,8 +470,10 @@ impl Pipeline {
                 Judgement::Drop
             }
             Decision::Desync { strategy, level, host } => {
+                let (hops, nearby_hops) = self.policy.hop_estimate(info.dst);
                 let ctx = DesyncContext {
-                    hops: self.policy.hops(info.dst),
+                    hops,
+                    nearby_hops,
                     fallback_ttl: profile.profile.advanced.fallback_ttl,
                     seed: fastdpi_packet::random_u64(),
                     position,

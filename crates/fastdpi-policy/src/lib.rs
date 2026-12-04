@@ -947,6 +947,20 @@ impl Policy {
         self.hops.lock().hops(remote)
     }
 
+    /// The hop estimate of `remote`, and when there is none, that of a
+    /// neighbouring address (its /24 or /48) as a guess, for
+    /// [`fastdpi_desync::DesyncContext`]'s `hops` and `nearby_hops`. Voice
+    /// and other UDP servers are seldom reached over TCP, which is where
+    /// estimates come from; a neighbour's distance is a better guess for
+    /// them than `advanced.fallback-ttl`.
+    pub fn hop_estimate(&self, remote: IpAddr) -> (Option<u8>, Option<u8>) {
+        let hops = self.hops.lock();
+        match hops.hops(remote) {
+            Some(known) => (Some(known), None),
+            None => (None, hops.nearby(remote)),
+        }
+    }
+
     /// Whether a DNS query for `qname` should be redirected (dns.mode =
     /// redirect and, with only-targets, the name is targeted or auto-listed).
     pub fn dns_should_redirect(&self, qname: &str) -> bool {

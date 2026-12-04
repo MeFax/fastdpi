@@ -12,6 +12,12 @@ use std::borrow::Cow;
 pub struct DesyncContext {
     /// Estimated hop count to the remote host (from the SYN-ACK TTL), if known.
     pub hops: Option<u8>,
+    /// While `hops` is unknown: the hop count of a neighbouring address (the
+    /// same /24 or /48), if one is known. Automatic TTLs are computed from it
+    /// instead of `fallback_ttl`, but stay guesses: TCP fakes still get
+    /// `badseq` as a backup. UDP fakes (voice, QUIC), whose servers rarely
+    /// answer a TCP connection, gain most from it.
+    pub nearby_hops: Option<u8>,
     /// TTL used for `ttl=auto` fakes when `hops` is unknown.
     pub fallback_ttl: u8,
     /// Seed for fake payload randomness (unique per packet).
@@ -23,7 +29,7 @@ pub struct DesyncContext {
 
 impl Default for DesyncContext {
     fn default() -> Self {
-        Self { hops: None, fallback_ttl: 5, seed: 0, position: None }
+        Self { hops: None, nearby_hops: None, fallback_ttl: 5, seed: 0, position: None }
     }
 }
 
@@ -353,7 +359,12 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packe
     let mut ttl_safe = false;
     let mut needs_backup = false;
     if opts.has(Fooling::Ttl) {
-        match fake_ttl(opts.ttl.unwrap_or(TtlSpec::AUTO), ctx.hops, ctx.fallback_ttl) {
+        let spec = opts.ttl.unwrap_or(TtlSpec::AUTO);
+        let decision = match ctx.hops {
+            Some(_) => fake_ttl(spec, ctx.hops, ctx.fallback_ttl),
+            None => FakeTtl::Unverified(guessed_ttl(spec, ctx.nearby_hops, ctx.fallback_ttl)),
+        };
+        match decision {
             FakeTtl::Safe(ttl) => {
                 fake.set_ttl(ttl);
                 ttl_safe = true;
@@ -562,6 +573,17 @@ pub fn fake_ttl(spec: TtlSpec, hops: Option<u8>, fallback: u8) -> FakeTtl {
             let ttl = effective_ttl(spec, Some(hops), fallback);
             if hops <= 1 || ttl > hops { FakeTtl::Unsafe } else { FakeTtl::Safe(ttl) }
         }
+    }
+}
+
+/// TTL of a fake to a server whose hop count is unknown: computed from
+/// `nearby` (the hop count of a neighbouring address) when that gives one,
+/// else `fallback` for the automatic forms.
+pub fn guessed_ttl(spec: TtlSpec, nearby: Option<u8>, fallback: u8) -> u8 {
+    match (spec, nearby) {
+        (TtlSpec::Auto, Some(hops)) => auto_ttl(hops).unwrap_or(fallback).max(1),
+        (TtlSpec::AutoDelta { .. }, Some(hops)) => effective_ttl(spec, Some(hops), fallback),
+        _ => effective_ttl(spec, None, fallback),
     }
 }
 

@@ -78,8 +78,10 @@
 //! A TCP fake is sent only if the server is certain to reject it; see
 //! [`fake_ttl`] for when a TTL counts as safe. A TTL is trusted only when
 //! the hop count is known and the TTL expires before the server; a guessed
-//! one (unknown hop count) gets `badseq` as a backup, and a server too close
-//! for any TTL (`auto`: fewer than 3 hops) gets no TTL-only fake at all.
+//! one (unknown hop count: from a neighbouring address's, see
+//! [`guessed_ttl`], or the fallback) gets `badseq` as a backup, and a
+//! server too close for any TTL (`auto`: fewer than 3 hops) gets no
+//! TTL-only fake at all.
 
 pub mod plan;
 pub mod presets;
@@ -88,7 +90,7 @@ mod tlsfake;
 
 pub use plan::{
     DesyncContext, FakeHello, FakeTtl, Plan, Verdict, apply, auto_ttl, effective_ttl, fake_payload, fake_ttl,
-    plan_packet, real_packet, resolve_pos,
+    guessed_ttl, plan_packet, real_packet, resolve_pos,
 };
 pub use strategy::{
     Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError,
