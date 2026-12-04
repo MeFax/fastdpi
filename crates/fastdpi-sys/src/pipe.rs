@@ -14,6 +14,24 @@
 //! server to read who the client is ([`PipeStream::peer_token`]), not to act
 //! as the client.
 //!
+//! # Squatting
+//!
+//! Pipe names are global and first come, first served: whoever creates a
+//! name first owns it. The default name, [`PIPE_NAME`], therefore lives
+//! under `\\.\pipe\ProtectedPrefix\Administrators\`, where Windows (the
+//! session manager sets the prefix up at boot) lets only SYSTEM and elevated
+//! administrators create pipes. A standard user can neither take the name
+//! before the engine starts nor answer in its place.
+//!
+//! Clients still check who they reached before believing anything
+//! ([`PipeStream::verify_server`], see [`judge_server`]): the pipe must be
+//! owned by SYSTEM or the Administrators group (an elevated server names
+//! the group as owner explicitly), and the process serving the instance must
+//! be elevated, as far as the client may read its token. That also covers
+//! names outside the protected prefix (tests, `FASTDPI_PIPE`) and Windows
+//! versions without it, where a squatter can still block the name but is
+//! never trusted.
+//!
 //! All handles use overlapped I/O internally, which is what lets one thread
 //! block in `read` while another writes through a [`PipeStream::try_clone`]
 //! handle (synchronous I/O on a shared file object is serialized). Every
@@ -25,17 +43,71 @@
 use std::io;
 use std::time::Duration;
 
-/// Default control pipe name.
-pub const PIPE_NAME: &str = r"\\.\pipe\fastdpi";
+/// Default control pipe name, in the namespace only SYSTEM and elevated
+/// administrators can create pipes in (see the module docs).
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\fastdpi";
 
-/// The security context a client connected with.
+/// `S-1-5-18`.
+const SYSTEM_SID: &str = "S-1-5-18";
+/// `S-1-5-32-544`.
+const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+
+/// The security context of the other end of a pipe: the client a server
+/// sees, or the process serving a client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerToken {
-    /// SID of the client's account (`S-1-5-21-…`).
+    /// SID of the account (`S-1-5-21-…`).
     pub user_sid: String,
-    /// The client's token is elevated (TokenElevation): an administrator
-    /// in an elevated process, SYSTEM, or an administrator without UAC.
+    /// The token is elevated (TokenElevation): an administrator in an
+    /// elevated process, SYSTEM, or an administrator without UAC.
     pub elevated: bool,
+}
+
+/// Who serves a pipe, as its client sees it ([`PipeStream::server_identity`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIdentity {
+    /// Owner of the pipe: the account that created its first instance, or
+    /// the one it named. Only SYSTEM and administrators can name
+    /// SYSTEM or the Administrators group.
+    pub owner_sid: String,
+    /// The owner's name (`BUILTIN\Administrators`), when it resolves.
+    pub owner_account: Option<String>,
+    /// PID of the process serving this instance.
+    pub pid: Option<u32>,
+    /// That process's account and elevation, when this process may read its
+    /// token (a standard user may not read an elevated process's token).
+    pub token: Option<PeerToken>,
+}
+
+/// Decides whether `client` may believe the server described by `server`:
+///
+/// * the pipe is owned by SYSTEM or the Administrators group: nobody else
+///   can create a pipe with that owner;
+/// * the process serving it, when its token is readable, is elevated (or
+///   SYSTEM): no other process can have added an instance.
+///
+/// A client that is not elevated also accepts a server running as its own
+/// account (owner and token): it gains nothing over the client itself.
+/// That keeps non-elevated test servers usable without letting another
+/// account, or a non-elevated program, speak for an elevated engine.
+///
+/// The reason is returned when the server is not trusted.
+pub fn judge_server(server: &ServerIdentity, client: &PeerToken) -> Result<(), String> {
+    let same_account = |sid: &str| !client.elevated && sid.eq_ignore_ascii_case(&client.user_sid);
+    let privileged = |sid: &str| [SYSTEM_SID, ADMINISTRATORS_SID].iter().any(|p| p.eq_ignore_ascii_case(sid));
+    if !privileged(&server.owner_sid) && !same_account(&server.owner_sid) {
+        let who = server.owner_account.as_deref().unwrap_or(&server.owner_sid);
+        return Err(format!("the pipe was created by {who}, not by SYSTEM or an administrator"));
+    }
+    if let Some(token) = &server.token
+        && !token.elevated
+        && !privileged(&token.user_sid)
+        && !same_account(&token.user_sid)
+    {
+        let pid = server.pid.map_or_else(|| "unknown".to_string(), |pid| pid.to_string());
+        return Err(format!("the process serving it (pid {pid}, account {}) is not elevated", token.user_sid));
+    }
+    Ok(())
 }
 
 /// Listening side. Each `accept` creates a fresh pipe instance and waits for
@@ -50,7 +122,12 @@ pub struct PipeListener {
 
 impl PipeListener {
     /// Fails with `AddrInUse` if another server already owns `name`
-    /// (FILE_FLAG_FIRST_PIPE_INSTANCE on the first instance).
+    /// (FILE_FLAG_FIRST_PIPE_INSTANCE on the first instance), and with
+    /// `PermissionDenied` when this process may not create pipes there
+    /// (a protected prefix without elevation).
+    ///
+    /// An elevated process makes the Administrators group the pipe's owner,
+    /// which clients check ([`judge_server`]).
     pub fn bind(name: &str) -> io::Result<PipeListener> {
         Ok(PipeListener { inner: imp::Listener::bind(&full_name(name))? })
     }
@@ -107,6 +184,24 @@ impl PipeStream {
     /// rather than continue under the client's identity.
     pub fn peer_token(&self) -> io::Result<PeerToken> {
         self.inner.peer_token()
+    }
+
+    /// Who serves this pipe: its owner, and the account and elevation of the
+    /// serving process as far as they can be read. Client side only
+    /// (`Unsupported` on a server's stream).
+    pub fn server_identity(&self) -> io::Result<ServerIdentity> {
+        self.inner.server_identity()
+    }
+
+    /// [`server_identity`](Self::server_identity), checked with
+    /// [`judge_server`] against this process's own token. Fails with
+    /// `PermissionDenied` and the reason when the server is not trusted:
+    /// nothing it sends may be believed then.
+    pub fn verify_server(&self) -> io::Result<ServerIdentity> {
+        let server = self.server_identity()?;
+        let client = PeerToken { user_sid: crate::admin::current_user_sid()?, elevated: crate::admin::is_elevated() };
+        judge_server(&server, &client).map_err(|why| io::Error::new(io::ErrorKind::PermissionDenied, why))?;
+        Ok(server)
     }
 
     /// Bytes that can be read right away without blocking (PeekNamedPipe).
@@ -170,9 +265,10 @@ fn full_name(name: &str) -> String {
 
 #[cfg(windows)]
 mod imp {
-    use super::PeerToken;
+    use super::{PeerToken, ServerIdentity};
     use crate::win::{
-        SecurityDescriptor, event, last_error, os_error, owned_handle, token_elevated, token_user_sid, wide,
+        SecurityDescriptor, event, handle_owner, last_error, os_error, owned_handle, process_identity, token_elevated,
+        token_user_sid, wide,
     };
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -181,9 +277,9 @@ mod imp {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
-        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
-        FALSE, GENERIC_READ, HANDLE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_INVALID_OWNER, ERROR_IO_PENDING,
+        ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+        ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, HANDLE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -226,6 +322,14 @@ mod imp {
 
     impl Listener {
         pub(crate) fn bind(name: &str) -> io::Result<Self> {
+            if crate::admin::is_elevated() {
+                // The owner is what clients check (see `judge_server`).
+                match Self::bind_with(name, &format!("O:BA{PIPE_SDDL}")) {
+                    // A token that cannot name the group as owner.
+                    Err(err) if err.raw_os_error() == Some(ERROR_INVALID_OWNER as i32) => {}
+                    result => return result,
+                }
+            }
             Self::bind_with(name, PIPE_SDDL)
         }
 
@@ -234,6 +338,11 @@ mod imp {
             let security = SecurityDescriptor::from_sddl(sddl)?;
             let first = create_instance(&wide_name, &security, FILE_FLAG_FIRST_PIPE_INSTANCE).map_err(|err| {
                 match err.raw_os_error().map(|c| c as u32) {
+                    // A protected prefix this process may not create in.
+                    Some(ERROR_ACCESS_DENIED) if !pipe_exists(&wide_name) => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("only administrators can create the named pipe {name}"),
+                    ),
                     // ACCESS_DENIED is what FIRST_PIPE_INSTANCE reports when
                     // the name exists; PIPE_BUSY when it is out of instances.
                     Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY) => {
@@ -348,6 +457,16 @@ mod imp {
         fn drop(&mut self) {
             self.close();
         }
+    }
+
+    /// True unless the system reports that no pipe called `name` exists
+    /// (any other answer, a busy pipe included, counts as existing).
+    fn pipe_exists(name: &[u16]) -> bool {
+        // SAFETY: `name` is NUL-terminated; the call only waits up to 1 ms.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0 {
+            return true;
+        }
+        last_error() != ERROR_FILE_NOT_FOUND
     }
 
     fn create_instance(
@@ -480,6 +599,22 @@ mod imp {
             // that only we hold.
             let token = unsafe { OwnedHandle::from_raw_handle(token) };
             Ok(PeerToken { user_sid: token_user_sid(&token)?, elevated: token_elevated(&token)? })
+        }
+
+        pub(crate) fn server_identity(&self) -> io::Result<ServerIdentity> {
+            if self.server {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "only a client can identify the server"));
+            }
+            // The pipe's own security descriptor: readable through the
+            // client handle (GENERIC_READ includes READ_CONTROL).
+            let (owner_sid, owner_account) = handle_owner(self.pipe.as_raw_handle())?;
+            let pid = self.peer_pid();
+            // Unreadable for a standard user when the server is elevated or
+            // another account: the owner alone decides then.
+            let token = pid
+                .and_then(|pid| process_identity(pid).ok())
+                .map(|(user_sid, elevated)| PeerToken { user_sid, elevated });
+            Ok(ServerIdentity { owner_sid, owner_account, pid, token })
         }
 
         pub(crate) fn available(&self) -> io::Result<usize> {
@@ -686,12 +821,43 @@ mod imp {
             assert_eq!(&buf, b"ping");
             server.join().unwrap();
         }
+
+        #[test]
+        fn clients_identify_the_server() {
+            let name = super::super::full_name(&format!("fastdpi-identity-test-{}", std::process::id()));
+            let listener = Listener::bind(&name).unwrap();
+            let server = thread::spawn(move || {
+                let stream = listener.accept().unwrap();
+                let err = stream.server_identity().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            });
+            let client = Stream::connect(&name, Duration::from_secs(5)).unwrap();
+            let identity = client.server_identity().unwrap();
+            let me = crate::admin::current_user_sid().unwrap();
+            let elevated = crate::admin::is_elevated();
+            // An elevated server names the Administrators group as owner.
+            let owner = if elevated { super::super::ADMINISTRATORS_SID } else { me.as_str() };
+            assert_eq!(identity.owner_sid, owner);
+            assert_eq!(identity.pid, Some(std::process::id()));
+            assert_eq!(identity.token, Some(PeerToken { user_sid: me.clone(), elevated }));
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn standard_users_cannot_create_protected_names() {
+            if crate::admin::is_elevated() {
+                return; // Administrators may create them.
+            }
+            let name = format!(r"\\.\pipe\ProtectedPrefix\Administrators\fastdpi-test-{}", std::process::id());
+            let err = Listener::bind(&name).err().expect("a standard user created a protected pipe");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        }
     }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use super::PeerToken;
+    use super::{PeerToken, ServerIdentity};
     use std::io;
     use std::time::Duration;
 
@@ -722,6 +888,9 @@ mod imp {
         pub(crate) fn peer_token(&self) -> io::Result<PeerToken> {
             match *self {}
         }
+        pub(crate) fn server_identity(&self) -> io::Result<ServerIdentity> {
+            match *self {}
+        }
         pub(crate) fn available(&self) -> io::Result<usize> {
             match *self {}
         }
@@ -749,7 +918,58 @@ mod tests {
 
     #[test]
     fn bare_names_get_the_pipe_prefix() {
-        assert_eq!(full_name("fastdpi"), PIPE_NAME);
+        assert_eq!(full_name("fastdpi"), r"\\.\pipe\fastdpi");
+        assert_eq!(full_name(r"ProtectedPrefix\Administrators\fastdpi"), PIPE_NAME);
         assert_eq!(full_name(PIPE_NAME), PIPE_NAME);
+    }
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+    const OTHER: &str = "S-1-5-21-1-2-3-1002";
+
+    fn server(owner: &str, token: Option<(&str, bool)>) -> ServerIdentity {
+        ServerIdentity {
+            owner_sid: owner.into(),
+            owner_account: None,
+            pid: Some(42),
+            token: token.map(|(sid, elevated)| PeerToken { user_sid: sid.into(), elevated }),
+        }
+    }
+
+    fn client(sid: &str, elevated: bool) -> PeerToken {
+        PeerToken { user_sid: sid.into(), elevated }
+    }
+
+    #[test]
+    fn servers_owned_by_system_or_administrators_are_trusted() {
+        for owner in [ADMINISTRATORS_SID, SYSTEM_SID, "s-1-5-32-544"] {
+            for me in [client(USER, false), client(USER, true)] {
+                // Unreadable token (the usual case for a standard user).
+                assert_eq!(judge_server(&server(owner, None), &me), Ok(()), "{owner} {me:?}");
+                assert_eq!(judge_server(&server(owner, Some((USER, true))), &me), Ok(()));
+                assert_eq!(judge_server(&server(owner, Some((SYSTEM_SID, false))), &me), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn squatters_are_not_trusted() {
+        // Another account created the name.
+        let err = judge_server(&server(OTHER, None), &client(USER, false)).unwrap_err();
+        assert!(err.contains(OTHER), "{err}");
+        assert!(judge_server(&server(OTHER, Some((OTHER, false))), &client(USER, true)).is_err());
+        // A trusted pipe served by a non-elevated process of someone else.
+        let err = judge_server(&server(ADMINISTRATORS_SID, Some((OTHER, false))), &client(USER, false)).unwrap_err();
+        assert!(err.contains("pid 42") && err.contains("not elevated"), "{err}");
+    }
+
+    #[test]
+    fn same_account_servers_only_satisfy_clients_without_elevation() {
+        let mine = server(USER, Some((USER, false)));
+        assert_eq!(judge_server(&mine, &client(USER, false)), Ok(()));
+        assert_eq!(judge_server(&server(USER, None), &client(USER, false)), Ok(()));
+        // An elevated client never trusts a non-elevated program, even one
+        // running as the same account.
+        assert!(judge_server(&mine, &client(USER, true)).is_err());
+        assert!(judge_server(&server(ADMINISTRATORS_SID, Some((USER, false))), &client(USER, true)).is_err());
     }
 }

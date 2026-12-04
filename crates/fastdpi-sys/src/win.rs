@@ -6,16 +6,21 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE,
+};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, LookupAccountSidW,
-    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenUser,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 /// NUL-terminated UTF-16 copy of `s`, for `PCWSTR` parameters.
 pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -100,6 +105,57 @@ pub(crate) fn process_token() -> io::Result<OwnedHandle> {
     // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle that
     // only we hold.
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// `(user SID, elevated)` of the process `pid`, when this process may open
+/// it and its token for querying.
+pub(crate) fn process_identity(pid: u32) -> io::Result<(String, bool)> {
+    // SAFETY: plain call; a returned handle is taken over right away (NULL
+    // on failure).
+    let process = unsafe { owned_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid))? };
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: `process` is a valid process handle; `token` receives a new
+    // handle on success.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle that
+    // only we hold.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok((token_user_sid(&token)?, token_elevated(&token)?))
+}
+
+/// `(SID, account name)` of the owner of the object behind `handle`, which
+/// must have been opened with READ_CONTROL.
+pub(crate) fn handle_owner(handle: HANDLE) -> io::Result<(String, Option<String>)> {
+    let mut owner: PSID = ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: valid handle and out-pointers; on success `descriptor` is a
+    // LocalAlloc'd buffer that `owner` points into, freed below.
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(os_error(status));
+    }
+    let result = if owner.is_null() {
+        Err(io::Error::other("the object has no owner"))
+    } else {
+        sid_string(owner).map(|sid| (sid, account_name(owner)))
+    };
+    // SAFETY: allocated by GetSecurityInfo, freed exactly once; `owner` is
+    // not used afterwards.
+    unsafe { LocalFree(descriptor) };
+    result
 }
 
 /// The user SID of a token opened with TOKEN_QUERY.
