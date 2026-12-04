@@ -86,8 +86,16 @@ foreach ($file in $files) {
 # may change them, Users may read and run them, nobody else gets anything.
 & icacls $Destination /setowner '*S-1-5-32-544' /T /C /Q
 if ($LASTEXITCODE -ne 0) { throw "icacls /setowner failed ($LASTEXITCODE)" }
-& icacls $Destination /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /T /C /Q
+# The folder only: the (OI)(CI) inheritance flags mean nothing on a file,
+# and applied there with /T they left the files with an empty DACL that
+# nobody could open (seen on the first CI run).
+& icacls $Destination /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /C /Q
 if ($LASTEXITCODE -ne 0) { throw "icacls /grant failed ($LASTEXITCODE)" }
+# The files take exactly what the folder passes on.
+foreach ($file in $files) {
+    & icacls (Join-Path $Destination $file.Name) /reset /C /Q
+    if ($LASTEXITCODE -ne 0) { throw "icacls /reset failed for $($file.Name) ($LASTEXITCODE)" }
+}
 # Windows Defender reports WinDivert as potentially unwanted software on
 # some machines; keep it from quarantining the files mid-test.
 try { Add-MpPreference -ExclusionPath $Destination -ErrorAction Stop } catch { Write-Host "No Defender exclusion: $_" }
