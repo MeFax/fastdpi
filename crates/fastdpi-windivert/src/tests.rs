@@ -422,13 +422,39 @@ fn loading_from_a_directory_without_the_dll_fails_cleanly() {
 
 #[cfg(windows)]
 #[test]
-fn a_file_that_is_not_a_dll_is_a_load_error() {
+fn files_that_differ_from_the_pinned_release_are_never_loaded() {
     let dir = TempDir::new("garbage");
+    // Not even a PE image: loading it would fail, but it must not get that
+    // far.
     std::fs::write(dir.0.join(driver::DLL_NAME), b"this is not a PE image").unwrap();
+    std::fs::write(dir.0.join(driver::SYS_NAME), b"nor is this a driver").unwrap();
     match WinDivert::load_from(&dir.0) {
-        Err(Error::Load { path, .. }) => assert!(path.ends_with(driver::DLL_NAME), "{path}"),
-        other => panic!("expected a load error, got {other:?}"),
+        Err(Error::Untrusted { dir: reported, reason }) => {
+            assert_eq!(reported, dir.0.display().to_string());
+            // Elevated runs reject the user-writable temp folder first.
+            assert!(reason.contains(driver::DLL_NAME) || reason.contains("administrators"), "{reason}");
+        }
+        other => panic!("expected an untrusted error, got {other:?}"),
     }
+
+    match WinDivert::load_with(Some(&dir.0), driver::Trust::Verified) {
+        Err(Error::LibraryNotFound { searched }) => {
+            let entry = format!("{} ({} is not the pinned", dir.0.display(), driver::DLL_NAME);
+            assert!(searched.contains(&entry), "{searched}");
+        }
+        // A machine with the real files next to the test binary or in the
+        // usual places loads those instead.
+        Ok(loaded) => assert_ne!(loaded.path().parent(), Some(dir.0.as_path())),
+        Err(other) => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[test]
+fn errors_explain_the_refusal() {
+    let err = Error::Untrusted { dir: r"C:\x".into(), reason: "WinDivert.dll is not the pinned release".into() };
+    assert_eq!(err.to_string(), r"refusing to load WinDivert from C:\x: WinDivert.dll is not the pinned release");
+    let err = Error::LibraryNotFound { searched: r"C:\x (WinDivert.dll or WinDivert64.sys is missing)".into() };
+    assert!(err.to_string().contains("fastdpi driver install"), "{err}");
 }
 
 #[test]

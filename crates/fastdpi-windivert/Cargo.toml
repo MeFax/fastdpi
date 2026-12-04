@@ -16,3 +16,4 @@ ureq.workspace = true
 sha2.workspace = true
 hex.workspace = true
 zip.workspace = true
+fastdpi-sys.workspace = true

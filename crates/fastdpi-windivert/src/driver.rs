@@ -8,10 +8,18 @@
 //! commonly quarantine WinDivert archives as "potentially unwanted", which
 //! would break the install halfway. Downloads honour the usual proxy
 //! environment variables (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`).
+//!
+//! Before [`crate::WinDivert::load`] maps the DLL, the files are checked
+//! again ([`check_dir`]): both must match the pinned hashes, and for an
+//! elevated process ([`Trust::Protected`]) neither they nor any folder above
+//! them may be changeable by non-administrators. The checked files stay open
+//! without write or delete sharing for as long as the DLL is loaded, so what
+//! was verified is what the loader and the kernel get.
 
 use crate::Error;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fmt;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -53,9 +61,137 @@ pub fn files_present(dir: &Path) -> bool {
     dir.join(DLL_NAME).is_file() && dir.join(SYS_NAME).is_file()
 }
 
-/// First directory of [`crate::WinDivert::search_dirs`] that has both files.
-pub fn locate(extra: Option<&Path>) -> Option<PathBuf> {
-    crate::WinDivert::search_dirs(extra).into_iter().find(|d| files_present(d))
+/// How far a directory must be trusted before WinDivert is loaded from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Both files must match the pinned hashes.
+    Verified,
+    /// As [`Verified`](Trust::Verified), and no account other than SYSTEM,
+    /// Administrators and TrustedInstaller may be able to change the files,
+    /// their folder or any folder above
+    /// ([`fastdpi_sys::fsacl::writable_by_non_admins`]). Required in
+    /// elevated processes: whoever can swap the DLL runs code as
+    /// administrator, and whoever can swap the driver file picks the kernel
+    /// driver that is loaded.
+    Protected,
+}
+
+impl Trust {
+    /// [`Protected`](Trust::Protected) in an elevated process,
+    /// [`Verified`](Trust::Verified) otherwise.
+    pub fn current() -> Trust {
+        if fastdpi_sys::admin::is_elevated() { Trust::Protected } else { Trust::Verified }
+    }
+}
+
+/// Why a directory is not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    /// `WinDivert.dll` or `WinDivert64.sys` is missing.
+    Missing,
+    /// Non-administrators could change the files (only checked with
+    /// [`Trust::Protected`]).
+    Exposed(String),
+    /// The file differs from the pinned release.
+    Mismatch { file: &'static str },
+    /// The files or their permissions could not be read.
+    Unreadable(String),
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rejection::Missing => write!(f, "{DLL_NAME} or {SYS_NAME} is missing"),
+            Rejection::Exposed(how) => write!(f, "not limited to administrators: {how}"),
+            Rejection::Mismatch { file } => write!(f, "{file} is not the pinned WinDivert {WINDIVERT_VERSION} release"),
+            Rejection::Unreadable(why) => write!(f, "cannot be checked: {why}"),
+        }
+    }
+}
+
+/// The driver files of a checked directory, held open without write or
+/// delete sharing, so they cannot be modified, renamed or deleted while the
+/// DLL is in use.
+pub(crate) struct Pinned {
+    /// Canonical path of the DLL.
+    pub(crate) dll: PathBuf,
+    pub(crate) files: Vec<File>,
+}
+
+/// Checks `dir` for `trust` and keeps the files open (see [`Pinned`]).
+pub(crate) fn pin(dir: &Path, trust: Trust) -> Result<Pinned, Rejection> {
+    pin_against(dir, trust, &[(DLL_NAME, DLL_SHA256), (SYS_NAME, SYS_SHA256)])
+}
+
+/// [`pin`] with the expected `(file, sha256)` pairs as a parameter.
+fn pin_against(dir: &Path, trust: Trust, expected: &[(&'static str, &str)]) -> Result<Pinned, Rejection> {
+    if !files_present(dir) {
+        return Err(Rejection::Missing);
+    }
+    let dir = fastdpi_sys::fsacl::canonical(dir).map_err(|e| Rejection::Unreadable(e.to_string()))?;
+    let mut files = Vec::with_capacity(expected.len());
+    for &(name, hash) in expected {
+        let path = dir.join(name);
+        // Open first: the permissions and contents checked below are then
+        // those of the file that stays open.
+        let file = open_locked(&path).map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
+        if trust == Trust::Protected {
+            match fastdpi_sys::fsacl::writable_by_non_admins(&path) {
+                Ok(None) => {}
+                Ok(Some(exposure)) => return Err(Rejection::Exposed(exposure.to_string())),
+                Err(e) => return Err(Rejection::Unreadable(e.to_string())),
+            }
+        }
+        let mut data = Vec::new();
+        (&file)
+            .take(MAX_ENTRY_SIZE + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
+        if sha256_hex(&data) != hash {
+            return Err(Rejection::Mismatch { file: name });
+        }
+        files.push(file);
+    }
+    Ok(Pinned { dll: dir.join(DLL_NAME), files })
+}
+
+/// Opens `path` for reading while sharing read access only: nobody can
+/// write, rename or delete it while the handle is open, and the image
+/// loader's own read/execute opens still succeed.
+fn open_locked(path: &Path) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
+/// Checks `dir` the way [`crate::WinDivert::load`] does under `trust`.
+pub fn check_dir(dir: &Path, trust: Trust) -> Result<(), Rejection> {
+    pin(dir, trust).map(drop)
+}
+
+/// Every directory of [`crate::WinDivert::search_dirs`], in search order,
+/// with the verdict [`crate::WinDivert::load`] reaches under `trust`.
+pub fn candidates(extra: Option<&Path>, trust: Trust) -> Vec<(PathBuf, Result<(), Rejection>)> {
+    crate::WinDivert::search_dirs(extra)
+        .into_iter()
+        .map(|dir| {
+            let verdict = check_dir(&dir, trust);
+            (dir, verdict)
+        })
+        .collect()
+}
+
+/// First directory of [`crate::WinDivert::search_dirs`] that
+/// [`crate::WinDivert::load`] accepts under `trust`. The engine always runs
+/// elevated, so callers preparing it pass [`Trust::Protected`].
+pub fn locate(extra: Option<&Path>, trust: Trust) -> Option<PathBuf> {
+    crate::WinDivert::search_dirs(extra).into_iter().find(|dir| check_dir(dir, trust).is_ok())
 }
 
 /// Downloads, verifies and extracts the driver files into `dir` (created if
@@ -361,6 +497,70 @@ mod tests {
             other => panic!("expected a checksum error, got {other:?}"),
         }
         assert!(matches!(verify_files(&dir.0.join("nowhere")), Err(DriverError::Io { .. })));
+    }
+
+    /// The stand-in release's files with their real hashes.
+    fn standard_hashes() -> [(&'static str, String); 2] {
+        [(DLL_NAME, sha256_hex(b"x64 dll")), (SYS_NAME, sha256_hex(b"x64 sys"))]
+    }
+
+    fn pin_standard(dir: &Path, trust: Trust) -> Result<Pinned, Rejection> {
+        let hashes = standard_hashes();
+        pin_against(dir, trust, &[(hashes[0].0, &hashes[0].1), (hashes[1].0, &hashes[1].1)])
+    }
+
+    #[test]
+    fn matching_files_are_pinned_and_locked() {
+        let dir = TempDir::new();
+        extract(&standard_release(), &dir.0).unwrap();
+        let pinned = pin_standard(&dir.0, Trust::Verified).unwrap();
+        assert_eq!(pinned.dll, fastdpi_sys::fsacl::canonical(&dir.0).unwrap().join(DLL_NAME));
+        assert_eq!(pinned.files.len(), 2);
+        if cfg!(windows) {
+            // Held without write or delete sharing.
+            assert!(fs::write(dir.0.join(DLL_NAME), b"swapped").is_err());
+            assert!(fs::remove_file(dir.0.join(SYS_NAME)).is_err());
+            assert!(fs::rename(dir.0.join(DLL_NAME), dir.0.join("moved.dll")).is_err());
+            // Reading stays possible (the image loader needs it).
+            assert_eq!(fs::read(dir.0.join(DLL_NAME)).unwrap(), b"x64 dll");
+        }
+        drop(pinned);
+        fs::write(dir.0.join(DLL_NAME), b"swapped").unwrap();
+    }
+
+    #[test]
+    fn changed_or_missing_files_are_rejected() {
+        let dir = TempDir::new();
+        assert_eq!(pin_standard(&dir.0, Trust::Verified).err(), Some(Rejection::Missing));
+        extract(&standard_release(), &dir.0).unwrap();
+        fs::write(dir.0.join(SYS_NAME), b"another driver").unwrap();
+        assert_eq!(pin_standard(&dir.0, Trust::Verified).err(), Some(Rejection::Mismatch { file: SYS_NAME }));
+        // The real pins never match the stand-ins.
+        assert_eq!(check_dir(&dir.0, Trust::Verified), Err(Rejection::Mismatch { file: DLL_NAME }));
+        let text = Rejection::Mismatch { file: DLL_NAME }.to_string();
+        assert!(text.contains(DLL_NAME) && text.contains(WINDIVERT_VERSION), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_trust_refuses_folders_users_can_write() {
+        // The temp folder belongs to the user running the tests.
+        let dir = TempDir::new();
+        extract(&standard_release(), &dir.0).unwrap();
+        match pin_standard(&dir.0, Trust::Protected) {
+            Err(Rejection::Exposed(how)) => assert!(how.contains("fastdpi-windivert-test"), "{how}"),
+            other => panic!("expected an exposure, got {:?}", other.err()),
+        }
+        assert!(pin_standard(&dir.0, Trust::Verified).is_ok());
+    }
+
+    #[test]
+    fn candidates_report_every_search_dir() {
+        let dir = TempDir::new();
+        let listed = candidates(Some(&dir.0), Trust::Verified);
+        assert_eq!(listed.last().map(|(d, v)| (d.clone(), v.clone())), Some((dir.0.clone(), Err(Rejection::Missing))));
+        assert_eq!(listed.len(), crate::WinDivert::search_dirs(Some(&dir.0)).len());
+        assert_eq!(locate(Some(&dir.0), Trust::Verified).filter(|found| *found == dir.0), None);
     }
 
     #[test]

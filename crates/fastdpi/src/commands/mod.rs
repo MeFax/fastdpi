@@ -79,12 +79,23 @@ pub fn show_warnings(warnings: &[String]) {
     }
 }
 
-/// Makes sure WinDivert's files are available, downloading them into the
-/// data directory when needed. Returns the directory they are in.
+/// Makes sure the engine will find WinDivert's files, downloading them into
+/// the data directory when needed. Returns the directory they are in.
+///
+/// The engine runs elevated, so it only loads files that match the pinned
+/// hashes from folders only administrators can change: copies next to the
+/// executable in a user folder do not count.
 pub fn ensure_driver(ctx: &Ctx) -> anyhow::Result<PathBuf> {
+    use fastdpi_windivert::driver::{self, Trust};
     let driver_dir = ctx.paths.driver_dir();
-    if let Some(dir) = fastdpi_windivert::driver::locate(Some(&driver_dir)) {
+    if let Some(dir) = driver::locate(Some(&driver_dir), Trust::Protected) {
         return Ok(dir);
+    }
+    // The default data directory is secured by the engine before it loads
+    // anything (and the files are checked again then), so genuine files
+    // there need no new download.
+    if !ctx.home_explicit && driver::check_dir(&driver_dir, Trust::Verified).is_ok() {
+        return Ok(driver_dir);
     }
     ui::note(format!(
         "WinDivert {} is not installed; downloading it into {}",

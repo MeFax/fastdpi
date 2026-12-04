@@ -6,6 +6,11 @@
 //! service (`WinDivert`) from `WinDivert64.sys` located next to the DLL on the
 //! first successful `WinDivertOpen` (requires Administrator).
 //!
+//! Nothing is loaded unverified: both files must match the hashes pinned in
+//! [`driver`], and an elevated process only loads them from a folder that
+//! non-administrators cannot change ([`driver::Trust`]). See
+//! [`WinDivert::load`].
+//!
 //! On non-Windows targets everything compiles and [`WinDivert::load`] returns
 //! [`Error::Unsupported`].
 //!
@@ -359,8 +364,14 @@ fn encode_ip(addr: IpAddr) -> u128 {
 pub enum Error {
     #[error("WinDivert is only available on Windows")]
     Unsupported,
-    #[error("WinDivert.dll not found (searched: {searched}). Run `fastdpi driver install`.")]
+    /// No search directory holds files that may be loaded; `searched` lists
+    /// each directory with the reason it was passed over.
+    #[error("no usable WinDivert files (searched: {searched}). Run `fastdpi driver install`.")]
     LibraryNotFound { searched: String },
+    /// The files in an explicitly chosen directory fail verification
+    /// ([`WinDivert::load_from`]).
+    #[error("refusing to load WinDivert from {dir}: {reason}")]
+    Untrusted { dir: String, reason: String },
     #[error("failed to load {path}: {message}")]
     Load { path: String, message: String },
     #[error("WinDivert.dll is missing symbol {0}")]
@@ -474,6 +485,10 @@ pub const DIR_ENV: &str = "FASTDPI_WINDIVERT_DIR";
 pub struct WinDivert {
     api: ffi::Api,
     path: PathBuf,
+    /// The verified DLL and driver file, open without write or delete
+    /// sharing for as long as the DLL is loaded (the DLL installs the kernel
+    /// driver from the `.sys` file on the first `WinDivertOpen`).
+    _pinned: Vec<std::fs::File>,
 }
 
 impl std::fmt::Debug for WinDivert {
@@ -492,36 +507,57 @@ impl WinDivert {
         search_order(env_dir, exe_dir, extra)
     }
 
-    /// Loads WinDivert.dll from the first search dir that contains both
-    /// `WinDivert.dll` and `WinDivert64.sys`.
+    /// Loads WinDivert.dll from the first search dir whose files pass
+    /// [`driver::check_dir`] for this process: both files must match the
+    /// pinned hashes, and when the process is elevated they must also be in
+    /// a folder non-administrators cannot change ([`driver::Trust::current`]).
+    /// Directories that fail are skipped with a warning; the error lists
+    /// each one with its reason.
     pub fn load(extra: Option<&Path>) -> Result<Arc<WinDivert>, Error> {
+        Self::load_with(extra, driver::Trust::current())
+    }
+
+    /// [`load`](Self::load) with an explicit trust level.
+    /// [`driver::Trust::Verified`] in an elevated process would load code
+    /// that other users may have planted; it exists for tools that inspect
+    /// the files without elevation.
+    pub fn load_with(extra: Option<&Path>, trust: driver::Trust) -> Result<Arc<WinDivert>, Error> {
         if !cfg!(windows) {
             return Err(Error::Unsupported);
         }
-        let dirs = Self::search_dirs(extra);
-        match dirs.iter().find(|dir| driver::files_present(dir)) {
-            Some(dir) => Self::load_from(dir),
-            None => Err(Error::LibraryNotFound {
-                searched: dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join("; "),
-            }),
+        let mut searched = Vec::new();
+        for dir in Self::search_dirs(extra) {
+            match driver::pin(&dir, trust) {
+                Ok(pinned) => return Self::load_pinned(pinned),
+                Err(rejection) => {
+                    if rejection != driver::Rejection::Missing {
+                        tracing::warn!("not loading WinDivert from {}: {rejection}", dir.display());
+                    }
+                    searched.push(format!("{} ({rejection})", dir.display()));
+                }
+            }
         }
+        Err(Error::LibraryNotFound { searched: searched.join("; ") })
     }
 
-    /// Loads WinDivert.dll from `dir`.
+    /// Loads WinDivert.dll from `dir`, after the same checks as
+    /// [`load`](Self::load) ([`Error::Untrusted`] when they fail).
     pub fn load_from(dir: &Path) -> Result<Arc<WinDivert>, Error> {
         if !cfg!(windows) {
             return Err(Error::Unsupported);
         }
-        let path = dir.join(driver::DLL_NAME);
-        if !path.is_file() {
-            return Err(Error::LibraryNotFound { searched: dir.display().to_string() });
+        match driver::pin(dir, driver::Trust::current()) {
+            Ok(pinned) => Self::load_pinned(pinned),
+            Err(driver::Rejection::Missing) => Err(Error::LibraryNotFound { searched: dir.display().to_string() }),
+            Err(rejection) => Err(Error::Untrusted { dir: dir.display().to_string(), reason: rejection.to_string() }),
         }
-        // A relative path would make the loader search its own directory
-        // list instead of `dir`.
-        let path = std::path::absolute(&path)
-            .map_err(|err| Error::Load { path: path.display().to_string(), message: err.to_string() })?;
-        let api = ffi::Api::load(&path)?;
-        Ok(Arc::new(WinDivert { api, path }))
+    }
+
+    /// Maps the checked DLL by its canonical, absolute path (no search) and
+    /// keeps the files pinned.
+    fn load_pinned(pinned: driver::Pinned) -> Result<Arc<WinDivert>, Error> {
+        let api = ffi::Api::load(&pinned.dll)?;
+        Ok(Arc::new(WinDivert { api, path: pinned.dll, _pinned: pinned.files }))
     }
 
     /// Path of the loaded DLL.

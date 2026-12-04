@@ -40,38 +40,58 @@ pub fn service_state_name(state: ServiceState) -> String {
 struct SearchDir {
     dir: PathBuf,
     present: bool,
+    /// The engine (always elevated) would load WinDivert from here.
+    usable: bool,
+    /// Why the files here are not used (absent when usable or missing).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    problem: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct DriverStatus {
     pub pinned_version: &'static str,
     search: Vec<SearchDir>,
-    /// Directory the engine would load WinDivert from.
+    /// Directory the engine would load WinDivert from: the first one whose
+    /// files match the pinned hashes and that only administrators can
+    /// change.
     pub located: Option<PathBuf>,
-    pub verified: Option<bool>,
-    pub verify_error: Option<String>,
+    /// The first directory that has files the engine would refuse.
+    pub rejected: Option<Rejected>,
     pub service: String,
+}
+
+#[derive(Serialize)]
+pub struct Rejected {
+    pub dir: PathBuf,
+    pub problem: String,
 }
 
 pub fn driver_status(ctx: &Ctx) -> DriverStatus {
     let driver_dir = ctx.paths.driver_dir();
-    let search = fastdpi_windivert::WinDivert::search_dirs(Some(&driver_dir))
+    // What the engine does: it always runs elevated.
+    let candidates = driver::candidates(Some(&driver_dir), driver::Trust::Protected);
+    let located = candidates.iter().find(|(_, verdict)| verdict.is_ok()).map(|(dir, _)| dir.clone());
+    let rejected = candidates.iter().find_map(|(dir, verdict)| match verdict {
+        Err(driver::Rejection::Missing) | Ok(()) => None,
+        Err(rejection) => Some(Rejected { dir: dir.clone(), problem: rejection.to_string() }),
+    });
+    let search = candidates
         .into_iter()
-        .map(|dir| SearchDir { present: driver::files_present(&dir), dir })
+        .map(|(dir, verdict)| SearchDir {
+            present: driver::files_present(&dir),
+            usable: verdict.is_ok(),
+            problem: match verdict {
+                Err(driver::Rejection::Missing) | Ok(()) => None,
+                Err(rejection) => Some(rejection.to_string()),
+            },
+            dir,
+        })
         .collect();
-    let located = driver::locate(Some(&driver_dir));
-    let (verified, verify_error) = match &located {
-        Some(dir) => match driver::verify_files(dir) {
-            Ok(()) => (Some(true), None),
-            Err(e) => (Some(false), Some(e.to_string())),
-        },
-        None => (None, None),
-    };
     let service = match service::query(WINDIVERT_SERVICE) {
         Ok(state) => service_state_name(state),
         Err(e) => format!("unknown ({e})"),
     };
-    DriverStatus { pinned_version: driver::WINDIVERT_VERSION, search, located, verified, verify_error, service }
+    DriverStatus { pinned_version: driver::WINDIVERT_VERSION, search, located, rejected, service }
 }
 
 fn status(ctx: &Ctx) -> anyhow::Result<u8> {
@@ -82,24 +102,34 @@ fn status(ctx: &Ctx) -> anyhow::Result<u8> {
     }
     let p = ui::out();
     println!("{} {}", p.bold("WinDivert"), status.pinned_version);
-    println!("  {}", p.dim("searched (first match is used):"));
+    println!("  {}", p.dim("searched (the first usable folder is used):"));
     for dir in &status.search {
-        let mark = if dir.present { p.mark(Tone::Ok) } else { p.dim("·") };
+        let mark = match (dir.usable, dir.present) {
+            (true, _) => p.mark(Tone::Ok),
+            (false, true) => p.mark(Tone::Warn),
+            (false, false) => p.dim("·"),
+        };
         println!("    {mark} {}", dir.dir.display());
+        if let Some(problem) = &dir.problem {
+            println!("      {}", p.dim(problem));
+        }
     }
-    match (&status.located, status.verified) {
-        (Some(dir), Some(true)) => {
-            println!("{} files in {} match the pinned release", p.mark(Tone::Ok), dir.display());
-        }
-        (Some(dir), _) => {
+    match (&status.located, &status.rejected) {
+        (Some(dir), _) => println!(
+            "{} files in {} match the pinned release and only administrators can change them",
+            p.mark(Tone::Ok),
+            dir.display()
+        ),
+        (None, Some(rejected)) => {
             println!(
-                "{} files in {} differ from the pinned release: {}",
+                "{} the engine will not load the files in {}: {}",
                 p.mark(Tone::Warn),
-                dir.display(),
-                status.verify_error.as_deref().unwrap_or("unknown")
+                rejected.dir.display(),
+                rejected.problem
             );
+            ui::tip("install them into the protected data directory with `fastdpi driver install` (elevated)");
         }
-        (None, _) => {
+        (None, None) => {
             println!("{} driver files not found", p.mark(Tone::Bad));
             ui::tip("install them with `fastdpi driver install` (elevated)");
         }
@@ -169,7 +199,7 @@ fn remove(ctx: &Ctx) -> anyhow::Result<u8> {
         .map_err(|e| Failure::new(format!("cannot stop the WinDivert driver: {e}")))?;
     driver::remove_files(&dir).map_err(driver_error)?;
     ui::success(format!("removed the driver files from {}", dir.display()));
-    if let Some(other) = driver::locate(Some(&dir)) {
+    if let Some(other) = driver::locate(Some(&dir), driver::Trust::Protected) {
         ui::note(format!("WinDivert is still available from {}", other.display()));
     }
     Ok(0)

@@ -13,6 +13,10 @@ pub const EXIT_INTERRUPTED: u8 = 130;
 
 pub const HINT_ELEVATE: &str = "run this from an elevated terminal (right-click → Run as administrator)";
 
+/// The engine found no WinDivert files it may load.
+pub const HINT_DRIVER: &str = "run `fastdpi driver install` from an elevated terminal: the engine only loads the \
+                               pinned WinDivert files from folders that only administrators can change";
+
 /// An error meant to be shown to the user as is.
 #[derive(Debug)]
 pub struct Failure {
@@ -132,10 +136,11 @@ fn infer_hint(err: &anyhow::Error) -> Option<String> {
         if let Some(fastdpi_engine::EngineError::NotElevated) = cause.downcast_ref::<fastdpi_engine::EngineError>() {
             return Some(HINT_ELEVATE.into());
         }
-        if let Some(fastdpi_engine::EngineError::WinDivert(fastdpi_windivert::Error::LibraryNotFound { .. })) =
-            cause.downcast_ref::<fastdpi_engine::EngineError>()
+        if let Some(fastdpi_engine::EngineError::WinDivert(
+            fastdpi_windivert::Error::LibraryNotFound { .. } | fastdpi_windivert::Error::Untrusted { .. },
+        )) = cause.downcast_ref::<fastdpi_engine::EngineError>()
         {
-            return Some("run `fastdpi driver install`".into());
+            return Some(HINT_DRIVER.into());
         }
     }
     None

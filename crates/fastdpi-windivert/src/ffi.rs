@@ -59,12 +59,25 @@ pub(crate) struct Api {
 }
 
 impl Api {
-    /// Loads the DLL at `path` (absolute, so the loader does not search).
+    /// Loads the DLL at `path` (absolute, so the loader does not search for
+    /// it). Its own imports are resolved from System32 only, never from the
+    /// DLL's or the application's folder.
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
+        #[cfg(windows)]
         // SAFETY: WinDivert.dll's initialisation only allocates a TLS slot;
         // it runs no code that could conflict with this process.
-        let library = unsafe { Library::new(path) }
-            .map_err(|err| Error::Load { path: path.display().to_string(), message: err.to_string() })?;
+        let library = unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                path,
+                libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map(Library::from);
+        #[cfg(not(windows))]
+        // SAFETY: as above (never reached: loading is Windows-only).
+        let library = unsafe { Library::new(path) };
+        let library =
+            library.map_err(|err| Error::Load { path: path.display().to_string(), message: err.to_string() })?;
         // SAFETY: each type above matches the prototype of the named export
         // in windivert.h 2.2.
         unsafe {

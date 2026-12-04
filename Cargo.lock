@@ -531,6 +531,7 @@ dependencies = [
 name = "fastdpi-windivert"
 version = "0.1.0"
 dependencies = [
+ "fastdpi-sys",
  "hex",
  "libloading",
  "sha2",

@@ -49,25 +49,20 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     });
 
     let driver = super::driver::driver_status(ctx);
-    findings.push(match (&driver.located, driver.verified) {
-        (Some(dir), Some(true)) => finding(
-            "windivert",
-            Level::Ok,
-            format!("WinDivert {} in {} (hash verified)", driver.pinned_version, dir.display()),
-            None,
-        ),
+    findings.push(match (&driver.located, &driver.rejected) {
         (Some(dir), _) => finding(
             "windivert",
-            Level::Warn,
-            format!(
-                "WinDivert files in {} are not the pinned {} release: {}",
-                dir.display(),
-                driver.pinned_version,
-                driver.verify_error.as_deref().unwrap_or("unknown")
-            ),
-            Some("replace them with `fastdpi driver install`"),
+            Level::Ok,
+            format!("WinDivert {} in {} (hash verified, admin-only folder)", driver.pinned_version, dir.display()),
+            None,
         ),
-        (None, _) => finding(
+        (None, Some(rejected)) => finding(
+            "windivert",
+            Level::Warn,
+            format!("the engine will not load the WinDivert files in {}: {}", rejected.dir.display(), rejected.problem),
+            Some("install them into the protected data directory with `fastdpi driver install` (elevated)"),
+        ),
+        (None, None) => finding(
             "windivert",
             Level::Fail,
             "WinDivert driver files not found",
