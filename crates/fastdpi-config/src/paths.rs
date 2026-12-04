@@ -11,8 +11,10 @@
 //!   driver/                  WinDivert.dll + WinDivert64.sys (if not next to the exe)
 //! ```
 //!
-//! On non-Windows systems the default root is `$XDG_CONFIG_HOME/fastdpi`
-//! (or `~/.config/fastdpi`).
+//! `%ProgramData%` is the folder the system defines, not the environment
+//! variable of that name (see [`Paths::default_root`]). On non-Windows
+//! systems the default root is `$XDG_CONFIG_HOME/fastdpi` (or
+//! `~/.config/fastdpi`).
 //!
 //! On Windows the engine reads (and writes) this directory with
 //! administrator rights, so nothing below the root, the root included, may
@@ -34,17 +36,31 @@ impl Paths {
         if let Some(home) = env("FASTDPI_HOME") {
             return Self::with_root(home);
         }
-        // %ProgramData% rather than %APPDATA%: the engine runs elevated or as
-        // a service, and every account must see the same configuration.
-        #[cfg(windows)]
-        let root = env("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join("fastdpi");
-        #[cfg(not(windows))]
-        let root = env("XDG_CONFIG_HOME")
-            .or_else(|| env("HOME").map(|home| home.join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("fastdpi");
-        Self::with_root(root)
+        Self::with_root(Self::default_root())
     }
+
+    /// The platform default described above, ignoring `$FASTDPI_HOME`.
+    ///
+    /// On Windows `%ProgramData%` rather than `%APPDATA%`: the engine runs
+    /// elevated or as a service, and every account must see the same
+    /// configuration. The folder comes from the system's own definition,
+    /// never from the `ProgramData` environment variable
+    /// ([`fastdpi_sys::install::program_data`]): a user's environment reaches
+    /// the processes they elevate, and the elevated engine locks this
+    /// directory down and trusts it.
+    pub fn default_root() -> PathBuf {
+        #[cfg(windows)]
+        let base = fastdpi_sys::install::program_data().unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"));
+        #[cfg(not(windows))]
+        let base = {
+            let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+            env("XDG_CONFIG_HOME")
+                .or_else(|| env("HOME").map(|home| home.join(".config")))
+                .unwrap_or_else(|| ".".into())
+        };
+        base.join("fastdpi")
+    }
+
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
@@ -156,4 +172,46 @@ fn link_error(path: &Path) -> std::io::Error {
          directory (replace it with a plain file or folder)",
         path.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_root_is_named_fastdpi() {
+        let root = Paths::default_root();
+        assert_eq!(root.file_name().and_then(|n| n.to_str()), Some("fastdpi"));
+        #[cfg(windows)]
+        assert_eq!(root, fastdpi_sys::install::program_data().unwrap().join("fastdpi"));
+    }
+
+    /// Runs again in a child process whose environment points `ProgramData`
+    /// (and `SystemDrive`, which even the known-folder API expands from the
+    /// environment) somewhere else, as a user-level override would for the
+    /// processes the user elevates.
+    #[cfg(windows)]
+    #[test]
+    fn the_environment_does_not_move_the_default_root() {
+        const CHILD: &str = "FASTDPI_PATHS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            println!("default-root={}", Paths::default_root().display());
+            return;
+        }
+        let elsewhere = std::env::temp_dir().join("fastdpi-not-programdata");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "paths::tests::the_environment_does_not_move_the_default_root", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ProgramData", &elsewhere)
+            .env("ALLUSERSPROFILE", &elsewhere)
+            .env("SystemDrive", "Q:")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let reported = stdout.lines().find_map(|l| l.strip_prefix("default-root=")).unwrap_or_else(|| {
+            panic!("the child printed no root: {stdout}{}", String::from_utf8_lossy(&output.stderr))
+        });
+        assert_eq!(Path::new(reported), Paths::default_root());
+        assert!(!Path::new(reported).starts_with(&elsewhere) && !reported.starts_with("Q:"), "{reported}");
+    }
 }
