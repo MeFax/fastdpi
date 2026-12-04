@@ -1,6 +1,6 @@
 //! Threads and WinDivert handle lifecycle behind [`crate::Engine`].
 
-use crate::dns::DnsRedirector;
+use crate::dns::{DnsRedirector, route_exists};
 use crate::guard::{Guard, GuardAction};
 use crate::pipeline::{Action, Held, Out, Pipeline};
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
@@ -19,6 +19,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const DNS_ENTRY_TTL: Duration = Duration::from_secs(10);
+/// How often the route to the IPv6 DNS upstream is checked again (the
+/// machine may have joined or left a network with IPv6).
+const DNS_ROUTE_EVERY: Duration = Duration::from_secs(30);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const GUARD_EVERY: Duration = Duration::from_secs(2);
 const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,7 +107,26 @@ fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Mutex<Plu
 
 fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
     let dns = &profile.dns;
-    (dns.mode == DnsMode::Redirect).then(|| Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL)))
+    if dns.mode != DnsMode::Redirect {
+        return None;
+    }
+    let redirector = Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL));
+    check_v6_route(&redirector);
+    Some(redirector)
+}
+
+/// Looks the route to the IPv6 upstream up again (no packet is sent) and
+/// logs when that changes whether IPv6 queries are redirected.
+fn check_v6_route(dns: &DnsRedirector) {
+    let Some(upstream) = dns.upstream_v6() else { return };
+    let route = route_exists(upstream);
+    if dns.set_v6_route(route) || !route {
+        if route {
+            tracing::info!(%upstream, "IPv6 DNS upstream reachable: IPv6 queries are redirected to it");
+        } else {
+            tracing::debug!(%upstream, "no route to the IPv6 DNS upstream: IPv6 queries pass untouched");
+        }
+    }
 }
 
 impl Inner {
@@ -638,6 +660,7 @@ impl Inner {
 
     fn maintenance_loop(self: Arc<Self>) {
         let mut last_save = Instant::now();
+        let mut last_route_check = Instant::now();
         while !self.stop.load(Ordering::Acquire) {
             self.wait(Duration::from_secs(1));
             if self.stop.load(Ordering::Acquire) {
@@ -657,6 +680,12 @@ impl Inner {
             }));
             if tick.is_err() {
                 pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+            }
+            if now.duration_since(last_route_check) >= DNS_ROUTE_EVERY {
+                last_route_check = now;
+                if let Some(dns) = pipeline.dns.load_full() {
+                    check_v6_route(&dns);
+                }
             }
             if !self.tuner && now.duration_since(last_save) >= SAVE_EVERY {
                 last_save = now;
