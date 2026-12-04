@@ -409,6 +409,7 @@ fn context(header: &FlightsHeader, position: fastdpi_desync::FlowPosition) -> De
         fallback_ttl: 5,
         seed: 7,
         position: Some(position),
+        nearby_hops: None,
     }
 }
 

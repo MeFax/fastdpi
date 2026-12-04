@@ -1270,7 +1270,7 @@ fn fit_cuts_a_seqovl_segment_at_segment_edges() {
     let bounds = [10, payload.len()];
     let strategy: fastdpi_desync::Strategy = "split(host+1) seqovl(20)".parse().unwrap();
     let l7 = fastdpi_proto::inspect(6, 80, payload);
-    let ctx = fastdpi_desync::DesyncContext { hops: None, fallback_ttl: 5, seed: 1, position: None };
+    let ctx = fastdpi_desync::DesyncContext { hops: None, fallback_ttl: 5, seed: 1, position: None, nearby_hops: None };
     let fastdpi_desync::Verdict::Replace(plan) = fastdpi_desync::apply(&strategy, &whole, &l7, &ctx) else {
         panic!("the strategy applies")
     };
