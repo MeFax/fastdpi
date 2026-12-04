@@ -114,8 +114,12 @@ From tests on a Türk Telekom line in December 2026, with this profile:
    from before.
 3. **Watch.** `fastdpi logs` shows a `desync` event for every handled
    connection, then `success` or `failure`. After two failures within two
-   minutes a host moves up its chain (`escalated`); give a stubborn site a
-   few reloads.
+   minutes a host moves up its chain (`escalated`), at most one level every
+   5 seconds; give a stubborn site a few reloads. Levels learned before
+   fastdpi stored their strategy (`-` in the Strategy column of
+   `fastdpi learned`) index the chains as they were then, and these chains
+   were reordered in December 2026: clear them once with
+   `fastdpi learned --all` from an elevated terminal.
 4. **Tune.** If a site keeps failing at every level,
    `fastdpi auto SITE --base turkey` tries the curated candidates on your
    line and saves the fastest working one as the profile `auto`

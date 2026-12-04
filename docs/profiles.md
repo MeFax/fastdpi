@@ -270,7 +270,8 @@ on the profile-level chains under the plain name. A level learned under
 one rule is never applied to another chain: a host that an edit moves to
 another rule, or that a rule matches only by address on some connections,
 starts at level 0 on each chain it uses. The old entry fades out (see
-`forget-after`). `fastdpi learned --forget discord.com` forgets the host
+`forget-after`). Within a rule's chain, a level follows its strategy when
+the chain is reordered (see [`[auto]`](#auto)). `fastdpi learned --forget discord.com` forgets the host
 under every rule; `--forget discord.com --rule discord` only its entry
 under that rule.
 
@@ -356,6 +357,7 @@ Auto mode watches how targeted connections end and climbs a host's chain
 | `learn` | `true` | | persist learned levels in `state\learned.json` |
 | `fail-threshold` | `2` | 1..=100 | failures within `window` before a host moves up one level |
 | `window` | `120` | 1..=86400 s | how long failures are counted |
+| `dwell` | `5` | 0..=600 s | least time on a level before the host can move up again; doubled after each restart, up to 16 times |
 | `reset-is-failure` | `true` | | a TCP reset before the server's answer (or before `success-bytes` came back) is a failure |
 | `retransmit-is-failure` | `true` | | a retransmitted ClientHello or request is a failure |
 | `success-bytes` | `32768` | 0 or 1024..=16777216 | bytes a desynced TLS connection must receive, counted from the ServerHello, before it counts as a success; `0`: the ServerHello is enough |
@@ -395,9 +397,24 @@ of its packets: those that end a write, its FIN, and about one in sixteen
 of the rest, which the kernel copies to the engine without holding them.
 
 **Escalation.** After `fail-threshold` failures within `window` a targeted
-host moves one level up its chain, until the last level. Successes reset
-the failure count. Each host has one level; under a [rule](#rules) it is
-the rule's level.
+host moves one level up its chain. Only failures of connections started at
+the host's current level, after it got there, count: a browser opens
+several connections at once, and those that failed at the previous level,
+or that sent their hello again with the new level's strategy, say nothing
+about the new level. A host also stays at least `dwell` seconds on a
+level: failures in that time count, but only a failure after it moves the
+host on, so a burst of failing connections climbs one level, not the
+chain. Successes reset the failure count. Each host has one level, shared
+by its TLS and HTTP connections; under a [rule](#rules) it is the rule's
+level.
+
+**The end of the chain.** When the last level fails the same way, every
+level has: the host starts over at level 0 (logged as `escalated`,
+`level N -> 0`) rather than staying on a level that keeps failing. Each
+such restart doubles `dwell` for that host, up to 16 times (80 seconds with
+the default), so a host that nothing works for is retried ever more
+slowly; a success ends the doubling. A host whose level comes from its
+longer TLS chain does not restart when its shorter HTTP chain runs out.
 
 **Automatic host list.** With `targets.auto-hostlist`, a host that is not
 targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
@@ -418,7 +435,8 @@ or the automatic list forever:
 - an auto-listed host leaves the list after `hostlist-expire` without
   failures, and for another such period one failure lists it again;
 - entries not seen for `forget-after`, or left with nothing to remember,
-  are deleted.
+  are deleted (a host that restarted is remembered at level 0 until a
+  connection succeeds).
 
 `0` turns a rule off. `fastdpi learned` shows the learned levels,
 `fastdpi learned --forget HOST` or `--all` clears them, and
@@ -426,8 +444,15 @@ or the automatic list forever:
 changes as they happen (see [troubleshooting.md](troubleshooting.md)).
 
 `learned.json` keeps one section per profile, since levels index into that
-profile's chains. Hosts learned under a rule use the key `host#rule`; files
-written before rules existed load unchanged.
+profile's chains. Each level is stored with the strategy it stands for
+(`"strategy": { "chain": "tls", "text": "..." }`). When the engine starts,
+or a profile is reloaded or switched, a level whose strategy moved in its
+chain (a reordered or edited profile) follows it, and one whose strategy
+left the chain starts again at level 0; strategies are compared as
+`fastdpi` writes them, so spacing does not matter. Entries written before
+fastdpi kept the strategy keep their bare level until a connection at that
+level succeeds or the level changes. Hosts learned under a rule use the key
+`host#rule`; files written before rules existed load unchanged.
 
 ## `[anticheat]`
 

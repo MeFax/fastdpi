@@ -289,7 +289,12 @@ short answer, say), lower `success-bytes` or set it to 0 to count the
 ServerHello alone. Details in [profiles.md](profiles.md#auto).
 
 - **Escalated**: `auto.fail-threshold` (2) failures within `auto.window`
-  (120 s) move the host one level up, up to the end of the chain.
+  (120 s) move the host one level up. Only connections started at the
+  host's current level after it got there count, and a host stays at least
+  `auto.dwell` (5 s) on a level, so a burst of parallel connections climbs
+  one level, not the chain. When the last level fails too, the host starts
+  over at level 0 (`level N -> 0`), each time with twice the dwell (up to
+  16 times) until a connection succeeds.
 - **Auto-listed**: with `targets.auto-hostlist`, a host that is not targeted
   but fails the same way becomes targeted at level 0. Redirects and stalls
   alone never list a host.
@@ -301,13 +306,20 @@ ServerHello alone. Details in [profiles.md](profiles.md#auto).
   following period lists them again. Entries unseen for `auto.forget-after`
   (90 days) are deleted without an event.
 
-A host stuck at the last level fails with the whole chain: run
-`fastdpi auto HOST`, or add strategies to the chain.
+A host that keeps going round its chain (`escalated` with `level N -> 0`
+again and again) fails with every strategy in it: run `fastdpi auto HOST`,
+or add strategies to the chain.
 
 `fastdpi learned [-p PROFILE]` shows Host, Rule (when any entry was
-learned under a rule; `-` for the profile-level chains), Level,
-Auto-listed, Successes, Failures, Last success and Last failure; `--json`
-gives `host`, `rule` and the learning `key` of each entry. It reads them
+learned under a rule; `-` for the profile-level chains), Level, Strategy
+(the strategy the level stands for, marked `(http)` when it is in an HTTP
+chain; `-` for entries from before fastdpi kept it), Auto-listed,
+Successes, Failures, Last success and Last failure; `--json` gives `host`,
+`rule`, the learning `key` and the `strategy` (`chain` and `text`, or
+null) of each entry. When a profile's chain is reordered or edited, a
+level follows its strategy to its new place when the engine starts or the
+profile is reloaded, and starts again at 0 when the strategy is gone. It
+reads them
 from the running engine if it uses
 that profile, else from `<data dir>\state\learned.json` (kept per profile;
 with `auto.learn` on, saved every 30 seconds and at shutdown). A corrupt
@@ -334,8 +346,8 @@ directory's state file needs an elevated terminal):
   entry, from the running engine if it uses that profile, else from the
   state file.
 - `--forget HOST --rule RULE`, or `--forget HOST#RULE`, removes only the
-  entry learned under that rule (its name, or `rules[N]`), for example
-  after changing that rule's chain.
+  entry learned under that rule (its name, or `rules[N]`), for example to
+  try that rule's chain from the start again.
 - For a profile other than the running one it is refused: stop the engine
   or `fastdpi use` that profile first.
 
