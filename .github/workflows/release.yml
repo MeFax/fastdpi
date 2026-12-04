@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo build --release -p fastdpi
+      - name: Package
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $dir = "fastdpi-$version-windows-x64"
+          New-Item -ItemType Directory -Path "dist/$dir/plugins" -Force | Out-Null
+          Copy-Item target/release/fastdpi.exe "dist/$dir/"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist/$dir/"
+          Copy-Item plugins/*.lua "dist/$dir/plugins/" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "dist/$dir" -DestinationPath "dist/$dir.zip"
+          $hash = (Get-FileHash "dist/$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $dir.zip" | Out-File -Encoding ascii "dist/$dir.zip.sha256"
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/*.zip dist/*.sha256 --generate-notes --verify-tag
