@@ -106,11 +106,11 @@ rights, so keep it where only administrators can change it:
 | `use NAME`, `reload`, `stop` | switch profile, re-read profile and plugins, stop the engine |
 | `run` | foreground engine with live events (`--strategy`, `--profile-file`, `--compact`, `--no-plugins`) |
 | `check DOMAINS [--list L]` | DNS / TLS / HTTP diagnosis per domain |
-| `auto [DOMAINS]` | strategy tuner (`--full`, `--protocol http`, `--save-as`, `--base`, `--dry-run`, `--apply`) |
+| `auto [DOMAINS]` | strategy tuner; saves the winner into the chain (rule or profile level) the domains use (`--full`, `--protocol http`, `--save-as`, `--base`, `--dry-run`, `--apply`) |
 | `profile list\|show\|new\|edit\|delete\|validate\|default` | profiles (built-in ones are read-only; copy them with `profile new X --from NAME`) |
 | `plugin list\|new\|enable\|disable\|test` | Lua plugins in the data directory |
-| `list show\|cat\|match` | host lists; `match HOST` explains why a host is (not) targeted |
-| `learned [--forget HOST \| --all]` | what auto mode learned per host |
+| `list show\|cat\|match` | host lists; `match HOST\|IP [--ip IP]` explains why a host is (not) targeted, by which list or rule, and with which chain |
+| `learned [--forget HOST [--rule RULE] \| --all]` | what auto mode learned per host and rule |
 | `driver status\|install\|unload\|remove` | the WinDivert driver (`install --from-zip` for offline installs) |
 | `service install\|uninstall\|start\|stop\|status` | run fastdpi as a Windows service at boot |
 | `doctor` | checks elevation, driver, data directory, config, default profile, engine and conflicting tools |

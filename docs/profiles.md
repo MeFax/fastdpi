@@ -57,7 +57,8 @@ with:
 
 ```text
 fastdpi profile list                   built-in and user profiles
-fastdpi profile show NAME              the resolved profile, with inheritance applied
+fastdpi profile show NAME              the resolved profile, with inheritance applied, after a summary
+                                       in comments (targets, chains, each rule with its chains, auto)
 fastdpi profile new NAME --from BASE   a new profile that extends BASE, with common keys as comments
 fastdpi profile edit NAME              open it in an editor
 fastdpi profile validate NAME          check it; prints warnings
@@ -263,14 +264,19 @@ uses the profile's HTTP chain and `game.example` the profile's TLS chain.
 that the profile turns off.
 
 **Learning.** Auto mode's levels index into a chain, so hosts are learned
-per rule. A host on a rule appears in `fastdpi learned` as `host#rule`
-(`discord.com#discord`), a host on the profile-level chains under its plain
-name. A level learned under one rule is never applied to another chain: a
-host that an edit moves to another rule, or that a rule matches only by
-address on some connections, starts at level 0 on each chain it uses. The
-old entry fades out (see `forget-after`).
-`fastdpi learned --forget discord.com` against a running engine forgets the
-host under every rule.
+per rule: under the key `host#rule` (`discord.com#discord`), which
+`fastdpi learned` shows as the host with the rule in its Rule column, and
+on the profile-level chains under the plain name. A level learned under
+one rule is never applied to another chain: a host that an edit moves to
+another rule, or that a rule matches only by address on some connections,
+starts at level 0 on each chain it uses. The old entry fades out (see
+`forget-after`). `fastdpi learned --forget discord.com` forgets the host
+under every rule; `--forget discord.com --rule discord` only its entry
+under that rule.
+
+`fastdpi list match HOST` names the rule a host falls under and the chains
+it gets; `fastdpi profile show` and the `fastdpi run` header list every
+rule with the chains it sets.
 
 **Validation** names the exact field, for example
 `rules[1].tls.fallback[0]: invalid strategy at column 10: ...`. A rule must
@@ -280,17 +286,19 @@ point out rules that cannot have an effect:
 - a rule without `tls`, `http` or `quic` (its hosts use the profile-level
   strategies; listing them in `[targets]` does the same);
 - `tls` or `http` in a rule while that protocol is disabled;
-- a rule's `quic.action` other than `"pass"` while the profile-level
-  `quic.action` is `"pass"`: QUIC packets are only intercepted when the
-  profile-level action is `"block"` or `"desync"`. To block QUIC for a few
-  hosts only, set the profile-level action to `"block"` and give the rules
-  that should keep QUIC `quic.action = "pass"`;
+- `quic` in a rule while `quic.enabled` is false;
 - `quic.strategy` without the `"desync"` action.
 
-`fastdpi auto` writes the strategy it finds into the profile-level `[tls]`
-or `[http]` chain of the profile it saves. Rules inherited from `--base`
-still come first for their hosts, so after tuning a host that a rule
-covers, copy the winner into that rule (`fastdpi profile edit NAME`).
+A rule's `quic.action` works whatever the profile-level action is: QUIC
+Initials are diverted whenever the profile or any rule blocks or desyncs
+them, so `quic.action = "block"` in one rule blocks QUIC for its hosts
+only, even with the profile-level action `"pass"`.
+
+`fastdpi auto` puts the strategy it finds at the head of the chain the
+tuned domains use in the profile it saves: the `tls` (or `http`) chain of
+the rule that covers them, which gets one built on the profile-level chain
+if it had none, or the profile-level `[tls]` (or `[http]`) for domains no
+rule covers. It says which chain got it.
 
 The built-in [`turkey`](turkey.md) profile uses two rules, `discord` and
 `roblox`.

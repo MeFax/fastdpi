@@ -11,7 +11,8 @@ or the account that started it (see [Elevation and UAC](#elevation-and-uac)).
 2. `fastdpi check SITE`: how the site is blocked. No admin rights needed.
 3. `fastdpi status`: is the engine on, and are the counters moving?
 4. `fastdpi logs`: live events while you open the site in a browser.
-5. `fastdpi list match HOST`: is the host targeted by the profile?
+5. `fastdpi list match HOST`: is the host targeted by the profile, and
+   with which chain?
 6. `fastdpi learned`: which strategy level auto mode uses for the host.
 
 ## Diagnosing a site: `fastdpi check`
@@ -160,23 +161,29 @@ after one mark because of the early drop). A table of `Passed` and
 
 **What it saves.** `<data dir>\profiles\<save-as>.toml`: a complete copy of
 the base (no `extends`, so later changes to the base do not reach it),
-described as `Auto-tuned for ... (base: ...)`. The winner becomes the
-`[tls]` (or `[http]`) strategy; the fallback chain holds the runners-up,
-then the base's own chain, without duplicates. Use it with
-`fastdpi on -p auto` or `fastdpi use auto`.
+described as `Auto-tuned for ... (base: ...)`. The winner leads the chain
+the tuned domains use, followed by the runners-up and then that chain's
+old strategies, without duplicates. Use it with `fastdpi on -p auto` or
+`fastdpi use auto`.
 
-The result goes to the profile-level chain only. If the base has `[[rules]]`
-(`turkey` does, for Discord and Roblox), hosts a rule matches keep that
-rule's chain: `fastdpi auto discord.com --base turkey` does not change what
-discord.com uses. Copy the winner into the rule's `tls.strategy` in your
-own profile, or tune with a base without rules.
+Which chain that is follows the base's `[[rules]]`, as the engine picks
+them (by name, then by the tuned address): a domain a rule covers gets the
+winner in that rule's `tls` (or `http`) chain, and a rule without one gets
+its own, built on the profile-level chain; any other domain gets it in the
+profile-level `[tls]` (or `[http]`). So `fastdpi auto discord.com --base
+turkey` changes the `discord` rule and leaves the profile-level chain
+alone. Domains under different chains change each of them. The output
+says where the strategy went (`it leads rule discord's tls chain for
+discord.com`; `--json`: `placements`), and warns about domains the base's
+`targets.exclude` names, which no chain reaches.
 
 **When nothing works** (`no candidate unblocked every domain`, exit 1):
 
 - `fastdpi check DOMAIN`: no strategy fixes an `IP block`.
 - Tune one domain at a time: a candidate must unblock every domain at once,
-  and services often need different strategies. Give each its own
-  `[[rules]]` entry ([profiles.md](profiles.md)).
+  and services often need different strategies. Run the next one with
+  `--base auto` to keep the first result; a domain that a `[[rules]]` entry
+  covers ([profiles.md](profiles.md)) gets its strategy in that rule.
 - `--full` shows which candidates came close (`k/n` above zero).
 - Raise `--timeout` on slow or lossy links.
 - Stop other DPI tools and VPNs: `auto` measures the path traffic takes now.
@@ -231,12 +238,16 @@ traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
 | `plugin-error` | A plugin returned an invalid strategy; the policy's decision is kept |
 | `error` | The engine could not open its WinDivert handles |
 
-`success`, `failure`, `escalated` and `auto-listed` name the plain host;
-`deescalated` and `unlisted` name the learning key (`host#rule` under a rule).
+Every event names the plain host. `deescalated` and `unlisted` add the
+rule a level was learned under to the detail
+(`level 1 -> 0 after a quiet period (rule discord)`).
 
 **Foreground mode.** `fastdpi run [-p NAME | --profile-file FILE]` prints
 every event and start-up errors in the terminal; it refuses to start while a
-background engine runs. `--no-plugins` rules plugins out, `--compact` hides
+background engine runs. Its header summarizes the profile: scope, targets,
+the `tls`, `http` and `quic` chains, each `[[rules]]` entry with what it
+matches and the chains it sets, DNS redirect and auto mode (with
+`auto.success-bytes`). `--no-plugins` rules plugins out, `--compact` hides
 `success` events. `--strategy DSL` forces one strategy on every diverted TLS
 and HTTP first flight in scope, whatever the target lists, exclusions and
 rules say, and drops diverted QUIC. Ctrl+C prints a counter summary.
@@ -293,8 +304,11 @@ ServerHello alone. Details in [profiles.md](profiles.md#auto).
 A host stuck at the last level fails with the whole chain: run
 `fastdpi auto HOST`, or add strategies to the chain.
 
-`fastdpi learned [-p PROFILE]` shows Host, Level, Auto-listed, Successes,
-Failures, Last success and Last failure: from the running engine if it uses
+`fastdpi learned [-p PROFILE]` shows Host, Rule (when any entry was
+learned under a rule; `-` for the profile-level chains), Level,
+Auto-listed, Successes, Failures, Last success and Last failure; `--json`
+gives `host`, `rule` and the learning `key` of each entry. It reads them
+from the running engine if it uses
 that profile, else from `<data dir>\state\learned.json` (kept per profile;
 with `auto.learn` on, saved every 30 seconds and at shutdown). A corrupt
 state file is renamed to `learned.json.corrupt` and learning starts fresh.
@@ -304,9 +318,10 @@ data directory only administrators can read the state file: without
 elevation, reading it fails with the hint `the learned state is readable
 by administrators only: run this from an elevated terminal`.
 
-**Rules.** A host matched by a `[[rules]]` entry is learned as `host#rule`,
-for example `discord.com#discord` (`cdn.example#rules[2]` for an unnamed
-rule). Its levels index the rule's chain, and a level learned under one
+**Rules.** A host matched by a `[[rules]]` entry is learned under the key
+`host#rule`, for example `discord.com#discord` (`cdn.example#rules[2]` for
+an unnamed rule), shown as the host with the rule in the Rule column. Its
+levels index the rule's chain, and a level learned under one
 rule is never applied to another chain. A host that a profile edit moves
 to another rule starts at level 0 there; the old entry fades out through
 `auto.forget-after`.
@@ -315,10 +330,12 @@ to another rule starts at level 0 there; the old entry fades out through
 that started the engine; without a running engine, the default data
 directory's state file needs an elevated terminal):
 
-- With the engine running that profile, `--forget HOST` removes the plain
-  entry and every `HOST#rule` entry.
-- With no engine running, it removes only the plain entry; use `--all`, or
-  forget while the engine runs, to drop `HOST#rule` entries.
+- `--forget HOST` removes the host's plain entry and every `HOST#rule`
+  entry, from the running engine if it uses that profile, else from the
+  state file.
+- `--forget HOST --rule RULE`, or `--forget HOST#RULE`, removes only the
+  entry learned under that rule (its name, or `rules[N]`), for example
+  after changing that rule's chain.
 - For a profile other than the running one it is refused: stop the engine
   or `fastdpi use` that profile first.
 
@@ -516,15 +533,23 @@ when the engine starts: `host list 'NAME': failed to read host list ...`
 accounts can change is refused with `the list ... can be changed by other
 accounts` (see [profiles.md](profiles.md#targets)). `fastdpi list show`
 marks unreadable files `error: ...`; `fastdpi list match HOST` marks
-unreadable `targets.lists` entries with `!`.
+unreadable lists, of `[targets]` and of the rules, with `!`.
 
 ### A site is not targeted
 
-`fastdpi list match HOST [-p PROFILE]` shows which of `targets.lists` and
-`targets.domains` match, `targets.all`, the auto-listed state and the
-`exclude` match (which always wins), then `targeted: yes|no`. It does not
-look at `[[rules]]` or `targets.ips`: a host that only a rule matches is
-targeted although `list match` says `no`. Other reasons for no `desync`:
+`fastdpi list match HOST [--ip ADDRESS] [-p PROFILE]` shows which of
+`targets.lists` and `targets.domains` match, `targets.all`, the
+auto-listed state, the `[[rules]]` entry that decides (picked as the
+engine does: by name, then by address, each rule's `exclude` honoured) and
+the `exclude` match (which always wins), then `targeted: yes|no`. For a
+targeted host it prints the `tls`, `http` and `quic` chains with the rule
+or profile level they come from, and the key auto mode learns the host
+under, with its current level. `HOST` may be an IP address, for
+connections without a name; `--ip` adds the address a host connects to,
+so `targets.ips`, `ip-lists` and the rules' addresses are checked too
+(they are, by address only, when no rule lists the name). The auto-listed
+state comes from the running engine or the state file; without the rights
+to read either, `list match` says so. Other reasons for no `desync`:
 the app is out of scope (`scope.mode = "apps"`), the port is not in
 `tls.ports` / `http.ports`, or `tls.enabled = false` (rules cannot enable a
 disabled protocol).
@@ -551,8 +576,10 @@ TLS strategies do not apply to QUIC (UDP 443). The default
 `quic.action = "block"` drops QUIC Initials to targeted hosts (`drop`
 events), so browsers fall back to TCP, where the TLS strategy applies.
 `minimal` leaves QUIC untouched (`action = "pass"`), so a site whose QUIC is
-blocked gets no help there. A rule's `quic.action` has no effect while the
-profile-level action is `"pass"`.
+blocked gets no help there. A rule can still block or desync QUIC for its
+own hosts while the profile-level action is `"pass"`: QUIC Initials are
+diverted whenever the profile or any rule acts on them, and every other
+host's pass straight through.
 
 ### IPv6, VPNs and proxies
 
