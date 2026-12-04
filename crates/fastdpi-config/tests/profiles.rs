@@ -146,39 +146,20 @@ fn partial_tables_without_extends_get_the_default_profile() {
     let defaults = Profile::default();
     // An HTTP strategy alone keeps HTTP on port 80, with the HTTP chain:
     // filling the rest of [http] from the TLS defaults moved it to 443.
-    let http = parse_profile(
-        "[http]
-strategy = \"split(2)\"
-",
-        "http.toml",
-    )
-    .unwrap();
+    let http = parse_profile("[http]\nstrategy = \"split(2)\"\n", "http.toml").unwrap();
     assert_eq!(http.http.strategy.as_str(), "split(2)");
     assert_eq!(http.http.ports, defaults.http.ports);
     assert_eq!(http.http.fallback, defaults.http.fallback);
     assert_eq!(http.tls, defaults.tls);
     assert_eq!(http.validate().unwrap(), Vec::<String>::new());
     // Any partial table: [targets] keeps the default profile's lists.
-    let targets = parse_profile(
-        "[targets]
-domains = [\"a.example\"]
-",
-        "targets.toml",
-    )
-    .unwrap();
+    let targets = parse_profile("[targets]\ndomains = [\"a.example\"]\n", "targets.toml").unwrap();
     assert_eq!(targets.targets.lists, defaults.targets.lists);
     assert_eq!(targets.targets.domains, ["a.example"]);
 
     // The same for a user file loaded from the store.
     let root = TempRoot::new("partial");
-    root.write_profile(
-        "mine",
-        "[http]
-strategy = \"split(2)\"
-[advanced]
-workers = 4
-",
-    );
+    root.write_profile("mine", "[http]\nstrategy = \"split(2)\"\n[advanced]\nworkers = 4\n");
     let mine = root.store().load("mine").unwrap();
     assert_eq!(mine.http.ports, defaults.http.ports);
     assert_eq!(mine.http.fallback, defaults.http.fallback);
@@ -186,14 +167,7 @@ workers = 4
     assert_eq!(mine.advanced.queue_length, defaults.advanced.queue_length);
 
     // Errors still point into the text.
-    let err = parse_profile(
-        "[http]
-strategyy = \"split(2)\"
-",
-        "typo.toml",
-    )
-    .unwrap_err()
-    .to_string();
+    let err = parse_profile("[http]\nstrategyy = \"split(2)\"\n", "typo.toml").unwrap_err().to_string();
     assert!(err.contains("strategyy") && err.contains("at byte"), "{err}");
 }
 
