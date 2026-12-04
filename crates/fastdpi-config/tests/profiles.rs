@@ -61,7 +61,7 @@ fn builtin_profiles_have_their_documented_character() {
     assert_eq!(turkey.dns.mode, DnsMode::Redirect);
     assert_eq!(turkey.dns.upstream, "77.88.8.8:1253".parse().unwrap());
     assert!(turkey.targets.lists.iter().any(|l| l == "tr-blocked"));
-    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto) disorder(2)");
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(fooling=md5sig) split(1)", "field-tested in Turkey");
     // Inherited from default.
     assert_eq!(turkey.quic.action, QuicAction::Block);
     assert!(turkey.anticheat.processes.iter().any(|p| p == "EasyAntiCheat.exe"));

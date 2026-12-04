@@ -43,7 +43,7 @@ changes:
 | Section | Setting | Why |
 |---|---|---|
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
-| `[tls]` | GoodbyeDPI `-5` first, then `-9`, `-6`, `-7` and stronger fakes | the modes Turkish users of GoodbyeDPI rely on |
+| `[tls]` | `fake(fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, `-9`, `-6`, `-7` and stronger fakes | the MD5-signed fake got through every time in the field tests (see below); then the modes Turkish users of GoodbyeDPI rely on |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
 | `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false` | see above |
 | `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
@@ -54,18 +54,20 @@ apply), auto mode and the automatic host list are on, and the anti-cheat
 pause is active.
 
 **Discord and Roblox rules.** The two services get their own TLS chains
-through [`[[rules]]`](profiles.md#rules). Both start with a low-TTL fake,
-try a cut inside the registered name (`midsld`, see
-[strategies.md](strategies.md)) early and keep the GoodbyeDPI modes as
-fallbacks:
+through [`[[rules]]`](profiles.md#rules). Each starts with what worked for
+it in the field tests and tries the other kind next, then a cut inside the
+registered name (`midsld`, see [strategies.md](strategies.md)) and the
+GoodbyeDPI modes:
 
 ```text
 discord   fake(ttl=auto) disorder(2)
+          → fake(fooling=md5sig) split(1)
           → fake(ttl=auto) disorder(1, midsld) → fake(fooling=badseq|badsum) disorder(2)
           → fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)
           → fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)
 
-roblox    fake(ttl=auto) disorder(1, midsld)
+roblox    fake(fooling=md5sig) split(1)
+          → fake(ttl=auto) disorder(1, midsld)
           → fake(fooling=badseq|badsum) disorder(2) → fake(fooling=badseq, repeat=3) disorder(1, midsld)
           → fakedsplit(midsld, fooling=badseq)
           → fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)
@@ -91,12 +93,15 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   from the ServerHello and lowers that server's TTL instead of leaving the
   strategy.
 - Fakes fooled only by a bad sequence number (`badseq`) did not fool the
-  DPI: those connections were reset. The chains therefore start with TTL
-  fakes.
-- Wattpad, served from CloudFront through Deutsche Telekom, loaded in one
-  test and was reset on nearly every strategy an hour later, with the
-  same packets. Run `fastdpi auto www.wattpad.com --base turkey` if it
-  fails for you.
+  DPI: those connections were reset.
+- Wattpad (CloudFront, through Deutsche Telekom) and Roblox's content host
+  `cdn.foundation.roblox.com` were reset with every TTL fake. `fastdpi
+  auto www.wattpad.com cdn.foundation.roblox.com --base turkey` found
+  `fake(fooling=md5sig) split(1)` in seconds: a fake with a TCP MD5
+  signature option, which the DPI reads and servers without the key drop.
+  With it, Discord, Roblox, its content host and Wattpad passed 20 of 20
+  checks and loaded in Chrome, so it now leads the `[tls]` and `roblox`
+  chains.
 
 ## What to try
 

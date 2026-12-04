@@ -209,16 +209,21 @@ fn turkey_gives_discord_and_roblox_their_own_chains() {
     for rule in &turkey.rules {
         assert_eq!(rule.lists, std::slice::from_ref(&rule.name));
         let tls = rule.tls.as_ref().unwrap();
-        // Field tests: the Turkish DPI ignores badseq-only fakes, so every
-        // chain starts with a TTL-limited one and cuts inside the name early.
-        assert!(tls.strategy.as_str().starts_with("fake(ttl=auto)"), "{}", tls.strategy.as_str());
-        let chain = std::iter::once(&tls.strategy).chain(&tls.fallback).take(2);
-        assert!(chain.into_iter().any(|s| s.as_str().contains("midsld")), "{rule:?}");
+        // Field tests: the Turkish DPI ignores badseq-only fakes. Every chain
+        // starts with the two kinds that worked, MD5-signed and low-TTL
+        // fakes, and cuts inside the name early.
+        let chain: Vec<&str> = std::iter::once(&tls.strategy).chain(&tls.fallback).map(|s| s.as_str()).collect();
+        let mut first_two = chain[..2].to_vec();
+        first_two.sort_unstable();
+        assert_eq!(first_two[0], "fake(fooling=md5sig) split(1)", "{chain:?}");
+        assert!(first_two[1].starts_with("fake(ttl=auto)"), "{chain:?}");
+        assert!(chain[..3].iter().any(|s| s.contains("midsld")), "{chain:?}");
         assert!(tls.fallback.len() >= 3);
         assert_ne!(tls.fallback, turkey.tls.fallback);
         assert!(rule.http.is_none() && rule.quic.is_none(), "HTTP and QUIC come from the profile");
     }
     // The top-level keys are unchanged.
     assert_eq!(turkey.targets.lists, ["tr-blocked", "discord", "roblox"]);
-    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto) disorder(2)");
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(fooling=md5sig) split(1)");
+    assert_eq!(turkey.tls.fallback[0].as_str(), "fake(ttl=auto) disorder(2)");
 }
