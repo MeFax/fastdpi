@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use fastdpi_hostlist::{HostList, HostListError, LoadStats, builtin};
+use fastdpi_hostlist::{HostList, HostListError, builtin};
 
 const REQUIRED: &[&str] = &[
     "discord",
@@ -116,7 +116,10 @@ fn load_file_reads_lists_with_bom_and_crlf() {
     );
     let mut hosts = HostList::new();
     let stats = hosts.load_file(&path).expect("load");
-    assert_eq!(stats, LoadStats { added: 2, duplicates: 1, rejected: 1 });
+    assert_eq!((stats.added, stats.duplicates, stats.rejected), (2, 1, 1));
+    assert_eq!(stats.rejected_lines.len(), 1);
+    assert_eq!(stats.rejected_lines[0].line, 4, "counted from the first line, comments included");
+    assert_eq!(stats.rejected_lines[0].error.pattern(), "not valid");
     assert!(hosts.matches("www.example.com"));
     assert!(hosts.matches("img.cdn.example.net"));
     assert!(!hosts.matches("cdn.example.net"));

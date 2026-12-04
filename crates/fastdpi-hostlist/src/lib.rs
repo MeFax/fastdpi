@@ -11,8 +11,11 @@
 //!
 //! Lines are trimmed; empty lines and lines starting with `#` or `;` are
 //! ignored, as is anything after whitespace + `#` on a line. Patterns are
-//! lowercased and a trailing dot is removed. Invalid patterns (spaces,
-//! empty labels, > 253 chars) are skipped and counted as rejected.
+//! lowercased and a trailing dot is removed. Invalid lines in a list (spaces,
+//! empty labels, > 253 chars, a URL or a port) are skipped and counted as
+//! rejected, and the first few are kept in [`LoadStats::rejected_lines`] so
+//! callers can say which. A single pattern is checked with
+//! [`HostPattern::parse`], whose error says what is wrong with it.
 //!
 //! Patterns and hosts share one canonical form: ASCII lowercase, no
 //! trailing dot, internationalized labels in punycode (`bücher.de` and
@@ -24,12 +27,14 @@
 //! must run in O(number of labels).
 
 use std::borrow::Cow;
-use std::net::Ipv6Addr;
+use std::fmt;
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
+use std::str::FromStr;
 
 use rustc_hash::FxHashMap;
 
-use hostname::PatternKind;
+use hostname::{Name, PatternKind};
 
 pub mod builtin;
 mod hostname;
@@ -44,11 +49,55 @@ pub enum HostListError {
 }
 
 /// Outcome of bulk loading.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadStats {
     pub added: usize,
     pub duplicates: usize,
+    /// Lines that hold no valid pattern; they are skipped.
     pub rejected: usize,
+    /// The first [`MAX_REJECTED_LINES`] rejected lines, in file order.
+    pub rejected_lines: Vec<RejectedLine>,
+}
+
+/// How many rejected lines [`LoadStats::rejected_lines`] keeps. Community
+/// lists can be large; a handful is enough to see what went wrong.
+pub const MAX_REJECTED_LINES: usize = 5;
+
+/// A list line that holds no valid pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedLine {
+    /// 1-based line number in the list.
+    pub line: usize,
+    /// What the error says about the pattern on it.
+    pub error: InvalidPattern,
+}
+
+impl fmt::Display for RejectedLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.error)
+    }
+}
+
+impl LoadStats {
+    fn reject(&mut self, line: usize, pattern: &str) {
+        self.rejected += 1;
+        if self.rejected_lines.len() < MAX_REJECTED_LINES {
+            self.rejected_lines.push(RejectedLine { line, error: InvalidPattern::new(pattern) });
+        }
+    }
+
+    /// A one-line summary of the rejected lines, for warnings: their count
+    /// and the first few. None when every line was valid.
+    pub fn rejected_summary(&self) -> Option<String> {
+        if self.rejected == 0 {
+            return None;
+        }
+        let shown: Vec<String> = self.rejected_lines.iter().map(ToString::to_string).collect();
+        let more = self.rejected - shown.len();
+        let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
+        let lines = if self.rejected == 1 { "line" } else { "lines" };
+        Some(format!("{} {lines} skipped: {}{more}", self.rejected, shown.join("; ")))
+    }
 }
 
 /// Bit per [`PatternKind`] in the rule map.
@@ -85,15 +134,28 @@ impl HostList {
         Self::default()
     }
 
-    /// Adds one pattern. Returns false if invalid or already present.
+    /// Adds one pattern. Returns false if invalid or already present; use
+    /// [`HostList::try_insert`] where an invalid pattern must not go
+    /// unnoticed.
     pub fn insert(&mut self, pattern: &str) -> bool {
         matches!(self.add(pattern), Insertion::Added)
     }
 
+    /// Adds one pattern: true when added, false when already present, an
+    /// error saying what is wrong when it is not a valid pattern.
+    pub fn try_insert(&mut self, pattern: &str) -> Result<bool, InvalidPattern> {
+        let parsed = HostPattern::parse(pattern)?;
+        Ok(matches!(self.add_parsed(parsed), Insertion::Added))
+    }
+
     fn add(&mut self, pattern: &str) -> Insertion {
-        let Some((kind, domain)) = hostname::parse_pattern(pattern) else {
-            return Insertion::Invalid;
-        };
+        match hostname::parse_pattern(pattern) {
+            Some((kind, domain)) => self.add_parsed(HostPattern { kind, domain }),
+            None => Insertion::Invalid,
+        }
+    }
+
+    fn add_parsed(&mut self, HostPattern { kind, domain }: HostPattern) -> Insertion {
         let bit = kind_bit(kind);
         match self.rules.get_mut(domain.as_str()) {
             Some(kinds) if *kinds & bit != 0 => return Insertion::Duplicate,
@@ -130,11 +192,12 @@ impl HostList {
     pub fn extend_from_str(&mut self, text: &str) -> LoadStats {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut stats = LoadStats::default();
-        for pattern in text.lines().filter_map(pattern_of_line) {
+        for (index, line) in text.lines().enumerate() {
+            let Some(pattern) = pattern_of_line(line) else { continue };
             match self.add(pattern) {
                 Insertion::Added => stats.added += 1,
                 Insertion::Duplicate => stats.duplicates += 1,
-                Insertion::Invalid => stats.rejected += 1,
+                Insertion::Invalid => stats.reject(index + 1, pattern),
             }
         }
         stats
@@ -228,6 +291,8 @@ impl HostList {
     }
 }
 
+/// Skips invalid patterns, like a list file does; for patterns that were
+/// validated already (or to look up which of them match).
 impl<'a> FromIterator<&'a str> for HostList {
     fn from_iter<I: IntoIterator<Item = &'a str>>(iter: I) -> Self {
         let mut l = HostList::new();
@@ -236,6 +301,161 @@ impl<'a> FromIterator<&'a str> for HostList {
         }
         l
     }
+}
+
+/// One host pattern, parsed: what a list line or a `domains` entry means.
+/// For checking a pattern, or matching hosts against one pattern without
+/// building a [`HostList`]. Parsing and matching never allocate.
+#[derive(Clone, Copy)]
+pub struct HostPattern {
+    kind: PatternKind,
+    domain: Name,
+}
+
+impl HostPattern {
+    /// Parses one pattern in list syntax (`example.com`, `.example.com`,
+    /// `*.example.com` or `=example.com`); surrounding whitespace is
+    /// ignored. The error says what is wrong, with a suggestion when the
+    /// input holds a usable host (a URL, a port, `*example.com`).
+    pub fn parse(pattern: &str) -> Result<HostPattern, InvalidPattern> {
+        match hostname::parse_pattern(pattern) {
+            Some((kind, domain)) => Ok(HostPattern { kind, domain }),
+            None => Err(InvalidPattern::new(pattern)),
+        }
+    }
+
+    /// Whether `host` matches, by the rules [`HostList::matches`] applies.
+    pub fn matches(&self, host: &str) -> bool {
+        let Some(name) = hostname::canonicalize(host) else { return false };
+        let (host, domain) = (name.as_bytes(), self.domain.as_bytes());
+        let subdomain = host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.get(host.len() - domain.len() - 1) == Some(&b'.');
+        match self.kind {
+            PatternKind::Exact => host == domain,
+            PatternKind::Domain => host == domain || subdomain,
+            PatternKind::Subdomains => subdomain,
+        }
+    }
+}
+
+impl PartialEq for HostPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.domain.as_bytes() == other.domain.as_bytes()
+    }
+}
+
+impl Eq for HostPattern {}
+
+/// The canonical spelling: `example.com`, `*.example.com` or `=example.com`.
+impl fmt::Display for HostPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.kind.prefix(), self.domain.as_str())
+    }
+}
+
+impl fmt::Debug for HostPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HostPattern({:?})", self.to_string())
+    }
+}
+
+impl FromStr for HostPattern {
+    type Err = InvalidPattern;
+
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        HostPattern::parse(pattern)
+    }
+}
+
+/// Longest host text that can still name a host: four bytes of UTF-8 per
+/// character of the longest name, and a trailing dot. Callers holding
+/// untrusted bytes can refuse longer input before decoding it.
+pub const MAX_HOST_INPUT_LEN: usize = 4 * hostname::MAX_NAME_LEN + 1;
+
+/// Longest pattern text an [`InvalidPattern`] repeats.
+const MAX_QUOTED: usize = 100;
+
+/// A pattern that [`HostPattern::parse`] and [`HostList`] do not accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidPattern {
+    pattern: String,
+    hint: Option<String>,
+}
+
+impl InvalidPattern {
+    fn new(pattern: &str) -> InvalidPattern {
+        let pattern = pattern.trim();
+        let quoted = match pattern.char_indices().nth(MAX_QUOTED) {
+            Some((end, _)) => format!("{}...", &pattern[..end]),
+            None => pattern.to_owned(),
+        };
+        InvalidPattern { pattern: quoted, hint: hint(pattern) }
+    }
+
+    /// The pattern as given (trimmed, cut after 100 characters).
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    /// What to write instead, when that can be told.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+}
+
+impl fmt::Display for InvalidPattern {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}' is not a host pattern", self.pattern)?;
+        match &self.hint {
+            Some(hint) => write!(f, ": {hint}"),
+            None => write!(f, " (expected example.com, *.example.com or =example.com)"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidPattern {}
+
+/// What is wrong with an invalid `pattern` (trimmed), and what was probably
+/// meant.
+fn hint(pattern: &str) -> Option<String> {
+    if pattern.is_empty() {
+        return Some("it is empty".into());
+    }
+    if pattern.contains(char::is_whitespace) {
+        return Some("a pattern cannot contain spaces; give one pattern per entry".into());
+    }
+    if pattern.parse::<IpAddr>().is_ok() || pattern.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
+        return Some("IP addresses go in `ips` or an IP list".into());
+    }
+    let (prefix, rest) = if let Some(rest) = pattern.strip_prefix("*.") {
+        ("*.", rest)
+    } else if let Some(rest) = pattern.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("", pattern)
+    };
+    if prefix.is_empty()
+        && let Some(rest) = pattern.strip_prefix('*')
+        && !rest.contains('*')
+        && let Some((_, domain)) = hostname::parse_pattern(rest)
+    {
+        let domain = domain.as_str();
+        return Some(format!(
+            "'*' must be followed by a dot: '*.{domain}' matches the subdomains, '{domain}' the domain as well"
+        ));
+    }
+    if rest.contains('*') {
+        return Some("'*' is only allowed as '*.' at the start".into());
+    }
+    // A URL, or a host with a port or a path.
+    if rest.contains([':', '/'])
+        && let Some(host) = normalize_host_input(rest)
+        && hostname::parse_pattern(&host).is_some()
+    {
+        return Some(format!("write the host name alone, without scheme, port or path: '{prefix}{host}'"));
+    }
+    None
 }
 
 /// The pattern on one list-file line, or None for blank and comment lines.
@@ -465,8 +685,83 @@ mod tests {
                     bad..label\n";
         let mut l = HostList::new();
         let stats = l.extend_from_str(text);
-        assert_eq!(stats, LoadStats { added: 3, duplicates: 1, rejected: 3 });
+        assert_eq!((stats.added, stats.duplicates, stats.rejected), (3, 1, 3));
+        let rejected: Vec<(usize, &str)> = stats.rejected_lines.iter().map(|r| (r.line, r.error.pattern())).collect();
+        assert_eq!(rejected, [(8, "a#b.com"), (9, "has space.com"), (10, "bad..label")]);
         assert_eq!(l.patterns(), ["*.cdn.example.net", "=exact.org", "example.com"]);
+    }
+
+    #[test]
+    fn rejected_lines_keep_the_first_few_and_count_the_rest() {
+        let text: String = (0..12).map(|i| format!("bad{i}:x\ngood{i}.example\n")).collect();
+        let stats = HostList::new().extend_from_str(&text);
+        assert_eq!((stats.added, stats.rejected), (12, 12));
+        assert_eq!(stats.rejected_lines.len(), MAX_REJECTED_LINES);
+        assert_eq!(stats.rejected_lines[1].line, 3);
+        let summary = stats.rejected_summary().expect("some rejected");
+        assert!(summary.starts_with("12 lines skipped: line 1: 'bad0:x' is not a host pattern"), "{summary}");
+        assert!(summary.ends_with("(and 7 more)"), "{summary}");
+        assert_eq!(HostList::new().extend_from_str("example.com\n").rejected_summary(), None);
+    }
+
+    #[test]
+    fn single_patterns_parse_and_match_like_lists() {
+        let cases = [
+            ("example.com", "example.com", true),
+            ("www.example.com", "example.com", true),
+            ("www.example.com", ".example.com", true),
+            ("badexample.com", "example.com", false),
+            ("example.com", "*.example.com", false),
+            ("a.b.example.com", "*.example.com", true),
+            ("example.com", "=example.com", true),
+            ("www.example.com", "=example.com", false),
+            ("WWW.Example.COM.", "example.com", true),
+            ("shop.bücher.de", "xn--bcher-kva.de", true),
+            ("xn--bcher-kva.de", "=BÜCHER.de", true),
+            ("www..example.com", "example.com", false),
+            ("example.com", "com", true),
+        ];
+        for (host, pattern, expected) in cases {
+            let parsed = HostPattern::parse(pattern).expect("valid pattern");
+            assert_eq!(parsed.matches(host), expected, "{host} vs {pattern}");
+            assert_eq!(list(&[pattern]).matches(host), expected, "{host} vs list [{pattern}]");
+        }
+        assert_eq!(HostPattern::parse(" .Example.COM. ").unwrap().to_string(), "example.com");
+        assert_eq!("=BÜCHER.de".parse::<HostPattern>().unwrap().to_string(), "=xn--bcher-kva.de");
+        assert_eq!(HostPattern::parse("*.a.b").unwrap(), HostPattern::parse("*.A.B.").unwrap());
+        assert_ne!(HostPattern::parse("*.a.b").unwrap(), HostPattern::parse("a.b").unwrap());
+    }
+
+    #[test]
+    fn invalid_patterns_say_what_was_meant() {
+        let has = |p: &str, text: &str| {
+            let message = HostPattern::parse(p).expect_err(p).to_string();
+            assert!(message.contains(text), "{p:?}: {message}");
+        };
+        has("https://bank.example", "'bank.example'");
+        has("bank.example:443", "without scheme, port or path: 'bank.example'");
+        has("bank.example/login", "'bank.example'");
+        has("=https://Bank.example/", "'=bank.example'");
+        has("*bank.example", "'*.bank.example' matches the subdomains, 'bank.example' the domain as well");
+        has("a.*.example", "only allowed as '*.' at the start");
+        has("*.*.example", "only allowed as '*.' at the start");
+        has("bank example", "cannot contain spaces");
+        has("2001:db8::1", "IP addresses go in `ips`");
+        has("", "it is empty");
+        has("a#b.com", "expected example.com, *.example.com or =example.com");
+        assert_eq!(HostPattern::parse("bad..label").expect_err("empty label").hint(), None);
+        let long = HostPattern::parse(&"x/".repeat(300)).expect_err("long");
+        assert!(long.pattern().len() < 120 && long.pattern().ends_with("..."));
+    }
+
+    #[test]
+    fn try_insert_reports_why_a_pattern_is_invalid() {
+        let mut l = HostList::new();
+        assert_eq!(l.try_insert("example.com"), Ok(true));
+        assert_eq!(l.try_insert(".EXAMPLE.com."), Ok(false), "a duplicate is no error");
+        let err = l.try_insert("https://example.org").expect_err("a URL");
+        assert_eq!(err.pattern(), "https://example.org");
+        assert_eq!(l.patterns(), ["example.com"]);
     }
 
     #[test]
@@ -482,7 +777,7 @@ mod tests {
         }
         let mut l = HostList::new();
         let stats = l.extend_from_str(&decode_list(b"good.com\nbad\xFF.com\n# \xFE comment\n"));
-        assert_eq!(stats, LoadStats { added: 1, duplicates: 0, rejected: 1 });
+        assert_eq!((stats.added, stats.duplicates, stats.rejected), (1, 0, 1));
     }
 
     #[test]

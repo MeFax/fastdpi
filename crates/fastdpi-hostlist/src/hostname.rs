@@ -6,12 +6,6 @@
 //! input is lowercased and encoded label by label. Input is expected in NFC
 //! (what keyboards and browsers produce); full UTS #46 mapping is not
 //! applied.
-//!
-//! This file is kept byte-for-byte identical in `fastdpi-hostlist` and
-//! `fastdpi-plugin` (a test in the plugin crate enforces it), so
-//! `fastdpi.match_host` agrees with host lists without either crate
-//! depending on the other. Each crate uses a different subset of it.
-#![allow(dead_code)]
 
 /// Longest name accepted, in bytes (RFC 1035, without the root dot).
 pub(crate) const MAX_NAME_LEN: usize = 253;
