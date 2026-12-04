@@ -137,7 +137,8 @@ TCP stack puts the pieces back in order.
 **`fakedsplit` and `fakeddisorder`** shadow every real segment with a fooled
 fake segment carrying the same byte range of the fake payload (zero-padded
 when the fake is shorter). A DPI that reassembles the stream gets two
-versions of every byte. They take the same options as `fake`.
+versions of every byte. They take the same options as `fake`. When no
+position resolves there is a single segment and no fake is sent with it.
 
 **`fake`** sends `repeat` copies of a fooled fake packet. For TCP the fake
 carries the real packet's sequence number (unless `badseq` moves it), so
@@ -458,7 +459,8 @@ left out where zapret would send it as written.
 - `fastdpi run --strategy "fake(fooling=badseq) disorder(1, midsld)"` runs
   the engine in the foreground with this strategy forced on every in-scope
   TLS and HTTP connection, regardless of targets and learning, and with QUIC
-  Initials dropped so browsers stay on TCP.
+  Initials the profile intercepts dropped so browsers stay on TCP (with a
+  profile that passes QUIC, such as `minimal`, QUIC is left alone).
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
   path-independent fakes, then TTL fakes, faked splits and IP
   fragmentation) and saves the first one that works as a profile (with
