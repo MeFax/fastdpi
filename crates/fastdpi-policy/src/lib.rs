@@ -45,6 +45,7 @@ pub mod filter;
 mod flows;
 mod hops;
 pub mod learned;
+pub mod psl;
 
 pub use filter::KernelFilters;
 pub use learned::{LearnedEntry, LearnedStore};
