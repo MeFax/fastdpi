@@ -7,7 +7,7 @@
 //! Every path ends in the original bytes being sent unchanged unless a
 //! decision says otherwise, so the engine never black-holes a connection.
 
-use crate::dns::DnsRedirector;
+use crate::dns::{DnsRedirector, Query};
 use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
 use crate::initials::{Datagram, InitialStep, Initials, Outcome};
@@ -86,6 +86,7 @@ pub(crate) struct Counters {
     pub injected: AtomicU64,
     pub fakes: AtomicU64,
     pub dns_redirected: AtomicU64,
+    pub dns_skipped: AtomicU64,
     pub tls: AtomicU64,
     pub http: AtomicU64,
     pub quic: AtomicU64,
@@ -114,6 +115,7 @@ impl Counters {
             injected: get(&self.injected),
             fakes: get(&self.fakes),
             dns_redirected: get(&self.dns_redirected),
+            dns_skipped: get(&self.dns_skipped),
             tls: get(&self.tls),
             http: get(&self.http),
             quic: get(&self.quic),
@@ -509,8 +511,8 @@ impl Pipeline {
         if !self.policy.dns_should_redirect(&question.qname) {
             return Action::Reinject;
         }
-        match dns.redirect_query(&packet, now) {
-            Some(redirected) => {
+        match dns.query(&packet, &question, addr.network().0, now) {
+            Query::Redirected(redirected) => {
                 bump(&self.counters.dns_redirected);
                 if self.events.has_subscribers() {
                     let detail = format!("query sent to {}", redirected.dst());
@@ -518,7 +520,14 @@ impl Pipeline {
                 }
                 Action::replace(vec![redirected], addr)
             }
-            None => Action::Reinject,
+            Query::Skipped(why) => {
+                // Left to the server the system asked: a name only it can
+                // answer, or an exclusion of the profile.
+                bump(&self.counters.dns_skipped);
+                tracing::debug!(name = %question.qname, server = %packet.dst(), "DNS query not redirected: {why}");
+                Action::Reinject
+            }
+            Query::Untouched => Action::Reinject,
         }
     }
 

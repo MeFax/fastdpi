@@ -13,8 +13,16 @@
 //! no answer. Otherwise IPv6 queries pass untouched, to the server the
 //! system asked. (On a machine without global IPv6 every redirected query
 //! was lost, and every lookup waited for the resolver's IPv4 fallback.)
+//!
+//! Queries only a LAN, company or VPN resolver can answer are not
+//! redirected at all: see [`scope`].
+
+pub mod scope;
+
+pub use scope::{Scope, Skip};
 
 use fastdpi_packet::Packet;
+use fastdpi_proto::dns::DnsQuestion;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -33,6 +41,18 @@ const V6_PAUSE: Duration = Duration::from_secs(600);
 /// server the client asked, when the query left).
 type Pending = HashMap<(SocketAddr, u16), (SocketAddr, Instant)>;
 
+/// What became of an outbound query.
+#[derive(Debug)]
+pub enum Query {
+    /// Rewritten to the upstream (checksums fixed).
+    Redirected(Packet),
+    /// Left to the server it was sent to by the redirect's scope.
+    Skipped(Skip),
+    /// Not for the redirect: no usable upstream for its address family, or
+    /// not a query.
+    Untouched,
+}
+
 /// Redirect table.
 pub struct DnsRedirector {
     upstream: SocketAddr,
@@ -46,6 +66,7 @@ pub struct DnsRedirector {
     /// No IPv6 redirection before this, after [`V6_STRIKES`] lost queries.
     v6_paused_until: Mutex<Option<Instant>>,
     pending: Mutex<Pending>,
+    scope: Scope,
 }
 
 fn txid(payload: &[u8]) -> Option<u16> {
@@ -86,7 +107,14 @@ impl DnsRedirector {
             v6_unanswered: AtomicU32::new(0),
             v6_paused_until: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            scope: Scope::default(),
         }
+    }
+
+    /// Replaces the scope (by default the built-in rules only).
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// The IPv6 upstream, if one is configured.
@@ -114,10 +142,29 @@ impl DnsRedirector {
         }
     }
 
+    /// An outbound query for `question`, sent through interface `if_idx`:
+    /// redirected unless the scope leaves it to the server it was sent to.
+    pub fn query(&self, packet: &Packet, question: &DnsQuestion, if_idx: u32, now: Instant) -> Query {
+        if !packet.info().is_udp() || packet.dst().port() != 53 || self.upstream_for(packet, now).is_none() {
+            return Query::Untouched;
+        }
+        let skip = if packet.info().is_fragment {
+            Some(Skip::Fragment)
+        } else {
+            self.scope.skip(question, packet.payload(), packet.dst().ip(), if_idx, now)
+        };
+        if let Some(skip) = skip {
+            return Query::Skipped(skip);
+        }
+        self.redirect_query(packet, now).map_or(Query::Untouched, Query::Redirected)
+    }
+
     /// Outbound query → rewritten packet (checksums fixed), or None when the
     /// address family has no (usable) upstream / payload is not a query.
+    /// The scope is not consulted (see [`Self::query`]).
     pub fn redirect_query(&self, packet: &Packet, now: Instant) -> Option<Packet> {
-        if !packet.info().is_udp() || packet.dst().port() != 53 {
+        // A fragment would have only its first part redirected.
+        if !packet.info().is_udp() || packet.info().is_fragment || packet.dst().port() != 53 {
             return None;
         }
         let upstream = self.upstream_for(packet, now)?;
@@ -163,6 +210,7 @@ impl DnsRedirector {
     /// Forgets queries older than the TTL. When IPv6 queries keep going
     /// unanswered, IPv6 redirection pauses for a while.
     pub fn expire(&self, now: Instant) {
+        self.scope.expire(now);
         let mut lost_v6 = 0;
         self.pending.lock().retain(|_, (original, at)| {
             let keep = now.saturating_duration_since(*at) <= self.ttl;
@@ -333,5 +381,50 @@ mod tests {
         // Connecting a UDP socket only looks the route up; nothing is sent.
         // A loopback "upstream" is never a usable source.
         assert!(!route_exists("127.0.0.1:53".parse().unwrap()));
+    }
+
+    /// A query for `name` advertising `udp_size` in an OPT record (none
+    /// without it).
+    fn edns_query(client: &str, server: &str, id: u16, name: &str, udp_size: Option<u16>) -> Packet {
+        let mut payload = fastdpi_proto::dns::build_query(id, name, 1);
+        if let Some(size) = udp_size {
+            payload[11] = 1;
+            payload.extend_from_slice(&[0, 0, 41]);
+            payload.extend_from_slice(&size.to_be_bytes());
+            payload.extend_from_slice(&[0, 0, 0x80, 0, 0, 0]);
+        }
+        UdpPacketBuilder::new(client.parse().unwrap(), server.parse().unwrap()).payload(payload).build()
+    }
+
+    #[test]
+    fn the_scope_leaves_local_and_fragmented_queries_alone() {
+        let dns = redirector();
+        let now = Instant::now();
+        let ask = |packet: &Packet| {
+            let question = fastdpi_proto::dns::parse_query(packet.payload()).unwrap();
+            dns.query(packet, &question, 2, now)
+        };
+        let public = query("10.0.0.2:5000", "192.168.1.1:53", 1);
+        assert!(matches!(ask(&public), Query::Skipped(Skip::LocalName)), "a.example is an example name");
+        let public = edns_query("10.0.0.2:5000", "192.168.1.1:53", 1, "discord.com", None);
+        assert!(matches!(ask(&public), Query::Redirected(p) if p.dst() == dns.upstream));
+        let lan = edns_query("10.0.0.2:5001", "192.168.1.1:53", 2, "nas.lan", None);
+        assert!(matches!(ask(&lan), Query::Skipped(Skip::LocalName)));
+        assert_eq!(dns.pending(), 1, "only the redirected query waits for an answer");
+
+        // A query cut in two at the IP layer: only its first part could be
+        // redirected. The name is 190 bytes, so that the question ends on an
+        // 8-byte boundary.
+        let name = ["x".repeat(60), "x".repeat(60), "x".repeat(60), "abcdefg".into()].join(".");
+        let big = edns_query("10.0.0.2:5002", "192.168.1.1:53", 3, &name, Some(4096));
+        // The first fragment holds the question, the second the OPT record.
+        let [first, rest] = big.ip_fragment(8 + 12 + name.len() + 2 + 4).unwrap();
+        assert!(first.info().is_fragment && first.info().is_udp());
+        assert!(matches!(ask(&first), Query::Skipped(Skip::Fragment)));
+        assert!(dns.redirect_query(&first, now).is_none());
+        assert!(dns.redirect_query(&rest, now).is_none());
+        // IPv6 without a usable upstream is not the scope's business.
+        let v6 = edns_query("[2001:db8::2]:5000", "[fe80::1]:53", 4, "nas.lan", None);
+        assert!(matches!(ask(&v6), Query::Untouched));
     }
 }

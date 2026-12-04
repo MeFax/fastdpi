@@ -1,4 +1,4 @@
-use crate::dns::DnsRedirector;
+use crate::dns::{DnsRedirector, Scope};
 use crate::events::EventBus;
 use crate::flows::OwnerTable;
 use crate::guard::{Guard, GuardAction};
@@ -393,6 +393,52 @@ fn dns_redirector_rules() {
     assert_eq!(dns.pending(), 0);
     let tcp = TcpPacketBuilder::new(addr("10.0.0.2:1"), addr("1.1.1.1:53")).payload(vec![0; 20]).build();
     assert!(dns.redirect_query(&tcp, now).is_none());
+}
+
+#[test]
+fn dns_queries_the_redirect_leaves_alone_are_counted() {
+    let mut p = profile();
+    p.dns.only_targets = false;
+    p.dns.exclude_servers = vec!["10.8.0.0/16".into()];
+    p.dns.exclude_suffixes = vec!["corp.example.com".into()];
+    let pipeline = pipeline_with(p.clone(), None);
+    // Interface 7 is a tunnel adapter.
+    let scope = Scope::from_config(&p.dns).with_tunnel_probe(|if_idx| Some(if_idx == 7));
+    let dns = DnsRedirector::new(p.dns.upstream, None, Duration::from_secs(10)).with_scope(scope);
+    pipeline.dns.store(Some(Arc::new(dns)));
+    let now = Instant::now();
+    let on = |if_idx: u32| {
+        let mut a = outbound();
+        a.set_network(if_idx, 0);
+        a
+    };
+    let to = |server: &str, name: &str| {
+        UdpPacketBuilder::new(addr("10.0.0.2:53001"), addr(server))
+            .payload(fastdpi_proto::dns::build_query(1, name, 1))
+            .build()
+    };
+    let skipped = [
+        (to("192.168.1.1:53", "nas.lan"), on(2)),
+        (to("192.168.1.1:53", "20.1.168.192.in-addr.arpa"), on(2)),
+        (to("192.168.1.1:53", "dc1.corp.example.com"), on(2)),
+        (to("10.8.0.1:53", "discord.com"), on(2)),
+        (to("192.168.1.1:53", "discord.com"), on(7)),
+    ];
+    for (query, address) in &skipped {
+        assert!(matches!(pipeline.process(query.as_bytes(), *address, now), Action::Reinject));
+    }
+    // Everything else goes to the upstream, the home router's queries too.
+    let redirected = sent(pipeline.process(to("192.168.1.1:53", "example.org").as_bytes(), on(2), now));
+    assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.dns_redirected, stats.dns_skipped), (1, 5));
+
+    // With only-targets a name that is not targeted is not counted.
+    let pipeline = pipeline_with(profile(), None);
+    assert!(matches!(run(&pipeline, &dns_query("nas.lan", 2), now), Action::Reinject));
+    assert!(matches!(run(&pipeline, &dns_query("example.org", 3), now), Action::Reinject));
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.dns_redirected, stats.dns_skipped), (0, 0));
 }
 
 #[test]

@@ -177,6 +177,11 @@ pub struct Stats {
     pub injected: u64,
     pub fakes: u64,
     pub dns_redirected: u64,
+    /// DNS queries the redirect would have taken but left to the server
+    /// the system asked: local names, reverse lookups of local addresses,
+    /// `dns.exclude-*` (see [`dns::scope`]).
+    #[serde(default)]
+    pub dns_skipped: u64,
     pub tls: u64,
     pub http: u64,
     pub quic: u64,

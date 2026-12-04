@@ -1,6 +1,6 @@
 //! Threads and WinDivert handle lifecycle behind [`crate::Engine`].
 
-use crate::dns::{DnsRedirector, route_exists};
+use crate::dns::{DnsRedirector, Scope, route_exists};
 use crate::guard::{Guard, GuardAction};
 use crate::pipeline::{Action, Held, Out, Pipeline};
 use crate::plugins::Plugins;
@@ -111,7 +111,8 @@ fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
     if dns.mode != DnsMode::Redirect {
         return None;
     }
-    let redirector = Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL));
+    let redirector =
+        Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL).with_scope(Scope::from_config(dns)));
     check_v6_route(&redirector);
     Some(redirector)
 }
