@@ -13,6 +13,12 @@
 //!
 //! On non-Windows systems the default root is `$XDG_CONFIG_HOME/fastdpi`
 //! (or `~/.config/fastdpi`).
+//!
+//! On Windows the engine reads (and writes) this directory with
+//! administrator rights, so nothing below the root, the root included, may
+//! be a junction, symbolic link, mount point or other reparse point: whoever
+//! made the link would choose what the engine loads.
+//! [`Paths::check_no_links`] refuses such paths before they are used.
 
 use std::path::{Path, PathBuf};
 
@@ -85,7 +91,8 @@ impl Paths {
         }
         resolved
     }
-    /// Creates root and every sub-directory (idempotent). Access control is
+    /// Creates root and every sub-directory (idempotent), refusing links
+    /// ([`check_no_links`](Self::check_no_links)). Access control is
     /// applied separately by the caller (fastdpi-sys).
     pub fn ensure(&self) -> std::io::Result<()> {
         for dir in [
@@ -97,11 +104,56 @@ impl Paths {
             self.logs_dir(),
             self.driver_dir(),
         ] {
+            self.check_no_links(&dir)?;
             std::fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Fails when the root, or anything between the root and `path` (`path`
+    /// included), is a reparse point (see the module docs); what does not
+    /// exist yet passes. Paths outside the root are not checked. Always Ok
+    /// off Windows, where no elevated engine reads the directory.
+    pub fn check_no_links(&self, path: &Path) -> std::io::Result<()> {
+        let Ok(relative) = path.strip_prefix(&self.root) else { return Ok(()) };
+        let mut current = self.root.clone();
+        if !is_link_free(&current)? {
+            return Err(link_error(&current));
+        }
+        for component in relative.components() {
+            current.push(component);
+            if !is_link_free(&current)? {
+                return Err(link_error(&current));
+            }
         }
         Ok(())
     }
     pub fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// False when `path` exists and is a reparse point (Windows); true when it
+/// does not exist.
+fn is_link_free(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        #[cfg(windows)]
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+        }
+        #[cfg(not(windows))]
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+fn link_error(path: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{} is a junction, symbolic link or other reparse point; fastdpi does not follow those in its data \
+         directory (replace it with a plain file or folder)",
+        path.display()
+    ))
 }

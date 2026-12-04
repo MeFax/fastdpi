@@ -1,4 +1,9 @@
 //! Profile discovery, loading (with inheritance) and persistence.
+//!
+//! User profile files are only read and written when no junction, symbolic
+//! link or other reparse point lies between the data root and the file
+//! ([`Paths::check_no_links`]): the elevated engine loads them, and a link
+//! would let whoever made it choose what it loads.
 
 use crate::fsutil::{io_error, read_optional, write_atomic};
 use crate::{ConfigError, Paths, Profile, builtin, is_valid_name, merge, parse_error, template};
@@ -83,6 +88,7 @@ impl ProfileStore {
     /// The name comes from the file's `name` key, else from the file stem.
     pub fn load_file(&self, path: &std::path::Path) -> Result<Profile, ConfigError> {
         let origin = path.display().to_string();
+        self.paths.check_no_links(path).map_err(|e| io_error(path, e))?;
         let text = std::fs::read_to_string(path).map_err(|e| io_error(path, e))?;
         let own = parse_table(&text, &origin)?;
         // Read the name before merging, or the base profile's name would win.
@@ -99,7 +105,7 @@ impl ProfileStore {
         if !is_valid_name(name) {
             return Err(ConfigError::InvalidName(name.to_string()));
         }
-        if let Some(text) = read_optional(&self.paths.profile_file(name))? {
+        if let Some(text) = self.read_user(&self.paths.profile_file(name))? {
             return Ok(text);
         }
         builtin::get(name).map(str::to_string).ok_or_else(|| ConfigError::NotFound(name.to_string()))
@@ -118,6 +124,7 @@ impl ProfileStore {
         }
         profile.validate()?;
         let path = self.paths.profile_file(&profile.name);
+        self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
         write_atomic(&path, &profile.to_toml())?;
         Ok(path)
     }
@@ -136,6 +143,7 @@ impl ProfileStore {
 
         let path = self.paths.profile_file(name);
         let dir = self.paths.profiles_dir();
+        self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
         std::fs::create_dir_all(&dir).map_err(|e| io_error(&dir, e))?;
         let text = template::new_profile(name, base, description);
         // create_new: never overwrite a profile that appeared meanwhile.
@@ -157,6 +165,7 @@ impl ProfileStore {
             return Err(ConfigError::InvalidName(name.to_string()));
         }
         let path = self.paths.profile_file(name);
+        self.paths.check_no_links(&path).map_err(|e| io_error(&path, e))?;
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -175,6 +184,12 @@ impl ProfileStore {
     }
 
     // ------------------------------------------------------------------
+
+    /// Reads a user file of the store, refusing links on the way.
+    fn read_user(&self, path: &std::path::Path) -> Result<Option<String>, ConfigError> {
+        self.paths.check_no_links(path).map_err(|e| io_error(path, e))?;
+        read_optional(path)
+    }
 
     fn source_of(&self, name: &str) -> ProfileSource {
         let path = self.paths.profile_file(name);
@@ -210,7 +225,7 @@ impl ProfileStore {
             return Err(ConfigError::Cycle(chain.join(" -> ")));
         }
         chain.push(name.to_string());
-        let (text, origin) = match read_optional(&self.paths.profile_file(name))? {
+        let (text, origin) = match self.read_user(&self.paths.profile_file(name))? {
             Some(text) => (text, self.paths.profile_file(name).display().to_string()),
             None => match builtin::get(name) {
                 Some(text) => (text.to_string(), format!("built-in profile '{name}'")),
@@ -266,4 +281,107 @@ impl ProfileStore {
 
 fn parse_table(text: &str, origin: &str) -> Result<toml::Table, ConfigError> {
     toml::from_str(text).map_err(|e| parse_error(origin, e))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// A fresh data root under the temp folder, removed on drop.
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(tag: &str) -> TempRoot {
+            let dir = std::env::temp_dir().join(format!("fastdpi-store-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TempRoot(dir)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A directory junction `link` → `target` (no elevation needed).
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn is_link_refusal(err: &ConfigError) -> bool {
+        matches!(err, ConfigError::Io { source, .. } if source.to_string().contains("reparse point"))
+    }
+
+    #[test]
+    fn profiles_behind_a_junction_are_never_loaded() {
+        let home = TempRoot::new("junction");
+        let root = home.0.join("fastdpi");
+        let attacker = home.0.join("attacker");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&attacker).unwrap();
+        // A user profile shadowing a built-in, as a planted junction would.
+        std::fs::write(attacker.join("default.toml"), "[dns]\nmode = \"redirect\"\n").unwrap();
+        std::fs::write(attacker.join("mine.toml"), "extends = \"minimal\"\n").unwrap();
+        junction(&root.join("profiles"), &attacker);
+        let store = ProfileStore::new(Paths::with_root(&root));
+
+        let err = store.load("default").unwrap_err();
+        assert!(is_link_refusal(&err), "{err}");
+        assert!(is_link_refusal(&store.load("mine").unwrap_err()));
+        assert!(is_link_refusal(&store.source_text("default").unwrap_err()));
+        // A profile file elsewhere whose base would come through the link.
+        std::fs::write(home.0.join("outside.toml"), "extends = \"mine\"\n").unwrap();
+        assert!(is_link_refusal(&store.load_file(&home.0.join("outside.toml")).unwrap_err()));
+        // Not even a built-in: a user file in the linked folder could
+        // override it.
+        assert!(is_link_refusal(&store.load("minimal").unwrap_err()));
+        // Nothing is written through it either.
+        let builtin = ProfileStore::new(Paths::with_root(home.0.join("other"))).load("minimal").unwrap();
+        let copy = Profile { name: "copy".into(), ..builtin };
+        assert!(is_link_refusal(&store.save(&copy).unwrap_err()));
+        assert!(is_link_refusal(&store.create("new", "minimal", "").unwrap_err()));
+        assert!(is_link_refusal(&store.delete("mine").unwrap_err()));
+        assert!(!attacker.join("copy.toml").exists() && attacker.join("mine.toml").exists());
+        // Listed with the error, so the user can see what is wrong.
+        let listed = store.list();
+        assert!(listed.iter().any(|e| e.name == "mine" && e.error.as_deref().is_some_and(|m| m.contains("reparse"))));
+    }
+
+    #[test]
+    fn a_junction_root_is_refused() {
+        let home = TempRoot::new("junction-root");
+        let target = home.0.join("target");
+        std::fs::create_dir_all(target.join("profiles")).unwrap();
+        std::fs::write(target.join("profiles").join("mine.toml"), "extends = \"minimal\"\n").unwrap();
+        let root = home.0.join("fastdpi");
+        junction(&root, &target);
+        let store = ProfileStore::new(Paths::with_root(&root));
+        assert!(is_link_refusal(&store.load("mine").unwrap_err()));
+        assert!(is_link_refusal(&store.load("minimal").unwrap_err()));
+        assert!(Paths::with_root(&root).ensure().is_err());
+        assert!(std::fs::read_dir(&target).unwrap().count() == 1, "nothing was created through the link");
+    }
+
+    #[test]
+    fn plain_directories_work_as_before() {
+        let home = TempRoot::new("plain");
+        let paths = Paths::with_root(home.0.join("fastdpi"));
+        paths.ensure().unwrap();
+        paths.check_no_links(&paths.profile_file("nope")).unwrap();
+        paths.check_no_links(&home.0.join("outside")).unwrap();
+        let store = ProfileStore::new(paths);
+        store.create("mine", "minimal", "").unwrap();
+        assert_eq!(store.load("mine").unwrap().name, "mine");
+        store.delete("mine").unwrap();
+    }
 }
