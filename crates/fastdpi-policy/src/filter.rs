@@ -1,8 +1,8 @@
 //! WinDivert filter generation.
 //!
-//! The key to fastdpi's speed: the kernel diverts **only** the packets the
-//! engine may need to modify, using payload byte tests, so bulk traffic never
-//! leaves the kernel fast path.
+//! The kernel diverts only the packets the engine may need to look at, using
+//! port and payload byte tests, so UDP bulk traffic and every inbound data
+//! packet stay on the kernel fast path.
 //!
 //! `divert` (NETWORK layer, normal mode) is the OR of the enabled parts:
 //!
@@ -13,6 +13,8 @@
 //!   or (outbound and tcp and <http ports> and tcp.PayloadLength > 4
 //!      and (tcp.Payload[0] == 0x47 or tcp.Payload[0] == 0x50 or tcp.Payload[0] == 0x48
 //!           or tcp.Payload[0] == 0x44 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x43))
+//!   or (outbound and tcp and (<tls ports> or <http ports>) and tcp.PayloadLength > 0)
+//!                                                         -- continuation segments
 //!   or (outbound and udp and <quic ports> and udp.PayloadLength >= 1200
 //!      and udp.Payload[0] >= 0xC0)                                  -- quic action != pass
 //!   or (outbound and udp and udp.DstPort == 53)                     -- dns redirect
@@ -24,8 +26,33 @@
 //!   or (outbound and udp and <voice ports> and udp.PayloadLength >= 20
 //!      and udp.Payload[4] == 0x21 and udp.Payload[5] == 0x12
 //!      and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42)        -- voice.stun
+//!   or (inbound and ip and tcp and tcp.Rst and ip.Id <= 0xF
+//!      and <tls/http ports on tcp.SrcPort> and <public ip.SrcAddr>)  -- advanced.drop-passive-dpi
+//!   or (inbound and tcp and tcp.Ack and <http ports on tcp.SrcPort> and tcp.PayloadLength > 16
+//!      and (ipv6 or ip.Id <= 0xF) and <payload "HTTP/1.? 302 ">
+//!      and (<public ip.SrcAddr> or <public ipv6.SrcAddr>))
 //! )
 //! ```
+//!
+//! **Continuation segments.** A post-quantum ClientHello (Chrome, Edge,
+//! Firefox: 1.8–2 KB) spans two TCP segments and its server_name may be in
+//! the second; an HTTP request head can be cut the same way. The engine
+//! holds the first segment until the rest arrives, so every outbound segment
+//! with payload to a TLS/HTTP port is diverted (as GoodbyeDPI does), not
+//! just the ones that start a hello. The engine passes the others straight
+//! back after a hash lookup and stops looking at a flow once its first
+//! flight is done. The two clauses before it are implied by it; they stay
+//! to spell out what starts a first flight.
+//!
+//! **Passive DPI** (`advanced.drop-passive-dpi`, GoodbyeDPI `-p`). A
+//! passive DPI box cannot drop packets, so it races the server with a forged
+//! TCP reset (HTTPS and HTTP) or an HTTP 302 redirect to a block page. Those
+//! carry an IPv4 identification of 0..=15, which is what GoodbyeDPI keys on
+//! (its releases up to 0.2.2 match resets with exactly this filter; for
+//! redirects it diverts IPv6 too and checks the flow label in user mode).
+//! The engine drops what matches, re-checking the payload of redirects
+//! (`Location: http://` and `Connection: close`). Private, link-local and
+//! loopback sources are never matched.
 //!
 //! `sniff` (NETWORK layer, SNIFF|RECV_ONLY) collects feedback for auto mode
 //! and auto-TTL; None when TLS and HTTP are both disabled:
@@ -62,6 +89,43 @@ pub struct KernelFilters {
 /// H(EAD), D(ELETE), O(PTIONS), C(ONNECT).
 const HTTP_METHOD_BYTES: [u8; 6] = [0x47, 0x50, 0x48, 0x44, 0x4F, 0x43];
 
+/// Highest IPv4 identification passive DPI boxes stamp on what they inject
+/// (GoodbyeDPI: `ip.Id >= 0x0 and ip.Id <= 0xF`).
+pub const PASSIVE_DPI_MAX_IP_ID: u16 = 0xF;
+
+/// "HTTP/1." and, after the minor version digit, " 302 ": the status line of
+/// the redirects passive DPI injects. Offset → byte.
+const HTTP_302_BYTES: [(usize, u8); 12] = [
+    (0, b'H'),
+    (1, b'T'),
+    (2, b'T'),
+    (3, b'P'),
+    (4, b'/'),
+    (5, b'1'),
+    (6, b'.'),
+    (8, b' '),
+    (9, b'3'),
+    (10, b'0'),
+    (11, b'2'),
+    (12, b' '),
+];
+
+/// IPv4 sources outside loopback, RFC 1918 and link-local space
+/// (GoodbyeDPI's `DIVERT_NO_LOCALNETSv4_SRC`).
+const PUBLIC_V4_SRC: &str = "((ip.SrcAddr < 127.0.0.1 or ip.SrcAddr > 127.255.255.255) \
+     and (ip.SrcAddr < 10.0.0.0 or ip.SrcAddr > 10.255.255.255) \
+     and (ip.SrcAddr < 192.168.0.0 or ip.SrcAddr > 192.168.255.255) \
+     and (ip.SrcAddr < 172.16.0.0 or ip.SrcAddr > 172.31.255.255) \
+     and (ip.SrcAddr < 169.254.0.0 or ip.SrcAddr > 169.254.255.255))";
+
+/// IPv6 sources outside loopback, Teredo, unique-local, link-local and
+/// multicast space (GoodbyeDPI's `DIVERT_NO_LOCALNETSv6_SRC`).
+const PUBLIC_V6_SRC: &str = "((ipv6.SrcAddr > ::1) \
+     and (ipv6.SrcAddr < 2001::0 or ipv6.SrcAddr > 2001:1::0) \
+     and (ipv6.SrcAddr < fc00::0 or ipv6.SrcAddr > fe00::0) \
+     and (ipv6.SrcAddr < fe80::0 or ipv6.SrcAddr > fec0::0) \
+     and (ipv6.SrcAddr < ff00::0 or ipv6.SrcAddr > ffff::0))";
+
 /// Builds the filters for a compiled profile.
 pub fn build(profile: &CompiledProfile) -> KernelFilters {
     let p = &profile.profile;
@@ -71,7 +135,8 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     let mut parts = Vec::new();
     if let Some(ports) = tls {
         parts.push(format!(
-            "(outbound and tcp and {} and tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16              and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01)",
+            "(outbound and tcp and {} and tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 \
+             and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01)",
             ports.filter_expr("tcp.DstPort")
         ));
     }
@@ -82,6 +147,9 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
             ports.filter_expr("tcp.DstPort"),
             methods.join(" or ")
         ));
+    }
+    if let Some(ports) = either(tls, http, "tcp.DstPort") {
+        parts.push(format!("(outbound and tcp and {ports} and tcp.PayloadLength > 0)"));
     }
     if let Some(ports) = active(p.quic.enabled && p.quic.action != QuicAction::Pass, &p.quic.ports) {
         // Long header (0x80) with the fixed bit (0x40): every QUIC v1/v2
@@ -102,14 +170,19 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
         let dst = ports.filter_expr("udp.DstPort");
         if p.voice.discord {
             parts.push(format!(
-                "(outbound and udp and {dst} and udp.PayloadLength == 74 and udp.Payload[0] == 0x00                  and udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46)"
+                "(outbound and udp and {dst} and udp.PayloadLength == 74 and udp.Payload[0] == 0x00 \
+                 and udp.Payload[1] == 0x01 and udp.Payload[2] == 0x00 and udp.Payload[3] == 0x46)"
             ));
         }
         if p.voice.stun {
             parts.push(format!(
-                "(outbound and udp and {dst} and udp.PayloadLength >= 20 and udp.Payload[4] == 0x21                  and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42)"
+                "(outbound and udp and {dst} and udp.PayloadLength >= 20 and udp.Payload[4] == 0x21 \
+                 and udp.Payload[5] == 0x12 and udp.Payload[6] == 0xA4 and udp.Payload[7] == 0x42)"
             ));
         }
+    }
+    if p.advanced.drop_passive_dpi {
+        parts.extend(passive_dpi(tls, http));
     }
     let divert = if parts.is_empty() {
         "false".to_string()
@@ -129,11 +202,46 @@ fn active(enabled: bool, ports: &PortSet) -> Option<&PortSet> {
     (enabled && !ports.is_empty()).then_some(ports)
 }
 
+/// `field` tested against the ports of either rule, or None when both are off.
+fn either(a: Option<&PortSet>, b: Option<&PortSet>, field: &str) -> Option<String> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) | (None, Some(x)) => Some(x.filter_expr(field)),
+        (Some(x), Some(y)) if x == y => Some(x.filter_expr(field)),
+        (Some(x), Some(y)) => Some(format!("({} or {})", x.filter_expr(field), y.filter_expr(field))),
+    }
+}
+
 /// Replies from the DNS upstream come back to the diverted query's socket
 /// and must have their source rewritten to port 53.
 fn dns_reply(upstream: SocketAddr) -> String {
     let field = if upstream.is_ipv4() { "ip.SrcAddr" } else { "ipv6.SrcAddr" };
     format!("(inbound and udp and udp.SrcPort == {} and {field} == {})", upstream.port(), upstream.ip())
+}
+
+/// Inbound resets and HTTP redirects forged by passive DPI (see the module
+/// docs). Resets: IPv4 only, from a TLS or HTTP port. Redirects: from an
+/// HTTP port, IPv4 with a low ID or any IPv6 (the engine checks the flow
+/// label), with a "HTTP/1.x 302 " status line.
+fn passive_dpi(tls: Option<&PortSet>, http: Option<&PortSet>) -> Vec<String> {
+    let mut parts = Vec::new();
+    if let Some(ports) = either(tls, http, "tcp.SrcPort") {
+        parts.push(format!(
+            "(inbound and ip and tcp and tcp.Rst and ip.Id <= 0x{PASSIVE_DPI_MAX_IP_ID:X} and {ports} \
+             and {PUBLIC_V4_SRC})"
+        ));
+    }
+    if let Some(ports) = http {
+        let status: Vec<String> =
+            HTTP_302_BYTES.iter().map(|(at, b)| format!("tcp.Payload[{at}] == 0x{b:02X}")).collect();
+        parts.push(format!(
+            "(inbound and tcp and tcp.Ack and {} and tcp.PayloadLength > 16 \
+             and (ipv6 or ip.Id <= 0x{PASSIVE_DPI_MAX_IP_ID:X}) and {} and ({PUBLIC_V4_SRC} or {PUBLIC_V6_SRC}))",
+            ports.filter_expr("tcp.SrcPort"),
+            status.join(" and ")
+        ));
+    }
+    parts
 }
 
 fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>) -> Option<String> {
@@ -155,4 +263,88 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>) -> Option<String>
         ));
     }
     Some(format!("inbound and !loopback and tcp and {ports} and ({})", signals.join(" or ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastdpi_config::{Paths, Profile};
+
+    fn filters(edit: impl FnOnce(&mut Profile)) -> KernelFilters {
+        let mut p = Profile::default();
+        edit(&mut p);
+        let paths = Paths::with_root(std::env::temp_dir().join("fastdpi-filter-tests-unused"));
+        CompiledProfile::compile(&p, &paths).unwrap().filters()
+    }
+
+    fn balanced(filter: &str) -> bool {
+        filter.matches('(').count() == filter.matches(')').count()
+    }
+
+    #[test]
+    fn continuation_segments_of_enabled_rules_are_diverted() {
+        let f = filters(|_| {});
+        assert!(f.divert.contains(
+            "(outbound and tcp and ((tcp.DstPort == 443) or (tcp.DstPort == 80)) and tcp.PayloadLength > 0)"
+        ));
+        assert!(!f.divert.contains("  "), "no runs of spaces: {}", f.divert);
+        assert!(balanced(&f.divert));
+
+        let f = filters(|p| p.http.enabled = false);
+        assert!(f.divert.contains("(outbound and tcp and (tcp.DstPort == 443) and tcp.PayloadLength > 0)"));
+        assert!(!f.divert.contains("tcp.DstPort == 80"));
+
+        let f = filters(|p| p.http.ports = p.tls.ports.clone());
+        assert!(f.divert.contains("(outbound and tcp and (tcp.DstPort == 443) and tcp.PayloadLength > 0)"));
+
+        let f = filters(|p| {
+            p.tls.enabled = false;
+            p.http.enabled = false;
+        });
+        assert!(!f.divert.contains("tcp"));
+    }
+
+    #[test]
+    fn passive_dpi_parts_follow_the_option_and_the_rules() {
+        let f = filters(|_| {});
+        assert!(!f.divert.contains("inbound and ip and tcp"), "off by default");
+        assert!(!f.divert.contains("ip.Id"));
+
+        let f = filters(|p| p.advanced.drop_passive_dpi = true);
+        assert!(balanced(&f.divert));
+        assert!(f.divert.contains(
+            "(inbound and ip and tcp and tcp.Rst and ip.Id <= 0xF and ((tcp.SrcPort == 443) or (tcp.SrcPort == 80))"
+        ));
+        assert!(f.divert.contains("(ip.SrcAddr < 10.0.0.0 or ip.SrcAddr > 10.255.255.255)"));
+        let redirect = "(inbound and tcp and tcp.Ack and (tcp.SrcPort == 80) and tcp.PayloadLength > 16 \
+                        and (ipv6 or ip.Id <= 0xF) and tcp.Payload[0] == 0x48";
+        assert!(f.divert.contains(redirect), "{}", f.divert);
+        assert!(f.divert.contains("tcp.Payload[9] == 0x33 and tcp.Payload[10] == 0x30 and tcp.Payload[11] == 0x32"));
+        assert!(f.divert.contains("ipv6.SrcAddr < fe80::0 or ipv6.SrcAddr > fec0::0"));
+
+        // Without HTTP there are no redirects to drop, only resets from TLS ports.
+        let f = filters(|p| {
+            p.advanced.drop_passive_dpi = true;
+            p.http.enabled = false;
+        });
+        assert!(f.divert.contains("tcp.Rst and ip.Id <= 0xF and (tcp.SrcPort == 443)"));
+        assert!(!f.divert.contains("tcp.Payload[9] == 0x33"));
+
+        let f = filters(|p| {
+            p.advanced.drop_passive_dpi = true;
+            p.tls.enabled = false;
+            p.http.enabled = false;
+        });
+        assert!(!f.divert.contains("tcp.Rst"));
+    }
+
+    #[test]
+    fn status_line_bytes_spell_a_302() {
+        let mut line = *b"HTTP/1.1 302 ";
+        for (at, b) in HTTP_302_BYTES {
+            assert_eq!(line[at], b, "offset {at}");
+            line[at] = b'.';
+        }
+        assert_eq!(&line, b".......1.....", "only the minor version is free");
+    }
 }
