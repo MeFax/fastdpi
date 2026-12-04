@@ -226,6 +226,124 @@ fn escalation_after_threshold_failures() {
     assert_eq!((stats.failures, stats.escalations, stats.learned_hosts), (7, 2, 1));
 }
 
+/// Opens a connection to `host` that completes its handshake.
+fn succeeding_connection(policy: &Policy, port: u16, host: &str, now: Instant) -> Decision {
+    let f = flow(port, "203.0.113.5:443");
+    let d = policy.decide(&meta(f, 1, now), &tls(host));
+    policy.on_signal(&f, Signal::ServerHello, now);
+    d
+}
+
+const DAY: Duration = Duration::from_secs(86_400);
+/// Longer than the maintenance interval, so the next tick applies decay.
+const MINUTES: Duration = Duration::from_secs(120);
+
+#[test]
+fn levels_decay_and_one_failure_goes_straight_back() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    for port in 1..=4 {
+        failing_connection(&policy, port, "discord.com", t + SECOND * u32::from(port));
+    }
+    assert_eq!(policy.learned()[0].level, 2);
+
+    // A day of successes and no failures lowers the level by one.
+    for port in 10..13 {
+        assert_eq!(level_of(&succeeding_connection(&policy, port, "discord.com", t + 10 * SECOND)), Some(2));
+    }
+    policy.advance_clock(DAY + MINUTES);
+    assert!(policy.tick(t + MINUTES).is_empty());
+    assert_eq!(policy.take_decay_events(), [DecayEvent::Deescalated { host: "discord.com".into(), from: 2, to: 1 }]);
+    assert!(policy.take_decay_events().is_empty(), "handed out once");
+    assert_eq!(policy.stats().deescalations, 1);
+    let d = succeeding_connection(&policy, 20, "discord.com", t + MINUTES);
+    assert_eq!((level_of(&d), strategy_of(&d).as_str()), (Some(1), "disorder(1)"));
+
+    // One failure at the lower level (the threshold is two) goes back.
+    let out = failing_connection(&policy, 21, "discord.com", t + 2 * MINUTES);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::Escalated { from: 1, to: 2 }, "{out:?}");
+    assert_eq!(level_of(&succeeding_connection(&policy, 22, "discord.com", t + 2 * MINUTES)), Some(2));
+    let (_, state) = policy.learned_detailed().pop().unwrap();
+    assert_eq!((state.backoff, state.proven), (1, None));
+
+    // The failed probe doubles the wait: one day is not enough any more.
+    for port in 23..26 {
+        succeeding_connection(&policy, port, "discord.com", t + 2 * MINUTES);
+    }
+    policy.advance_clock(DAY + MINUTES);
+    policy.tick(t + 4 * MINUTES);
+    assert!(policy.take_decay_events().is_empty());
+    assert_eq!(policy.learned()[0].level, 2);
+    policy.advance_clock(DAY);
+    policy.tick(t + 6 * MINUTES);
+    assert_eq!(policy.take_decay_events().len(), 1);
+    assert_eq!(policy.learned()[0].level, 1);
+}
+
+#[test]
+fn auto_listed_hosts_expire_and_return_on_one_failure() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    let host = "newly-blocked.example";
+    failing_connection(&policy, 1, host, t);
+    let out = failing_connection(&policy, 2, host, t + SECOND);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed);
+    assert_eq!(level_of(&succeeding_connection(&policy, 3, host, t + 2 * SECOND)), Some(0));
+
+    // 30 days without failures: off the automatic list.
+    policy.advance_clock(30 * DAY + MINUTES);
+    policy.tick(t + MINUTES);
+    assert_eq!(policy.take_decay_events(), [DecayEvent::Unlisted { host: host.into() }]);
+    assert_eq!(policy.stats().auto_listed, 0);
+    assert_eq!(pass_reason(&succeeding_connection(&policy, 4, host, t + MINUTES)), PassReason::Observing);
+
+    // Still blocked: a single failure lists it again, while other hosts
+    // still need two.
+    let out = failing_connection(&policy, 5, "other.example", t + 2 * MINUTES);
+    assert!(out.iter().all(|o| o.kind != OutcomeKind::AutoListed), "{out:?}");
+    let out = failing_connection(&policy, 6, host, t + 2 * MINUTES);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+    assert_eq!(level_of(&succeeding_connection(&policy, 7, host, t + 3 * MINUTES)), Some(0));
+    let (_, state) = policy.learned_detailed().into_iter().find(|(e, _)| e.host == host).unwrap();
+    assert_eq!((state.was_listed, state.backoff), (false, 1));
+}
+
+#[test]
+fn unseen_hosts_are_forgotten() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    failing_connection(&policy, 1, "discord.com", t);
+    failing_connection(&policy, 2, "discord.com", t + SECOND);
+    assert_eq!(policy.learned().len(), 1);
+    policy.advance_clock(89 * DAY);
+    policy.tick(t + MINUTES);
+    assert_eq!(policy.learned().len(), 1);
+    policy.advance_clock(DAY);
+    policy.tick(t + 2 * MINUTES);
+    assert!(policy.learned().is_empty());
+    assert_eq!(policy.take_decay_events(), [DecayEvent::Forgotten { host: "discord.com".into(), stale: true }]);
+    assert_eq!(policy.stats().forgotten, 1);
+}
+
+#[test]
+fn decay_can_be_turned_off() {
+    let mut p = base_profile();
+    p.auto.decay_after = 0;
+    p.auto.hostlist_expire = 0;
+    p.auto.forget_after = 0;
+    let policy = policy_with(p);
+    let t = Instant::now();
+    failing_connection(&policy, 1, "discord.com", t);
+    failing_connection(&policy, 2, "discord.com", t + SECOND);
+    for port in 3..10 {
+        succeeding_connection(&policy, port, "discord.com", t + 2 * SECOND);
+    }
+    policy.advance_clock(1000 * DAY);
+    policy.tick(t + MINUTES);
+    assert!(policy.take_decay_events().is_empty());
+    assert_eq!(policy.learned()[0].level, 1);
+}
+
 #[test]
 fn concurrent_failures_at_an_old_level_do_not_escalate_twice() {
     let policy = policy_with(base_profile());

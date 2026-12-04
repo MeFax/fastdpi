@@ -21,6 +21,10 @@
 //! alone never auto-list a host. Successes reset the failure counter.
 //! Learned state persists in a [`LearnedStore`].
 //!
+//! Learning decays ([`decay`]): a quiet period with successes lowers a level
+//! by one (a failure right after returns to it at once), auto-listed hosts
+//! expire after a period without failures, and unseen entries are forgotten.
+//!
 //! Thread-safety: `Policy` is `Send + Sync`; `decide`/`on_signal` are called
 //! concurrently from several engine threads. The compiled profile is swapped
 //! atomically (`arc-swap`), mutable state lives behind short `parking_lot`
@@ -44,12 +48,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 mod apps;
 mod blockpage;
+pub mod decay;
 pub mod filter;
 mod flows;
 mod hops;
 pub mod learned;
 pub mod psl;
 
+pub use decay::{DecayEvent, DecayRules, DecayState};
 pub use filter::KernelFilters;
 pub use learned::{LearnedEntry, LearnedStore};
 
@@ -259,6 +265,15 @@ pub struct PolicyStats {
     pub successes: u64,
     pub failures: u64,
     pub escalations: u64,
+    /// Levels lowered by decay.
+    #[serde(default)]
+    pub deescalations: u64,
+    /// Auto-listed hosts that expired.
+    #[serde(default)]
+    pub unlisted: u64,
+    /// Entries deleted by decay.
+    #[serde(default)]
+    pub forgotten: u64,
 }
 
 /// Tunables that are not part of the profile.
@@ -293,9 +308,21 @@ pub struct Policy {
     successes: AtomicU64,
     failures: AtomicU64,
     escalations: AtomicU64,
+    deescalations: AtomicU64,
+    unlisted: AtomicU64,
+    forgotten: AtomicU64,
+    /// Seconds added to the wall clock; only tests move it.
+    clock_skew: AtomicU64,
 }
 
 const NO_PID: u64 = u64::MAX;
+
+/// How often `tick` applies the decay rules.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Decay events kept for [`Policy::take_decay_events`]; the oldest go first
+/// when nobody collects them.
+const MAX_DECAY_EVENTS: usize = 1024;
 
 /// Mutable auto-mode state.
 struct Learning {
@@ -306,6 +333,10 @@ struct Learning {
     /// Outcomes produced inside `decide` (retransmissions), handed out by
     /// the next `tick`.
     pending: Vec<Outcome>,
+    /// When `tick` last applied the decay rules.
+    maintained_at: Option<Instant>,
+    /// Changes made by decay, until [`Policy::take_decay_events`].
+    decay_events: Vec<DecayEvent>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -350,7 +381,13 @@ impl Policy {
         Policy {
             profile: ArcSwap::from_pointee(profile),
             flows: Mutex::new(FlowTable::new(options.max_flows)),
-            learning: Mutex::new(Learning { store: learned, windows: HashMap::new(), pending: Vec::new() }),
+            learning: Mutex::new(Learning {
+                store: learned,
+                windows: HashMap::new(),
+                pending: Vec::new(),
+                maintained_at: None,
+                decay_events: Vec::new(),
+            }),
             hops: Mutex::new(hops::HopCache::default()),
             override_strategy: ArcSwapOption::empty(),
             pid_scope: AtomicU64::new(NO_PID),
@@ -358,7 +395,22 @@ impl Policy {
             successes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             escalations: AtomicU64::new(0),
+            deescalations: AtomicU64::new(0),
+            unlisted: AtomicU64::new(0),
+            forgotten: AtomicU64::new(0),
+            clock_skew: AtomicU64::new(0),
         }
+    }
+
+    /// Wall-clock time in Unix seconds, as stored in learned entries.
+    fn unix_now(&self) -> u64 {
+        unix_now().saturating_add(self.clock_skew.load(Ordering::Relaxed))
+    }
+
+    /// Moves the wall clock forward (tests of decay over days).
+    #[cfg(test)]
+    fn advance_clock(&self, by: Duration) {
+        self.clock_skew.fetch_add(by.as_secs(), Ordering::Relaxed);
     }
 
     /// Atomically replaces the profile. Tracked flows are kept; learned
@@ -464,7 +516,9 @@ impl Policy {
     }
 
     /// Periodic maintenance (call ~1/s): handshake timeouts → failures,
-    /// flow expiry.
+    /// flow expiry, and once a minute the decay rules (see [`decay`]),
+    /// whose changes are logged and collected for
+    /// [`Policy::take_decay_events`].
     ///
     /// Also returns outcomes that `decide` produced for retransmissions.
     pub fn tick(&self, now: Instant) -> Vec<Outcome> {
@@ -480,6 +534,7 @@ impl Policy {
             }
         }
         flows.expire(now, self.options.flow_ttl);
+        drop(flows);
 
         let mut learning = self.learning.lock();
         let mut outcomes = std::mem::take(&mut learning.pending);
@@ -496,7 +551,41 @@ impl Policy {
         }
         let window = Duration::from_secs(profile.profile.auto.window);
         learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
+        if learning.maintained_at.is_none_or(|at| now.saturating_duration_since(at) >= MAINTENANCE_INTERVAL) {
+            learning.maintained_at = Some(now);
+            self.apply_decay(&profile, &mut learning);
+        }
         outcomes
+    }
+
+    fn apply_decay(&self, profile: &CompiledProfile, learning: &mut Learning) {
+        let rules = DecayRules::from_config(&profile.profile.auto);
+        let events = learning.store.maintain(self.unix_now(), &rules);
+        for event in &events {
+            match event {
+                DecayEvent::Deescalated { host, from, to } => {
+                    self.deescalations.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(host = %host, from, to, "quiet period without failures: level lowered");
+                }
+                DecayEvent::Unlisted { host } => {
+                    self.unlisted.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(host = %host, "no failures for a while: removed from the automatic host list");
+                }
+                DecayEvent::Forgotten { host, stale } => {
+                    self.forgotten.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(host = %host, stale, "learned entry forgotten");
+                }
+            }
+        }
+        learning.decay_events.extend(events);
+        let excess = learning.decay_events.len().saturating_sub(MAX_DECAY_EVENTS);
+        learning.decay_events.drain(..excess);
+    }
+
+    /// Changes made by decay since the last call (oldest first, at most
+    /// the latest 1024). Decay runs inside [`Policy::tick`].
+    pub fn take_decay_events(&self) -> Vec<DecayEvent> {
+        std::mem::take(&mut self.learning.lock().decay_events)
     }
 
     /// Records the TTL of an inbound SYN-ACK from `remote` for auto-TTL.
@@ -527,6 +616,11 @@ impl Policy {
 
     pub fn learned(&self) -> Vec<LearnedEntry> {
         self.learning.lock().store.entries()
+    }
+
+    /// Learned entries with their decay state, sorted by host.
+    pub fn learned_detailed(&self) -> Vec<(LearnedEntry, DecayState)> {
+        self.learning.lock().store.detailed()
     }
 
     /// Forgets one host (or everything with None). Returns entries removed.
@@ -570,6 +664,9 @@ impl Policy {
             successes: self.successes.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             escalations: self.escalations.load(Ordering::Relaxed),
+            deescalations: self.deescalations.load(Ordering::Relaxed),
+            unlisted: self.unlisted.load(Ordering::Relaxed),
+            forgotten: self.forgotten.load(Ordering::Relaxed),
         }
     }
 
@@ -768,12 +865,18 @@ impl Policy {
         }
         self.successes.fetch_add(1, Ordering::Relaxed);
         if let Some(mut entry) = learning.store.get(host).cloned() {
-            let now = unix_now();
+            let mut decay = learning.store.decay(host).copied().unwrap_or_default();
+            let now = self.unix_now();
             entry.successes = entry.successes.saturating_add(1);
             entry.failures = 0;
             entry.last_success = Some(now);
             entry.updated = now;
-            learning.store.upsert(entry);
+            // Only a success at (or below) the current level shows that the
+            // current level is enough.
+            if state.level.is_some_and(|l| l <= entry.level) {
+                decay.streak = decay.streak.saturating_add(1);
+            }
+            learning.store.upsert_with(entry, decay);
         }
         vec![Self::outcome(state, host.to_string(), OutcomeKind::Success)]
     }
@@ -781,6 +884,11 @@ impl Policy {
     /// Counts a failure for the flow's host and escalates or auto-lists it
     /// once `auto.fail-threshold` failures happened within `auto.window`
     /// (auto-listing also needs one failure that is not a redirect).
+    ///
+    /// Hosts on probation skip the threshold: a host that fails right below
+    /// the level it was de-escalated from goes straight back to it, and an
+    /// expired auto-listed host is listed again on its first failure (see
+    /// [`decay`]).
     #[allow(clippy::too_many_arguments)]
     fn record_failure(
         &self,
@@ -807,10 +915,50 @@ impl Policy {
 
         let chain_len = profile.rule(state.rule).chain.len().max(1);
         let entry = learning.store.get(host).cloned();
+        let mut decay = learning.store.decay(host).copied().unwrap_or_default();
         let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
         if !observing && state.level.is_some_and(|l| l < current) {
             // Another flow already escalated this host; this failure belongs
             // to the old level.
+            return outcomes;
+        }
+        let unix = self.unix_now();
+
+        // Probation after a de-escalation: back to the proven level at once.
+        if !observing
+            && state.level == Some(current)
+            && let Some(mut entry) = entry.clone()
+            && let Some(to) = decay.proven.map(|proven| proven.min(chain_len - 1))
+            && to > current
+        {
+            learning.windows.remove(host);
+            entry.level = to;
+            entry.failures = 0;
+            entry.last_failure = Some(unix);
+            entry.updated = unix;
+            decay.proven = None;
+            decay.probe_failed(unix);
+            learning.store.upsert_with(entry, decay);
+            self.escalations.fetch_add(1, Ordering::Relaxed);
+            outcomes.push(Self::outcome(state, host.to_string(), OutcomeKind::Escalated { from: current, to }));
+            return outcomes;
+        }
+        // Probation after expiry: listed again at once (redirects never list).
+        if observing
+            && evidence == Evidence::Strong
+            && decay.was_listed
+            && let Some(mut entry) = entry.clone()
+            && !entry.auto_listed
+        {
+            learning.windows.remove(host);
+            entry.auto_listed = true;
+            entry.failures = 0;
+            entry.last_failure = Some(unix);
+            entry.updated = unix;
+            decay.was_listed = false;
+            decay.probe_failed(unix);
+            learning.store.upsert_with(entry, decay);
+            outcomes.push(Self::outcome(state, host.to_string(), OutcomeKind::AutoListed));
             return outcomes;
         }
 
@@ -824,21 +972,25 @@ impl Policy {
         w.strong += u32::from(evidence == Evidence::Strong);
         let (count, strong) = (w.count, w.strong);
         let reached = count >= p.auto.fail_threshold.max(1);
-        let unix = unix_now();
 
         if observing {
             if reached && strong > 0 && !entry.as_ref().is_some_and(|e| e.auto_listed) {
                 learning.windows.remove(host);
-                learning.store.upsert(LearnedEntry {
-                    host: host.to_string(),
-                    level: entry.as_ref().map_or(0, |e| e.level),
-                    auto_listed: true,
-                    successes: entry.as_ref().map_or(0, |e| e.successes),
-                    failures: 0,
-                    last_success: entry.as_ref().and_then(|e| e.last_success),
-                    last_failure: Some(unix),
-                    updated: unix,
-                });
+                decay.was_listed = false;
+                decay.restart(unix);
+                learning.store.upsert_with(
+                    LearnedEntry {
+                        host: host.to_string(),
+                        level: entry.as_ref().map_or(0, |e| e.level),
+                        auto_listed: true,
+                        successes: entry.as_ref().map_or(0, |e| e.successes),
+                        failures: 0,
+                        last_success: entry.as_ref().and_then(|e| e.last_success),
+                        last_failure: Some(unix),
+                        updated: unix,
+                    },
+                    decay,
+                );
                 outcomes.push(Self::outcome(state, host.to_string(), OutcomeKind::AutoListed));
             }
             return outcomes;
@@ -862,10 +1014,13 @@ impl Policy {
         entry.failures = count;
         entry.last_failure = Some(unix);
         entry.updated = unix;
+        decay.streak = 0;
         if escalate {
             learning.windows.remove(host);
             entry.level = current + 1;
             entry.failures = 0;
+            decay.proven = None;
+            decay.restart(unix);
             self.escalations.fetch_add(1, Ordering::Relaxed);
             outcomes.push(Self::outcome(
                 state,
@@ -873,7 +1028,7 @@ impl Policy {
                 OutcomeKind::Escalated { from: current, to: current + 1 },
             ));
         }
-        learning.store.upsert(entry);
+        learning.store.upsert_with(entry, decay);
         outcomes
     }
 }

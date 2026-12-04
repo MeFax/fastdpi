@@ -9,11 +9,18 @@
 //!     "turkey": {
 //!       "discord.com": { "level": 1, "auto_listed": false, "successes": 12,
 //!                        "failures": 0, "last_success": 1764300000,
-//!                        "last_failure": 1764200000, "updated": 1764300000 }
+//!                        "last_failure": 1764200000, "updated": 1764300000,
+//!                        "since": 1764250000, "streak": 4, "proven": 2,
+//!                        "was_listed": false, "backoff": 1 }
 //!     } } }
 //! ```
+//!
+//! `since`, `streak`, `proven`, `was_listed` and `backoff` are the
+//! [`DecayState`] (see [`crate::decay`]). They are optional: files written
+//! before decay existed load with defaults, and older readers ignore them.
 
 use crate::PolicyError;
+use crate::decay::{self, DecayEvent, DecayRules, DecayState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -53,23 +60,47 @@ struct StoredEntry {
     last_failure: Option<u64>,
     #[serde(default)]
     updated: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    streak: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proven: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    was_listed: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    backoff: u8,
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 impl StoredEntry {
-    fn into_entry(self, host: String) -> LearnedEntry {
-        LearnedEntry {
-            host,
-            level: self.level,
-            auto_listed: self.auto_listed,
-            successes: self.successes,
-            failures: self.failures,
-            last_success: self.last_success,
-            last_failure: self.last_failure,
-            updated: self.updated,
+    fn into_record(self, host: String) -> Record {
+        Record {
+            entry: LearnedEntry {
+                host,
+                level: self.level,
+                auto_listed: self.auto_listed,
+                successes: self.successes,
+                failures: self.failures,
+                last_success: self.last_success,
+                last_failure: self.last_failure,
+                updated: self.updated,
+            },
+            decay: DecayState {
+                since: self.since,
+                streak: self.streak,
+                proven: self.proven,
+                was_listed: self.was_listed,
+                backoff: self.backoff.min(decay::MAX_BACKOFF),
+            },
         }
     }
 
-    fn from_entry(e: &LearnedEntry) -> Self {
+    fn from_record(r: &Record) -> Self {
+        let (e, d) = (&r.entry, &r.decay);
         Self {
             level: e.level,
             auto_listed: e.auto_listed,
@@ -78,8 +109,20 @@ impl StoredEntry {
             last_success: e.last_success,
             last_failure: e.last_failure,
             updated: e.updated,
+            since: d.since,
+            streak: d.streak,
+            proven: d.proven,
+            was_listed: d.was_listed,
+            backoff: d.backoff,
         }
     }
+}
+
+/// An entry with its decay bookkeeping.
+#[derive(Debug, Clone)]
+struct Record {
+    entry: LearnedEntry,
+    decay: DecayState,
 }
 
 type Namespace = BTreeMap<String, StoredEntry>;
@@ -95,7 +138,7 @@ struct LearnedFile {
 #[derive(Debug, Clone)]
 pub struct LearnedStore {
     profile: String,
-    entries: HashMap<String, LearnedEntry>,
+    entries: HashMap<String, Record>,
     /// Namespaces of the other profiles, written back untouched on save.
     others: BTreeMap<String, Namespace>,
     dirty: bool,
@@ -156,13 +199,43 @@ impl LearnedStore {
     }
 
     pub fn get(&self, host: &str) -> Option<&LearnedEntry> {
-        self.entries.get(host)
+        self.entries.get(host).map(|r| &r.entry)
     }
 
-    /// Inserts or updates (marks dirty).
+    /// Decay bookkeeping of a host.
+    pub fn decay(&self, host: &str) -> Option<&DecayState> {
+        self.entries.get(host).map(|r| &r.decay)
+    }
+
+    /// Inserts or updates (marks dirty). An existing host keeps its decay
+    /// state; a new one starts with the default.
     pub fn upsert(&mut self, entry: LearnedEntry) {
-        self.entries.insert(entry.host.clone(), entry);
+        match self.entries.get_mut(&entry.host) {
+            Some(record) => record.entry = entry,
+            None => {
+                self.entries.insert(entry.host.clone(), Record { entry, decay: DecayState::default() });
+            }
+        }
         self.dirty = true;
+    }
+
+    /// Inserts or updates an entry together with its decay state.
+    pub fn upsert_with(&mut self, entry: LearnedEntry, decay: DecayState) {
+        self.entries.insert(entry.host.clone(), Record { entry, decay });
+        self.dirty = true;
+    }
+
+    /// Applies the decay rules at `now` (Unix seconds): lowers levels,
+    /// unlists and forgets entries. Returns what changed.
+    pub fn maintain(&mut self, now: u64, rules: &DecayRules) -> Vec<DecayEvent> {
+        let mut events = Vec::new();
+        let before = self.entries.len();
+        self.entries.retain(|_, r| decay::maintain(&mut r.entry, &mut r.decay, now, rules, &mut events));
+        if !events.is_empty() || self.entries.len() != before {
+            self.dirty = true;
+        }
+        events.sort_by(|a, b| a.host().cmp(b.host()));
+        events
     }
 
     pub fn remove(&mut self, host: &str) -> bool {
@@ -180,8 +253,15 @@ impl LearnedStore {
 
     /// Entries of the current namespace sorted by host.
     pub fn entries(&self) -> Vec<LearnedEntry> {
-        let mut entries: Vec<LearnedEntry> = self.entries.values().cloned().collect();
+        let mut entries: Vec<LearnedEntry> = self.entries.values().map(|r| r.entry.clone()).collect();
         entries.sort_by(|a, b| a.host.cmp(&b.host));
+        entries
+    }
+
+    /// Entries with their decay state, sorted by host.
+    pub fn detailed(&self) -> Vec<(LearnedEntry, DecayState)> {
+        let mut entries: Vec<_> = self.entries.values().map(|r| (r.entry.clone(), r.decay)).collect();
+        entries.sort_by(|a, b| a.0.host.cmp(&b.0.host));
         entries
     }
 
@@ -224,13 +304,13 @@ impl LearnedStore {
     }
 
     fn namespace(&self) -> Namespace {
-        self.entries.iter().map(|(host, e)| (host.clone(), StoredEntry::from_entry(e))).collect()
+        self.entries.iter().map(|(host, r)| (host.clone(), StoredEntry::from_record(r))).collect()
     }
 
     /// Moves the current profile's namespace out of `others` into `entries`.
     fn take_namespace(&mut self) {
         let namespace = self.others.remove(&self.profile).unwrap_or_default();
-        self.entries = namespace.into_iter().map(|(host, e)| (host.clone(), e.into_entry(host))).collect();
+        self.entries = namespace.into_iter().map(|(host, e)| (host.clone(), e.into_record(host))).collect();
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -346,6 +426,68 @@ mod tests {
         std::fs::write(&path, r#"{"version": 99, "profiles": {}}"#).unwrap();
         assert!(LearnedStore::load(&path, "default").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn files_without_decay_state_still_load() {
+        let path = temp_file("v1");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Written by a build that predates decay.
+        std::fs::write(
+            &path,
+            r#"{ "version": 1, "profiles": { "default": {
+                "discord.com": { "level": 2, "auto_listed": false, "successes": 3, "failures": 1,
+                                 "last_success": 1700000000, "updated": 1700000000 },
+                "blocked.test": { "level": 0, "auto_listed": true, "updated": 1700000000 }
+            } } }"#,
+        )
+        .unwrap();
+        let store = LearnedStore::load(&path, "default").unwrap();
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get("discord.com").unwrap().level, 2);
+        assert_eq!(store.decay("discord.com"), Some(&DecayState::default()));
+        assert!(store.get("blocked.test").unwrap().auto_listed);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn decay_state_round_trips_and_survives_upsert() {
+        let path = temp_file("decay");
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        let state = DecayState { since: Some(20), streak: 4, proven: Some(3), was_listed: true, backoff: 2 };
+        store.upsert_with(entry("a.com", 2), state);
+        store.upsert(entry("b.com", 1));
+        // A plain upsert (as the CLI does) keeps what decay knows.
+        store.upsert(LearnedEntry { successes: 9, ..entry("a.com", 2) });
+        assert_eq!(store.decay("a.com"), Some(&state));
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"proven\": 3") && text.contains("\"backoff\": 2"), "{text}");
+
+        let store = LearnedStore::load(&path, "default").unwrap();
+        assert_eq!(store.decay("a.com"), Some(&state));
+        assert_eq!(store.get("a.com").unwrap().successes, 9);
+        assert_eq!(store.decay("b.com"), Some(&DecayState::default()));
+        assert_eq!(store.detailed().iter().map(|(e, _)| e.host.as_str()).collect::<Vec<_>>(), ["a.com", "b.com"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn maintenance_marks_dirty_only_on_change() {
+        let rules = DecayRules { decay_after: 100, decay_successes: 1, hostlist_expire: 0, forget_after: 1000 };
+        let mut store = LearnedStore::in_memory("p");
+        store.upsert_with(entry("a.com", 1), DecayState { streak: 1, ..DecayState::changed_at(10) });
+        store.save().unwrap();
+        assert!(store.maintain(50, &rules).is_empty());
+        assert!(!store.is_dirty());
+        let events = store.maintain(110, &rules);
+        assert_eq!(events, [DecayEvent::Deescalated { host: "a.com".into(), from: 1, to: 0 }]);
+        assert!(store.is_dirty());
+        assert_eq!(store.get("a.com").unwrap().level, 0);
+        // Unseen since 10: forgotten.
+        let events = store.maintain(2000, &rules);
+        assert_eq!(events, [DecayEvent::Forgotten { host: "a.com".into(), stale: true }]);
+        assert!(store.is_empty());
     }
 
     #[test]
