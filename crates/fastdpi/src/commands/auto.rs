@@ -304,6 +304,22 @@ fn outcome_text(outcome: &ProbeOutcome) -> String {
     }
 }
 
+/// What to try when no candidate passed. Every candidate has been tried by
+/// then (the tuner only stops early at a winner), so `--full` cannot help.
+fn no_winner_hint(report: &TuneReport) -> String {
+    let tuned = report.targets.iter().filter(|(d, ip)| ip.is_some() && !report.already_ok.contains(d)).count();
+    let partial = report.results.iter().any(|r| r.successes > 0);
+    let mut hint = String::new();
+    if tuned > 1 && partial {
+        hint.push_str(
+            "some candidates worked for some of the domains: tune them one at a time (`fastdpi auto DOMAIN`, \
+             then `--base auto` for the next so the first result is kept); ",
+        );
+    }
+    hint.push_str("if `fastdpi check DOMAIN` reports an IP block, no DPI strategy can help");
+    hint
+}
+
 /// Where the winning strategy goes for one tuned domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Placement {
@@ -525,12 +541,7 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
         println!("{table}");
     }
     let Some(best) = &report.best else {
-        let mut hint = String::new();
-        if !args.full {
-            hint.push_str("try every candidate with --full; ");
-        }
-        hint.push_str("if `fastdpi check DOMAIN` reports an IP block, no DPI strategy can help");
-        return Err(Failure::new("no candidate unblocked every domain").hint(hint).into());
+        return Err(Failure::new("no candidate unblocked every domain").hint(no_winner_hint(report)).into());
     };
     ui::success(format!("best strategy: {}", p.cyan(best)));
     if !report.alternatives.is_empty() {
@@ -673,6 +684,22 @@ mod tests {
             best: Some("split(1)".into()),
             alternatives: vec!["disorder(1)".into()],
         }
+    }
+
+    #[test]
+    fn the_hint_without_a_winner_never_suggests_full() {
+        let mut report = report_for(&[("a.example", Some([192, 0, 2, 1])), ("b.example", Some([192, 0, 2, 2]))], &[]);
+        report.best = None;
+        report.alternatives.clear();
+        report.results =
+            vec![CandidateResult { strategy: "split(1)".into(), successes: 0, total: 4, avg_latency_ms: None }];
+        let hint = no_winner_hint(&report);
+        assert!(!hint.contains("--full") && hint.contains("IP block") && !hint.contains("one at a time"), "{hint}");
+        report.results[0].successes = 2;
+        assert!(no_winner_hint(&report).contains("one at a time"));
+        // A single tuned domain: nothing to split.
+        report.already_ok = vec!["b.example".into()];
+        assert!(!no_winner_hint(&report).contains("one at a time"));
     }
 
     #[test]
