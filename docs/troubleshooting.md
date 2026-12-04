@@ -210,7 +210,11 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
 - `auto`: successes, failures, `stalls` (desynced TLS connections that went
   quiet below `auto.success-bytes`), escalations and de-escalations.
 - `learned`: learned hosts, `unlisted` hosts, tracked flows; then errors
-  (when non-zero), plugins and the WinDivert DLL in use.
+  (when non-zero), plugins and the WinDivert DLL in use. The `plugins` row
+  adds, once they happen, first flights judged without the plugins because
+  they were `busy` with another call, and outcomes not given to `on_result`
+  because too many were waiting (`results dropped`); see
+  [plugins.md](plugins.md#on_connectionev).
 
 `status --json` has the same counters. If `desynced` stays at 0 while you
 load a blocked site, see [A site is not targeted](#a-site-is-not-targeted).

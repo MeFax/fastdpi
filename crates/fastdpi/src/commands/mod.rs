@@ -264,7 +264,12 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
     if s.errors > 0 || s.panics > 0 {
         rows.push(("errors", p.red(format!("{} errors · {} panics", c(s.errors), c(s.panics)))));
     }
-    let plugins = if status.plugins.is_empty() { p.dim("none") } else { status.plugins.join(", ") };
+    let mut plugins = if status.plugins.is_empty() { p.dim("none") } else { status.plugins.join(", ") };
+    if s.plugin_busy > 0 || s.plugin_results_dropped > 0 {
+        // Plugins too slow for the traffic: decisions made without them,
+        // outcomes they were not told about.
+        plugins = [plugins, warn("busy", s.plugin_busy), warn("results dropped", s.plugin_results_dropped)].join(&dot);
+    }
     rows.push(("plugins", plugins));
     if let Some(dll) = &status.windivert {
         rows.push(("driver", format!("{dll}{}{} workers", dot, status.workers)));
@@ -310,6 +315,10 @@ mod tests {
         assert!(busy.contains("reached the server 3") && busy.contains("stalls 4"), "{busy}");
         assert!(busy.contains("reassembly: reassembled 5 · timed out 6"), "{busy}");
         assert!(busy.contains("passive DPI dropped 7"), "{busy}");
+        assert!(!busy.contains("results dropped"), "{busy}");
+        (status.stats.plugin_busy, status.stats.plugin_results_dropped) = (8, 9);
+        let slow = text(&status);
+        assert!(slow.contains("plugins: none · busy 8 · results dropped 9"), "{slow}");
 
         // `status --json` prints the status as it is: every counter, by name.
         let json = serde_json::to_value(&status).unwrap();
