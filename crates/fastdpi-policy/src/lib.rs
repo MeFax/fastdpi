@@ -24,13 +24,21 @@
 //!   [`fastdpi_desync::Plan`]): the fake reached the server, and when only
 //!   its TTL should have stopped it, the hop estimate for that address is
 //!   lowered below that TTL ([`Policy::hops`]).
-//! * **Successes**: a ServerHello that answers the real hello; an HTTP
-//!   response that is no block page.
+//! * **Successes**: an HTTP response that is no block page; for TLS, the
+//!   ServerHello when `auto.success-bytes` is 0. Otherwise a desynced TLS
+//!   connection must also *receive* `success-bytes` from the server, or be
+//!   closed by it, because some DPI lets the handshake through and freezes
+//!   the connection after ~16 KB. One that goes quiet for
+//!   [`PolicyOptions::stall_timeout`] below that is a failure ("stalled");
+//!   one the client closes, or that is still receiving after
+//!   [`PolicyOptions::confirm_timeout`], says nothing either way. The engine
+//!   feeds the server's progress with [`Signal::Data`] from a sampled
+//!   kernel filter (see [`filter`]).
 //!
 //! After `auto.fail-threshold` failures within `auto.window` the host moves
 //! one level up the chain. A non-targeted host that fails while
 //! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
-//! alone never auto-list a host. Successes reset the failure
+//! and stalls alone never auto-list a host. Successes reset the failure
 //! counter. Learned state persists in a [`LearnedStore`].
 //!
 //! Learning decays ([`decay`]): a quiet period with successes lowers a level
@@ -49,7 +57,7 @@ use fastdpi_hostlist::{HostFilter, HostList};
 use fastdpi_packet::FlowKey;
 use fastdpi_proto::tls::SessionId;
 use fastdpi_proto::{L7, Protocol};
-use flows::{FlowState, FlowTable, MAX_FAKES, RuleKind};
+use flows::{Confirm, FlowState, FlowTable, MAX_FAKES, RuleKind};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -271,6 +279,13 @@ pub enum Signal {
     Reset,
     /// HTTP response head received (status, Location).
     HttpResponse { status: u16, location: Option<String> },
+    /// A segment of the server's stream: `len` payload bytes at sequence
+    /// number `seq`, with FIN when the server closed its side. Send it for
+    /// the answer itself too (right after its `ServerHello`), so progress is
+    /// counted from there.
+    Data { seq: u32, len: u32, fin: bool },
+    /// The client closed or reset the connection.
+    ClientClosed,
     /// Flow closed / forgotten.
     Closed,
 }
@@ -323,6 +338,9 @@ pub struct PolicyStats {
     /// Fakes the server answered (they echoed in its ServerHello).
     #[serde(default)]
     pub fakes_reached: u64,
+    /// Desynced TLS connections that went quiet below `auto.success-bytes`.
+    #[serde(default)]
+    pub stalls: u64,
 }
 
 /// Tunables that are not part of the profile.
@@ -334,11 +352,27 @@ pub struct PolicyOptions {
     pub flow_ttl: Duration,
     /// Max tracked flows (oldest evicted).
     pub max_flows: usize,
+    /// A connection that got an answer but not yet `auto.success-bytes`,
+    /// and whose server sent nothing more for this long, has stalled.
+    pub stall_timeout: Duration,
+    /// Such a connection that keeps receiving but stays below
+    /// `auto.success-bytes` this long after the answer is let go without a
+    /// verdict. Must be shorter than `flow_ttl`.
+    pub confirm_timeout: Duration,
 }
 
 impl Default for PolicyOptions {
+    /// The stall timeout is above the 10 s after which Chromium closes a
+    /// preconnected socket it did not use, so such a socket is closed (and
+    /// let go) before it could count as stalled.
     fn default() -> Self {
-        Self { handshake_timeout: Duration::from_secs(5), flow_ttl: Duration::from_secs(60), max_flows: 65536 }
+        Self {
+            handshake_timeout: Duration::from_secs(5),
+            flow_ttl: Duration::from_secs(60),
+            max_flows: 65536,
+            stall_timeout: Duration::from_secs(15),
+            confirm_timeout: Duration::from_secs(45),
+        }
     }
 }
 
@@ -362,6 +396,7 @@ pub struct Policy {
     unlisted: AtomicU64,
     forgotten: AtomicU64,
     fakes_reached: AtomicU64,
+    stalls: AtomicU64,
     /// Seconds added to the wall clock; only tests move it.
     clock_skew: AtomicU64,
 }
@@ -408,6 +443,11 @@ enum Evidence {
     /// the server's (or a shortener's) business far more often than the
     /// censor's.
     Redirect,
+    /// A desynced connection that stopped (or was reset) after the answer
+    /// but before `auto.success-bytes`. Counts towards escalating, never
+    /// auto-lists: a connection can also go quiet because the server had
+    /// nothing more to say.
+    Stall,
 }
 
 fn unix_now() -> u64 {
@@ -450,6 +490,7 @@ impl Policy {
             unlisted: AtomicU64::new(0),
             forgotten: AtomicU64::new(0),
             fakes_reached: AtomicU64::new(0),
+            stalls: AtomicU64::new(0),
             clock_skew: AtomicU64::new(0),
         }
     }
@@ -528,7 +569,7 @@ impl Policy {
         }
     }
 
-    /// Feeds an inbound observation for `flow` (normalized, local = this host).
+    /// Feeds an observation for `flow` (normalized, local = this host).
     /// Unknown flows are ignored (returns empty).
     pub fn on_signal(&self, flow: &FlowKey, signal: Signal, now: Instant) -> Vec<Outcome> {
         let profile = self.profile.load();
@@ -544,45 +585,74 @@ impl Policy {
             return Vec::new();
         }
         let mut reached = None;
-        let verdict: Result<(), (String, Evidence)> = match (&signal, state.rule) {
-            (Signal::ServerHello { session_id }, RuleKind::Tls) => {
-                match session_id.and_then(|echo| state.answered_fake(echo)) {
-                    Some(fake) => {
-                        reached = Some(fake);
-                        let reason = match fake.ttl_only {
-                            Some(ttl) => format!("fake reached the server (ttl {ttl})"),
-                            None => "fake reached the server".to_string(),
-                        };
-                        Err((reason, Evidence::Strong))
+        let verdict: Result<(), (String, Evidence)> = if let Some(confirm) = state.confirm.as_mut() {
+            // Answered; waiting for enough data to call it a success.
+            match signal {
+                Signal::Data { seq, len, fin } => {
+                    confirm.advance(seq, len, now);
+                    // A FIN means the server said everything it had to say.
+                    if !fin && confirm.progress < auto.success_bytes {
+                        return Vec::new();
                     }
-                    None => Ok(()),
+                    Ok(())
                 }
-            }
-            (Signal::HttpResponse { status, location }, RuleKind::Http) => {
-                match blockpage::classify_response(
-                    *status,
-                    location.as_deref(),
-                    state.host.as_deref().map(rules::host_of),
-                ) {
-                    Some(blocked) if blocked.redirect => Err((blocked.reason, Evidence::Redirect)),
-                    Some(blocked) => Err((blocked.reason, Evidence::Strong)),
-                    None => Ok(()),
+                Signal::Reset if auto.reset_is_failure => {
+                    Err((format!("connection reset after {} bytes", confirm.progress), Evidence::Stall))
                 }
+                Signal::Reset | Signal::ClientClosed => {
+                    state.resolved = true;
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
             }
-            (Signal::Reset, _) if auto.reset_is_failure => Err(("connection reset by peer".into(), Evidence::Strong)),
-            (Signal::Reset, _) => {
-                state.resolved = true;
-                return Vec::new();
+        } else {
+            match (&signal, state.rule) {
+                (Signal::ServerHello { session_id }, RuleKind::Tls) => {
+                    match session_id.and_then(|echo| state.answered_fake(echo)) {
+                        Some(fake) => {
+                            reached = Some(fake);
+                            let reason = match fake.ttl_only {
+                                Some(ttl) => format!("fake reached the server (ttl {ttl})"),
+                                None => "fake reached the server".to_string(),
+                            };
+                            Err((reason, Evidence::Strong))
+                        }
+                        None if auto.success_bytes > 0 && !state.observing() => {
+                            state.confirm = Some(Confirm::new(now));
+                            return Vec::new();
+                        }
+                        None => Ok(()),
+                    }
+                }
+                (Signal::HttpResponse { status, location }, RuleKind::Http) => {
+                    // Flows carry the learning key (`host#rule`); compare sites
+                    // by the plain host.
+                    let host = state.host.as_deref().map(rules::host_of);
+                    match blockpage::classify_response(*status, location.as_deref(), host) {
+                        Some(blocked) if blocked.redirect => Err((blocked.reason, Evidence::Redirect)),
+                        Some(blocked) => Err((blocked.reason, Evidence::Strong)),
+                        None => Ok(()),
+                    }
+                }
+                (Signal::Reset, _) if auto.reset_is_failure => {
+                    Err(("connection reset by peer".into(), Evidence::Strong))
+                }
+                (Signal::Reset, _) => {
+                    state.resolved = true;
+                    return Vec::new();
+                }
+                // A ServerHello on an HTTP flow or a response on a TLS flow says
+                // nothing about the request fastdpi touched; data before the
+                // answer and a client closing before it are left to the
+                // handshake timeout.
+                _ => return Vec::new(),
             }
-            // A ServerHello on an HTTP flow or a response on a TLS flow says
-            // nothing about the request fastdpi touched.
-            _ => return Vec::new(),
         };
         state.resolved = true;
         let snapshot = state.clone();
         if let Some(fake) = reached {
             self.fakes_reached.fetch_add(1, Ordering::Relaxed);
-            let host = snapshot.host.as_deref().unwrap_or("?");
+            let host = snapshot.host.as_deref().map_or("?", rules::host_of);
             match fake.ttl_only {
                 Some(ttl) => {
                     let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
@@ -637,10 +707,31 @@ impl Policy {
         let mut flows = self.flows.lock();
         let mut stalled = Vec::new();
         for (key, state) in flows.iter_mut() {
-            if !state.resolved && now.saturating_duration_since(state.hello_at) >= self.options.handshake_timeout {
+            if state.resolved {
+                continue;
+            }
+            let since = |at: Instant| now.saturating_duration_since(at);
+            let failure = match &state.confirm {
+                None if since(state.hello_at) >= self.options.handshake_timeout => {
+                    Some(("no answer (timeout)".to_string(), Evidence::Strong))
+                }
+                Some(c) if since(c.progress_at) >= self.options.stall_timeout => {
+                    Some((format!("stalled after {} bytes", c.progress), Evidence::Stall))
+                }
+                Some(c) if since(c.since) >= self.options.confirm_timeout => {
+                    // Still receiving, just slowly: no verdict.
+                    state.resolved = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some((reason, evidence)) = failure {
                 state.resolved = true;
+                if evidence == Evidence::Stall {
+                    self.stalls.fetch_add(1, Ordering::Relaxed);
+                }
                 if state.failed_at_level != Some(state.failure_level()) {
-                    stalled.push((*key, state.clone()));
+                    stalled.push((*key, state.clone(), reason, evidence));
                 }
             }
         }
@@ -649,16 +740,8 @@ impl Policy {
 
         let mut learning = self.learning.lock();
         let mut outcomes = std::mem::take(&mut learning.pending);
-        for (key, state) in stalled {
-            outcomes.extend(self.record_failure(
-                &profile,
-                &mut learning,
-                &state,
-                &key,
-                "no answer (timeout)",
-                Evidence::Strong,
-                now,
-            ));
+        for (key, state, reason, evidence) in stalled {
+            outcomes.extend(self.record_failure(&profile, &mut learning, &state, &key, &reason, evidence, now));
         }
         let window = Duration::from_secs(profile.profile.auto.window);
         learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
@@ -791,6 +874,7 @@ impl Policy {
             unlisted: self.unlisted.load(Ordering::Relaxed),
             forgotten: self.forgotten.load(Ordering::Relaxed),
             fakes_reached: self.fakes_reached.load(Ordering::Relaxed),
+            stalls: self.stalls.load(Ordering::Relaxed),
         }
     }
 
@@ -939,6 +1023,7 @@ impl Policy {
             last_seen: meta.now,
             session_id,
             fakes: Vec::new(),
+            confirm: None,
         };
         flows.insert(meta.flow, state, meta.now, self.options.flow_ttl);
     }

@@ -23,14 +23,16 @@
 //! * **hold timer** – re-injects held first flights (below) whose rest did
 //!   not arrive within 150 ms, unchanged and in order.
 //! * **sniffer** – `recv` on the *sniff* handle (SNIFF|RECV_ONLY): RST,
-//!   ServerHello (with the session id it echoes) and HTTP response →
-//!   `Policy::on_signal`.
+//!   ServerHello (with the session id it echoes), HTTP response, a sample of
+//!   the server's segments and its FIN (how far its answer got, for
+//!   `auto.success-bytes`), and the client's FIN or RST → `Policy::on_signal`.
 //! * **socket tracker** – only when `needs_process_info`: SOCKET layer
 //!   CONNECT/BIND/CLOSE events → `(protocol, local port) → pid` table. Misses
 //!   fall back to `fastdpi_sys::netstat`.
 //! * **maintenance** – every second: `Policy::tick`, periodic
 //!   `save_learned` (every 30 s when dirty), DNS map expiry, expiry of
-//!   finished flows.
+//!   finished flows; every 30 s, whether the IPv6 DNS upstream has a route
+//!   (IPv6 queries are only redirected while it has).
 //! * **anti-cheat guard** – every 2 s (when `anticheat.mode = pause`):
 //!   process snapshot; while a listed process runs the engine is *paused*
 //!   (all WinDivert handles closed; with `unload-driver` the `WinDivert`
@@ -191,6 +193,9 @@ pub struct Stats {
     /// estimate for that server is lowered) or their fooling.
     #[serde(default)]
     pub fakes_reached: u64,
+    /// Desynced TLS connections that went quiet below `auto.success-bytes`.
+    #[serde(default)]
+    pub stalls: u64,
     pub tracked_flows: u64,
     pub learned_hosts: u64,
 }

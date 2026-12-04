@@ -20,7 +20,16 @@ fn base_profile() -> Profile {
     p.targets.lists = vec!["discord".into()];
     p.targets.domains = vec!["blocked.test".into()];
     p.targets.exclude = vec!["safe.blocked.test".into()];
-    p.auto = AutoConfig { enabled: true, learn: true, fail_threshold: 2, window: 60, ..AutoConfig::default() };
+    // The ServerHello alone is a success here; success-bytes has its own
+    // tests.
+    p.auto = AutoConfig {
+        enabled: true,
+        learn: true,
+        fail_threshold: 2,
+        window: 60,
+        success_bytes: 0,
+        ..AutoConfig::default()
+    };
     p.tls.strategy = "split(1)".into();
     p.tls.fallback = vec!["disorder(1)".into(), "fake disorder(2)".into()];
     p
@@ -845,6 +854,142 @@ fn fakes_of_a_retransmitted_hello_add_up() {
     assert!(failure_reason(&out).starts_with("fake reached"));
 }
 
+/// A profile where a TLS connection needs `bytes` before it counts.
+fn confirming_policy(bytes: u32) -> Policy {
+    let mut p = base_profile();
+    p.auto.success_bytes = bytes;
+    policy_with(p)
+}
+
+fn data(seq: u32, len: u32) -> Signal {
+    Signal::Data { seq, len, fin: false }
+}
+
+#[test]
+fn success_waits_for_enough_data() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    assert!(policy.on_signal(&f, HELLO, now).is_empty(), "the ServerHello alone is not enough");
+    // The answer starts at 5000; samples arrive out of order and repeat.
+    assert!(policy.on_signal(&f, data(5000, 1400), now).is_empty());
+    assert!(policy.on_signal(&f, data(5000 + 20_000, 1400), now).is_empty());
+    assert!(policy.on_signal(&f, data(5000 + 10_000, 1400), now).is_empty());
+    assert!(policy.on_signal(&f, data(4000, 1400), now).is_empty(), "before the answer");
+    let out = policy.on_signal(&f, data(5000 + 31_400, 1400), now + SECOND);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+    assert!(policy.on_signal(&f, data(5000 + 40_000, 1400), now).is_empty(), "counted once");
+    assert!(policy.tick(now + 60 * SECOND).is_empty());
+    assert_eq!((policy.stats().successes, policy.stats().stalls), (1, 0));
+
+    // Sequence numbers wrap around.
+    let g = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(g, 1, now), &tls("discord.com"));
+    policy.on_signal(&g, HELLO, now);
+    policy.on_signal(&g, data(u32::MAX - 1000, 1400), now);
+    let out = policy.on_signal(&g, data(40_000, 1400), now);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+}
+
+#[test]
+fn a_connection_that_freezes_after_the_handshake_is_a_failure() {
+    // TSPU-style: the handshake and ~16 KB get through, then nothing.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let stall = policy.options.stall_timeout;
+    for (i, port) in [1u16, 2].into_iter().enumerate() {
+        let t = now + SECOND * (i as u32);
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, t), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, t);
+        policy.on_signal(&f, data(100, 1400), t);
+        policy.on_signal(&f, data(100 + 14_000, 1400), t + SECOND);
+        assert!(policy.tick(t + stall).is_empty(), "quiet for less than the stall timeout");
+        let out = policy.tick(t + SECOND + stall);
+        assert_eq!(failure_reason(&out), "stalled after 15400 bytes");
+        if i == 1 {
+            assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
+        }
+    }
+    assert_eq!(policy.stats().stalls, 2);
+
+    // A stall never auto-lists a host on its own: observed (untargeted)
+    // connections are not held to success-bytes at all.
+    let f = flow(3, "203.0.113.6:443");
+    assert_eq!(pass_reason(&policy.decide(&meta(f, 1, now), &tls("fine.example"))), PassReason::Observing);
+    assert!(policy.on_signal(&f, HELLO, now).is_empty());
+    assert!(policy.tick(now + 60 * SECOND).iter().all(|o| o.host != "fine.example"));
+}
+
+#[test]
+fn closed_reset_and_slow_connections() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let answered = |port: u16| {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, now);
+        policy.on_signal(&f, data(0, 3000), now);
+        f
+    };
+    // The server closed after a short answer: it said all it had to say.
+    let f = answered(1);
+    let out = policy.on_signal(&f, Signal::Data { seq: 3000, len: 0, fin: true }, now);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+    // The client let go (an unused preconnect): no verdict.
+    let f = answered(2);
+    assert!(policy.on_signal(&f, Signal::ClientClosed, now).is_empty());
+    // A reset after the answer: a (stall) failure, like a reset before it.
+    let f = answered(3);
+    let out = policy.on_signal(&f, Signal::Reset, now);
+    assert_eq!(failure_reason(&out), "connection reset after 3000 bytes");
+    // Still receiving, just slowly: let go without a verdict.
+    let f = answered(4);
+    let step = policy.options.stall_timeout - SECOND;
+    let mut t = now;
+    let mut seq = 3000;
+    while t <= now + policy.options.confirm_timeout {
+        t += step;
+        seq += 500;
+        policy.on_signal(&f, data(seq, 500), t);
+        assert!(policy.tick(t).iter().all(|o| !matches!(o.kind, OutcomeKind::Failure { .. })), "at {t:?}");
+    }
+    assert!(policy.on_signal(&f, data(seq + 50_000, 500), t).is_empty(), "already let go");
+    assert_eq!(policy.stats().stalls, 0);
+    assert_eq!(policy.stats().successes, 1);
+}
+
+#[test]
+fn http_and_zero_success_bytes_keep_the_first_answer() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let h = flow(1, "203.0.113.5:80");
+    policy.decide(&meta(h, 1, now), &http("discord.com"));
+    let out = policy.on_signal(&h, Signal::HttpResponse { status: 200, location: None }, now);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+
+    let policy = confirming_policy(0);
+    let f = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    assert_eq!(policy.on_signal(&f, HELLO, now)[0].kind, OutcomeKind::Success);
+    // Data and close signals for a resolved flow are ignored.
+    assert!(policy.on_signal(&f, data(0, 100), now).is_empty());
+    assert!(policy.on_signal(&f, Signal::ClientClosed, now).is_empty());
+}
+
+#[test]
+fn a_fake_answered_while_waiting_for_data_is_still_caught() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xF1, None)]);
+    let out = policy.on_signal(&f, echo(0xF1), now);
+    assert_eq!(failure_reason(&out), "fake reached the server");
+    assert!(policy.tick(now + 60 * SECOND).is_empty(), "resolved");
+}
+
 #[test]
 fn dns_redirection() {
     let policy = policy_with(base_profile());
@@ -991,7 +1136,7 @@ fn kernel_filters() {
     assert!(!f.divert.contains("udp.DstPort == 53"), "dns off");
     assert!(!f.divert.contains("0x46"), "voice off");
     let sniff = f.sniff.unwrap();
-    assert!(sniff.starts_with("inbound and !loopback and tcp and ((tcp.SrcPort == 443) or (tcp.SrcPort == 80))"));
+    assert!(sniff.starts_with("!loopback and tcp and ((inbound and ((tcp.SrcPort == 443) or (tcp.SrcPort == 80))"));
     assert!(sniff.contains("tcp.Payload[5] == 0x02"));
     assert!(f.socket.is_none());
     assert_eq!(f.divert.matches('(').count(), f.divert.matches(')').count());

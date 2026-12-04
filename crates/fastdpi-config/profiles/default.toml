@@ -98,6 +98,11 @@ hostlist-expire = 2592000  # 30 days without failures unlists an auto-listed
                            # host; within the next 30 days one failure
                            # lists it again
 forget-after = 7776000     # hosts unseen for 90 days are forgotten
+# A desynced HTTPS connection counts as a success only once this many bytes
+# came back (from the ServerHello on), because some DPI lets the handshake
+# through and freezes the connection after ~16 KB. One that stops short and
+# stays open is a failure ("stalled"). 0 = the ServerHello is enough.
+success-bytes = 32768
 
 [anticheat]
 mode = "pause"

@@ -452,6 +452,7 @@ impl Inner {
         stats.deescalations = policy.deescalations;
         stats.unlisted = policy.unlisted;
         stats.fakes_reached = policy.fakes_reached;
+        stats.stalls = policy.stalls;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
         let plugins =
@@ -626,10 +627,11 @@ impl Inner {
                 continue;
             };
             match sniff.recv(&mut buf) {
-                Ok((n, _)) => {
+                Ok((n, addr)) => {
                     let pipeline = &self.pipeline;
-                    let r =
-                        std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.on_sniffed(&buf[..n], Instant::now())));
+                    let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        pipeline.on_sniffed(&buf[..n], addr.outbound(), Instant::now())
+                    }));
                     if r.is_err() {
                         pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
                     }

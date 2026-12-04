@@ -322,3 +322,19 @@ fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
     let strategy: fastdpi_desync::Strategy = Profile::default().tls.strategy.parse().unwrap();
     assert_eq!(fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx).fakes[0].ttl_only, Some(5));
 }
+
+#[test]
+fn the_real_hello_answered_counts_once_enough_data_arrived() {
+    let policy = policy(Profile::default());
+    let server = tls_server();
+    let now = Instant::now();
+    let p = packet(TCP, 50120, "162.159.137.232:443", TLS_CHROME_DISCORD);
+    assert!(matches!(decide(&policy, &p, now), Decision::Desync { .. }));
+    let (echo, first) = answer(&server, TLS_CHROME_DISCORD);
+    assert!(policy.on_signal(&p.flow, echo, now).is_empty(), "the ServerHello alone is not enough");
+    let base = 7_000_000u32;
+    assert!(policy.on_signal(&p.flow, Signal::Data { seq: base, len: first as u32, fin: false }, now).is_empty());
+    let enough = Profile::default().auto.success_bytes;
+    let out = policy.on_signal(&p.flow, Signal::Data { seq: base + enough, len: 1, fin: false }, now);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+}

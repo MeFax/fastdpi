@@ -505,6 +505,14 @@ pub struct AutoConfig {
     /// Seconds after which a learned host that was neither reached nor
     /// failed is forgotten (0 = never).
     pub forget_after: u64,
+    /// Bytes a desynced TLS connection must receive from the server, counted
+    /// from its ServerHello, before it counts as a success (0 = the
+    /// ServerHello alone is enough). Some DPI lets the handshake through and
+    /// freezes the connection after about 16 KB (Russia's TSPU), so a
+    /// ServerHello proves little; set this above what such DPI lets through.
+    /// A connection that goes quiet below it while still open counts as a
+    /// failure ("stalled"); one the server closes counts as a success.
+    pub success_bytes: u32,
 }
 
 impl Default for AutoConfig {
@@ -523,6 +531,7 @@ impl Default for AutoConfig {
             decay_successes: 3,
             hostlist_expire: 2_592_000,
             forget_after: 7_776_000,
+            success_bytes: 32_768,
         }
     }
 }

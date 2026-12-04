@@ -279,6 +279,8 @@ fn validation_rules() {
     assert_eq!(field(check(&|p| p.auto.hostlist_expire = 40_000_000)), "auto.hostlist-expire");
     assert_eq!(field(check(&|p| p.auto.forget_after = 59)), "auto.forget-after");
     assert_eq!(field(check(&|p| p.auto.decay_successes = 0)), "auto.decay-successes");
+    assert_eq!(field(check(&|p| p.auto.success_bytes = 100)), "auto.success-bytes");
+    assert_eq!(field(check(&|p| p.auto.success_bytes = 32 * 1024 * 1024)), "auto.success-bytes");
     assert!(
         check(&|p| {
             p.auto.decay_after = 0;

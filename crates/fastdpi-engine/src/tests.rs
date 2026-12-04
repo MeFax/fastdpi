@@ -745,9 +745,9 @@ fn forged_resets_are_no_feedback() {
     let from_server = |ip_id: u16| {
         TcpPacketBuilder::new(packet.dst(), packet.src()).flags(TcpFlags(TcpFlags::RST)).ip_id(ip_id).build()
     };
-    pipeline.on_sniffed(from_server(3).as_bytes(), now);
+    pipeline.on_sniffed(from_server(3).as_bytes(), false, now);
     assert_eq!(pipeline.policy.stats().failures, 0, "dropped, so not the server's answer");
-    pipeline.on_sniffed(from_server(0x5151).as_bytes(), now);
+    pipeline.on_sniffed(from_server(0x5151).as_bytes(), false, now);
     assert_eq!(pipeline.policy.stats().failures, 1);
 }
 
@@ -852,58 +852,6 @@ fn from_server(original: &Packet, seq: u32, flags: u8, payload: &[u8]) -> Packet
         .build()
 }
 
-fn session_of(payload: &[u8]) -> Vec<u8> {
-    fastdpi_proto::tls::parse_client_hello(payload).unwrap().session_id.unwrap().as_bytes().to_vec()
-}
-
-#[test]
-fn sniffed_packets_feed_the_policy() {
-    let pipeline = pipeline_with(profile(), None);
-    let events = pipeline.events.subscribe(16);
-    let now = Instant::now();
-    let original = hello("discord.com");
-    let _ = run(&pipeline, &original, now);
-
-    let answer =
-        from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(original.payload())));
-    pipeline.on_sniffed(answer.as_bytes(), now);
-    let success = events_of(&events, EventKind::Success);
-    assert_eq!(success.len(), 1);
-    assert_eq!(success[0].host.as_deref(), Some("discord.com"));
-    assert_eq!(pipeline.policy.stats().successes, 1);
-    pipeline.on_sniffed(&[1, 2, 3], now);
-}
-
-#[test]
-fn a_fake_that_reached_the_server_lowers_the_next_fake_ttl() {
-    let mut p = profile();
-    p.tls.strategy = "fake disorder(2)".into();
-    let pipeline = pipeline_with(p, None);
-    let events = pipeline.events.subscribe(64);
-    let now = Instant::now();
-    let original = hello("discord.com");
-    pipeline.process(synack(&original, 111).as_bytes(), inbound(), now);
-    let packets = sent(run(&pipeline, &original, now));
-    let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
-    assert_ne!(session_of(fake.payload()), session_of(original.payload()), "fakes get a fresh session id");
-
-    // The server answers the fake: its ServerHello echoes the fake's id.
-    let answer = from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(fake.payload())));
-    pipeline.on_sniffed(answer.as_bytes(), now);
-    let failures = events_of(&events, EventKind::Failure);
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].detail, "fake reached the server (ttl 10)");
-    assert_eq!(pipeline.policy.hops(original.dst().ip()), Some(9));
-    assert_eq!(pipeline.policy.stats().fakes_reached, 1);
-
-    // The next connection's fake stays below the TTL that got through.
-    let mut next = original.clone();
-    next.set_src(addr("10.0.0.2:50001")).unwrap();
-    let packets = sent(run(&pipeline, &next, now));
-    let fake = packets.iter().find(|q| !is_real(q, &next)).unwrap();
-    assert_eq!(fake.info().ttl, 5, "9 hops less a margin of 4");
-}
-
 fn synack(original: &Packet, ttl: u8) -> Packet {
     TcpPacketBuilder::new(original.dst(), original.src())
         .seq(5_000_000)
@@ -911,6 +859,31 @@ fn synack(original: &Packet, ttl: u8) -> Packet {
         .ttl(ttl)
         .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
         .build()
+}
+
+fn session_of(payload: &[u8]) -> Vec<u8> {
+    fastdpi_proto::tls::parse_client_hello(payload).unwrap().session_id.unwrap().as_bytes().to_vec()
+}
+
+#[test]
+fn sniffed_packets_feed_the_policy() {
+    let mut p = profile();
+    p.auto.success_bytes = 0;
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let _ = run(&pipeline, &original, now);
+
+    let answer =
+        from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(original.payload())));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    let success = events_of(&events, EventKind::Success);
+    assert_eq!(success.len(), 1);
+    assert_eq!(success[0].host.as_deref(), Some("discord.com"));
+    assert_eq!(pipeline.policy.stats().successes, 1);
+    pipeline.on_sniffed(&[1, 2, 3], false, now);
+    pipeline.on_sniffed(&[1, 2, 3], true, now);
 }
 
 #[test]
@@ -937,6 +910,87 @@ fn synacks_take_the_ordered_path_and_set_the_fake_ttl() {
     // A SYN-ACK from an unknown distance leaves the estimate alone.
     let odd = synack(&hello("x.example"), 250);
     assert!(matches!(pipeline.process(odd.as_bytes(), inbound(), now), Action::Reinject));
+}
+
+#[test]
+fn a_fake_that_reached_the_server_lowers_the_next_fake_ttl() {
+    let mut p = profile();
+    p.tls.strategy = "fake disorder(2)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    pipeline.process(synack(&original, 111).as_bytes(), inbound(), now);
+    let packets = sent(run(&pipeline, &original, now));
+    let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+    assert_ne!(session_of(fake.payload()), session_of(original.payload()), "fakes get a fresh session id");
+
+    // The server answers the fake: its ServerHello echoes the fake's id.
+    let answer = from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(fake.payload())));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    let failures = events_of(&events, EventKind::Failure);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].detail, "fake reached the server (ttl 10)");
+    assert_eq!(pipeline.policy.hops(original.dst().ip()), Some(9));
+    assert_eq!(pipeline.policy.stats().fakes_reached, 1);
+
+    // The next connection's fake stays below the TTL that got through.
+    let mut next = original.clone();
+    next.set_src(addr("10.0.0.2:50001")).unwrap();
+    let packets = sent(run(&pipeline, &next, now));
+    let fake = packets.iter().find(|q| !is_real(q, &next)).unwrap();
+    assert_eq!(fake.info().ttl, 5, "9 hops less a margin of 4");
+}
+
+#[test]
+fn success_waits_for_the_servers_data() {
+    let pipeline = pipeline_with(profile(), None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let _ = run(&pipeline, &original, now);
+    let real = session_of(original.payload());
+    let answer = from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&real));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    assert!(events_of(&events, EventKind::Success).is_empty(), "the ServerHello alone is not enough");
+    // Sampled segments of the server's stream: only the far one counts.
+    let threshold = Profile::default().auto.success_bytes;
+    pipeline.on_sniffed(from_server(&original, 5_010_001, TcpFlags::ACK, &[0; 1400]).as_bytes(), false, now);
+    assert!(events_of(&events, EventKind::Success).is_empty());
+    let far = from_server(&original, 5_000_001 + threshold, TcpFlags::ACK | TcpFlags::PSH, &[0; 100]);
+    pipeline.on_sniffed(far.as_bytes(), false, now);
+    assert_eq!(events_of(&events, EventKind::Success).len(), 1);
+
+    // Another connection freezes after ~16 KB.
+    let mut frozen = original.clone();
+    frozen.set_src(addr("10.0.0.2:50001")).unwrap();
+    let _ = run(&pipeline, &frozen, now);
+    let answer = from_server(&frozen, 9_000_001, TcpFlags::ACK, &server_hello_echoing(&real));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    pipeline.on_sniffed(from_server(&frozen, 9_014_001, TcpFlags::ACK, &[0; 1400]).as_bytes(), false, now);
+    let later = now + pipeline.policy.options().stall_timeout;
+    pipeline.report(pipeline.policy.tick(later));
+    let failures = events_of(&events, EventKind::Failure);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].detail, "stalled after 15400 bytes");
+
+    // A connection the client closes (an unused preconnect) is let go, and
+    // one the server closes after a short answer is a success.
+    for (port, outbound, ok) in [(50002u16, true, 0usize), (50003, false, 1)] {
+        let mut conn = original.clone();
+        conn.set_src(SocketAddr::new(addr(CLIENT).ip(), port)).unwrap();
+        let _ = run(&pipeline, &conn, now);
+        pipeline.on_sniffed(from_server(&conn, 1, TcpFlags::ACK, &server_hello_echoing(&real)).as_bytes(), false, now);
+        let close = if outbound {
+            TcpPacketBuilder::new(conn.src(), conn.dst()).flags(TcpFlags(TcpFlags::FIN | TcpFlags::ACK)).build()
+        } else {
+            from_server(&conn, 4000, TcpFlags::FIN | TcpFlags::ACK, &[])
+        };
+        pipeline.on_sniffed(close.as_bytes(), outbound, now);
+        assert_eq!(events_of(&events, EventKind::Success).len(), ok, "port {port}");
+    }
+    pipeline.report(pipeline.policy.tick(later + Duration::from_secs(60)));
+    assert!(events_of(&events, EventKind::Failure).is_empty());
 }
 
 #[test]
@@ -1043,7 +1097,7 @@ fn pipeline_never_panics_on_random_input() {
         let direction = if i % 3 == 0 { inbound() } else { outbound() };
         let t = now + Duration::from_millis(u64::from(i));
         let _ = pipeline.process(&buf[..len], direction, t);
-        pipeline.on_sniffed(&buf[..len], t);
+        pipeline.on_sniffed(&buf[..len], false, t);
         if i % 100 == 0 {
             pipeline.expire(t, &mut |_| {});
             pipeline.expire_done(t);
@@ -1068,7 +1122,11 @@ fn generated_filters_compile() {
     everything.dns.upstream_v6 = Some("[2a02:6b8::feed:ff]:1253".parse().unwrap());
     let mut tls_only = everything.clone();
     tls_only.http.enabled = false;
-    for p in [Profile::default(), everything, tls_only] {
+    let mut first_answer = Profile::default();
+    first_answer.auto.success_bytes = 0;
+    let mut http_only = Profile::default();
+    http_only.tls.enabled = false;
+    for p in [Profile::default(), everything, tls_only, first_answer, http_only] {
         let filters = CompiledProfile::compile(&p, &paths).unwrap().filters();
         wd.check_filter(&filters.divert, Layer::Network).unwrap_or_else(|e| panic!("{e}: {}", filters.divert));
         if let Some(sniff) = &filters.sniff {

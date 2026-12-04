@@ -68,11 +68,28 @@
 //! None when TLS and HTTP are both disabled:
 //!
 //! ```text
-//! inbound and !loopback and tcp and (<tls ports on tcp.SrcPort> or <http ports on tcp.SrcPort>) and (
-//!   tcp.Rst
-//!   or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)
-//!   or (<http ports on tcp.SrcPort> and tcp.PayloadLength > 8 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54))
+//! !loopback and tcp and (
+//!   (inbound and (<tls ports on tcp.SrcPort> or <http ports on tcp.SrcPort>) and (
+//!     tcp.Rst
+//!     or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)
+//!     or (<http ports on tcp.SrcPort> and tcp.PayloadLength > 8 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54)
+//!     or (<tls ports on tcp.SrcPort> and (tcp.Fin or (tcp.PayloadLength > 0
+//!         and (tcp.Psh or random8 < 16))))))                       -- auto.success-bytes
+//!   or (outbound and <tls ports on tcp.DstPort> and (tcp.Fin or tcp.Rst)))  -- auto.success-bytes
 //! ```
+//!
+//! **Progress** (`auto.success-bytes` > 0). A desynced TLS connection counts
+//! as a success only once enough of the server's data arrived, so the
+//! engine has to see how far the server's stream gets, without copying
+//! every inbound packet. Progress is read from sequence numbers, so any
+//! segment tells how far the stream reached; the filter takes the segments
+//! that end a server write (PSH: the end of every response, and of the
+//! burst a freezing DPI lets through only if the write ended there), the
+//! FIN that closes the stream, and a 1-in-16 sample of the rest
+//! (`random8` hashes the headers and a timestamp, so it differs per packet).
+//! A bulk transfer is copied at about one packet in sixteen, plus one per
+//! server write. The client's FIN or RST tells that it let the connection
+//! go.
 //!
 //! `socket` (SOCKET layer, SNIFF|RECV_ONLY), only when
 //! [`crate::CompiledProfile::needs_process_info`]:
@@ -203,7 +220,7 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
         format!("!impostor and !loopback and ({})", parts.join(" or "))
     };
 
-    let sniff = sniff_filter(tls, http);
+    let sniff = sniff_filter(tls, http, p.auto.success_bytes > 0);
     let socket = profile
         .needs_process_info()
         .then(|| "!loopback and (event == CONNECT or event == BIND or event == CLOSE) and (tcp or udp)".to_string());
@@ -257,14 +274,9 @@ fn passive_dpi(tls: Option<&PortSet>, http: Option<&PortSet>) -> Vec<String> {
     parts
 }
 
-fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>) -> Option<String> {
+fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>, progress: bool) -> Option<String> {
     let src = |ports: &PortSet| ports.filter_expr("tcp.SrcPort");
-    let ports = match (tls, http) {
-        (None, None) => return None,
-        (Some(t), None) => src(t),
-        (None, Some(h)) => src(h),
-        (Some(t), Some(h)) => format!("({} or {})", src(t), src(h)),
-    };
+    let ports = either(tls, http, "tcp.SrcPort")?;
     let mut signals = vec!["tcp.Rst".to_string()];
     if tls.is_some() {
         signals.push("(tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)".into());
@@ -275,8 +287,24 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>) -> Option<String>
             src(h)
         ));
     }
-    Some(format!("inbound and !loopback and tcp and {ports} and ({})", signals.join(" or ")))
+    let mut parts = Vec::new();
+    match tls.filter(|_| progress) {
+        Some(t) => {
+            signals.push(format!(
+                "({} and (tcp.Fin or (tcp.PayloadLength > 0 and (tcp.Psh or random8 < {PROGRESS_SAMPLE}))))",
+                src(t)
+            ));
+            parts.push(format!("(inbound and {ports} and ({}))", signals.join(" or ")));
+            parts.push(format!("(outbound and {} and (tcp.Fin or tcp.Rst))", t.filter_expr("tcp.DstPort")));
+        }
+        None => parts.push(format!("(inbound and {ports} and ({}))", signals.join(" or "))),
+    }
+    Some(format!("!loopback and tcp and ({})", parts.join(" or ")))
 }
+
+/// `random8` below this: the share of a server's segments (out of 256)
+/// sampled for progress besides those with PSH or FIN.
+const PROGRESS_SAMPLE: u8 = 16;
 
 #[cfg(test)]
 mod tests {
@@ -373,6 +401,30 @@ mod tests {
         });
         assert!(!f.divert.contains("tcp.Syn"));
         assert_eq!(f.sniff, None);
+    }
+
+    #[test]
+    fn progress_is_sampled_only_when_success_bytes_is_on() {
+        let sniff = filters(|_| {}).sniff.unwrap();
+        assert!(sniff.starts_with("!loopback and tcp and ((inbound and "), "{sniff}");
+        assert!(
+            sniff.contains(
+                "((tcp.SrcPort == 443) and (tcp.Fin or (tcp.PayloadLength > 0 and (tcp.Psh or random8 < 16))))"
+            ),
+            "{sniff}"
+        );
+        assert!(sniff.contains("(outbound and (tcp.DstPort == 443) and (tcp.Fin or tcp.Rst))"), "{sniff}");
+        assert!(balanced(&sniff));
+
+        let off = filters(|p| p.auto.success_bytes = 0).sniff.unwrap();
+        assert!(!off.contains("random8") && !off.contains("outbound") && !off.contains("tcp.Fin"), "{off}");
+        assert!(off.contains("tcp.Rst") && off.contains("tcp.Payload[5] == 0x02"));
+        assert!(balanced(&off));
+
+        // HTTP only: no progress, only the response head.
+        let http = filters(|p| p.tls.enabled = false).sniff.unwrap();
+        assert!(!http.contains("random8") && http.contains("tcp.Payload[1] == 0x54"), "{http}");
+        assert!(!http.contains("tcp.Payload[5] == 0x02"));
     }
 
     #[test]

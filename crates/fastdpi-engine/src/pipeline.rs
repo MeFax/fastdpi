@@ -584,12 +584,22 @@ impl Pipeline {
         }
     }
 
-    /// Feeds one sniffed inbound packet to the policy.
-    pub(crate) fn on_sniffed(&self, bytes: &[u8], now: Instant) {
+    /// Feeds one sniffed packet to the policy: the server's answers and
+    /// resets, its progress (sampled segments and FIN, for
+    /// `auto.success-bytes`), and the client closing a connection.
+    pub(crate) fn on_sniffed(&self, bytes: &[u8], outbound: bool, now: Instant) {
         let Ok(packet) = Packet::from_slice(bytes) else { return };
         let info = packet.info();
         let Some(tcp) = info.tcp() else { return };
+        if outbound {
+            if tcp.flags.fin() || tcp.flags.rst() {
+                let outcomes = self.policy.on_signal(&packet.flow(true), Signal::ClientClosed, now);
+                self.report(outcomes);
+            }
+            return;
+        }
         if tcp.flags.syn() && tcp.flags.ack() {
+            // Diverted nowadays (see `inbound`); harmless if one turns up here.
             self.policy.record_synack_ttl(info.src, info.ttl);
             return;
         }
@@ -598,6 +608,7 @@ impl Pipeline {
         if self.is_passive_dpi(bytes, info) {
             return;
         }
+        let flow = packet.flow(false);
         let payload = packet.payload();
         let signal = if tcp.flags.rst() {
             Some(Signal::Reset)
@@ -611,10 +622,16 @@ impl Pipeline {
         } else {
             None
         };
+        let mut outcomes = Vec::new();
         if let Some(signal) = signal {
-            let outcomes = self.policy.on_signal(&packet.flow(false), signal, now);
-            self.report(outcomes);
+            outcomes = self.policy.on_signal(&flow, signal, now);
         }
+        // The answer itself counts as progress too, so it goes after it.
+        if !tcp.flags.rst() && (!payload.is_empty() || tcp.flags.fin()) {
+            let data = Signal::Data { seq: tcp.seq, len: payload.len() as u32, fin: tcp.flags.fin() };
+            outcomes.extend(self.policy.on_signal(&flow, data, now));
+        }
+        self.report(outcomes);
     }
 
     /// Records a SOCKET-layer event in the owner table.

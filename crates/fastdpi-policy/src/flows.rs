@@ -39,10 +39,49 @@ pub(crate) struct FlowState {
     pub session_id: Option<SessionId>,
     /// Fake hellos sent on this flow (see [`fastdpi_desync::Plan`]).
     pub fakes: Vec<FakeHello>,
+    /// Set once the server answered while `auto.success-bytes` is on: the
+    /// flow counts as a success only when enough data follows.
+    pub confirm: Option<Confirm>,
 }
 
 /// Most fake hellos remembered per flow (a few attempts' worth).
 pub(crate) const MAX_FAKES: usize = 8;
+
+/// How far the server's answer got, from sniffed segments.
+///
+/// Only some segments are seen (the kernel filter samples them), so
+/// progress is measured in sequence space: any segment tells how far the
+/// stream reached, whichever came before it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Confirm {
+    /// Sequence number of the answer's first byte, once a segment was seen.
+    base: Option<u32>,
+    /// Bytes of the server's stream seen so far, from `base`.
+    pub progress: u32,
+    /// When the server answered.
+    pub since: Instant,
+    /// When `progress` last grew.
+    pub progress_at: Instant,
+}
+
+impl Confirm {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self { base: None, progress: 0, since: now, progress_at: now }
+    }
+
+    /// A segment of the server's stream: `len` bytes at `seq`. The first one
+    /// seen (the answer itself) sets the base.
+    pub(crate) fn advance(&mut self, seq: u32, len: u32, now: Instant) {
+        let base = *self.base.get_or_insert(seq);
+        let end = seq.wrapping_add(len).wrapping_sub(base);
+        // Behind the base (wrapped around) or implausibly far ahead: a
+        // segment from before the answer, not progress.
+        if end > self.progress && end < 1 << 30 {
+            self.progress = end;
+            self.progress_at = now;
+        }
+    }
+}
 
 impl FlowState {
     pub(crate) fn observing(&self) -> bool {

@@ -20,6 +20,8 @@ const RESUME_DELAY_S: RangeInclusive<u64> = 0..=3600;
 /// Learning periods: from a minute to a year, or 0 to turn the rule off.
 const LEARNING_PERIOD_S: RangeInclusive<u64> = 60..=31_536_000;
 const DECAY_SUCCESSES: RangeInclusive<u32> = 1..=1000;
+/// `auto.success-bytes`: 0 turns it off; otherwise at least a few segments.
+const SUCCESS_BYTES: RangeInclusive<u32> = 1024..=16 * 1024 * 1024;
 
 fn in_range<T: PartialOrd + std::fmt::Display>(
     field: &str,
@@ -219,6 +221,14 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
         }
     }
     in_range("auto.decay-successes", p.auto.decay_successes, DECAY_SUCCESSES)?;
+    if p.auto.success_bytes != 0 {
+        in_range("auto.success-bytes", p.auto.success_bytes, SUCCESS_BYTES).map_err(|_| {
+            invalid(
+                "auto.success-bytes",
+                format!("{} is out of range (0 to turn it off, or 1024..=16777216 bytes)", p.auto.success_bytes),
+            )
+        })?;
+    }
     in_range("anticheat.resume-delay", p.anticheat.resume_delay, RESUME_DELAY_S)?;
     in_range("advanced.workers", p.advanced.workers, WORKERS)?;
     in_range("advanced.queue-length", p.advanced.queue_length, QUEUE_LENGTH)?;
