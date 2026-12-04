@@ -15,8 +15,6 @@ toml.workspace = true
 fastdpi-desync.workspace = true
 # Host patterns are checked with the parser the engine matches with.
 fastdpi-hostlist.workspace = true
-
-[target."cfg(windows)".dependencies]
-# Where %ProgramData% really is (not what the environment says), and
-# writes that links cannot redirect.
+# Writes that links cannot redirect (all platforms), and on Windows where
+# %ProgramData% really is (not what the environment says).
 fastdpi-sys.workspace = true
