@@ -448,6 +448,13 @@ enum Evidence {
     /// auto-lists: a connection can also go quiet because the server had
     /// nothing more to say.
     Stall,
+    /// A fake fooled only by its TTL reached the server: the hop estimate
+    /// was too high, not the strategy wrong. Reported, and the server's
+    /// estimate is lowered, but it never escalates: escalating there moves
+    /// a host off a working strategy (in Turkey, onto badseq fakes the DPI
+    /// ignores). Once the estimate is below 3 hops the fakes carry badseq
+    /// too, so a fake that still gets through counts as [`Evidence::Strong`].
+    Calibration,
 }
 
 fn unix_now() -> u64 {
@@ -615,7 +622,9 @@ impl Policy {
                                 Some(ttl) => format!("fake reached the server (ttl {ttl})"),
                                 None => "fake reached the server".to_string(),
                             };
-                            Err((reason, Evidence::Strong))
+                            let evidence =
+                                if fake.ttl_only.is_some() { Evidence::Calibration } else { Evidence::Strong };
+                            Err((reason, evidence))
                         }
                         None if auto.success_bytes > 0 && !state.observing() => {
                             state.confirm = Some(Confirm::new(now));
@@ -1139,6 +1148,11 @@ impl Policy {
             return outcomes;
         }
         if !observing && !p.auto.enabled {
+            return outcomes;
+        }
+        if evidence == Evidence::Calibration {
+            // The flow is resolved and its server's estimate lowered (see
+            // `on_signal`); the strategy keeps its level.
             return outcomes;
         }
 

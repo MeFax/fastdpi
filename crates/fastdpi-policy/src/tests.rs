@@ -792,19 +792,38 @@ fn a_fake_answered_by_the_server_is_a_failure_and_lowers_the_ttl() {
     policy.note_fakes(&f, &[fake(0xF1, Some(10))]);
     let out = policy.on_signal(&f, echo(0xF1), now);
     assert_eq!(failure_reason(&out), "fake reached the server (ttl 10)");
+    assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(policy.hops(ip), Some(9), "later fakes stay below the TTL that got through");
     assert_eq!(policy.stats().fakes_reached, 1);
 
-    // The second time it escalates like any other failure. A fake that
-    // other fooling should have stopped says nothing about the distance.
-    let g = flow(2, "203.0.113.5:443");
-    policy.decide(&meta(g, 1, now), &tls_with_session("discord.com", 0xAB));
-    policy.note_fakes(&g, &[fake(0xF2, None), fake(0xF3, Some(9))]);
-    let out = policy.on_signal(&g, echo(0xF2), now + SECOND);
-    assert_eq!(failure_reason(&out), "fake reached the server");
-    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
-    assert_eq!(policy.hops(ip), Some(9));
-    assert_eq!(policy.stats().fakes_reached, 2);
+    // A TTL that was too high is a calibration problem, not a failing
+    // strategy: however often it happens, the host keeps its level (found
+    // in a field test, where escalating moved Roblox onto badseq fakes the
+    // DPI ignores).
+    for (i, ttl) in [9u8, 8, 7].into_iter().enumerate() {
+        let g = flow(2 + i as u16, "203.0.113.5:443");
+        policy.decide(&meta(g, 1, now), &tls_with_session("discord.com", 0xAB));
+        policy.note_fakes(&g, &[fake(0xF2, Some(ttl))]);
+        let out = policy.on_signal(&g, echo(0xF2), now + SECOND);
+        assert_eq!(failure_reason(&out), format!("fake reached the server (ttl {ttl})"));
+        assert_eq!(out.len(), 1, "no escalation: {out:?}");
+        assert_eq!(policy.hops(ip), Some(ttl - 1));
+    }
+    assert!(policy.learned().iter().all(|e| e.host != "discord.com" || e.level == 0), "{:?}", policy.learned());
+
+    // A fake that other fooling should have stopped says nothing about the
+    // distance: it counts like any other failure and escalates.
+    for i in 0..2u16 {
+        let g = flow(10 + i, "203.0.113.5:443");
+        policy.decide(&meta(g, 1, now), &tls_with_session("discord.com", 0xAB));
+        policy.note_fakes(&g, &[fake(0xF3, None), fake(0xF4, Some(5))]);
+        let out = policy.on_signal(&g, echo(0xF3), now + SECOND * 2);
+        assert_eq!(failure_reason(&out), "fake reached the server");
+        let escalated = out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 });
+        assert_eq!(escalated, i == 1, "{out:?}");
+    }
+    assert_eq!(policy.hops(ip), Some(6));
+    assert_eq!(policy.stats().fakes_reached, 6);
 }
 
 #[test]
