@@ -178,6 +178,8 @@ cargo test --workspace
 
 Rust 1.88 or newer. The engine runs on Windows; the protocol, strategy,
 profile and policy crates are portable and tested on Linux as well.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the checks, fuzzing and the live
+WinDivert test.
 
 ## Responsibility
 

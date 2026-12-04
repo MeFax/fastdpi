@@ -1,0 +1,85 @@
+# Contributing
+
+## Checks
+
+A change must pass these on the default toolchain:
+
+```text
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+CI runs them on Windows, checks the workspace with Rust 1.88 (the minimum
+supported version), runs the portable crates' tests on Linux and fuzzes
+every target for a minute.
+
+## Fuzzing
+
+`fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
+targets for everything fastdpi parses from the network or the user, and
+for the planner:
+
+| Target | Covers |
+|---|---|
+| `packet` | IPv4/IPv6/TCP/UDP parsing and every packet mutator |
+| `tls_client_hello` | ClientHello parsing, the SNI rewrite and record split used for fakes |
+| `tls_server_hello` | ServerHello parsing (the sniffer) |
+| `tls_reassembly` | a ClientHello arriving segment by segment, and split into records |
+| `quic_initial` | raw QUIC Initials, one datagram or several (`parse_initials`) |
+| `quic_crypto` | decrypted Initial frames, sealed with the real keys, over up to four datagrams |
+| `http` | HTTP request and response heads, the Host tampering actions |
+| `dns` | DNS queries and responses |
+| `strategy` | the strategy language, then the planner on a TLS, HTTP or QUIC packet |
+| `profile` | profile TOML: parsing, validation, serialization, `extends` |
+| `hostlist` | host list files, matching, host normalization |
+
+The targets assert what the engine relies on (offsets inside the payload,
+a valid hello never refused while it is incomplete, the planner sending
+exactly the original stream, ...), not only the absence of panics.
+
+Their bodies are plain functions in `fuzz/src/targets.rs`, so `cargo test`
+also replays every target on stable, over its seed corpus and a few
+thousand deterministic mutations of every seed
+(`crates/fastdpi-policy/tests/fuzz_targets.rs`, a few seconds). Set
+`FASTDPI_FUZZ_SCALE=50` for fifty times as many mutations. A failing input
+is saved under `target/tmp/fuzz-failures/`.
+
+Coverage-guided fuzzing needs a nightly toolchain and cargo-fuzz, on Linux
+or macOS:
+
+```text
+cargo install cargo-fuzz
+cargo +nightly fuzz run strategy -- -max_total_time=600
+cargo +nightly fuzz run strategy fuzz/artifacts/strategy/crash-<hash>   # reproduce
+```
+
+CI gives every target 60 seconds and uploads the crashing inputs as the
+`fuzz-artifacts` artifact. The seeds in `fuzz/corpus/<target>/` are made
+from the test fixtures (real browser captures, RFC vectors, the built-in
+profiles and lists); after changing those or an input format, regenerate
+them with
+
+```text
+cargo test -p fastdpi-policy --test fuzz_targets -- --ignored write_seed_corpus
+```
+
+## The live WinDivert test
+
+`crates/fastdpi-windivert/tests/live.rs` runs the real packet path on
+loopback: a WinDivert handle diverts a client's real ClientHello, the
+planner splits it as the engine would, the parts are re-injected, and a
+local TLS server (rustls) must receive exactly the bytes the client sent
+and answer them. It needs administrator rights and the WinDivert driver,
+so it is ignored by default and not run in CI. From an elevated shell:
+
+```text
+cargo test -p fastdpi-windivert --test live -- --ignored --nocapture
+```
+
+The driver files are found the way the engine finds them:
+`FASTDPI_WINDIVERT_DIR`, then `<data dir>\driver` (by default
+`%ProgramData%\fastdpi\driver`, where `fastdpi driver install` puts them).
+An elevated process only loads them from a folder that only administrators
+can change. Opening the handle starts the WinDivert driver service if it
+is not running; `fastdpi driver unload` stops it again.
