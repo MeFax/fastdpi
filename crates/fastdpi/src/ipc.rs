@@ -36,7 +36,7 @@
 //!
 //! The same detail on disk is out of other accounts' reach as well: the
 //! default data directory keeps `state` (learned hosts) and `logs` readable
-//! by SYSTEM and administrators only (see [`crate::datadir`]).
+//! by SYSTEM and administrators only (see `datadir.rs`).
 //!
 //! # Limits
 //!
@@ -66,6 +66,7 @@
 
 use fastdpi_engine::EngineStatus;
 use fastdpi_policy::LearnedEntry;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -163,6 +164,12 @@ pub fn encode<T: Serialize>(message: &T) -> String {
     let mut line = serde_json::to_string(message).expect("IPC messages serialize to JSON");
     line.push('\n');
     line
+}
+
+/// Decodes one message from a line [`read_line`] returned (its line ending
+/// is not part of the JSON). Both ends of the pipe parse with this.
+pub fn decode<T: DeserializeOwned>(line: &str) -> serde_json::Result<T> {
+    serde_json::from_str(line.trim_end())
 }
 
 /// Reads one line of at most `limit` bytes. `Ok(None)` at end of stream; an

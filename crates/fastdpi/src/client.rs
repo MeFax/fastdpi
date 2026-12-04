@@ -159,8 +159,7 @@ impl Client {
                     .into());
             }
         };
-        serde_json::from_str(line.trim_end())
-            .map_err(|e| Failure::new(format!("the engine sent an unreadable answer: {e}")).into())
+        ipc::decode(&line).map_err(|e| Failure::new(format!("the engine sent an unreadable answer: {e}")).into())
     }
 }
 
@@ -212,7 +211,7 @@ impl Iterator for Events {
             if line.is_empty() {
                 continue;
             }
-            return Some(serde_json::from_str(line).map_err(|e| anyhow::anyhow!("unreadable event: {e}")));
+            return Some(ipc::decode(line).map_err(|e| anyhow::anyhow!("unreadable event: {e}")));
         }
     }
 }

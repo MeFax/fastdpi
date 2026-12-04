@@ -13,13 +13,14 @@ mod elevate;
 mod error;
 mod host;
 mod install;
-mod ipc;
 mod logging;
 mod server;
 mod ui;
 
 use clap::{CommandFactory, Parser};
 use cli::Command;
+// In the library, so the fuzz targets reach the message parser.
+use fastdpi::ipc;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

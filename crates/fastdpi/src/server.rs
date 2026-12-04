@@ -515,7 +515,7 @@ impl Connection {
                     &*unknown.insert(identified)
                 }
             };
-            let request: Request = match serde_json::from_str(line.trim_end()) {
+            let request: Request = match ipc::decode(&line) {
                 Ok(request) => request,
                 Err(e) => {
                     send(&mut writer, &Response::Error { message: format!("malformed request: {e}") })?;
