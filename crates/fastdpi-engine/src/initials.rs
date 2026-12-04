@@ -55,7 +55,8 @@ pub(crate) enum InitialStep {
     Again { sni: Option<String> },
     /// A later Initial of a decided group.
     Follow(Outcome),
-    /// Held until the group completes; nothing to send now.
+    /// Held until the group completes (or an exact copy of a held
+    /// datagram); nothing to send now.
     Held,
     /// The group is complete: decide on `info` for all of `datagrams`.
     Complete { datagrams: Vec<Held>, info: QuicInitialInfo },
@@ -118,6 +119,10 @@ impl Initials {
         let held = || Held { bytes: dgram.bytes.to_vec(), addr: dgram.addr };
         let mut tables = self.tables.lock();
         if let Some(group) = tables.groups.get_mut(&key) {
+            if group.datagrams.iter().any(|d| d.bytes == dgram.bytes) {
+                // An exact copy of a held datagram: the held one goes out.
+                return InitialStep::Held;
+            }
             group.datagrams.push(held());
             group.payloads.push(dgram.payload.clone());
             let parsed = group.parse();

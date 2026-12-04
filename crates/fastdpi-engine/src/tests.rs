@@ -639,7 +639,8 @@ fn quic_pair_of_an_untargeted_host_goes_out_unchanged_in_order() {
     let now = Instant::now();
     let (first, second) = (quic(QUIC_CHROME_GOOGLE_1), quic(QUIC_CHROME_GOOGLE_2));
     assert!(matches!(run(&pipeline, &first, now), Action::Hold));
-    assert_eq!(sends(run(&pipeline, &second, now), &second), vec![first, second]);
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold), "a copy of a held datagram");
+    assert_eq!(sends(run(&pipeline, &second, now), &second), vec![first, second], "each sent once");
 }
 
 #[test]
