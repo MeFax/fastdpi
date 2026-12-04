@@ -1,0 +1,338 @@
+use fastdpi_config::*;
+use std::path::PathBuf;
+
+/// Fresh directory per test under the system temp dir.
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fastdpi-config-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn store(&self) -> ProfileStore {
+        ProfileStore::new(Paths::with_root(&self.0))
+    }
+    fn write_profile(&self, name: &str, text: &str) {
+        let dir = self.0.join("profiles");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.toml")), text).unwrap();
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn default_toml_matches_profile_default() {
+    let parsed = parse_profile(builtin::get("default").unwrap(), "default.toml").unwrap();
+    assert_eq!(parsed, Profile::default());
+    assert_eq!(Profile::default().validate().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn every_builtin_loads_and_validates() {
+    let root = TempRoot::new("builtins");
+    let store = root.store();
+    let names: Vec<&str> = builtin::profiles().iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["aggressive", "browsers", "default", "discord", "game-safe", "minimal", "turkey"]);
+    for name in names {
+        let profile = store.load(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(profile.name, name);
+        assert_eq!(profile.extends, None);
+        assert!(!profile.description.is_empty());
+        for (field, spec) in profile.strategies() {
+            spec.parse().unwrap_or_else(|e| panic!("{name} {field}: {e}"));
+        }
+        // Round trip through TOML.
+        let again = parse_profile(&profile.to_toml(), name).unwrap();
+        assert_eq!(again, profile, "{name}");
+    }
+}
+
+#[test]
+fn builtin_profiles_have_their_documented_character() {
+    let store = TempRoot::new("character").store();
+    let turkey = store.load("turkey").unwrap();
+    assert_eq!(turkey.dns.mode, DnsMode::Redirect);
+    assert_eq!(turkey.dns.upstream, "77.88.8.8:1253".parse().unwrap());
+    assert!(turkey.targets.lists.iter().any(|l| l == "tr-blocked"));
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto) disorder(2)");
+    // Inherited from default.
+    assert_eq!(turkey.quic.action, QuicAction::Block);
+    assert!(turkey.anticheat.processes.iter().any(|p| p == "EasyAntiCheat.exe"));
+
+    let minimal = store.load("minimal").unwrap();
+    assert!(
+        minimal
+            .strategies()
+            .iter()
+            .filter(|(f, _)| f.starts_with("tls") || f.starts_with("http"))
+            .all(|(_, s)| !s.parse().unwrap().uses_fakes())
+    );
+    assert_eq!(minimal.quic.action, QuicAction::Pass);
+
+    let game_safe = store.load("game-safe").unwrap();
+    assert_eq!(game_safe.scope.mode, ScopeMode::Apps);
+    assert!(game_safe.anticheat.unload_driver);
+
+    let discord = store.load("discord").unwrap();
+    assert!(discord.voice.enabled);
+    assert_eq!(discord.scope.mode, ScopeMode::Apps);
+
+    let aggressive = store.load("aggressive").unwrap();
+    assert!(aggressive.targets.all);
+    assert!(aggressive.validate().unwrap().iter().any(|w| w.contains("targets.all")));
+}
+
+#[test]
+fn inheritance_merges_tables_and_replaces_arrays() {
+    let root = TempRoot::new("inherit");
+    root.write_profile(
+        "base1",
+        r#"
+        extends = "default"
+        description = "base"
+        [tls]
+        fallback = ["split(1)"]
+        [targets]
+        domains = ["a.example"]
+        "#,
+    );
+    root.write_profile(
+        "child",
+        r#"
+        extends = "base1"
+        [targets]
+        lists = ["youtube"]
+        [advanced]
+        workers = 4
+        "#,
+    );
+    let child = root.store().load("child").unwrap();
+    assert_eq!(child.name, "child");
+    assert_eq!(child.description, "base", "inherited");
+    assert_eq!(child.targets.lists, ["youtube"]);
+    assert_eq!(child.targets.domains, ["a.example"]);
+    assert_eq!(child.tls.fallback, [StrategySpec::from("split(1)")]);
+    assert_eq!(child.tls.strategy, TcpRule::default().strategy);
+    assert_eq!(child.advanced.workers, 4);
+    assert_eq!(child.advanced.queue_length, 8192);
+}
+
+#[test]
+fn user_file_overrides_builtin() {
+    let root = TempRoot::new("override");
+    root.write_profile("minimal", "description = \"mine\"\n[tls]\nstrategy = \"split(3)\"\n");
+    let store = root.store();
+    let minimal = store.load("minimal").unwrap();
+    assert_eq!(minimal.description, "mine");
+    assert_eq!(minimal.tls.strategy.as_str(), "split(3)");
+    // No `extends`: everything else comes from struct defaults.
+    assert_eq!(minimal.quic.action, QuicAction::Block);
+    let entry = store.list().into_iter().find(|e| e.name == "minimal").unwrap();
+    assert!(matches!(entry.source, ProfileSource::UserOverride(_)));
+    store.delete("minimal").unwrap();
+    assert_eq!(store.load("minimal").unwrap().tls.strategy.as_str(), "split(1)");
+}
+
+#[test]
+fn cycles_and_missing_bases() {
+    let root = TempRoot::new("cycles");
+    root.write_profile("a", "extends = \"b\"");
+    root.write_profile("b", "extends = \"a\"");
+    root.write_profile("self", "extends = \"self\"");
+    root.write_profile("orphan", "extends = \"nope\"");
+    let store = root.store();
+    match store.load("a") {
+        Err(ConfigError::Cycle(chain)) => assert_eq!(chain, "a -> b -> a"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(store.load("self"), Err(ConfigError::Cycle(_))));
+    match store.load("orphan") {
+        Err(ConfigError::Invalid { field, message }) => {
+            assert_eq!(field, "extends");
+            assert!(message.contains("'nope'"));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(store.load("missing"), Err(ConfigError::NotFound(_))));
+    assert!(matches!(store.load("../etc"), Err(ConfigError::InvalidName(_))));
+}
+
+#[test]
+fn errors_are_reported_with_context() {
+    let root = TempRoot::new("errors");
+    root.write_profile("typo", "[tls]\nstrategyy = \"split(1)\"\n");
+    root.write_profile("badstrategy", "[tls]\nfallback = [\"split(1)\", \"bogus\"]\n");
+    root.write_profile("badports", "[http]\nports = \"80-\"\n");
+    root.write_profile("notoml", "this is = = not toml");
+    let store = root.store();
+
+    let typo = store.load("typo").unwrap_err().to_string();
+    assert!(typo.contains("strategyy"), "{typo}");
+    assert!(!typo.contains('\n'), "single line: {typo}");
+
+    match store.load("badstrategy") {
+        Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "tls.fallback[1]"),
+        other => panic!("{other:?}"),
+    }
+    assert!(store.load("badports").unwrap_err().to_string().contains("invalid port"));
+    assert!(matches!(store.load("notoml"), Err(ConfigError::Parse { .. })));
+
+    // Broken profiles are still listed, with their error.
+    let entries = store.list();
+    for name in ["typo", "badstrategy", "badports", "notoml"] {
+        let entry = entries.iter().find(|e| e.name == name).unwrap();
+        assert!(entry.error.is_some(), "{name}");
+        assert!(matches!(entry.source, ProfileSource::User(_)));
+    }
+    assert!(entries.iter().filter(|e| matches!(e.source, ProfileSource::Builtin)).all(|e| e.error.is_none()));
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+}
+
+#[test]
+fn create_save_delete() {
+    let root = TempRoot::new("crud");
+    let store = root.store();
+
+    let path = store.create("work", "turkey", "Office \"network\"").unwrap();
+    assert!(path.ends_with("profiles/work.toml") || path.ends_with("profiles\\work.toml"));
+    let created = store.load("work").unwrap();
+    assert_eq!(created.description, "Office \"network\"");
+    assert_eq!(created.dns.mode, DnsMode::Redirect, "inherits turkey");
+    assert!(store.source_text("work").unwrap().contains("# [scope]"));
+    assert!(store.create("work", "default", "again").is_err());
+    assert!(matches!(store.create("default", "default", ""), Err(ConfigError::BuiltinReadOnly(_))));
+    assert!(store.create("x", "missing-base", "").is_err());
+
+    let mut profile = created.clone();
+    profile.tls.strategy = "split(2)".into();
+    store.save(&profile).unwrap();
+    assert_eq!(store.load("work").unwrap().tls.strategy.as_str(), "split(2)");
+
+    let mut invalid = profile.clone();
+    invalid.advanced.workers = 0;
+    assert!(store.save(&invalid).is_err());
+    assert_eq!(store.load("work").unwrap(), profile, "a failed save leaves the file alone");
+
+    let mut builtin_named = profile.clone();
+    builtin_named.name = "turkey".into();
+    assert!(matches!(store.save(&builtin_named), Err(ConfigError::BuiltinReadOnly(_))));
+
+    assert!(store.exists("work"));
+    store.delete("work").unwrap();
+    assert!(!store.exists("work"));
+    assert!(matches!(store.delete("work"), Err(ConfigError::NotFound(_))));
+    assert!(matches!(store.delete("default"), Err(ConfigError::BuiltinReadOnly(_))));
+    let leftovers: Vec<_> = std::fs::read_dir(root.0.join("profiles")).unwrap().collect();
+    assert!(leftovers.is_empty(), "no temp files left behind");
+}
+
+#[test]
+fn load_file_outside_the_store() {
+    let root = TempRoot::new("file");
+    let path = root.0.join("custom-profile.toml");
+    std::fs::write(&path, "extends = \"minimal\"\n[quic]\naction = \"desync\"\n").unwrap();
+    let profile = root.store().load_file(&path).unwrap();
+    assert_eq!(profile.name, "custom-profile");
+    assert_eq!(profile.quic.action, QuicAction::Desync);
+    assert_eq!(profile.tls.strategy.as_str(), "split(1)");
+}
+
+#[test]
+fn validation_rules() {
+    let check = |edit: &dyn Fn(&mut Profile)| {
+        let mut p = Profile::default();
+        edit(&mut p);
+        p.validate()
+    };
+    let field = |r: Result<Vec<String>, ConfigError>| match r {
+        Err(ConfigError::Invalid { field, .. }) => field,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(field(check(&|p| p.tls.strategy = "nonsense".into())), "tls.strategy");
+    assert_eq!(field(check(&|p| p.quic.strategy = "split(".into())), "quic.strategy");
+    assert_eq!(field(check(&|p| p.tls.ports = PortSet::default())), "tls.ports");
+    assert!(
+        check(&|p| {
+            p.tls.ports = PortSet::default();
+            p.tls.enabled = false;
+        })
+        .is_ok()
+    );
+    assert_eq!(field(check(&|p| p.scope.apps = vec!["C:\\x\\chrome.exe".into()])), "scope.apps[0]");
+    assert_eq!(field(check(&|p| p.scope.apps = vec!["ch*rome".into()])), "scope.apps[0]");
+    assert_eq!(field(check(&|p| p.scope.mode = ScopeMode::Apps)), "scope.apps");
+    assert_eq!(field(check(&|p| p.advanced.workers = 17)), "advanced.workers");
+    assert_eq!(field(check(&|p| p.advanced.queue_length = 10)), "advanced.queue-length");
+    assert_eq!(field(check(&|p| p.advanced.fallback_ttl = 0)), "advanced.fallback-ttl");
+    assert_eq!(field(check(&|p| p.auto.fail_threshold = 0)), "auto.fail-threshold");
+    assert_eq!(field(check(&|p| p.plugins.enabled = vec!["bad name".into()])), "plugins.enabled[0]");
+    assert_eq!(field(check(&|p| p.targets.domains = vec!["a b".into()])), "targets.domains[0]");
+    assert_eq!(
+        field(check(&|p| {
+            p.dns.mode = DnsMode::Redirect;
+            p.dns.upstream = "0.0.0.0:53".parse().unwrap();
+        })),
+        "dns.upstream"
+    );
+    assert_eq!(field(check(&|p| p.dns.upstream_v6 = Some("1.1.1.1:53".parse().unwrap()))), "dns.upstream-v6");
+    assert!(matches!(check(&|p| p.name = "bad/name".into()), Err(ConfigError::InvalidName(_))));
+
+    let warnings = check(&|p| {
+        p.scope.apps = vec!["chrome".into()];
+        p.targets.all = true;
+    })
+    .unwrap();
+    assert!(warnings.iter().any(|w| w.contains("chrome.exe")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("targets.all")), "{warnings:?}");
+    let warnings = check(&|p| {
+        p.targets = Targets { all: false, lists: vec![], domains: vec![], exclude: vec![], auto_hostlist: false };
+    })
+    .unwrap();
+    assert!(warnings.iter().any(|w| w.contains("no targets")));
+}
+
+#[test]
+fn general_config_round_trip() {
+    let root = TempRoot::new("general");
+    let path = root.0.join("config.toml");
+    assert_eq!(GeneralConfig::load(&path).unwrap(), GeneralConfig::default());
+    let config = GeneralConfig {
+        default_profile: "turkey".into(),
+        hotkey: Some("ctrl+alt+f12".into()),
+        log_level: "debug".into(),
+        log_to_file: false,
+    };
+    config.save(&path).unwrap();
+    assert_eq!(GeneralConfig::load(&path).unwrap(), config);
+    std::fs::write(&path, "log-level = 3").unwrap();
+    assert!(matches!(GeneralConfig::load(&path), Err(ConfigError::Parse { .. })));
+    std::fs::write(&path, "default-profile = \"minimal\"").unwrap();
+    assert_eq!(GeneralConfig::load(&path).unwrap().log_level, "info");
+}
+
+#[test]
+fn paths_layout() {
+    let root = TempRoot::new("paths");
+    let paths = Paths::with_root(&root.0);
+    paths.ensure().unwrap();
+    paths.ensure().unwrap();
+    for dir in ["profiles", "plugins", "lists", "state", "logs", "driver"] {
+        assert!(root.0.join(dir).is_dir(), "{dir}");
+    }
+    assert_eq!(paths.resolve_list("mine"), root.0.join("lists").join("mine.txt"));
+    assert_eq!(paths.resolve_list("mine.lst"), root.0.join("lists").join("mine.lst"));
+    assert_eq!(paths.resolve_list("sub/mine"), root.0.join("lists").join("sub/mine.txt"));
+    let absolute = root.0.join("elsewhere.txt");
+    assert_eq!(paths.resolve_list(absolute.to_str().unwrap()), absolute);
+    assert_eq!(paths.learned_file(), root.0.join("state").join("learned.json"));
+}

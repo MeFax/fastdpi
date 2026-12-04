@@ -1,0 +1,12 @@
+# Built-in profile "browsers": every site, but only inside web browsers.
+
+name = "browsers"
+description = "Common web browsers only, every site"
+extends = "default"
+
+[scope]
+mode = "apps"
+apps = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "librewolf.exe", "waterfox.exe"]
+
+[targets]
+all = true

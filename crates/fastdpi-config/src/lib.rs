@@ -16,9 +16,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 pub mod builtin;
+mod fsutil;
+mod merge;
 pub mod paths;
 pub mod ports;
 pub mod store;
+mod template;
+mod validate;
 
 pub use paths::Paths;
 pub use ports::PortSet;
@@ -90,9 +94,44 @@ pub struct Profile {
 
 impl Default for Profile {
     /// Identical to the built-in `default` profile.
+    ///
+    /// Built in code rather than by parsing `profiles/default.toml`: serde
+    /// calls `Profile::default()` to fill missing keys, so parsing here would
+    /// recurse. A test keeps the two in sync.
     fn default() -> Self {
-        todo!("fastdpi-config: Profile::default")
+        Self {
+            name: "default".into(),
+            description: "Balanced: all apps, curated lists plus automatic detection of blocked sites".into(),
+            extends: None,
+            scope: Scope::default(),
+            targets: Targets {
+                lists: ["discord", "youtube", "twitter", "telegram"].map(String::from).to_vec(),
+                ..Targets::default()
+            },
+            tls: TcpRule::default(),
+            http: TcpRule {
+                enabled: true,
+                ports: PortSet::single(80),
+                strategy: "split(host+1)".into(),
+                fallback: specs(&[
+                    "hostcase split(host+1)",
+                    "fake(fooling=badseq) disorder(host+1)",
+                    "hostmixcase hostspace fake disorder(2, midhost)",
+                ]),
+            },
+            quic: QuicRule::default(),
+            voice: VoiceRule::default(),
+            dns: DnsConfig::default(),
+            auto: AutoConfig::default(),
+            anticheat: AntiCheatConfig::default(),
+            plugins: PluginsConfig::default(),
+            advanced: Advanced::default(),
+        }
     }
+}
+
+fn specs(texts: &[&str]) -> Vec<StrategySpec> {
+    texts.iter().map(|&t| StrategySpec::from(t)).collect()
 }
 
 impl Profile {
@@ -102,19 +141,43 @@ impl Profile {
     /// valid identifiers. Returns non-fatal warnings on success (e.g.
     /// `targets.all = true` combined with `scope.mode = "global"`).
     pub fn validate(&self) -> Result<Vec<String>, ConfigError> {
-        todo!("fastdpi-config: Profile::validate")
+        validate::profile(self)
     }
 
     /// Serializes to pretty TOML (round-trips through [`parse_profile`]).
     pub fn to_toml(&self) -> String {
-        todo!("fastdpi-config: Profile::to_toml")
+        // Every field is a string, number, bool, array or table, so
+        // serialization cannot fail.
+        toml::to_string_pretty(self).expect("profile serializes to TOML")
+    }
+
+    /// Every strategy of the profile with its field path, in escalation order
+    /// per rule (`tls.strategy`, `tls.fallback[0]`, ...).
+    pub fn strategies(&self) -> Vec<(String, &StrategySpec)> {
+        let mut out = Vec::new();
+        for (rule, r) in [("tls", &self.tls), ("http", &self.http)] {
+            out.push((format!("{rule}.strategy"), &r.strategy));
+            out.extend(r.fallback.iter().enumerate().map(|(i, s)| (format!("{rule}.fallback[{i}]"), s)));
+        }
+        out.push(("quic.strategy".into(), &self.quic.strategy));
+        out.push(("voice.strategy".into(), &self.voice.strategy));
+        out
     }
 }
 
 /// Parses one profile document without resolving `extends`.
 pub fn parse_profile(toml_text: &str, origin: &str) -> Result<Profile, ConfigError> {
-    let _ = (toml_text, origin);
-    todo!("fastdpi-config: parse_profile")
+    toml::from_str(toml_text).map_err(|e| parse_error(origin, e))
+}
+
+/// One-line error text: toml's messages include a multi-line source excerpt
+/// that does not fit log lines or `fastdpi profile list`.
+pub(crate) fn parse_error(origin: &str, e: toml::de::Error) -> ConfigError {
+    let message = match e.span() {
+        Some(span) => format!("{} (at byte {})", e.message(), span.start),
+        None => e.message().to_string(),
+    };
+    ConfigError::Parse { origin: origin.to_string(), message }
 }
 
 /// Returns true for names made of ASCII letters, digits, '-' and '_' (1..=64).
@@ -185,7 +248,17 @@ impl Default for TcpRule {
     /// with a sensible fallback chain. (The HTTP rule of the default profile
     /// overrides ports/strategy.)
     fn default() -> Self {
-        todo!("fastdpi-config: TcpRule::default")
+        Self {
+            enabled: true,
+            ports: PortSet::single(443),
+            strategy: "fake(ttl=auto) disorder(2)".into(),
+            fallback: specs(&[
+                "fake(fooling=badseq|badsum) disorder(2)",
+                "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+                "fakeddisorder(sni+1, fooling=badseq)",
+                "fake(fooling=badseq|md5sig, repeat=6) fakedsplit(1, midsni, fooling=badseq)",
+            ]),
+        }
     }
 }
 
@@ -213,7 +286,12 @@ pub struct QuicRule {
 impl Default for QuicRule {
     /// enabled, ports 443, action block, strategy `fake(repeat=6)`
     fn default() -> Self {
-        todo!("fastdpi-config: QuicRule::default")
+        Self {
+            enabled: true,
+            ports: PortSet::single(443),
+            action: QuicAction::Block,
+            strategy: "fake(repeat=6)".into(),
+        }
     }
 }
 
@@ -232,7 +310,13 @@ impl Default for VoiceRule {
     /// disabled, discord+stun, ports 19294-19344,50000-65535,
     /// strategy `fake(repeat=6, ttl=auto)`
     fn default() -> Self {
-        todo!("fastdpi-config: VoiceRule::default")
+        Self {
+            enabled: false,
+            discord: true,
+            stun: true,
+            ports: PortSet::from_ranges([(19294, 19344), (50000, 65535)]),
+            strategy: "fake(repeat=6, ttl=auto)".into(),
+        }
     }
 }
 
@@ -284,7 +368,14 @@ pub struct AutoConfig {
 
 impl Default for AutoConfig {
     fn default() -> Self {
-        Self { enabled: true, learn: true, fail_threshold: 2, window: 120, reset_is_failure: true, retransmit_is_failure: true }
+        Self {
+            enabled: true,
+            learn: true,
+            fail_threshold: 2,
+            window: 120,
+            reset_is_failure: true,
+            retransmit_is_failure: true,
+        }
     }
 }
 
@@ -381,11 +472,13 @@ impl Default for GeneralConfig {
 impl GeneralConfig {
     /// Loads `path`, returning defaults when the file does not exist.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let _ = path;
-        todo!("fastdpi-config: GeneralConfig::load")
+        match fsutil::read_optional(path)? {
+            Some(text) => toml::from_str(&text).map_err(|e| parse_error(&path.display().to_string(), e)),
+            None => Ok(Self::default()),
+        }
     }
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let _ = path;
-        todo!("fastdpi-config: GeneralConfig::save")
+        let text = toml::to_string_pretty(self).expect("general config serializes to TOML");
+        fsutil::write_atomic(path, &text)
     }
 }

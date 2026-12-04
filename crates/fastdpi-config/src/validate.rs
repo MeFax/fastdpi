@@ -1,0 +1,175 @@
+//! Semantic validation behind [`crate::Profile::validate`].
+
+use crate::{ConfigError, DnsMode, Profile, QuicAction, ScopeMode, is_valid_name};
+use std::ops::RangeInclusive;
+
+fn invalid(field: impl Into<String>, message: impl Into<String>) -> ConfigError {
+    ConfigError::Invalid { field: field.into(), message: message.into() }
+}
+
+/// WinDivert limits for queue length / time and handle priority
+/// (windivert.h: WINDIVERT_PARAM_QUEUE_LENGTH_MIN..MAX and so on).
+const QUEUE_LENGTH: RangeInclusive<u64> = 32..=16384;
+const QUEUE_TIME_MS: RangeInclusive<u64> = 100..=16000;
+const PRIORITY: RangeInclusive<i16> = -30000..=30000;
+const WORKERS: RangeInclusive<usize> = 1..=16;
+const MAX_FLOWS: RangeInclusive<usize> = 256..=4_194_304;
+const AUTO_WINDOW_S: RangeInclusive<u64> = 1..=86_400;
+const FAIL_THRESHOLD: RangeInclusive<u32> = 1..=100;
+const RESUME_DELAY_S: RangeInclusive<u64> = 0..=3600;
+
+fn in_range<T: PartialOrd + std::fmt::Display>(
+    field: &str,
+    value: T,
+    range: RangeInclusive<T>,
+) -> Result<(), ConfigError> {
+    if range.contains(&value) {
+        Ok(())
+    } else {
+        Err(invalid(field, format!("{value} is out of range ({}..={})", range.start(), range.end())))
+    }
+}
+
+/// An executable name as matched against running processes: a bare file
+/// name, optionally ending in a `*` prefix wildcard.
+fn check_executable(field: &str, name: &str, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(invalid(field, "empty executable name"));
+    }
+    if name.contains(['/', '\\', ':']) {
+        return Err(invalid(field, format!("'{name}' must be an executable name such as chrome.exe, not a path")));
+    }
+    if name.trim_end_matches('*').contains('*') {
+        return Err(invalid(field, format!("'{name}': '*' is only allowed at the end")));
+    }
+    if !name.ends_with('*') && !name.contains('.') {
+        warnings.push(format!("{field}: '{name}' has no extension; did you mean '{name}.exe'?"));
+    }
+    Ok(())
+}
+
+pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
+    let mut warnings = Vec::new();
+
+    if !p.name.is_empty() && !is_valid_name(&p.name) {
+        return Err(ConfigError::InvalidName(p.name.clone()));
+    }
+    if let Some(base) = &p.extends
+        && !is_valid_name(base)
+    {
+        return Err(invalid("extends", format!("'{base}' is not a valid profile name")));
+    }
+
+    for (field, spec) in p.strategies() {
+        spec.parse().map_err(|e| invalid(field, e.to_string()))?;
+    }
+
+    for (rule, enabled, ports) in [
+        ("tls", p.tls.enabled, &p.tls.ports),
+        ("http", p.http.enabled, &p.http.ports),
+        ("quic", p.quic.enabled, &p.quic.ports),
+        ("voice", p.voice.enabled, &p.voice.ports),
+    ] {
+        if enabled && ports.is_empty() {
+            return Err(invalid(format!("{rule}.ports"), "an enabled rule needs at least one port"));
+        }
+    }
+
+    for (i, app) in p.scope.apps.iter().enumerate() {
+        check_executable(&format!("scope.apps[{i}]"), app, &mut warnings)?;
+    }
+    for (i, app) in p.scope.exclude_apps.iter().enumerate() {
+        check_executable(&format!("scope.exclude-apps[{i}]"), app, &mut warnings)?;
+    }
+    for (i, process) in p.anticheat.processes.iter().enumerate() {
+        check_executable(&format!("anticheat.processes[{i}]"), process, &mut warnings)?;
+    }
+    if p.scope.mode == ScopeMode::Apps && p.scope.apps.is_empty() {
+        return Err(invalid("scope.apps", "scope mode 'apps' needs at least one application"));
+    }
+
+    for (field, patterns) in [("targets.domains", &p.targets.domains), ("targets.exclude", &p.targets.exclude)] {
+        for (i, pattern) in patterns.iter().enumerate() {
+            if pattern.trim().is_empty() || pattern.contains(char::is_whitespace) {
+                return Err(invalid(format!("{field}[{i}]"), format!("'{pattern}' is not a host pattern")));
+            }
+        }
+    }
+    for (i, list) in p.targets.lists.iter().enumerate() {
+        if list.trim().is_empty() {
+            return Err(invalid(format!("targets.lists[{i}]"), "empty list name"));
+        }
+    }
+
+    if p.dns.mode == DnsMode::Redirect {
+        let upstream = p.dns.upstream;
+        if upstream.ip().is_unspecified() || upstream.port() == 0 {
+            return Err(invalid("dns.upstream", "redirect mode needs a real upstream address and port"));
+        }
+        if !upstream.is_ipv4() {
+            return Err(invalid("dns.upstream", "must be an IPv4 address; use upstream-v6 for IPv6"));
+        }
+    }
+    if let Some(v6) = p.dns.upstream_v6
+        && (!v6.is_ipv6() || v6.port() == 0)
+    {
+        return Err(invalid(
+            "dns.upstream-v6",
+            "must be an IPv6 address with a port, e.g. \"[2a02:6b8::feed:ff]:1253\"",
+        ));
+    }
+
+    in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;
+    in_range("auto.window", p.auto.window, AUTO_WINDOW_S)?;
+    in_range("anticheat.resume-delay", p.anticheat.resume_delay, RESUME_DELAY_S)?;
+    in_range("advanced.workers", p.advanced.workers, WORKERS)?;
+    in_range("advanced.queue-length", p.advanced.queue_length, QUEUE_LENGTH)?;
+    in_range("advanced.queue-time", p.advanced.queue_time, QUEUE_TIME_MS)?;
+    in_range("advanced.max-flows", p.advanced.max_flows, MAX_FLOWS)?;
+    in_range("advanced.priority", p.advanced.priority, PRIORITY)?;
+    if p.advanced.fallback_ttl == 0 {
+        return Err(invalid("advanced.fallback-ttl", "must be between 1 and 255"));
+    }
+
+    for (i, name) in p.plugins.enabled.iter().enumerate() {
+        if !is_valid_name(name) {
+            return Err(invalid(format!("plugins.enabled[{i}]"), format!("'{name}' is not a valid plugin name")));
+        }
+    }
+    for name in p.plugins.settings.keys() {
+        if !p.plugins.enabled.contains(name) {
+            warnings.push(format!("plugins.settings.{name}: plugin '{name}' is not enabled"));
+        }
+    }
+
+    // Combinations that are allowed but probably not what the user wants.
+    if p.targets.all && p.scope.mode == ScopeMode::Global {
+        warnings.push(
+            "targets.all with global scope modifies every connection of every application; \
+             consider scope mode \"apps\" or host lists"
+                .into(),
+        );
+    }
+    let has_targets =
+        p.targets.all || !p.targets.lists.is_empty() || !p.targets.domains.is_empty() || p.targets.auto_hostlist;
+    if !has_targets {
+        warnings.push("no targets: no lists, domains or auto-hostlist, so nothing will be modified".into());
+    }
+    if !p.tls.enabled && !p.http.enabled && !p.quic.enabled && !p.voice.enabled {
+        warnings.push("every rule is disabled; fastdpi will not modify any traffic".into());
+    }
+    if p.voice.enabled && !p.voice.discord && !p.voice.stun {
+        warnings.push("voice is enabled but neither discord nor stun is selected".into());
+    }
+    if p.quic.enabled && p.quic.action == QuicAction::Desync && p.quic.strategy.as_str().trim() == "drop" {
+        warnings.push("quic.strategy 'drop' with action 'desync' is the same as action 'block'".into());
+    }
+    if p.auto.enabled && p.tls.fallback.is_empty() && p.http.fallback.is_empty() {
+        warnings.push("auto mode is enabled but no rule has a fallback chain to escalate along".into());
+    }
+    if p.anticheat.mode == crate::AntiCheatMode::Pause && p.anticheat.processes.is_empty() {
+        warnings.push("anti-cheat pause is on but the process list is empty".into());
+    }
+
+    Ok(warnings)
+}

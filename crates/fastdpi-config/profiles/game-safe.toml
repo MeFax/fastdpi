@@ -1,0 +1,19 @@
+# Built-in profile "game-safe": never touches games. Only browsers and
+# Discord are handled, and interception stops completely (driver unloaded)
+# while a kernel anti-cheat protected game runs.
+
+name = "game-safe"
+description = "Browsers and Discord only, strict anti-cheat pause"
+extends = "default"
+
+[scope]
+mode = "apps"
+apps = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "Discord*"]
+
+[voice]
+enabled = false
+
+[anticheat]
+mode = "pause"
+unload-driver = true
+resume-delay = 30

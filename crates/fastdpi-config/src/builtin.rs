@@ -48,7 +48,16 @@ pub const ANTICHEAT_PROCESSES: &[&str] = &[
 
 /// `(name, toml source)` of every built-in profile, sorted by name.
 pub fn profiles() -> &'static [(&'static str, &'static str)] {
-    todo!("fastdpi-config: builtin::profiles")
+    const PROFILES: &[(&str, &str)] = &[
+        ("aggressive", include_str!("../profiles/aggressive.toml")),
+        ("browsers", include_str!("../profiles/browsers.toml")),
+        ("default", include_str!("../profiles/default.toml")),
+        ("discord", include_str!("../profiles/discord.toml")),
+        ("game-safe", include_str!("../profiles/game-safe.toml")),
+        ("minimal", include_str!("../profiles/minimal.toml")),
+        ("turkey", include_str!("../profiles/turkey.toml")),
+    ];
+    PROFILES
 }
 
 /// Built-in profile source by name.

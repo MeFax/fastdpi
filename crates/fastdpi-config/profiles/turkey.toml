@@ -1,0 +1,36 @@
+# Built-in profile "turkey": tuned for Turkish ISPs (Turk Telekom,
+# Superonline, Vodafone, TurkNet, ...). They combine DNS hijacking with
+# SNI-based DPI, so DNS is sent to a resolver on a non-standard port and the
+# TLS chain starts with the GoodbyeDPI modes known to work there.
+
+name = "turkey"
+description = "Turkish ISPs: DNS redirect plus GoodbyeDPI -5/-9 style strategies"
+extends = "default"
+
+[targets]
+lists = ["tr-blocked", "discord", "roblox"]
+
+[tls]
+strategy = "fake(ttl=auto) disorder(2)"                # goodbyedpi -5
+fallback = [
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq) disorder(2)",                # goodbyedpi -6
+    "fake(fooling=badsum) disorder(2)",                # goodbyedpi -7
+    "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+    "fakeddisorder(sni+1, fooling=badseq)",
+]
+
+[http]
+strategy = "split(2)"                                  # goodbyedpi -f 2
+fallback = [
+    "hostcase hostspace split(2)",
+    "fake(fooling=badseq|badsum) disorder(2)",
+]
+
+[dns]
+mode = "redirect"
+upstream = "77.88.8.8:1253"
+upstream-v6 = "[2a02:6b8::feed:ff]:1253"
+# Hijacked DNS answers point at the ISP's block page, so the connection never
+# reaches a DPI that auto mode could detect: redirect every query.
+only-targets = false

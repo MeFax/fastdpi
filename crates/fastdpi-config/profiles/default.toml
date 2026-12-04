@@ -1,0 +1,87 @@
+# Built-in profile "default": balanced settings that suit most networks.
+#
+# Profiles only need the keys they change: create your own with
+#   fastdpi profile new <name> --from default
+# This file lists (nearly) every key with its default value for reference.
+
+name = "default"
+description = "Balanced: all apps, curated lists plus automatic detection of blocked sites"
+
+[scope]
+mode = "global"            # "global" = every app, "apps" = only `apps`
+apps = []                  # e.g. ["chrome.exe", "Discord*"]
+exclude-apps = []          # never touched, in both modes
+
+[targets]
+all = false                # true = every host name
+lists = ["discord", "youtube", "twitter", "telegram"]
+domains = []               # extra patterns, e.g. ["example.com", "*.cdn.example"]
+exclude = []
+auto-hostlist = true       # learn blocked hosts automatically
+
+[tls]
+enabled = true
+ports = "443"
+# GoodbyeDPI -5 equivalent: a low-TTL fake hello, then the real one split
+# at byte 2 and sent out of order.
+strategy = "fake(ttl=auto) disorder(2)"
+# Auto mode climbs this chain for hosts where the strategy keeps failing.
+fallback = [
+    "fake(fooling=badseq|badsum) disorder(2)",
+    "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+    "fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq|md5sig, repeat=6) fakedsplit(1, midsni, fooling=badseq)",
+]
+
+[http]
+enabled = true
+ports = "80"
+strategy = "split(host+1)"
+fallback = [
+    "hostcase split(host+1)",
+    "fake(fooling=badseq) disorder(host+1)",
+    "hostmixcase hostspace fake disorder(2, midhost)",
+]
+
+[quic]
+enabled = true
+ports = "443"
+action = "block"           # "pass", "block" (browsers fall back to TCP) or "desync"
+strategy = "fake(repeat=6)"
+
+[voice]
+enabled = false
+discord = true
+stun = true
+ports = "19294-19344, 50000-65535"
+strategy = "fake(repeat=6, ttl=auto)"
+
+[dns]
+mode = "off"               # "redirect" sends plain DNS to `upstream`
+upstream = "77.88.8.8:1253"
+only-targets = true
+
+[auto]
+enabled = true
+learn = true
+fail-threshold = 2
+window = 120
+reset-is-failure = true
+retransmit-is-failure = true
+
+[anticheat]
+mode = "pause"
+unload-driver = true
+resume-delay = 10
+# `processes` defaults to the built-in list of anti-cheat executables.
+
+[plugins]
+enabled = []
+
+[advanced]
+workers = 2
+queue-length = 8192
+queue-time = 2000
+fallback-ttl = 5
+max-flows = 65536
+priority = 0

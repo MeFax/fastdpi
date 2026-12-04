@@ -1,0 +1,17 @@
+# Built-in profile "minimal": the least invasive settings. No fake packets
+# are ever sent and QUIC is left alone.
+
+name = "minimal"
+description = "Least invasive: segmentation only, no fakes, QUIC untouched"
+extends = "default"
+
+[tls]
+strategy = "split(1)"
+fallback = ["split(sni+1)", "disorder(1)", "disorder(1, midsni)"]
+
+[http]
+strategy = "split(host+1)"
+fallback = ["disorder(host+1)"]
+
+[quic]
+action = "pass"
