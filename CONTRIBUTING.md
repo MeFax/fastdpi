@@ -17,8 +17,8 @@ every target for a minute.
 ## Fuzzing
 
 `fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz)
-targets for everything fastdpi parses from the network or the user, and
-for the planner:
+targets for everything fastdpi parses from the network or the user, for
+the planner, and for the engine's state machines on the packet path:
 
 | Target | Covers |
 |---|---|
@@ -33,17 +33,26 @@ for the planner:
 | `strategy` | the strategy language, then the planner on a TLS, HTTP or QUIC packet |
 | `profile` | profile TOML: parsing, validation, serialization, `extends` |
 | `hostlist` | host list files, matching, host normalization |
+| `engine_flights` | TCP first-flight reassembly: segments in any order, with any sequence numbers and lengths, repeats, timeouts; then `fit` on a plan for the flight |
+| `engine_initials` | grouping of QUIC Initials whose hello spans datagrams, and the decisions that follow |
+| `engine_dns` | the DNS redirect: queries rewritten to the upstream, answers restored to the server the client asked |
+| `control_pipe` | the control pipe's line reader and message decoding, both ends |
 
 The targets assert what the engine relies on (offsets inside the payload,
 a valid hello never refused while it is incomplete, the planner sending
-exactly the original stream, ...), not only the absence of panics.
+exactly the original stream, every held packet released once and
+unchanged, an answer restored to the server that was asked, ...), not
+only the absence of panics. The engine targets reach its private tables
+through the hidden `fastdpi_engine::fuzzing` module, and `control_pipe`
+uses the command's library (`fastdpi::ipc`).
 
-Their bodies are plain functions in `fuzz/src/targets.rs`, so `cargo test`
-also replays every target on stable, over its seed corpus and a few
-thousand deterministic mutations of every seed
-(`crates/fastdpi-policy/tests/fuzz_targets.rs`, a few seconds). Set
-`FASTDPI_FUZZ_SCALE=50` for fifty times as many mutations. A failing input
-is saved under `target/tmp/fuzz-failures/`.
+Their bodies are plain functions in `fuzz/src/targets.rs` and
+`fuzz/src/runtime.rs`, so `cargo test` also replays every target on
+stable, over its seed corpus and a few thousand deterministic mutations of
+every seed (`crates/fastdpi-policy/tests/fuzz_targets.rs` and
+`crates/fastdpi/tests/fuzz_targets.rs`, a few seconds each, sharing
+`fuzz/src/replay.rs`). Set `FASTDPI_FUZZ_SCALE=50` for fifty times as many
+mutations. A failing input is saved under `target/tmp/fuzz-failures/`.
 
 Coverage-guided fuzzing needs a nightly toolchain and cargo-fuzz, on Linux
 or macOS:
@@ -62,6 +71,7 @@ them with
 
 ```text
 cargo test -p fastdpi-policy --test fuzz_targets -- --ignored write_seed_corpus
+cargo test -p fastdpi --test fuzz_targets -- --ignored write_seed_corpus
 ```
 
 ## The live WinDivert test

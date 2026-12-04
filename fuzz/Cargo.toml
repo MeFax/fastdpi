@@ -18,6 +18,11 @@ fastdpi-proto = { path = "../crates/fastdpi-proto" }
 fastdpi-desync = { path = "../crates/fastdpi-desync" }
 fastdpi-config = { path = "../crates/fastdpi-config" }
 fastdpi-hostlist = { path = "../crates/fastdpi-hostlist" }
+# The runtime targets: the engine's tables (its hidden `fuzzing` module)
+# and the control-pipe protocol of the command.
+fastdpi-engine = { path = "../crates/fastdpi-engine" }
+fastdpi = { path = "../crates/fastdpi" }
+serde = "1"
 
 # A workspace of its own: cargo fuzz builds it with nightly and sanitizer
 # flags, which the main workspace must never see.
@@ -100,6 +105,34 @@ bench = false
 [[bin]]
 name = "hostlist"
 path = "fuzz_targets/hostlist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_flights"
+path = "fuzz_targets/engine_flights.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_initials"
+path = "fuzz_targets/engine_initials.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "engine_dns"
+path = "fuzz_targets/engine_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_pipe"
+path = "fuzz_targets/control_pipe.rs"
 test = false
 doc = false
 bench = false

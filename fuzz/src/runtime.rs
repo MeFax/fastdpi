@@ -1,0 +1,1048 @@
+//! Fuzz targets for the runtime: the engine's first-flight tables and DNS
+//! redirector (`fastdpi-engine`, through its hidden `fuzzing` module) and
+//! the control-pipe protocol of the `fastdpi` command. The conventions are
+//! those of `targets.rs`: one plain function per target, panic free on any
+//! input with overflow checks on, asserts for what the engine relies on,
+//! and a fixed-size header decoded with `arbitrary` in front of structured
+//! inputs. `crates/fastdpi/tests/fuzz_targets.rs` replays them on stable.
+//!
+//! The table targets feed operations (segments or datagrams in any order,
+//! repeats, time passing, expiry) and keep a model of what should be held,
+//! so that every packet is accounted for: sent at once, swallowed as a
+//! repeat of held bytes, or released exactly once and unchanged (or planned
+//! on, for a complete flight).
+
+use arbitrary::{Arbitrary, Unstructured};
+use fastdpi::ipc::{self, Request, Response};
+use fastdpi_desync::{DesyncContext, Strategy, Verdict};
+use fastdpi_engine::EngineEvent;
+use fastdpi_engine::dns::DnsRedirector;
+use fastdpi_engine::fuzzing::{self, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, Originals, Outcome, Step};
+use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
+use fastdpi_proto::{L7, dns, http, quic, tls};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::net::SocketAddr;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// A target body: any input, no panic.
+pub type Target = fn(&[u8]);
+
+/// Every target, by the name of its `fuzz_targets/<name>.rs` file.
+pub const ALL: &[(&str, Target)] = &[
+    ("engine_flights", engine_flights),
+    ("engine_initials", engine_initials),
+    ("engine_dns", engine_dns),
+    ("control_pipe", control_pipe),
+];
+
+/// Most operations of one input.
+const MAX_OPS: usize = 64;
+
+// ---------------------------------------------------------------------------
+// TCP first flights (`reasm`)
+
+/// Header of [`engine_flights`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlightsHeader {
+    /// Sequence number of the stream's first byte.
+    pub seq: u32,
+    /// Operations after the header (modulo [`MAX_OPS`] + 1).
+    pub ops: u8,
+    /// The strategy planned on complete flights: an index into the tuner's
+    /// TLS or HTTP candidates.
+    pub strategy: u8,
+    /// Hop count to the server (`ttl=auto` fakes); 0 when unknown.
+    pub hops: u8,
+    pub ipv6: bool,
+}
+
+impl FlightsHeader {
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = self.seq.to_le_bytes().to_vec();
+        out.extend_from_slice(&[self.ops, self.strategy, self.hops, u8::from(self.ipv6)]);
+        out
+    }
+}
+
+/// One operation of [`engine_flights`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentOp {
+    /// Low nibble: what to do (see [`engine_flights`]). Bit 4: which of two
+    /// connections. For a segment out of place, bits 5 and 6 shift `seq` by
+    /// 0, 8, 16 or 24 bits and bit 7 makes it negative.
+    pub kind: u8,
+    /// Where the segment starts in the stream; a time step in milliseconds;
+    /// which earlier packet to send again.
+    pub at: u16,
+    /// Segment length (at least 1).
+    pub len: u16,
+    /// How far a segment out of place is moved in sequence space.
+    pub seq: u16,
+}
+
+impl SegmentOp {
+    pub const IN_ORDER: u8 = 0;
+    pub const OUT_OF_PLACE: u8 = 6;
+    pub const AGAIN: u8 = 7;
+    pub const EXPIRE: u8 = 8;
+    pub const EXPIRE_DONE: u8 = 9;
+    pub const WAIT: u8 = 10;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = vec![self.kind];
+        for v in [self.at, self.len, self.seq] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// What happened to a packet handed to a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Sent (or decided on) at once.
+    Sent,
+    /// Repeats held bytes; the held copy goes out instead.
+    Swallowed,
+    Held,
+    /// Released unchanged, or planned on as part of a complete flight.
+    Done,
+}
+
+/// A flight being held, as the model sees it.
+struct Hold {
+    start_seq: u32,
+    /// Bytes held.
+    len: usize,
+    /// The held packets, as indices into the packets sent.
+    packets: Vec<usize>,
+    /// When the first one was held.
+    since: Duration,
+}
+
+/// A TCP stream (a ClientHello or HTTP request, say) sent as segments in
+/// any order, with any sequence numbers and lengths, repeats, and time
+/// passing, through the engine's first-flight table. Input: a
+/// [`FlightsHeader`], `ops` [`SegmentOp`]s, then the stream.
+///
+/// Operations (low nibble of `kind`): 0-5 and 11-15 send `stream[at..at +
+/// len]` at its place; 6 sends it moved in sequence space; 7 sends an
+/// earlier packet again, byte for byte; 8 lets `at` ms pass and expires
+/// held flights; 9 lets `at` seconds pass (modulo 300) and expires finished
+/// flows; 10 lets `at` ms pass.
+///
+/// Checked: every segment is sent, swallowed as a repeat of held bytes, or
+/// held and later released once, unchanged and in order (or planned on);
+/// nothing held is sent ahead of its flight; holds end on their deadline;
+/// a complete flight is the bytes that came, with the original segment
+/// boundaries; and `fit` cuts a plan for it (and `fit_single` one for a
+/// flight in one packet) so that the real bytes are sent exactly once, no
+/// real segment crosses an original boundary and nothing outgrows the
+/// largest original packet.
+pub fn engine_flights(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let header = FlightsHeader::arbitrary(&mut u).unwrap_or_default();
+    let ops: Vec<SegmentOp> = (0..usize::from(header.ops) % (MAX_OPS + 1))
+        .map(|_| SegmentOp::arbitrary(&mut u).unwrap_or_default())
+        .collect();
+    let stream = u.take_rest();
+    let port = if tls::is_client_hello(stream) { 443 } else { 80 };
+
+    let flights = Flights::default();
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    let mut sent: Vec<Packet> = Vec::new();
+    let mut fates: Vec<Fate> = Vec::new();
+    let mut holds: HashMap<u8, Hold> = HashMap::new();
+    let mut completed: HashMap<u8, Vec<Vec<u8>>> = HashMap::new();
+
+    for (index, op) in ops.iter().enumerate() {
+        let flow = (op.kind >> 4) & 1;
+        let packet = match op.kind & 0x0f {
+            SegmentOp::AGAIN => match sent.get(usize::from(op.at) % sent.len().max(1)) {
+                Some(p) => p.clone(),
+                None => continue,
+            },
+            SegmentOp::EXPIRE => {
+                elapsed += Duration::from_millis(u64::from(op.at));
+                let (count, released) = flights.expire(start + elapsed);
+                assert_eq!(count, released.len());
+                for originals in released {
+                    let flow = released_hold(&mut holds, &originals, &sent, &mut fates);
+                    completed.remove(&flow);
+                }
+                // Every hold past its deadline went.
+                for hold in holds.values() {
+                    assert!(hold.since + HOLD_TIMEOUT > elapsed, "a flight held past its deadline stays held");
+                }
+                check_deadline(&flights, &holds, start);
+                continue;
+            }
+            SegmentOp::EXPIRE_DONE => {
+                elapsed += Duration::from_secs(u64::from(op.at) % 300);
+                flights.expire_done(start + elapsed);
+                continue;
+            }
+            SegmentOp::WAIT => {
+                elapsed += Duration::from_millis(u64::from(op.at));
+                continue;
+            }
+            kind => {
+                let from = usize::from(op.at) % (stream.len() + 1);
+                let to = stream.len().min(from + usize::from(op.len).max(1));
+                if from == to {
+                    continue;
+                }
+                let mut seq = header.seq.wrapping_add(from as u32);
+                if kind == SegmentOp::OUT_OF_PLACE {
+                    let delta = u32::from(op.seq) << (8 * ((op.kind >> 5) & 3));
+                    seq = if op.kind & 0x80 != 0 { seq.wrapping_sub(delta) } else { seq.wrapping_add(delta) };
+                }
+                tcp_segment(&header, flow, port, seq, &stream[from..to], index as u16, to == stream.len())
+            }
+        };
+        // The flow of the packet (a repeat may be another flow's).
+        let flow = (packet.src().port() - 50_000) as u8;
+        let now = start + elapsed;
+        let i = sent.len();
+        sent.push(packet.clone());
+        fates.push(Fate::Sent);
+        let step = flights.step(&packet, now).expect("a TCP segment with data reaches the table");
+        let seq = packet.tcp().expect("TCP").seq;
+        let payload = packet.payload();
+        // Where the segment lies relative to the flight held on its flow.
+        let offset = |hold: &Hold| i64::from(seq.wrapping_sub(hold.start_seq) as i32);
+        match step {
+            Step::Pass => {
+                if let Some(hold) = holds.get(&flow) {
+                    assert!(
+                        offset(hold) + payload.len() as i64 <= 0,
+                        "a segment carrying held bytes ({}..{} of {}) is sent ahead of its flight",
+                        offset(hold),
+                        offset(hold) + payload.len() as i64,
+                        hold.len
+                    );
+                }
+            }
+            Step::Whole(position) => {
+                assert!(!holds.contains_key(&flow), "a flight is whole while another is held");
+                assert!(starts_flight(payload), "a segment that starts nothing is whole");
+                assert!(position.data_packet >= 1);
+                check_plan_single(&packet, &header);
+                completed.remove(&flow);
+            }
+            Step::Held => {
+                fates[i] = Fate::Held;
+                match holds.get_mut(&flow) {
+                    Some(hold) => {
+                        let at = offset(hold);
+                        let end = at + payload.len() as i64;
+                        assert!(
+                            at >= 0 && at <= hold.len as i64 && end > hold.len as i64,
+                            "held a segment ({at}..{end}) that does not extend the {} bytes held",
+                            hold.len
+                        );
+                        hold.len = end as usize;
+                        hold.packets.push(i);
+                    }
+                    None => {
+                        assert!(starts_flight(payload), "held a segment that starts nothing");
+                        holds.insert(
+                            flow,
+                            Hold { start_seq: seq, len: payload.len(), packets: vec![i], since: elapsed },
+                        );
+                    }
+                }
+            }
+            Step::Duplicate => {
+                let hold = holds.get(&flow).expect("a duplicate with nothing held");
+                let at = offset(hold);
+                assert!(at >= 0 && at as usize + payload.len() <= hold.len, "a duplicate of bytes not held");
+                fates[i] = Fate::Swallowed;
+            }
+            Step::Complete(flight) => {
+                fates[i] = Fate::Done;
+                if flight.retransmission {
+                    assert!(!holds.contains_key(&flow), "completed from memory while a flight is held");
+                    assert_eq!(flight.originals, [packet.as_bytes()], "a retransmission carries more than itself");
+                    assert_eq!(flight.start_seq, seq);
+                    assert!(flight.stream.len() > payload.len() && flight.stream.starts_with(payload));
+                    assert_eq!(flight.bounds[0], payload.len());
+                    let earlier = completed.get(&flow).map(Vec::as_slice).unwrap_or_default();
+                    assert!(earlier.contains(&flight.stream), "completed from memory with bytes that never came");
+                } else {
+                    let hold = holds.remove(&flow).expect("a flight completed with nothing held");
+                    let expected: Vec<&Packet> = hold.packets.iter().map(|&k| &sent[k]).chain([&packet]).collect();
+                    assert_originals(&flight.originals, &expected, "complete flight");
+                    hold.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+                    assert_eq!(flight.start_seq, hold.start_seq);
+                    check_stream(&flight, &expected);
+                    completed.entry(flow).or_default().push(flight.stream.clone());
+                }
+                check_flight(&flight);
+                check_plan_flight(&flight, &header, port);
+            }
+            Step::Release(originals) => {
+                let hold = holds.remove(&flow).expect("a release with nothing held");
+                let expected: Vec<&Packet> = hold.packets.iter().map(|&k| &sent[k]).chain([&packet]).collect();
+                assert_originals(&originals, &expected, "released flight");
+                hold.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+                fates[i] = Fate::Done;
+                completed.remove(&flow);
+            }
+        }
+        check_deadline(&flights, &holds, start);
+    }
+
+    let (count, released) = flights.flush();
+    assert_eq!(count, released.len());
+    for originals in released {
+        released_hold(&mut holds, &originals, &sent, &mut fates);
+    }
+    assert!(holds.is_empty(), "flush kept a flight");
+    assert!(flights.next_deadline().is_none());
+    assert!(fates.iter().all(|&f| f != Fate::Held), "a held segment was never sent");
+}
+
+/// Matches released `originals` to the hold they must be (all of its
+/// packets, in order, unchanged), removes it and returns its flow.
+fn released_hold(holds: &mut HashMap<u8, Hold>, originals: &Originals, sent: &[Packet], fates: &mut [Fate]) -> u8 {
+    let flow = holds
+        .iter()
+        .find(|(_, h)| {
+            h.packets.len() == originals.len()
+                && h.packets.iter().zip(originals).all(|(&k, o)| sent[k].as_bytes() == o.as_slice())
+        })
+        .map(|(&flow, _)| flow)
+        .unwrap_or_else(|| panic!("released {} packets that are not a held flight", originals.len()));
+    let hold = holds.remove(&flow).expect("found above");
+    hold.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+    flow
+}
+
+fn assert_originals(originals: &Originals, expected: &[&Packet], what: &str) {
+    let expected: Vec<&[u8]> = expected.iter().map(|p| p.as_bytes()).collect();
+    let got: Vec<&[u8]> = originals.iter().map(Vec::as_slice).collect();
+    assert!(
+        got == expected,
+        "{what}: {} originals, not the {} packets held and the last one",
+        got.len(),
+        expected.len()
+    );
+}
+
+/// The table's next deadline is the first held packet's plus the timeout.
+fn check_deadline(flights: &Flights, holds: &HashMap<u8, Hold>, start: Instant) {
+    let expected = holds.values().map(|h| start + h.since + HOLD_TIMEOUT).min();
+    assert_eq!(flights.next_deadline(), expected, "the hold deadline is not the first segment's");
+}
+
+/// Whether the reassembly takes `payload` for the start of a first flight.
+fn starts_flight(payload: &[u8]) -> bool {
+    tls::is_client_hello(payload) || http::is_http_request(payload)
+}
+
+fn tcp_segment(h: &FlightsHeader, flow: u8, port: u16, seq: u32, payload: &[u8], id: u16, last: bool) -> Packet {
+    let (client, server): (SocketAddr, SocketAddr) = if h.ipv6 {
+        (
+            format!("[2001:db8::2]:{}", 50_000 + u16::from(flow)).parse().unwrap(),
+            format!("[2001:db8::9]:{port}").parse().unwrap(),
+        )
+    } else {
+        (
+            format!("10.0.0.2:{}", 50_000 + u16::from(flow)).parse().unwrap(),
+            format!("203.0.113.9:{port}").parse().unwrap(),
+        )
+    };
+    let flags = if last { TcpFlags::ACK | TcpFlags::PSH } else { TcpFlags::ACK };
+    TcpPacketBuilder::new(client, server)
+        .seq(seq)
+        .ack(0x2000_0000)
+        .ttl(128)
+        .ip_id(id)
+        .flags(TcpFlags(flags))
+        .payload(&payload[..payload.len().min(60_000)])
+        .build()
+}
+
+/// A complete flight is the bytes of its segments: the first one, then
+/// what each later one added, with a boundary where each ended.
+fn check_stream(flight: &Flight, originals: &[&Packet]) {
+    assert_eq!(flight.bounds.len(), originals.len(), "one boundary per original segment");
+    let mut from = 0;
+    for (p, &bound) in originals.iter().zip(&flight.bounds) {
+        let offset = p.tcp().expect("TCP").seq.wrapping_sub(flight.start_seq) as usize;
+        assert!(offset <= from, "a gap before a segment of the flight");
+        assert_eq!(bound, offset + p.payload().len(), "a boundary is not where a segment ended");
+        assert_eq!(&flight.stream[from..bound], &p.payload()[from - offset..], "the flight is not the bytes that came");
+        from = bound;
+    }
+    let largest = originals.iter().map(|p| p.len()).max().unwrap_or(0);
+    assert_eq!(flight.max_len, largest);
+}
+
+fn check_flight(flight: &Flight) {
+    assert!(!flight.originals.is_empty() && !flight.bounds.is_empty());
+    assert!(flight.bounds.windows(2).all(|w| w[0] < w[1]), "boundaries out of order: {:?}", flight.bounds);
+    assert_eq!(flight.bounds.last(), Some(&flight.stream.len()));
+    assert!(flight.originals.iter().all(|o| o.len() <= flight.max_len));
+    assert!(flight.position.data_packet >= 1);
+}
+
+/// The tuner's candidates, parsed once.
+fn candidates(l7: &L7) -> &'static [Strategy] {
+    static TLS: OnceLock<Vec<Strategy>> = OnceLock::new();
+    static HTTP: OnceLock<Vec<Strategy>> = OnceLock::new();
+    match l7 {
+        L7::Http(_) => HTTP.get_or_init(fastdpi_desync::presets::http_candidates),
+        _ => TLS.get_or_init(fastdpi_desync::presets::tls_candidates),
+    }
+}
+
+fn context(header: &FlightsHeader, position: fastdpi_desync::FlowPosition) -> DesyncContext {
+    DesyncContext {
+        hops: (header.hops != 0).then_some(header.hops),
+        fallback_ttl: 5,
+        seed: 7,
+        position: Some(position),
+    }
+}
+
+/// Plans a complete flight the way the pipeline does (on one packet that
+/// carries all of it, with the first segment's header and the last one's
+/// PSH and FIN), then checks what `fit` makes of the plan.
+fn check_plan_flight(flight: &Flight, header: &FlightsHeader, port: u16) {
+    let lead = Packet::from_slice(&flight.originals[0]).expect("a held original parses");
+    let mut combined = lead.with_payload(&flight.stream);
+    let tail = Packet::from_slice(flight.originals.last().expect("not empty")).expect("a held original parses");
+    let tail_flags = tail.tcp().map_or(0, |t| t.flags.0) & (TcpFlags::PSH | TcpFlags::FIN);
+    let flags = combined.tcp().expect("TCP").flags.0 | tail_flags;
+    combined.set_tcp_flags(TcpFlags(flags));
+    combined.recompute_checksums();
+
+    // The flight unplanned: cut exactly at the original boundaries.
+    let pieces = fuzzing::fit(vec![combined.clone()], &combined, &flight.bounds, flight.max_len);
+    let mut at = 0;
+    for piece in &pieces {
+        let offset = piece.tcp().expect("TCP").seq.wrapping_sub(flight.start_seq) as usize;
+        assert_eq!(offset, at, "fit leaves a gap or an overlap");
+        at += piece.payload().len();
+        assert!(
+            fits(piece, flight.max_len),
+            "fit leaves a {}-byte piece (largest original {})",
+            piece.len(),
+            flight.max_len
+        );
+        assert!(flight.bounds.contains(&at) || !crosses(&flight.bounds, offset, at), "a piece crosses a boundary");
+    }
+    assert_eq!(at, flight.stream.len());
+    let joined: Vec<u8> = pieces.iter().flat_map(|p| p.payload().iter().copied()).collect();
+    assert_eq!(joined, flight.stream, "fit changed the bytes");
+
+    let l7 = fastdpi_proto::inspect(6, port, &flight.stream);
+    let strategies = candidates(&l7);
+    let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
+    let plan = fastdpi_desync::plan_packet(strategy, &combined, &l7, &context(header, flight.position));
+    if let Verdict::Replace(packets) = plan.verdict {
+        let out = fuzzing::fit(packets, &combined, &flight.bounds, flight.max_len);
+        let real = fastdpi_desync::real_packet(strategy, &combined, &l7);
+        check_cut_plan(strategy, &out, &real, &flight.bounds, flight.max_len);
+    }
+}
+
+/// A flight that came in one packet, planned and cut as the pipeline does.
+fn check_plan_single(packet: &Packet, header: &FlightsHeader) {
+    let l7 = fastdpi_proto::inspect(6, packet.dst().port(), packet.payload());
+    let strategies = candidates(&l7);
+    let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
+    let position = fastdpi_desync::FlowPosition { data_packet: 1, rel_seq: 1 };
+    let plan = fastdpi_desync::plan_packet(strategy, packet, &l7, &context(header, position));
+    if let Verdict::Replace(packets) = plan.verdict {
+        let out = fuzzing::fit_single(packets, packet);
+        let real = fastdpi_desync::real_packet(strategy, packet, &l7);
+        let max_len = packet.len().max(fuzzing::MIN_PATH_MTU);
+        check_cut_plan(strategy, &out, &real, &[packet.payload().len()], max_len);
+    }
+}
+
+/// Whether a packet is within `max_len`, or could not be: its headers alone
+/// take that much.
+fn fits(p: &Packet, max_len: usize) -> bool {
+    p.len() <= max_len || p.len() - p.payload().len() >= max_len
+}
+
+/// Whether `from..to` strictly contains one of `bounds`.
+fn crosses(bounds: &[usize], from: usize, to: usize) -> bool {
+    bounds.iter().any(|&b| from < b && b < to)
+}
+
+/// What the engine sends for a planned flight: every packet well formed
+/// and within `max_len`; the real bytes (`real`'s payload: the flight, or
+/// it with the HTTP Host transforms applied) exactly once each; and no real
+/// segment across an original boundary.
+fn check_cut_plan(strategy: &Strategy, out: &[Packet], real: &Packet, bounds: &[usize], max_len: usize) {
+    let stream = real.payload();
+    let start = real.tcp().expect("TCP").seq;
+    let mut seen = vec![false; stream.len()];
+    let mut i = 0;
+    while i < out.len() {
+        let p = &out[i];
+        assert_eq!(fastdpi_packet::parse(p.as_bytes()).as_ref(), Ok(p.info()), "{strategy}: a malformed packet");
+        assert!(fits(p, max_len), "{strategy}: a {}-byte packet (at most {max_len})", p.len());
+        let (offset, data): (i64, Vec<u8>) = if p.info().is_fragment {
+            // A fragment pair carries one real segment.
+            let second = out.get(i + 1).expect("fragments come in pairs");
+            assert!(second.info().is_fragment && second.tcp().is_none(), "{strategy}: a lone fragment");
+            assert!(fits(second, max_len), "{strategy}: a {}-byte fragment (at most {max_len})", second.len());
+            i += 1;
+            let seq = p.tcp().expect("the first fragment has the TCP header").seq;
+            (i64::from(seq.wrapping_sub(start) as i32), [p.payload(), second.payload()].concat())
+        } else if fuzzing::is_real(p, real) {
+            let seq = p.tcp().expect("TCP").seq;
+            (i64::from(seq.wrapping_sub(start) as i32), p.payload().to_vec())
+        } else {
+            i += 1;
+            continue;
+        };
+        i += 1;
+        // A seqovl segment starts early, with decoy bytes the server drops.
+        let decoy = usize::try_from(-offset).unwrap_or(0);
+        let from = usize::try_from(offset).unwrap_or(0);
+        let real_bytes = data.get(decoy..).unwrap_or_default();
+        let to = from + real_bytes.len();
+        assert!(to <= stream.len(), "{strategy}: real bytes past the stream");
+        assert_eq!(real_bytes, &stream[from..to], "{strategy}: a real segment with other bytes");
+        assert!(!crosses(bounds, from, to), "{strategy}: real bytes {from}..{to} cross a boundary of {bounds:?}");
+        for (k, s) in seen[from..to].iter_mut().enumerate() {
+            assert!(!*s, "{strategy}: byte {} is sent twice", from + k);
+            *s = true;
+        }
+    }
+    let missing = seen.iter().position(|&s| !s);
+    assert!(missing.is_none(), "{strategy}: byte {missing:?} of the stream is never sent");
+}
+
+// ---------------------------------------------------------------------------
+// QUIC Initial groups (`initials`)
+
+/// Header of [`engine_initials`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InitialsHeader {
+    /// Operations after the header (modulo [`MAX_OPS`] + 1).
+    pub ops: u8,
+    /// Datagrams after the operations, minus one (low two bits). Every one
+    /// but the last has a little-endian `u16` length before it.
+    pub datagrams: u8,
+}
+
+impl InitialsHeader {
+    pub fn to_bytes(self) -> Vec<u8> {
+        vec![self.ops, self.datagrams]
+    }
+}
+
+/// One operation of [`engine_initials`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InitialOp {
+    /// Low three bits: what to do (see [`engine_initials`]). Bit 4: which
+    /// of two flows. Bits 5-7: how a group is decided (pass, drop, desync).
+    pub kind: u8,
+    /// Which datagram; a time step; which earlier packet.
+    pub arg: u16,
+}
+
+impl InitialOp {
+    pub const SEND: u8 = 0;
+    pub const AGAIN: u8 = 4;
+    pub const EXPIRE: u8 = 5;
+    pub const EXPIRE_DONE: u8 = 6;
+    pub const WAIT: u8 = 7;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = vec![self.kind];
+        out.extend_from_slice(&self.arg.to_le_bytes());
+        out
+    }
+}
+
+/// A group of Initials, as the model sees it.
+struct Group {
+    packets: Vec<usize>,
+    since: Duration,
+}
+
+type GroupKey = (u8, Vec<u8>);
+
+/// Client Initial datagrams (encrypted, as captured) sent in any order and
+/// repeated on two flows through the engine's grouping, which is decided
+/// the way the pipeline decides it. Input: an [`InitialsHeader`], `ops`
+/// [`InitialOp`]s, then the datagrams.
+///
+/// Operations (low three bits of `kind`): 0-3 send datagram `arg` (a new
+/// packet each time); 4 sends an earlier packet again, byte for byte; 5
+/// lets `arg` ms pass and expires held groups; 6 lets `arg` seconds pass
+/// (modulo 120) and expires decided groups; 7 lets `arg` ms pass.
+///
+/// Checked: every datagram is decided on at once, swallowed as a copy of a
+/// held one, or held and later released once, unchanged and in order (or
+/// decided on with its group); only an incomplete hello starts a group; a
+/// complete group's hello has a name or is whole and is what the group's
+/// datagrams make together; later Initials follow the group's decision;
+/// holds end on their deadline.
+pub fn engine_initials(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let header = InitialsHeader::arbitrary(&mut u).unwrap_or_default();
+    let ops: Vec<InitialOp> = (0..usize::from(header.ops) % (MAX_OPS + 1))
+        .map(|_| InitialOp::arbitrary(&mut u).unwrap_or_default())
+        .collect();
+    let datagrams = chunks(&mut u, usize::from(header.datagrams % 4) + 1);
+
+    let initials = Initials::default();
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    let mut sent: Vec<Packet> = Vec::new();
+    let mut fates: Vec<Fate> = Vec::new();
+    let mut groups: HashMap<GroupKey, Group> = HashMap::new();
+    let mut decided: HashMap<GroupKey, Outcome> = HashMap::new();
+
+    for (index, op) in ops.iter().enumerate() {
+        let flow = (op.kind >> 4) & 1;
+        let outcome = [Outcome::Pass, Outcome::Drop, Outcome::Desync][usize::from(op.kind >> 5) % 3];
+        let packet = match op.kind & 7 {
+            InitialOp::AGAIN => match sent.get(usize::from(op.arg) % sent.len().max(1)) {
+                Some(p) => p.clone(),
+                None => continue,
+            },
+            InitialOp::EXPIRE => {
+                elapsed += Duration::from_millis(u64::from(op.arg));
+                let (count, released) = initials.expire(start + elapsed);
+                assert_eq!(count, released.len());
+                for originals in released {
+                    released_group(&mut groups, &originals, &sent, &mut fates);
+                }
+                for group in groups.values() {
+                    assert!(group.since + HOLD_TIMEOUT > elapsed, "a group held past its deadline stays held");
+                }
+                check_group_deadline(&initials, &groups, start);
+                continue;
+            }
+            InitialOp::EXPIRE_DONE => {
+                elapsed += Duration::from_secs(u64::from(op.arg) % 120);
+                initials.expire_done(start + elapsed);
+                continue;
+            }
+            InitialOp::WAIT => {
+                elapsed += Duration::from_millis(u64::from(op.arg));
+                continue;
+            }
+            _ => {
+                let datagram = datagrams[usize::from(op.arg) % datagrams.len()];
+                let client: SocketAddr = format!("10.0.0.2:{}", 50_000 + u16::from(flow)).parse().unwrap();
+                UdpPacketBuilder::new(client, "203.0.113.9:443".parse().unwrap())
+                    .ttl(64)
+                    .ip_id(index as u16)
+                    .payload(&datagram[..datagram.len().min(60_000)])
+                    .build()
+            }
+        };
+        // The flow of the packet (a repeat may be another flow's).
+        let flow = (packet.src().port() - 50_000) as u8;
+        let now = start + elapsed;
+        let i = sent.len();
+        sent.push(packet.clone());
+        fates.push(Fate::Sent);
+        let Some((info, step)) = initials.step(&packet, now) else { continue };
+        let key: GroupKey = (flow, info.dcid.clone());
+        let incomplete = info.sni.is_none() && info.client_hello.as_ref().is_some_and(|h| !h.complete);
+        match step {
+            InitialStep::Alone => {
+                assert!(!groups.contains_key(&key), "decided alone while its group is held");
+                assert!(!incomplete, "an incomplete hello is decided alone");
+                initials.record(&packet, &info.dcid, outcome, info.sni.clone(), now);
+                decided.insert(key, outcome);
+            }
+            InitialStep::Again { sni } => {
+                assert!(!groups.contains_key(&key), "decided again while its group is held");
+                assert!(info.client_hello.is_some(), "a datagram without a hello is decided again");
+                assert!(decided.contains_key(&key), "decided again, but never decided");
+                if info.sni.is_some() {
+                    assert_eq!(sni, info.sni, "a name of its own is replaced");
+                }
+                initials.record(&packet, &info.dcid, outcome, sni, now);
+                decided.insert(key, outcome);
+            }
+            InitialStep::Follow(followed) => {
+                assert!(!groups.contains_key(&key), "follows a decision while its group is held");
+                assert!(info.client_hello.is_none(), "a hello follows an earlier decision");
+                assert_eq!(decided.get(&key), Some(&followed), "follows a decision that was not made");
+            }
+            InitialStep::Held => {
+                fates[i] = Fate::Held;
+                match groups.get_mut(&key) {
+                    Some(group) if group.packets.iter().any(|&k| sent[k].as_bytes() == packet.as_bytes()) => {
+                        fates[i] = Fate::Swallowed;
+                    }
+                    Some(group) => group.packets.push(i),
+                    None => {
+                        assert!(incomplete, "held a datagram whose hello is not incomplete");
+                        groups.insert(key, Group { packets: vec![i], since: elapsed });
+                    }
+                }
+            }
+            InitialStep::Complete { datagrams: originals, info: group_info } => {
+                let group = groups.remove(&key).expect("a group completed with nothing held");
+                let expected: Vec<&Packet> = group.packets.iter().map(|&k| &sent[k]).chain([&packet]).collect();
+                assert_originals(&originals, &expected, "complete group");
+                group.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+                fates[i] = Fate::Done;
+                let hello_whole = group_info.client_hello.as_ref().is_some_and(|h| h.complete);
+                assert!(group_info.sni.is_some() || hello_whole, "a group is complete without a name");
+                assert_eq!(group_info.dcid, info.dcid, "a group decided under another connection ID");
+                assert_eq!(
+                    Some(&*group_info),
+                    group_parse(&expected).as_ref(),
+                    "the group's hello is not its datagrams'"
+                );
+                initials.record(&packet, &group_info.dcid, outcome, group_info.sni.clone(), now);
+                decided.insert(key, outcome);
+            }
+            InitialStep::Release(originals) => {
+                let group = groups.remove(&key).expect("a release with nothing held");
+                let expected: Vec<&Packet> = group.packets.iter().map(|&k| &sent[k]).chain([&packet]).collect();
+                assert_originals(&originals, &expected, "released group");
+                assert!(originals.len() > 1);
+                group.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+                fates[i] = Fate::Done;
+            }
+        }
+        check_group_deadline(&initials, &groups, start);
+    }
+
+    let (count, released) = initials.flush();
+    assert_eq!(count, released.len());
+    for originals in released {
+        released_group(&mut groups, &originals, &sent, &mut fates);
+    }
+    assert!(groups.is_empty(), "flush kept a group");
+    assert!(fates.iter().all(|&f| f != Fate::Held), "a held datagram was never sent");
+}
+
+/// What a group's datagrams make together, as the grouping reads them
+/// (leaving out datagrams that do not decrypt).
+fn group_parse(packets: &[&Packet]) -> Option<quic::QuicInitialInfo> {
+    let all: Vec<&[u8]> = packets.iter().map(|p| p.payload()).collect();
+    quic::parse_initials(&all).ok().or_else(|| {
+        let good: Vec<&[u8]> = all.into_iter().filter(|d| quic::parse_initial(d).is_ok()).collect();
+        if good.is_empty() { None } else { quic::parse_initials(&good).ok() }
+    })
+}
+
+fn released_group(groups: &mut HashMap<GroupKey, Group>, originals: &Originals, sent: &[Packet], fates: &mut [Fate]) {
+    let key = groups
+        .iter()
+        .find(|(_, g)| {
+            g.packets.len() == originals.len()
+                && g.packets.iter().zip(originals).all(|(&k, o)| sent[k].as_bytes() == o.as_slice())
+        })
+        .map(|(key, _)| key.clone())
+        .unwrap_or_else(|| panic!("released {} datagrams that are not a held group", originals.len()));
+    let group = groups.remove(&key).expect("found above");
+    group.packets.iter().for_each(|&k| fates[k] = Fate::Done);
+}
+
+fn check_group_deadline(initials: &Initials, groups: &HashMap<GroupKey, Group>, start: Instant) {
+    let expected = groups.values().map(|g| start + g.since + HOLD_TIMEOUT).min();
+    assert_eq!(initials.next_deadline(), expected, "the group deadline is not the first datagram's");
+}
+
+// ---------------------------------------------------------------------------
+// DNS redirect
+
+/// Header of [`engine_dns`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DnsHeader {
+    /// An IPv6 upstream is configured.
+    pub v6_upstream: bool,
+    /// This machine has a route to it, at first.
+    pub v6_route: bool,
+    /// Operations after the header (modulo [`MAX_OPS`] + 1).
+    pub ops: u8,
+}
+
+impl DnsHeader {
+    pub fn to_bytes(self) -> Vec<u8> {
+        vec![u8::from(self.v6_upstream), u8::from(self.v6_route), self.ops]
+    }
+}
+
+/// One operation of [`engine_dns`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DnsOp {
+    /// Low three bits: what to do (see [`engine_dns`]). Bit 3: a query to
+    /// another port than 53 (`arg`). Bit 4: a query with the QR bit as it
+    /// is in the message, not cleared. Bit 5: `arg % 16` seconds pass first.
+    pub kind: u8,
+    /// Which client (two IPv4, two IPv6 sockets).
+    pub client: u8,
+    /// Which server of the client's family.
+    pub server: u8,
+    /// Transaction id.
+    pub id: u16,
+    pub arg: u16,
+}
+
+impl DnsOp {
+    pub const QUERY: u8 = 0;
+    pub const REPLY: u8 = 3;
+    pub const SPOOFED: u8 = 5;
+    pub const EXPIRE: u8 = 6;
+    pub const ROUTE: u8 = 7;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = vec![self.kind, self.client, self.server];
+        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&self.arg.to_le_bytes());
+        out
+    }
+}
+
+const UPSTREAM: &str = "77.88.8.8:1253";
+const UPSTREAM_V6: &str = "[2a02:6b8::feed:ff]:1253";
+const DNS_TTL: Duration = Duration::from_secs(10);
+
+/// DNS queries and answers through the redirector: queries from four
+/// clients to their servers, answers from the upstream and from others,
+/// IPv6 routes coming and going, time passing. Input: a [`DnsHeader`],
+/// `ops` [`DnsOp`]s, then a DNS message used as every query (with the op's
+/// id) and, with the QR bit set, as every answer.
+///
+/// Operations (low three bits of `kind`): 0-2 a query; 3-4 an answer from
+/// the upstream; 5 an answer from the server the client asked (not
+/// redirected, must be left alone); 6 lets `arg` ms pass and expires
+/// queries; 7 sets the IPv6 route (`arg & 1`).
+///
+/// Checked: a redirected query goes to the upstream of its family,
+/// unchanged otherwise, and only when it is a query to port 53 (and for
+/// IPv6, while the IPv6 upstream is in use); a query the pipeline would
+/// redirect (one that parses) is; an answer from the upstream is restored
+/// to the address and port the client asked, unchanged otherwise, only for
+/// a query in flight and within the timeout, never twice; an answer in time
+/// for a query in flight is never lost; nothing else is touched.
+pub fn engine_dns(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let header = DnsHeader::arbitrary(&mut u).unwrap_or_default();
+    let ops: Vec<DnsOp> =
+        (0..usize::from(header.ops) % (MAX_OPS + 1)).map(|_| DnsOp::arbitrary(&mut u).unwrap_or_default()).collect();
+    let message = u.take_rest();
+    let message = &message[..message.len().min(1400)];
+
+    let upstream: SocketAddr = UPSTREAM.parse().unwrap();
+    let upstream_v6: SocketAddr = UPSTREAM_V6.parse().unwrap();
+    let dns_redirector = DnsRedirector::new(upstream, header.v6_upstream.then_some(upstream_v6), DNS_TTL);
+    let mut route = header.v6_route;
+    dns_redirector.set_v6_route(route);
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    // (client, id) → (server it asked, when).
+    let mut pending: HashMap<(SocketAddr, u16), (SocketAddr, Duration)> = HashMap::new();
+    let clients: [SocketAddr; 4] =
+        ["10.0.0.2:50000", "10.0.0.3:50000", "[2001:db8::2]:50000", "[2001:db8::2]:50001"].map(|a| a.parse().unwrap());
+    let servers: [[SocketAddr; 2]; 2] = [
+        ["192.168.1.1:53".parse().unwrap(), "8.8.8.8:53".parse().unwrap()],
+        ["[fe80::1]:53".parse().unwrap(), "[2001:4860:4860::8888]:53".parse().unwrap()],
+    ];
+
+    for op in &ops {
+        if op.kind & 0x20 != 0 {
+            elapsed += Duration::from_secs(u64::from(op.arg % 16));
+        }
+        let now = start + elapsed;
+        let client = clients[usize::from(op.client) % 4];
+        let family = usize::from(client.is_ipv6());
+        let server = servers[family][usize::from(op.server) % 2];
+        let with_id = |response: bool| {
+            let mut m = message.to_vec();
+            if let Some(id) = m.get_mut(..2) {
+                id.copy_from_slice(&op.id.to_be_bytes());
+            }
+            if let Some(flags) = m.get_mut(2) {
+                if response {
+                    *flags |= 0x80;
+                } else if op.kind & 0x10 == 0 {
+                    *flags &= 0x7f;
+                }
+            }
+            m
+        };
+        match op.kind & 7 {
+            0..=2 => {
+                let port = if op.kind & 0x08 != 0 { op.arg } else { 53 };
+                let query =
+                    UdpPacketBuilder::new(client, SocketAddr::new(server.ip(), port)).payload(with_id(false)).build();
+                let v6_active = dns_redirector.v6_active(now);
+                let is_query = dns::parse_header(query.payload()).is_some_and(|(_, response, _)| !response);
+                match dns_redirector.redirect_query(&query, now) {
+                    Some(redirected) => {
+                        assert!(port == 53 && is_query, "redirected what is not a DNS query");
+                        let to = if client.is_ipv4() {
+                            upstream
+                        } else {
+                            assert!(header.v6_upstream && v6_active, "an IPv6 query redirected while IPv6 is off");
+                            upstream_v6
+                        };
+                        assert_eq!(redirected.dst(), to, "a query went to another server than the upstream");
+                        assert_eq!(redirected.src(), query.src());
+                        assert_eq!(redirected.payload(), query.payload(), "a redirected query was changed");
+                        assert!(redirected.verify_checksums(), "a redirected query has a bad checksum");
+                        assert_eq!(fastdpi_packet::parse(redirected.as_bytes()).as_ref(), Ok(redirected.info()));
+                        pending.insert((client, op.id), (query.dst(), elapsed));
+                    }
+                    None => {
+                        let usable = client.is_ipv4() || (header.v6_upstream && v6_active);
+                        let parses = dns::parse_query(query.payload()).is_ok();
+                        assert!(!(port == 53 && parses && usable), "a query that parses was not redirected");
+                    }
+                }
+            }
+            3..=5 => {
+                let spoofed = op.kind & 7 == DnsOp::SPOOFED;
+                let from = if spoofed { server } else { [upstream, upstream_v6][family] };
+                let answer = UdpPacketBuilder::new(from, client).payload(with_id(true)).build();
+                let from_upstream = from == upstream || (header.v6_upstream && from == upstream_v6);
+                let entry =
+                    if from_upstream && answer.payload().len() >= 2 { pending.remove(&(client, op.id)) } else { None };
+                match dns_redirector.restore_reply(&answer, now) {
+                    Some(restored) => {
+                        assert!(!spoofed, "an answer from another server than the upstream was rewritten");
+                        let (asked, at) = entry.expect("an answer restored for no query in flight");
+                        assert!(elapsed - at <= DNS_TTL, "a late answer was restored");
+                        assert_eq!(restored.src(), asked, "an answer is not restored to the server the client asked");
+                        assert_eq!(restored.dst(), answer.dst());
+                        assert_eq!(restored.payload(), answer.payload(), "a restored answer was changed");
+                        assert!(restored.verify_checksums(), "a restored answer has a bad checksum");
+                        assert_eq!(fastdpi_packet::parse(restored.as_bytes()).as_ref(), Ok(restored.info()));
+                    }
+                    None => {
+                        if let Some((_, at)) = entry {
+                            assert!(elapsed - at > DNS_TTL, "an answer in time for a query in flight was lost");
+                        }
+                    }
+                }
+            }
+            DnsOp::EXPIRE => {
+                elapsed += Duration::from_millis(u64::from(op.arg));
+                dns_redirector.expire(start + elapsed);
+                pending.retain(|_, (_, at)| elapsed - *at <= DNS_TTL);
+            }
+            _ => {
+                let wanted = op.arg & 1 == 1;
+                assert_eq!(dns_redirector.set_v6_route(wanted), wanted != route, "set_v6_route misreports a change");
+                route = wanted;
+                if !route {
+                    assert!(!dns_redirector.v6_active(now), "IPv6 is redirected without a route");
+                }
+            }
+        }
+        assert!(dns_redirector.pending() >= pending.len(), "a query in flight was forgotten");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control pipe
+
+/// What a pipe peer sends: a byte for a line limit (`1 + 4 * byte`), then
+/// the stream of lines.
+///
+/// Checked: `read_line` returns the stream's lines exactly, none longer
+/// than the limit, and refuses an over-long or non-UTF-8 line as invalid
+/// data; every line (read under the server's limit) that decodes as a
+/// request, response or event encodes to one line that decodes to the same
+/// message (and encodes the same again); a request is never both a state
+/// change and a detail read.
+pub fn control_pipe(data: &[u8]) {
+    let Some((&first, stream)) = data.split_first() else { return };
+    check_framing(stream, 1 + 4 * u64::from(first));
+
+    let mut reader = stream;
+    while let Ok(Some(line)) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE) {
+        if let Ok(request) = ipc::decode::<Request>(&line) {
+            round_trip(&request);
+            assert!(!(request.changes_state() && request.reveals_hosts()), "{request:?}");
+            assert_eq!(request.refusal().is_some(), request.changes_state() || request.reveals_hosts());
+        }
+        if let Ok(response) = ipc::decode::<Response>(&line) {
+            round_trip(&response);
+        }
+        if let Ok(event) = ipc::decode::<EngineEvent>(&line) {
+            round_trip(&event);
+        }
+    }
+}
+
+/// `read_line` under `limit` splits `stream` into its lines.
+fn check_framing(stream: &[u8], limit: u64) {
+    let mut reader = stream;
+    let mut rest = stream;
+    loop {
+        let expected = match rest.iter().position(|&b| b == b'\n') {
+            Some(newline) => &rest[..=newline],
+            None => rest,
+        };
+        let got = ipc::read_line(&mut reader, limit);
+        if expected.is_empty() {
+            assert!(matches!(got, Ok(None)), "more than the stream: {got:?}");
+            return;
+        }
+        let too_long = expected.len() as u64 > limit;
+        let text = std::str::from_utf8(expected).is_ok();
+        match got {
+            Ok(Some(line)) => {
+                assert!(!too_long, "a {}-byte line read under a limit of {limit}", expected.len());
+                assert!(text);
+                assert_eq!(line.as_bytes(), expected, "read_line returned other bytes than the line");
+                rest = &rest[expected.len()..];
+            }
+            Ok(None) => panic!("end of stream with {} bytes left", rest.len()),
+            Err(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+                assert!(too_long || !text, "a {}-byte line of text refused under a limit of {limit}", expected.len());
+                return;
+            }
+        }
+    }
+}
+
+/// `value` encodes to one line that decodes to it again.
+fn round_trip<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
+    let line = ipc::encode(value);
+    assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'), "not one line: {line:?}");
+    let back: T = ipc::decode(&line).unwrap_or_else(|e| panic!("{line:?} does not decode: {e}"));
+    assert_eq!(&back, value, "{line:?} decodes to something else");
+    assert_eq!(ipc::encode(&back), line, "encoding is not stable");
+}
+
+// ---------------------------------------------------------------------------
+// helpers (as in `targets.rs`)
+
+/// Up to `n` bytes.
+fn take<'a>(u: &mut Unstructured<'a>, n: usize) -> &'a [u8] {
+    let n = n.min(u.len());
+    u.bytes(n).unwrap_or_default()
+}
+
+/// `count` chunks: each but the last after a little-endian `u16` length,
+/// the last is the rest.
+fn chunks<'a>(u: &mut Unstructured<'a>, count: usize) -> Vec<&'a [u8]> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 1..count {
+        let len = u16::arbitrary(u).unwrap_or(0);
+        out.push(take(u, usize::from(len)));
+    }
+    let rest = std::mem::replace(u, Unstructured::new(&[]));
+    out.push(rest.take_rest());
+    out
+}

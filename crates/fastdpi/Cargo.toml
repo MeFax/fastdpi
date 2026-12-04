@@ -43,3 +43,7 @@ fastdpi-engine.workspace = true
 
 [target."cfg(windows)".dependencies]
 windows-service.workspace = true
+
+[dev-dependencies]
+# Header decoding of the runtime fuzz targets replayed by tests/fuzz_targets.rs.
+arbitrary = { version = "1", features = ["derive"] }

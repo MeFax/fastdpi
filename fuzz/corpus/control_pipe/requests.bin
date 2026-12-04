@@ -1,0 +1,12 @@
+ÿ{"cmd":"hello","version":1}
+{"cmd":"status"}
+{"cmd":"enable"}
+{"cmd":"disable","unload":true}
+{"cmd":"toggle"}
+{"cmd":"use","profile":"turkey"}
+{"cmd":"reload"}
+{"cmd":"learned"}
+{"cmd":"forget","host":"discord.com#discord"}
+{"cmd":"forget","host":null}
+{"cmd":"subscribe"}
+{"cmd":"shutdown"}

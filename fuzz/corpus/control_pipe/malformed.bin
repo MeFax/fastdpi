@@ -1,0 +1,6 @@
+({"cmd":"use"}
+{"cmd":"bogus"}
+{"cmd":"hello","version":"1"}
+{"type":"status","status":{"state":"paused"}}
+[1,2,3]
+{"cmd":"forget","host":"\u00e9x\ud83d\ude00"}

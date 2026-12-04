@@ -384,6 +384,7 @@ name = "fastdpi"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arbitrary",
  "clap",
  "clap_complete",
  "comfy-table",

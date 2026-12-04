@@ -1,0 +1,3 @@
+@{"cmd":"hello","version":1}
+{"cmd":"status"}
+{"cmd":"subscribe"}

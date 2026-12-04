@@ -1,0 +1,521 @@
+//! The runtime fuzz targets of `fuzz/` (`fuzz/src/runtime.rs`: the
+//! engine's first-flight tables and DNS redirect, the control-pipe
+//! protocol), on the stable toolchain, with the harness of
+//! `crates/fastdpi-policy/tests/fuzz_targets.rs` (`fuzz/src/replay.rs`):
+//! every target runs over its seed corpus and a few thousand deterministic
+//! mutations of every seed.
+//!
+//! Hosted here because the targets need the engine and this crate's
+//! library (`fastdpi::ipc`). A failing input is saved under the test target
+//! directory (`fuzz-failures/`) and the panic names the file.
+//!
+//! * `FASTDPI_FUZZ_SCALE=20 cargo test -p fastdpi --test fuzz_targets`
+//!   runs twenty times as many mutations.
+//! * `cargo test -p fastdpi --test fuzz_targets -- --ignored
+//!   write_seed_corpus` rewrites these targets' seed corpus.
+
+#[path = "../../../fuzz/src/mutate.rs"]
+mod mutate;
+#[path = "../../../fuzz/src/replay.rs"]
+mod replay;
+#[path = "../../../fuzz/src/runtime.rs"]
+mod runtime;
+
+use arbitrary::{Arbitrary, Unstructured};
+use replay::Replay;
+use runtime::{DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, SegmentOp};
+use std::path::Path;
+
+/// Mutations per seed, before `FASTDPI_FUZZ_SCALE`.
+macro_rules! replay_tests {
+    ($($name:ident: $rounds:expr,)*) => {
+        const REPLAYED: &[&str] = &[$(stringify!($name)),*];
+        $(
+            #[test]
+            fn $name() {
+                host().replay(stringify!($name), runtime::$name, $rounds);
+            }
+        )*
+    };
+}
+
+replay_tests! {
+    engine_flights: 1500,
+    engine_initials: 1500,
+    engine_dns: 2000,
+    control_pipe: 2000,
+}
+
+fn host() -> Replay {
+    Replay {
+        fuzz_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz"),
+        failures: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-failures"),
+    }
+}
+
+#[test]
+fn every_target_is_wired_up() {
+    let mut names: Vec<&str> = runtime::ALL.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    let mut replayed = REPLAYED.to_vec();
+    replayed.sort_unstable();
+    assert_eq!(replayed, names, "a target is not replayed here");
+    host().check_wiring("runtime", &names);
+}
+
+#[test]
+fn seed_headers_decode_as_written() {
+    let flights = FlightsHeader { seq: 0x0102_0304, ops: 7, strategy: 9, hops: 12, ipv6: true };
+    assert_eq!(FlightsHeader::arbitrary(&mut Unstructured::new(&flights.to_bytes())).unwrap(), flights);
+    let op = SegmentOp { kind: 0x96, at: 1460, len: 555, seq: 0xbeef };
+    assert_eq!(SegmentOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
+    let initials = InitialsHeader { ops: 5, datagrams: 1 };
+    assert_eq!(InitialsHeader::arbitrary(&mut Unstructured::new(&initials.to_bytes())).unwrap(), initials);
+    let op = InitialOp { kind: 0x31, arg: 300 };
+    assert_eq!(InitialOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
+    let dns = DnsHeader { v6_upstream: true, v6_route: false, ops: 3 };
+    assert_eq!(DnsHeader::arbitrary(&mut Unstructured::new(&dns.to_bytes())).unwrap(), dns);
+    let op = DnsOp { kind: 0x23, client: 2, server: 1, id: 0x1a2b, arg: 11_000 };
+    assert_eq!(DnsOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
+}
+
+/// Rewrites these targets' seeds in `fuzz/corpus/`. Ignored: run it after
+/// changing the input formats, then commit the result.
+#[test]
+#[ignore = "rewrites fuzz/corpus; run by hand"]
+fn write_seed_corpus() {
+    for (name, _) in runtime::ALL {
+        host().write_corpus(name, seeds::of(name));
+    }
+}
+
+mod seeds {
+    use super::runtime::{DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, SegmentOp};
+    use fastdpi::ipc::{self, PROTOCOL_VERSION, Request, Response};
+    use fastdpi_engine::{EngineEvent, EngineState, EngineStatus, EventKind, Stats};
+    use fastdpi_policy::{LearnedEntry, LearnedStrategy, RuleKind};
+    use fastdpi_proto::dns;
+
+    macro_rules! data {
+        ($path:literal) => {
+            include_bytes!(concat!("../../fastdpi-proto/tests/data/", $path)).as_slice()
+        };
+    }
+
+    const TLS_CHROME_DISCORD: &[u8] = data!("captures/tls_chrome_discord_com.bin");
+    const TLS_EDGE_YOUTUBE: &[u8] = data!("captures/tls_edge_www_youtube_com.bin");
+    const TLS_OPENSSL_IANA: &[u8] = data!("captures/tls_openssl_iana_org.bin");
+    const HTTP_CURL_IANA: &[u8] = data!("captures/http_curl_www_iana_org.bin");
+    const QUIC_CHROME_GOOGLE_1: &[u8] = data!("captures/quic_chrome_www_google_com_1.bin");
+    const QUIC_CHROME_GOOGLE_2: &[u8] = data!("captures/quic_chrome_www_google_com_2.bin");
+    const QUIC_EDGE_DISCORD_1: &[u8] = data!("captures/quic_edge_discord_com_1.bin");
+    const QUIC_EDGE_DISCORD_2: &[u8] = data!("captures/quic_edge_discord_com_2.bin");
+    const RFC9001_INITIAL: &[u8] = data!("rfc/rfc9001_a2_client_initial_protected.bin");
+
+    type Seeds = Vec<(String, Vec<u8>)>;
+
+    pub fn of(target: &str) -> Seeds {
+        match target {
+            "engine_flights" => engine_flights(),
+            "engine_initials" => engine_initials(),
+            "engine_dns" => engine_dns(),
+            "control_pipe" => control_pipe(),
+            other => panic!("no seeds for {other}"),
+        }
+    }
+
+    fn seed(name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> (String, Vec<u8>) {
+        (format!("{}.bin", name.into()), bytes.into())
+    }
+
+    // engine_flights ----------------------------------------------------
+
+    fn segment(at: usize, len: usize) -> SegmentOp {
+        SegmentOp { kind: SegmentOp::IN_ORDER, at: at as u16, len: len as u16, seq: 0 }
+    }
+
+    fn op(kind: u8, at: u16) -> SegmentOp {
+        SegmentOp { kind, at, len: 0, seq: 0 }
+    }
+
+    fn flights(strategy: u8, hops: u8, ipv6: bool, ops: &[SegmentOp], stream: &[u8]) -> Vec<u8> {
+        let header = FlightsHeader { seq: 0x1000_0000, ops: ops.len() as u8, strategy, hops, ipv6 };
+        let mut out = header.to_bytes();
+        ops.iter().for_each(|op| out.extend(op.to_bytes()));
+        out.extend_from_slice(stream);
+        out
+    }
+
+    fn engine_flights() -> Seeds {
+        let chrome = TLS_CHROME_DISCORD.len();
+        let edge = TLS_EDGE_YOUTUBE.len();
+        let other_flow = |mut op: SegmentOp| {
+            op.kind |= 0x10;
+            op
+        };
+        vec![
+            seed(
+                "chrome_two_segments",
+                flights(3, 12, false, &[segment(0, 1460), segment(1460, chrome)], TLS_CHROME_DISCORD),
+            ),
+            seed(
+                "edge_three_segments_v6",
+                flights(30, 0, true, &[segment(0, 600), segment(600, 600), segment(1200, edge)], TLS_EDGE_YOUTUBE),
+            ),
+            // The second segment first (passed: it starts nothing), then the
+            // first, then the second again.
+            seed(
+                "edge_reordered",
+                flights(
+                    14,
+                    9,
+                    false,
+                    &[segment(1460, edge), segment(0, 1460), op(SegmentOp::AGAIN, 0)],
+                    TLS_EDGE_YOUTUBE,
+                ),
+            ),
+            // A repeat of held bytes, then the rest, then an RTO
+            // retransmission of the first segment (completed from memory).
+            seed(
+                "chrome_duplicate_and_retransmission",
+                flights(
+                    40,
+                    12,
+                    false,
+                    &[segment(0, 1460), op(SegmentOp::AGAIN, 0), segment(1000, chrome), op(SegmentOp::AGAIN, 0)],
+                    TLS_CHROME_DISCORD,
+                ),
+            ),
+            // A gap releases what is held; a timeout too.
+            seed("chrome_gap", flights(0, 0, false, &[segment(0, 1000), segment(1460, chrome)], TLS_CHROME_DISCORD)),
+            seed(
+                "chrome_timeout",
+                flights(
+                    5,
+                    0,
+                    false,
+                    &[segment(0, 1460), op(SegmentOp::EXPIRE, 200), segment(1460, chrome)],
+                    TLS_CHROME_DISCORD,
+                ),
+            ),
+            // Two connections at once.
+            seed(
+                "two_flows",
+                flights(
+                    22,
+                    7,
+                    false,
+                    &[segment(0, 700), other_flow(segment(0, 500)), other_flow(segment(500, edge)), segment(700, edge)],
+                    TLS_EDGE_YOUTUBE,
+                ),
+            ),
+            // A segment moved back in sequence space, and one far ahead.
+            seed(
+                "out_of_place",
+                flights(
+                    1,
+                    0,
+                    false,
+                    &[
+                        segment(0, 1460),
+                        SegmentOp { kind: SegmentOp::OUT_OF_PLACE | 0x80, at: 1460, len: 300, seq: 1460 },
+                        SegmentOp { kind: SegmentOp::OUT_OF_PLACE | 0x60, at: 1460, len: 600, seq: 3 },
+                        segment(1460, chrome),
+                    ],
+                    TLS_CHROME_DISCORD,
+                ),
+            ),
+            // Finished flows expire; a later hello on the port starts afresh.
+            seed(
+                "openssl_whole_then_idle",
+                flights(
+                    8,
+                    5,
+                    false,
+                    &[segment(0, 2000), op(SegmentOp::EXPIRE_DONE, 200), segment(0, 2000)],
+                    TLS_OPENSSL_IANA,
+                ),
+            ),
+            // An HTTP request cut before its Host header (planned with
+            // `split(host+1) seqovl(20)`), then a second request on the
+            // kept-alive connection.
+            seed(
+                "http_split_before_host",
+                flights(
+                    5,
+                    0,
+                    false,
+                    &[segment(0, 10), segment(10, 2000), op(SegmentOp::WAIT, 1000), segment(0, 2000)],
+                    HTTP_CURL_IANA,
+                ),
+            ),
+            // The answer to a HelloRetryRequest: a ChangeCipherSpec record,
+            // then a second hello right after the first.
+            seed("second_hello_after_ccs", {
+                let first = TLS_OPENSSL_IANA.len();
+                let stream = [TLS_OPENSSL_IANA, &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], TLS_CHROME_DISCORD].concat();
+                let ops = [segment(0, first), segment(first, 6), segment(first + 6, 1460), segment(first + 1466, 2000)];
+                flights(11, 10, false, &ops, &stream)
+            }),
+        ]
+    }
+
+    // engine_initials ---------------------------------------------------
+
+    fn send(datagram: u16, flow: u8, outcome: u8) -> InitialOp {
+        InitialOp { kind: InitialOp::SEND | (flow << 4) | (outcome << 5), arg: datagram }
+    }
+
+    fn initials(ops: &[InitialOp], datagrams: &[&[u8]]) -> Vec<u8> {
+        let header = InitialsHeader { ops: ops.len() as u8, datagrams: (datagrams.len() - 1) as u8 };
+        let mut out = header.to_bytes();
+        ops.iter().for_each(|op| out.extend(op.to_bytes()));
+        for (i, d) in datagrams.iter().enumerate() {
+            if i + 1 < datagrams.len() {
+                out.extend_from_slice(&(d.len() as u16).to_le_bytes());
+            }
+            out.extend_from_slice(d);
+        }
+        out
+    }
+
+    fn engine_initials() -> Seeds {
+        let chrome = [QUIC_CHROME_GOOGLE_1, QUIC_CHROME_GOOGLE_2];
+        let edge = [QUIC_EDGE_DISCORD_1, QUIC_EDGE_DISCORD_2];
+        let again = |arg| InitialOp { kind: InitialOp::AGAIN, arg };
+        let mut cap = vec![send(0, 0, 0)];
+        cap.extend((0..16).map(|_| send(0, 0, 0)));
+        vec![
+            seed("chrome_pair", initials(&[send(0, 0, 1), send(1, 0, 1), send(0, 0, 1), send(1, 0, 1)], &chrome)),
+            seed("edge_pair_reversed", initials(&[send(1, 0, 2), send(0, 0, 2), send(1, 0, 0)], &edge)),
+            // An exact copy of a held datagram is swallowed.
+            seed("chrome_copy_while_held", initials(&[send(0, 0, 0), again(0), send(1, 0, 0)], &chrome)),
+            seed(
+                "edge_timeout_then_again",
+                initials(
+                    &[send(0, 0, 1), InitialOp { kind: InitialOp::EXPIRE, arg: 200 }, send(1, 0, 1), send(0, 0, 1)],
+                    &edge,
+                ),
+            ),
+            seed("two_flows", initials(&[send(0, 0, 1), send(0, 1, 2), send(1, 1, 2), send(1, 0, 1)], &chrome)),
+            seed("whole_hello_alone", initials(&[send(0, 0, 1), send(0, 0, 0), send(0, 1, 2)], &[RFC9001_INITIAL])),
+            seed("group_cap", initials(&cap, &chrome)),
+            seed(
+                "decided_then_idle",
+                initials(
+                    &[send(0, 0, 1), send(1, 0, 1), InitialOp { kind: InitialOp::EXPIRE_DONE, arg: 60 }, send(1, 0, 0)],
+                    &edge,
+                ),
+            ),
+        ]
+    }
+
+    // engine_dns --------------------------------------------------------
+
+    fn dns_input(v6_upstream: bool, v6_route: bool, ops: &[DnsOp], message: &[u8]) -> Vec<u8> {
+        let mut out = DnsHeader { v6_upstream, v6_route, ops: ops.len() as u8 }.to_bytes();
+        ops.iter().for_each(|op| out.extend(op.to_bytes()));
+        out.extend_from_slice(message);
+        out
+    }
+
+    fn dns_op(kind: u8, client: u8, server: u8, id: u16, arg: u16) -> DnsOp {
+        DnsOp { kind, client, server, id, arg }
+    }
+
+    fn engine_dns() -> Seeds {
+        let a = dns::build_query(1, "discord.com", dns::TYPE_A);
+        let aaaa = dns::build_query(1, "www.youtube.com", dns::TYPE_AAAA);
+        let (q, r) = (DnsOp::QUERY, DnsOp::REPLY);
+        vec![
+            seed(
+                "v4_query_and_answers",
+                dns_input(
+                    false,
+                    false,
+                    &[
+                        dns_op(q, 0, 0, 7, 0),
+                        dns_op(q, 1, 1, 7, 0),
+                        dns_op(r, 1, 0, 7, 0),
+                        dns_op(r, 0, 0, 7, 0),
+                        dns_op(r, 0, 0, 7, 0),
+                    ],
+                    &a,
+                ),
+            ),
+            seed(
+                "v6_with_route",
+                dns_input(true, true, &[dns_op(q, 2, 1, 9, 0), dns_op(q, 3, 0, 9, 0), dns_op(r, 2, 0, 9, 0)], &aaaa),
+            ),
+            seed(
+                "v6_route_comes_and_goes",
+                dns_input(
+                    true,
+                    false,
+                    &[
+                        dns_op(q, 2, 0, 1, 0),
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 1),
+                        dns_op(q, 2, 0, 2, 0),
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 0),
+                        dns_op(r, 2, 0, 2, 0),
+                    ],
+                    &aaaa,
+                ),
+            ),
+            seed(
+                "late_and_expired_answers",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 0, 0, 3, 0),
+                        dns_op(r | 0x20, 0, 0, 3, 11),
+                        dns_op(q, 2, 1, 4, 0),
+                        dns_op(q, 2, 1, 5, 0),
+                        dns_op(q, 2, 1, 6, 0),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 11_000),
+                        dns_op(r, 2, 0, 4, 0),
+                        dns_op(q, 3, 0, 8, 0),
+                    ],
+                    &a,
+                ),
+            ),
+            seed(
+                "spoofed_and_other_ports",
+                dns_input(
+                    false,
+                    false,
+                    &[dns_op(q, 0, 1, 5, 0), dns_op(DnsOp::SPOOFED, 0, 1, 5, 0), dns_op(q | 0x08, 1, 0, 6, 5353)],
+                    &a,
+                ),
+            ),
+            // Three IPv6 queries lost in a row pause IPv6 redirection.
+            seed(
+                "v6_lost_queries",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 2, 0, 1, 0),
+                        dns_op(q, 3, 1, 2, 0),
+                        dns_op(q, 2, 1, 3, 0),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 10_500),
+                        dns_op(q, 2, 0, 4, 0),
+                        dns_op(q, 0, 0, 5, 0),
+                        dns_op(r, 2, 0, 4, 0),
+                    ],
+                    &aaaa,
+                ),
+            ),
+            seed(
+                "response_as_query",
+                dns_input(false, false, &[dns_op(q | 0x10, 0, 0, 1, 0)], &{
+                    let mut m = a.clone();
+                    m[2] |= 0x80;
+                    m
+                }),
+            ),
+        ]
+    }
+
+    // control_pipe ------------------------------------------------------
+
+    fn requests() -> Vec<Request> {
+        vec![
+            Request::Hello { version: PROTOCOL_VERSION },
+            Request::Status,
+            Request::Enable,
+            Request::Disable { unload: true },
+            Request::Toggle,
+            Request::Use { profile: "turkey".into() },
+            Request::Reload,
+            Request::Learned,
+            Request::Forget { host: Some("discord.com#discord".into()) },
+            Request::Forget { host: None },
+            Request::Subscribe,
+            Request::Shutdown,
+        ]
+    }
+
+    fn responses() -> Vec<Response> {
+        let status = EngineStatus {
+            state: EngineState::Paused { reason: "EasyAntiCheat.exe".into() },
+            profile: "turkey".into(),
+            uptime_secs: 42,
+            stats: Stats { diverted: 10, desynced: 3, reassembled: 1, ..Stats::default() },
+            windivert: Some(r"C:\ProgramData\fastdpi\driver\WinDivert.dll".into()),
+            plugins: vec!["youtube-boost".into()],
+            workers: 2,
+        };
+        let entry = LearnedEntry {
+            host: "discord.com#discord".into(),
+            level: 1,
+            auto_listed: false,
+            successes: 3,
+            failures: 1,
+            last_success: Some(1_700_000_000),
+            last_failure: None,
+            updated: 1_700_000_000,
+            strategy: Some(LearnedStrategy { chain: RuleKind::Tls, text: "fake(ttl=auto) disorder(2)".into() }),
+        };
+        vec![
+            Response::Ok { message: None },
+            Response::Ok { message: Some("shutting down".into()) },
+            Response::Hello { version: PROTOCOL_VERSION, daemon_version: "0.1.0".into(), pid: 1234 },
+            Response::Status { status: status.clone() },
+            Response::Status { status: EngineStatus { state: EngineState::Failed { error: "boom".into() }, ..status } },
+            Response::Learned { entries: vec![entry] },
+            Response::Error { message: ipc::DENIED.into() },
+        ]
+    }
+
+    fn event() -> EngineEvent {
+        EngineEvent {
+            ts_ms: 1_700_000_000_000,
+            kind: EventKind::Desync,
+            protocol: Some("tls".into()),
+            host: Some("discord.com".into()),
+            app: Some("Discord.exe".into()),
+            strategy: Some("fake(ttl=auto) disorder(2)".into()),
+            level: Some(0),
+            detail: "4 packets, 1 fake".into(),
+        }
+    }
+
+    fn pipe(limit_byte: u8, lines: impl IntoIterator<Item = String>) -> Vec<u8> {
+        let mut out = vec![limit_byte];
+        lines.into_iter().for_each(|line| out.extend_from_slice(line.as_bytes()));
+        out
+    }
+
+    fn control_pipe() -> Seeds {
+        let mut out = vec![
+            seed("requests", pipe(255, requests().iter().map(ipc::encode))),
+            seed("responses", pipe(255, responses().iter().map(ipc::encode))),
+            seed("events", pipe(255, [ipc::encode(&event()), "\n".to_string(), ipc::encode(&event())])),
+        ];
+        // A session as a client opens it, with Windows line endings.
+        let session = [Request::Hello { version: PROTOCOL_VERSION }, Request::Status, Request::Subscribe]
+            .iter()
+            .map(|r| ipc::encode(r).replace('\n', "\r\n"));
+        out.push(seed("session_crlf", pipe(64, session)));
+        // Malformed: missing field, unknown command, wrong types, a final
+        // line without a newline.
+        let malformed = [
+            "{\"cmd\":\"use\"}\n",
+            "{\"cmd\":\"bogus\"}\n",
+            "{\"cmd\":\"hello\",\"version\":\"1\"}\n",
+            "{\"type\":\"status\",\"status\":{\"state\":\"paused\"}}\n",
+            "[1,2,3]\n",
+            "{\"cmd\":\"forget\",\"host\":\"\\u00e9x\\ud83d\\ude00\"}",
+        ];
+        out.push(seed("malformed", pipe(40, malformed.map(String::from))));
+        // Over the limit (1 + 4 * 4 = 17 bytes), and not UTF-8.
+        let status = ipc::encode(&Request::Status);
+        out.push(seed("too_long", pipe(4, [status.clone(), status])));
+        let mut not_utf8 = vec![255];
+        not_utf8.extend_from_slice(b"{\"cmd\":\"use\",\"profile\":\"\xff\xfe\"}\n");
+        out.push(seed("not_utf8", not_utf8));
+        out
+    }
+}
