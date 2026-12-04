@@ -523,13 +523,15 @@ mod tests {
         assert!(names_in(&elsewhere).is_empty(), "nothing was written through the junction");
         std::fs::remove_dir(&state).unwrap();
 
-        // A link where the file should be is not written through either.
+        // A link where the file should be is not written through either:
+        // it is replaced itself, or the save fails.
         std::fs::rename(home.join("moved"), &state).unwrap();
         std::fs::remove_file(&path).unwrap();
         junction(&path, &elsewhere);
-        assert!(store.save().is_err());
+        if store.save().is_err() {
+            std::fs::remove_dir(&path).unwrap();
+        }
         assert!(names_in(&elsewhere).is_empty());
-        std::fs::remove_dir(&path).unwrap();
         store.save().unwrap();
         assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 2);
 

@@ -1621,11 +1621,18 @@ mod imp {
     /// the folder `folder`: the new name is looked up from the folder's
     /// handle, not from a path. (`SetFileInformationByHandle` takes no
     /// folder handle, hence the native call.)
+    ///
+    /// A file being replaced may be open elsewhere (a reader sharing
+    /// deletion keeps what it opened): POSIX semantics allow that, as
+    /// `std::fs::rename` does, where the file system supports them.
     fn rename_into(file: &File, folder: &File, name: &OsStr, replace: bool) -> io::Result<()> {
         use windows_sys::Wdk::Storage::FileSystem::{
-            FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+            FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS, FileRenameInformation,
+            FileRenameInformationEx, NtSetInformationFile,
         };
-        use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+        use windows_sys::Win32::Foundation::{
+            RtlNtStatusToDosError, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+        };
         use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
         let name: Vec<u16> = name.encode_wide().collect();
         if name.is_empty() || name.iter().any(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/')) {
@@ -1633,31 +1640,44 @@ mod imp {
         }
         let name_bytes = name.len() * size_of::<u16>();
         let size = size_of::<FILE_RENAME_INFORMATION>() + name_bytes;
-        // u64 units keep the structure (a handle inside) aligned.
-        let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
-        // SAFETY: the buffer is aligned for FILE_RENAME_INFORMATION and
-        // holds it followed by room for `name`, which is written from
-        // `FileName` on.
-        unsafe {
-            (*info).Anonymous.ReplaceIfExists = replace;
-            (*info).RootDirectory = folder.as_raw_handle();
-            (*info).FileNameLength = u32::try_from(name_bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
-            ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
-        }
-        let mut status_block = IO_STATUS_BLOCK::default();
-        // SAFETY: valid handle opened with DELETE; the buffer holds a
-        // FILE_RENAME_INFORMATION of `size` bytes whose folder handle is
-        // open; the status block is writable.
-        let status = unsafe {
-            NtSetInformationFile(
-                file.as_raw_handle(),
-                &mut status_block,
-                buffer.as_ptr().cast(),
-                u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?,
-                FileRenameInformation,
-            )
+        let rename = |posix: bool| -> io::Result<i32> {
+            // u64 units keep the structure (a handle inside) aligned.
+            let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+            let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+            // SAFETY: the buffer is aligned for FILE_RENAME_INFORMATION and
+            // holds it followed by room for `name`, which is written from
+            // `FileName` on.
+            unsafe {
+                if posix {
+                    let replace = if replace { FILE_RENAME_REPLACE_IF_EXISTS } else { 0 };
+                    (*info).Anonymous.Flags = replace | FILE_RENAME_POSIX_SEMANTICS;
+                } else {
+                    (*info).Anonymous.ReplaceIfExists = replace;
+                }
+                (*info).RootDirectory = folder.as_raw_handle();
+                (*info).FileNameLength = u32::try_from(name_bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+                ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+            }
+            let class = if posix { FileRenameInformationEx } else { FileRenameInformation };
+            let mut status_block = IO_STATUS_BLOCK::default();
+            // SAFETY: valid handle opened with DELETE; the buffer holds a
+            // FILE_RENAME_INFORMATION of `size` bytes whose folder handle
+            // is open; the status block is writable.
+            Ok(unsafe {
+                NtSetInformationFile(
+                    file.as_raw_handle(),
+                    &mut status_block,
+                    buffer.as_ptr().cast(),
+                    u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?,
+                    class,
+                )
+            })
         };
+        let mut status = rename(true)?;
+        if matches!(status, STATUS_INVALID_PARAMETER | STATUS_INVALID_INFO_CLASS | STATUS_NOT_SUPPORTED) {
+            // Older Windows, or a file system without POSIX semantics.
+            status = rename(false)?;
+        }
         if status < 0 {
             // SAFETY: plain conversion of a status code.
             return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
@@ -2380,6 +2400,17 @@ mod imp {
             data.write(&learned, b"{}").unwrap();
             assert_eq!(fs::read(&learned).unwrap(), b"{}");
             assert_eq!(names_in(&root.join("state")), ["learned.json"], "no temporary file is left");
+            // A reader that has the old file open (sharing deletion, as
+            // most do) does not stop the replacement, and keeps what it
+            // opened.
+            let mut reader = File::open(&learned).unwrap();
+            data.write(&learned, b"{\"new\": true}").unwrap();
+            let mut old = Vec::new();
+            reader.read_to_end(&mut old).unwrap();
+            assert_eq!(old, b"{}");
+            drop(reader);
+            assert_eq!(fs::read(&learned).unwrap(), b"{\"new\": true}");
+            data.write(&learned, b"{}").unwrap();
 
             let profile = root.join("profiles").join("mine.toml");
             data.create(&profile, b"extends = \"default\"\n").unwrap();
@@ -2431,11 +2462,25 @@ mod imp {
             // A link where the file should be is replaced or deleted
             // itself; what it points to stays as it is.
             fs::create_dir_all(root.join("lists")).unwrap();
-            junction(&root.join("lists").join("mine.txt"), &elsewhere);
-            assert!(data.write(&root.join("lists").join("mine.txt"), b"ours").is_err(), "a folder is not replaced");
-            assert!(data.create(&root.join("lists").join("mine.txt"), b"ours").is_err());
-            assert!(data.remove(&root.join("lists").join("mine.txt")).unwrap());
-            assert!(fs::symlink_metadata(root.join("lists").join("mine.txt")).is_err());
+            let mine = root.join("lists").join("mine.txt");
+            junction(&mine, &elsewhere);
+            assert!(data.create(&mine, b"ours").is_err());
+            match data.write(&mine, b"ours") {
+                // The link itself gave way (POSIX semantics).
+                Ok(()) => {
+                    assert!(!fs::symlink_metadata(&mine).unwrap().file_type().is_symlink());
+                    assert_eq!(fs::read(&mine).unwrap(), b"ours");
+                    fs::remove_file(&mine).unwrap();
+                }
+                // Or a folder's name is not taken over.
+                Err(_) => assert!(fs::symlink_metadata(&mine).unwrap().file_type().is_symlink()),
+            }
+            assert_eq!(names_in(&elsewhere), ["mine.toml"]);
+            if fs::symlink_metadata(&mine).is_err() {
+                junction(&mine, &elsewhere);
+            }
+            assert!(data.remove(&mine).unwrap());
+            assert!(fs::symlink_metadata(&mine).is_err());
             assert_eq!(names_in(&elsewhere), ["mine.toml"]);
             assert_eq!(names_in(&root.join("lists")), Vec::<String>::new(), "no temporary file is left");
 
