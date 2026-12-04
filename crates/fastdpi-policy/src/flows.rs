@@ -1,0 +1,111 @@
+//! Flows the policy has made a decision for and waits to hear back about.
+
+use fastdpi_desync::Strategy;
+use fastdpi_packet::FlowKey;
+use fastdpi_proto::Protocol;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Which chain a flow's level indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleKind {
+    Tls,
+    Http,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlowState {
+    pub protocol: Protocol,
+    pub rule: RuleKind,
+    pub host: Option<Arc<str>>,
+    pub app: Option<String>,
+    /// Strategy applied; None while only observing a non-targeted host.
+    pub strategy: Option<Arc<Strategy>>,
+    pub level: Option<usize>,
+    /// Sequence number of the first ClientHello / request segment.
+    pub first_seq: Option<u32>,
+    /// When the last ClientHello / request was sent (handshake timeout).
+    pub hello_at: Instant,
+    /// The server answered (ServerHello / response / RST): nothing more to
+    /// learn from this flow.
+    pub resolved: bool,
+    /// Level at which a failure was already counted for this flow, so one
+    /// stalled connection is not counted once per retransmission.
+    pub failed_at_level: Option<usize>,
+    pub last_seen: Instant,
+}
+
+impl FlowState {
+    pub(crate) fn observing(&self) -> bool {
+        self.strategy.is_none()
+    }
+
+    /// Level used for "already failed at this level" bookkeeping; observing
+    /// flows use a sentinel that cannot collide with a real level.
+    pub(crate) fn failure_level(&self) -> usize {
+        self.level.unwrap_or(usize::MAX)
+    }
+}
+
+/// Bounded flow table. When full, expired and resolved flows go first,
+/// then the least recently seen eighth.
+#[derive(Debug)]
+pub(crate) struct FlowTable {
+    flows: HashMap<FlowKey, FlowState>,
+    max: usize,
+}
+
+impl FlowTable {
+    pub(crate) fn new(max: usize) -> Self {
+        Self { flows: HashMap::new(), max: max.max(16) }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub(crate) fn get(&self, key: &FlowKey) -> Option<&FlowState> {
+        self.flows.get(key)
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &FlowKey) -> Option<&mut FlowState> {
+        self.flows.get_mut(key)
+    }
+
+    pub(crate) fn remove(&mut self, key: &FlowKey) -> Option<FlowState> {
+        self.flows.remove(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: FlowKey, state: FlowState, now: Instant, ttl: Duration) {
+        if self.flows.len() >= self.max && !self.flows.contains_key(&key) {
+            self.make_room(now, ttl);
+        }
+        self.flows.insert(key, state);
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&FlowKey, &mut FlowState)> {
+        self.flows.iter_mut()
+    }
+
+    /// Drops flows idle for longer than `ttl`.
+    pub(crate) fn expire(&mut self, now: Instant, ttl: Duration) {
+        self.flows.retain(|_, f| now.saturating_duration_since(f.last_seen) <= ttl);
+    }
+
+    fn make_room(&mut self, now: Instant, ttl: Duration) {
+        self.expire(now, ttl);
+        if self.flows.len() < self.max {
+            return;
+        }
+        self.flows.retain(|_, f| !f.resolved);
+        if self.flows.len() < self.max {
+            return;
+        }
+        // Evict the oldest eighth in one go so the next inserts are cheap.
+        let mut seen: Vec<Instant> = self.flows.values().map(|f| f.last_seen).collect();
+        let cut = (seen.len() / 8).max(1);
+        let (_, &mut threshold, _) = seen.select_nth_unstable(cut - 1);
+        self.flows.retain(|_, f| f.last_seen > threshold);
+    }
+}

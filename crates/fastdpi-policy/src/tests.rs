@@ -1,0 +1,652 @@
+use super::*;
+use fastdpi_config::{AutoConfig, DnsMode, QuicAction, ScopeMode};
+use fastdpi_proto::http::HttpRequestInfo;
+use fastdpi_proto::quic::QuicInitialInfo;
+use fastdpi_proto::tls::{ClientHelloInfo, SniInfo};
+use std::net::SocketAddr;
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn paths() -> Paths {
+    Paths::with_root(std::env::temp_dir().join("fastdpi-policy-tests-unused"))
+}
+
+/// Default profile with a deterministic auto section and a short chain.
+fn base_profile() -> Profile {
+    let mut p = Profile::default();
+    p.targets.lists = vec!["discord".into()];
+    p.targets.domains = vec!["blocked.test".into()];
+    p.targets.exclude = vec!["safe.blocked.test".into()];
+    p.auto = AutoConfig { enabled: true, learn: true, fail_threshold: 2, window: 60, ..AutoConfig::default() };
+    p.tls.strategy = "split(1)".into();
+    p.tls.fallback = vec!["disorder(1)".into(), "fake disorder(2)".into()];
+    p
+}
+
+fn policy_with(profile: Profile) -> Policy {
+    let compiled = CompiledProfile::compile(&profile, &paths()).unwrap();
+    Policy::new(compiled, LearnedStore::in_memory(&profile.name), PolicyOptions::default())
+}
+
+fn tls(host: &str) -> L7 {
+    L7::Tls(ClientHelloInfo {
+        sni: Some(SniInfo { host: host.into(), offset: 127, len: host.len(), ext_offset: 118 }),
+        complete: true,
+        ..ClientHelloInfo::default()
+    })
+}
+
+fn tls_without_sni() -> L7 {
+    L7::Tls(ClientHelloInfo { complete: true, ..ClientHelloInfo::default() })
+}
+
+fn http(host: &str) -> L7 {
+    L7::Http(HttpRequestInfo {
+        method: "GET".into(),
+        uri_offset: 4,
+        host: Some(host.into()),
+        host_line_offset: Some(16),
+        host_value_offset: Some(22),
+        host_value_len: host.len(),
+        headers_end: None,
+    })
+}
+
+fn quic(host: Option<&str>) -> L7 {
+    L7::Quic(QuicInitialInfo {
+        version: fastdpi_proto::quic::QUIC_V1,
+        dcid: vec![1; 8],
+        scid: vec![],
+        sni: host.map(str::to_string),
+        client_hello: None,
+    })
+}
+
+fn flow(local_port: u16, remote: &str) -> FlowKey {
+    FlowKey { protocol: 6, local: SocketAddr::from(([10, 0, 0, 2], local_port)), remote: remote.parse().unwrap() }
+}
+
+fn meta<'a>(flow: FlowKey, seq: u32, now: Instant) -> PacketMeta<'a> {
+    PacketMeta { flow, tcp_seq: Some(seq), pid: Some(100), app: Some("chrome.exe"), now }
+}
+
+fn level_of(d: &Decision) -> Option<usize> {
+    match d {
+        Decision::Desync { level, .. } => Some(*level),
+        _ => None,
+    }
+}
+
+fn strategy_of(d: &Decision) -> String {
+    match d {
+        Decision::Desync { strategy, .. } => strategy.to_string(),
+        other => panic!("expected desync, got {other:?}"),
+    }
+}
+
+fn pass_reason(d: &Decision) -> PassReason {
+    match d {
+        Decision::Pass(r) => *r,
+        other => panic!("expected pass, got {other:?}"),
+    }
+}
+
+/// Opens a connection to `host`, then lets it time out.
+fn failing_connection(policy: &Policy, port: u16, host: &str, now: Instant) -> Vec<Outcome> {
+    let d = policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls(host));
+    assert!(!matches!(d, Decision::Drop { .. }));
+    policy.tick(now + policy.options.handshake_timeout)
+}
+
+#[test]
+fn policy_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Policy>();
+}
+
+#[test]
+fn targeting() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let m = meta(flow(1000, "203.0.113.5:443"), 1, now);
+
+    let d = policy.decide(&m, &tls("discord.com"));
+    assert_eq!(strategy_of(&d), "split(1)");
+    assert_eq!(level_of(&d), Some(0));
+    assert!(matches!(&d, Decision::Desync { host: Some(h), .. } if &**h == "discord.com"));
+
+    assert_eq!(strategy_of(&policy.decide(&m, &tls("cdn.discordapp.com"))), "split(1)");
+    assert_eq!(strategy_of(&policy.decide(&m, &tls("www.blocked.test"))), "split(1)");
+    assert_eq!(pass_reason(&policy.decide(&m, &tls("safe.blocked.test"))), PassReason::Excluded);
+    assert_eq!(pass_reason(&policy.decide(&m, &tls("example.org"))), PassReason::Observing);
+    assert_eq!(pass_reason(&policy.decide(&m, &tls_without_sni())), PassReason::NoHost);
+    assert_eq!(pass_reason(&policy.decide(&m, &L7::Unknown)), PassReason::NoHost);
+    let dns = L7::Dns(fastdpi_proto::dns::DnsQuestion {
+        id: 1,
+        flags: 0x100,
+        qname: "discord.com".into(),
+        qtype: 1,
+        qclass: 1,
+    });
+    assert_eq!(pass_reason(&policy.decide(&m, &dns)), PassReason::RuleDisabled);
+
+    let mut p = base_profile();
+    p.targets.auto_hostlist = false;
+    let policy = policy_with(p);
+    assert_eq!(pass_reason(&policy.decide(&m, &tls("example.org"))), PassReason::NotTargeted);
+}
+
+#[test]
+fn targets_all_reaches_hosts_without_a_name() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    let policy = policy_with(p);
+    let m = meta(flow(1000, "203.0.113.5:443"), 1, Instant::now());
+    assert_eq!(strategy_of(&policy.decide(&m, &tls("anything.example"))), "split(1)");
+    assert_eq!(strategy_of(&policy.decide(&m, &tls_without_sni())), "split(1)");
+    assert_eq!(pass_reason(&policy.decide(&m, &tls("safe.blocked.test"))), PassReason::Excluded);
+}
+
+#[test]
+fn rules_and_ports() {
+    let mut p = base_profile();
+    p.http.enabled = false;
+    let policy = policy_with(p);
+    let now = Instant::now();
+    assert_eq!(
+        pass_reason(&policy.decide(&meta(flow(1, "203.0.113.5:8443"), 1, now), &tls("discord.com"))),
+        PassReason::RuleDisabled
+    );
+    assert_eq!(
+        pass_reason(&policy.decide(&meta(flow(1, "203.0.113.5:80"), 1, now), &http("discord.com"))),
+        PassReason::RuleDisabled
+    );
+}
+
+#[test]
+fn http_rule_uses_its_own_chain() {
+    let policy = policy_with(base_profile());
+    let d = policy.decide(&meta(flow(1, "203.0.113.5:80"), 1, Instant::now()), &http("discord.com"));
+    assert_eq!(strategy_of(&d), Profile::default().http.strategy.as_str());
+}
+
+#[test]
+fn app_scope_and_pid_scope() {
+    let mut p = base_profile();
+    p.scope.mode = ScopeMode::Apps;
+    p.scope.apps = vec!["Discord*".into()];
+    let policy = policy_with(p);
+    assert!(policy.profile().needs_process_info());
+    let now = Instant::now();
+    let base = meta(flow(1, "203.0.113.5:443"), 1, now);
+    let discord = PacketMeta { app: Some("Discord.exe"), ..base };
+    let unknown = PacketMeta { app: None, ..base };
+    assert_eq!(pass_reason(&policy.decide(&base, &tls("discord.com"))), PassReason::OutOfScope);
+    assert_eq!(pass_reason(&policy.decide(&unknown, &tls("discord.com"))), PassReason::OutOfScope);
+    assert!(level_of(&policy.decide(&discord, &tls("discord.com"))).is_some());
+
+    // The tuner's PID scope replaces the profile scope entirely.
+    policy.set_pid_scope(Some(100));
+    assert!(level_of(&policy.decide(&base, &tls("discord.com"))).is_some());
+    let other_pid = PacketMeta { pid: Some(7), ..discord };
+    assert_eq!(pass_reason(&policy.decide(&other_pid, &tls("discord.com"))), PassReason::OutOfScope);
+    policy.set_pid_scope(None);
+    assert_eq!(pass_reason(&policy.decide(&base, &tls("discord.com"))), PassReason::OutOfScope);
+}
+
+#[test]
+fn escalation_after_threshold_failures() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+
+    let first = failing_connection(&policy, 1, "discord.com", now);
+    assert_eq!(first.len(), 1);
+    assert!(matches!(&first[0].kind, OutcomeKind::Failure { reason } if reason.contains("timeout")));
+    assert_eq!(first[0].strategy.as_deref(), Some("split(1)"));
+    assert!(policy.learned().is_empty(), "a single failure stays in memory");
+
+    let second = failing_connection(&policy, 2, "discord.com", now + SECOND);
+    assert_eq!(second.last().unwrap().kind, OutcomeKind::Escalated { from: 0, to: 1 });
+    let d = policy.decide(&meta(flow(3, "203.0.113.5:443"), 1, now + 2 * SECOND), &tls("discord.com"));
+    assert_eq!((level_of(&d), strategy_of(&d).as_str()), (Some(1), "disorder(1)"));
+    let learned = policy.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!((learned[0].host.as_str(), learned[0].level, learned[0].auto_listed), ("discord.com", 1, false));
+
+    // Two more failures reach the top of the chain, where the host stays.
+    failing_connection(&policy, 4, "discord.com", now + 20 * SECOND);
+    failing_connection(&policy, 5, "discord.com", now + 21 * SECOND);
+    failing_connection(&policy, 6, "discord.com", now + 40 * SECOND);
+    let out = failing_connection(&policy, 7, "discord.com", now + 41 * SECOND);
+    assert!(out.iter().all(|o| !matches!(o.kind, OutcomeKind::Escalated { .. })));
+    assert_eq!(policy.learned()[0].level, 2);
+    let stats = policy.stats();
+    // Seven, not six: the probe connection on port 3 never got an answer
+    // either and timed out during a later tick.
+    assert_eq!((stats.failures, stats.escalations, stats.learned_hosts), (7, 2, 1));
+}
+
+#[test]
+fn concurrent_failures_at_an_old_level_do_not_escalate_twice() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    // A browser opens four connections at level 0; all of them stall.
+    for port in 1..=4 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls("discord.com"));
+    }
+    let outcomes = policy.tick(now + 6 * SECOND);
+    let escalations: Vec<_> = outcomes.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).collect();
+    assert_eq!(escalations.len(), 1, "{outcomes:?}");
+    assert_eq!(policy.learned()[0].level, 1);
+}
+
+#[test]
+fn failures_outside_the_window_do_not_add_up() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    failing_connection(&policy, 1, "discord.com", now);
+    let out = failing_connection(&policy, 2, "discord.com", now + 120 * SECOND);
+    assert!(out.iter().all(|o| !matches!(o.kind, OutcomeKind::Escalated { .. })));
+}
+
+#[test]
+fn success_resets_the_failure_count() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    failing_connection(&policy, 1, "discord.com", now);
+    let f = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    let out = policy.on_signal(&f, Signal::ServerHello, now + SECOND);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+    assert!(policy.on_signal(&f, Signal::ServerHello, now + SECOND).is_empty(), "counted once");
+    let out = failing_connection(&policy, 3, "discord.com", now + 2 * SECOND);
+    assert!(out.iter().all(|o| !matches!(o.kind, OutcomeKind::Escalated { .. })));
+    assert_eq!(policy.stats().successes, 1);
+}
+
+#[test]
+fn retransmission_counts_once_and_escalates_immediately() {
+    let mut p = base_profile();
+    p.auto.fail_threshold = 1;
+    let policy = policy_with(p);
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    assert_eq!(level_of(&policy.decide(&meta(f, 1000, now), &tls("discord.com"))), Some(0));
+    // Same seq again: the first ClientHello went unanswered.
+    let d = policy.decide(&meta(f, 1000, now + SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(1), "new level used right away");
+    let d = policy.decide(&meta(f, 1000, now + 2 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(2), "a retransmission at the new level counts again");
+    let pending = policy.tick(now + 2 * SECOND);
+    assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 2);
+    assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).count(), 2);
+
+    // A different seq on the same flow is a continuation, not a failure.
+    let g = flow(2, "203.0.113.5:443");
+    policy.forget(None);
+    policy.decide(&meta(g, 1, now), &tls("discord.com"));
+    policy.decide(&meta(g, 500, now), &tls("discord.com"));
+    assert_eq!(policy.stats().failures, 2);
+}
+
+#[test]
+fn retransmission_is_ignored_when_configured() {
+    let mut p = base_profile();
+    p.auto.fail_threshold = 1;
+    p.auto.retransmit_is_failure = false;
+    let policy = policy_with(p);
+    let f = flow(1, "203.0.113.5:443");
+    let now = Instant::now();
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    assert_eq!(level_of(&policy.decide(&meta(f, 1, now), &tls("discord.com"))), Some(0));
+}
+
+#[test]
+fn auto_hostlist_learns_blocked_sites() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let out = failing_connection(&policy, 1, "newly-blocked.example", now);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].strategy, None, "only observed");
+    let out = failing_connection(&policy, 2, "newly-blocked.example", now + SECOND);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed);
+    let d = policy.decide(&meta(flow(3, "203.0.113.5:443"), 1, now + 2 * SECOND), &tls("newly-blocked.example"));
+    assert_eq!(level_of(&d), Some(0));
+    assert_eq!(policy.stats().auto_listed, 1);
+    // A working, observed site is never listed.
+    let f = flow(4, "203.0.113.6:443");
+    policy.decide(&meta(f, 1, now), &tls("fine.example"));
+    assert!(policy.on_signal(&f, Signal::ServerHello, now).is_empty());
+    assert_eq!(policy.stats().learned_hosts, 1);
+}
+
+#[test]
+fn resets_and_http_block_pages() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    let out = policy.on_signal(&f, Signal::Reset, now);
+    assert!(matches!(&out[0].kind, OutcomeKind::Failure { reason } if reason.contains("reset")));
+
+    let mut p = base_profile();
+    p.auto.reset_is_failure = false;
+    let quiet = policy_with(p);
+    quiet.decide(&meta(f, 1, now), &tls("discord.com"));
+    assert!(quiet.on_signal(&f, Signal::Reset, now).is_empty());
+    assert!(quiet.tick(now + 10 * SECOND).is_empty(), "resolved by the reset, no timeout");
+
+    let cases = [
+        (200, None, true),
+        (301, Some("https://discord.com/"), true),
+        (302, Some("/login"), true),
+        (302, Some("https://www.discord.com/app"), true),
+        (302, Some("http://195.175.254.2/"), false),
+        (302, Some("https://blockpage.isp.example/"), false),
+        (451, None, false),
+    ];
+    for (i, (status, location, ok)) in cases.into_iter().enumerate() {
+        let h = flow(100 + i as u16, "203.0.113.5:80");
+        policy.decide(&meta(h, 1, now), &http("discord.com"));
+        let out = policy.on_signal(&h, Signal::HttpResponse { status, location: location.map(Into::into) }, now);
+        let success = matches!(out[0].kind, OutcomeKind::Success);
+        assert_eq!(success, ok, "{status} {location:?}: {out:?}");
+    }
+    // Signals for unknown flows and mismatched protocols are ignored.
+    assert!(policy.on_signal(&flow(999, "203.0.113.5:443"), Signal::ServerHello, now).is_empty());
+    let t = flow(500, "203.0.113.5:443");
+    policy.decide(&meta(t, 1, now), &tls("discord.com"));
+    let response = Signal::HttpResponse { status: 200, location: None };
+    assert!(policy.on_signal(&t, response, now).is_empty());
+    assert!(policy.on_signal(&t, Signal::Closed, now).is_empty());
+    assert_eq!(policy.flow_protocol(&t), None);
+}
+
+#[test]
+fn quic_rules() {
+    let now = Instant::now();
+    let m = PacketMeta {
+        flow: FlowKey { protocol: 17, ..flow(1, "203.0.113.5:443") },
+        tcp_seq: None,
+        ..meta(flow(1, "203.0.113.5:443"), 1, now)
+    };
+    let policy = policy_with(base_profile());
+    assert!(matches!(policy.decide(&m, &quic(Some("discord.com"))), Decision::Drop { .. }));
+    assert_eq!(pass_reason(&policy.decide(&m, &quic(Some("example.org")))), PassReason::NotTargeted);
+    assert_eq!(pass_reason(&policy.decide(&m, &quic(None))), PassReason::NoHost);
+    assert_eq!(pass_reason(&policy.decide(&m, &quic(Some("safe.blocked.test")))), PassReason::Excluded);
+
+    let mut p = base_profile();
+    p.targets.all = true;
+    let all = policy_with(p);
+    assert!(matches!(all.decide(&m, &quic(None)), Decision::Drop { host: None }));
+
+    let mut p = base_profile();
+    p.quic.action = QuicAction::Desync;
+    p.quic.strategy = "fake(repeat=2)".into();
+    let desync = policy_with(p);
+    assert_eq!(strategy_of(&desync.decide(&m, &quic(Some("discord.com")))), "fake(repeat=2)");
+
+    let mut p = base_profile();
+    p.quic.action = QuicAction::Pass;
+    assert_eq!(pass_reason(&policy_with(p).decide(&m, &quic(Some("discord.com")))), PassReason::RuleDisabled);
+}
+
+#[test]
+fn voice_rules() {
+    let now = Instant::now();
+    let m = meta(flow(1, "203.0.113.5:50010"), 1, now);
+    let policy = policy_with(base_profile());
+    assert_eq!(pass_reason(&policy.decide(&m, &L7::DiscordVoice)), PassReason::RuleDisabled);
+    let mut p = base_profile();
+    p.voice.enabled = true;
+    p.voice.stun = false;
+    let voice = policy_with(p);
+    assert_eq!(strategy_of(&voice.decide(&m, &L7::DiscordVoice)), "fake(repeat=6)");
+    assert_eq!(pass_reason(&voice.decide(&m, &L7::Stun)), PassReason::RuleDisabled);
+    let wrong_port = meta(flow(1, "203.0.113.5:443"), 1, now);
+    assert_eq!(pass_reason(&voice.decide(&wrong_port, &L7::DiscordVoice)), PassReason::RuleDisabled);
+}
+
+#[test]
+fn override_for_the_tuner() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let m = meta(flow(1, "203.0.113.5:443"), 1, now);
+    policy.set_override(Some("disorder(2)".parse().unwrap()));
+    assert_eq!(strategy_of(&policy.decide(&m, &tls("not-in-any-list.example"))), "disorder(2)");
+    assert_eq!(strategy_of(&policy.decide(&m, &tls("safe.blocked.test"))), "disorder(2)");
+    assert!(matches!(policy.decide(&m, &quic(Some("x.example"))), Decision::Drop { .. }));
+    policy.set_override(None);
+    assert_eq!(pass_reason(&policy.decide(&m, &tls("safe.blocked.test"))), PassReason::Excluded);
+}
+
+#[test]
+fn noop_and_drop_strategies() {
+    let mut p = base_profile();
+    p.tls.strategy = "pass".into();
+    p.http.strategy = "drop".into();
+    let policy = policy_with(p);
+    let now = Instant::now();
+    assert_eq!(
+        pass_reason(&policy.decide(&meta(flow(1, "203.0.113.5:443"), 1, now), &tls("discord.com"))),
+        PassReason::Noop
+    );
+    assert!(matches!(
+        policy.decide(&meta(flow(2, "203.0.113.5:80"), 1, now), &http("discord.com")),
+        Decision::Drop { .. }
+    ));
+    // Auto mode can still climb away from a no-op primary.
+    failing_connection(&policy, 3, "discord.com", now);
+    failing_connection(&policy, 4, "discord.com", now + SECOND);
+    let d = policy.decide(&meta(flow(5, "203.0.113.5:443"), 1, now + 2 * SECOND), &tls("discord.com"));
+    assert_eq!(strategy_of(&d), "disorder(1)");
+}
+
+#[test]
+fn auto_disabled_never_learns() {
+    let mut p = base_profile();
+    p.auto.enabled = false;
+    p.targets.auto_hostlist = false;
+    let policy = policy_with(p);
+    let now = Instant::now();
+    for i in 0..5 {
+        failing_connection(&policy, i, "discord.com", now + SECOND * u32::from(i));
+    }
+    assert!(policy.learned().is_empty());
+    let d = policy.decide(&meta(flow(9, "203.0.113.5:443"), 1, now), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(0));
+}
+
+#[test]
+fn hop_estimates() {
+    let policy = policy_with(base_profile());
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    assert_eq!(policy.hops(ip), None);
+    policy.record_synack_ttl(ip, 52);
+    assert_eq!(policy.hops(ip), Some(12));
+    policy.record_synack_ttl(ip, 116);
+    assert_eq!(policy.hops(ip), Some(12));
+}
+
+#[test]
+fn dns_redirection() {
+    let policy = policy_with(base_profile());
+    assert!(!policy.dns_should_redirect("discord.com"));
+
+    let mut p = base_profile();
+    p.dns.mode = DnsMode::Redirect;
+    let targets_only = policy_with(p.clone());
+    assert!(targets_only.dns_should_redirect("discord.com"));
+    assert!(targets_only.dns_should_redirect("Discord.com."));
+    assert!(!targets_only.dns_should_redirect("example.org"));
+    assert!(!targets_only.dns_should_redirect("safe.blocked.test"));
+
+    p.dns.only_targets = false;
+    assert!(policy_with(p).dns_should_redirect("example.org"));
+}
+
+#[test]
+fn forget_save_and_profile_swap() {
+    let dir = std::env::temp_dir().join(format!("fastdpi-policy-swap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = dir.join("learned.json");
+    let profile = base_profile();
+    let compiled = CompiledProfile::compile(&profile, &paths()).unwrap();
+    let policy = Policy::new(compiled, LearnedStore::load(&state, "default").unwrap(), PolicyOptions::default());
+    let now = Instant::now();
+    assert!(!policy.save_learned().unwrap(), "nothing to save yet");
+    failing_connection(&policy, 1, "discord.com", now);
+    failing_connection(&policy, 2, "discord.com", now + SECOND);
+    assert!(policy.save_learned().unwrap());
+    assert!(!policy.save_learned().unwrap(), "clean after save");
+    assert!(state.exists());
+
+    let mut other = base_profile();
+    other.name = "other".into();
+    policy.swap_profile(CompiledProfile::compile(&other, &paths()).unwrap());
+    assert_eq!(policy.profile().name(), "other");
+    assert!(policy.learned().is_empty(), "separate namespace");
+    policy.swap_profile(CompiledProfile::compile(&profile, &paths()).unwrap());
+    assert_eq!(policy.learned().len(), 1);
+
+    assert_eq!(policy.forget(Some("DISCORD.com")), 1);
+    assert_eq!(policy.forget(None), 0);
+
+    let mut no_learn = base_profile();
+    no_learn.auto.learn = false;
+    let policy = Policy::new(
+        CompiledProfile::compile(&no_learn, &paths()).unwrap(),
+        LearnedStore::load(&state, "default").unwrap(),
+        PolicyOptions::default(),
+    );
+    failing_connection(&policy, 1, "discord.com", now);
+    failing_connection(&policy, 2, "discord.com", now + SECOND);
+    assert!(!policy.save_learned().unwrap(), "learn = false never writes");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flow_table_is_bounded_and_expires() {
+    let compiled = CompiledProfile::compile(&base_profile(), &paths()).unwrap();
+    let options = PolicyOptions { max_flows: 64, ..PolicyOptions::default() };
+    let policy = Policy::new(compiled, LearnedStore::in_memory("default"), options);
+    let now = Instant::now();
+    for port in 0..1000 {
+        policy.decide(
+            &meta(flow(port, "203.0.113.5:443"), 1, now + Duration::from_millis(u64::from(port))),
+            &tls("discord.com"),
+        );
+    }
+    assert!(policy.stats().tracked_flows <= 64);
+    policy.tick(now + Duration::from_secs(600));
+    assert_eq!(policy.stats().tracked_flows, 0);
+}
+
+#[test]
+fn compile_errors_name_the_problem() {
+    let mut p = base_profile();
+    p.tls.fallback = vec!["split(1)".into(), "nonsense".into()];
+    match CompiledProfile::compile(&p, &paths()) {
+        Err(PolicyError::Strategy { field, text, .. }) => {
+            assert_eq!((field.as_str(), text.as_str()), ("tls.fallback[1]", "nonsense"))
+        }
+        other => panic!("{other:?}"),
+    }
+    let mut p = base_profile();
+    p.targets.lists = vec!["definitely-not-a-list".into()];
+    match CompiledProfile::compile(&p, &paths()) {
+        Err(PolicyError::HostList { name, .. }) => assert_eq!(name, "definitely-not-a-list"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn user_list_files_are_loaded() {
+    let dir = std::env::temp_dir().join(format!("fastdpi-policy-lists-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lists")).unwrap();
+    std::fs::write(dir.join("lists").join("mine.txt"), "# mine\nmy-blocked.example\n").unwrap();
+    let mut p = base_profile();
+    p.targets.lists = vec!["mine".into()];
+    let compiled = CompiledProfile::compile(&p, &Paths::with_root(&dir)).unwrap();
+    assert!(compiled.hosts.matches("www.my-blocked.example"));
+    assert!(!compiled.hosts.matches("discord.com"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_use_does_not_deadlock() {
+    let policy = Arc::new(policy_with(base_profile()));
+    let start = Instant::now();
+    let workers: Vec<_> = (0..4u16)
+        .map(|t| {
+            let policy = policy.clone();
+            std::thread::spawn(move || {
+                for i in 0..2000u16 {
+                    let f = flow(t * 10_000 + i % 500, "203.0.113.5:443");
+                    let now = start + Duration::from_millis(u64::from(i));
+                    policy.decide(
+                        &meta(f, u32::from(i % 3), now),
+                        &tls(if i % 2 == 0 { "discord.com" } else { "x.example" }),
+                    );
+                    match i % 4 {
+                        0 => drop(policy.on_signal(&f, Signal::ServerHello, now)),
+                        1 => drop(policy.on_signal(&f, Signal::Reset, now)),
+                        2 => drop(policy.tick(now + Duration::from_secs(6))),
+                        _ => drop(policy.stats()),
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+}
+
+#[test]
+fn kernel_filters() {
+    let compiled = CompiledProfile::compile(&Profile::default(), &paths()).unwrap();
+    let f = compiled.filters();
+    assert!(f.divert.starts_with("!impostor and !loopback and ("));
+    assert!(f.divert.contains("(tcp.DstPort == 443) and tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16"));
+    assert!(f.divert.contains("(tcp.DstPort == 80) and tcp.PayloadLength > 4"));
+    assert!(f.divert.contains("udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0"));
+    assert!(!f.divert.contains("udp.DstPort == 53"), "dns off");
+    assert!(!f.divert.contains("0x46"), "voice off");
+    let sniff = f.sniff.unwrap();
+    assert!(sniff.starts_with("inbound and !loopback and tcp and ((tcp.SrcPort == 443) or (tcp.SrcPort == 80))"));
+    assert!(sniff.contains("tcp.Payload[5] == 0x02"));
+    assert!(f.socket.is_none());
+    assert_eq!(f.divert.matches('(').count(), f.divert.matches(')').count());
+
+    let mut p = Profile::default();
+    p.scope.mode = ScopeMode::Apps;
+    p.scope.apps = vec!["chrome.exe".into()];
+    p.dns.mode = DnsMode::Redirect;
+    p.dns.upstream_v6 = Some("[2a02:6b8::feed:ff]:1253".parse().unwrap());
+    p.voice.enabled = true;
+    p.quic.action = QuicAction::Pass;
+    p.http.enabled = false;
+    let f = CompiledProfile::compile(&p, &paths()).unwrap().filters();
+    assert!(f.divert.contains("(outbound and udp and udp.DstPort == 53)"));
+    assert!(f.divert.contains("udp.SrcPort == 1253 and ip.SrcAddr == 77.88.8.8"));
+    assert!(f.divert.contains("ipv6.SrcAddr == 2a02:6b8::feed:ff"));
+    assert!(f.divert.contains("udp.PayloadLength == 74"));
+    assert!(f.divert.contains("udp.Payload[4] == 0x21"));
+    assert!(f.divert.contains("(udp.DstPort >= 19294 and udp.DstPort <= 19344)"));
+    assert!(!f.divert.contains("udp.PayloadLength >= 1200"), "quic pass");
+    assert!(!f.divert.contains("tcp.DstPort == 80"), "http off");
+    let sniff = f.sniff.unwrap();
+    assert!(!sniff.contains("0x48"), "no http response clause");
+    assert!(f.socket.unwrap().contains("event == CONNECT"));
+
+    let mut p = Profile::default();
+    p.tls.enabled = false;
+    p.http.enabled = false;
+    p.quic.enabled = false;
+    let f = CompiledProfile::compile(&p, &paths()).unwrap().filters();
+    assert_eq!(f.divert, "false");
+    assert_eq!(f.sniff, None);
+}

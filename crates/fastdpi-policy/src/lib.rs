@@ -24,17 +24,26 @@
 //! atomically (`arc-swap`), mutable state lives behind short `parking_lot`
 //! locks.
 
-use fastdpi_config::{Paths, Profile};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use fastdpi_config::{DnsMode, Paths, Profile, QuicAction, StrategySpec};
 use fastdpi_desync::Strategy;
+use fastdpi_hostlist::{HostFilter, HostList};
 use fastdpi_packet::FlowKey;
 use fastdpi_proto::{L7, Protocol};
+use flows::{FlowState, FlowTable, RuleKind};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
+mod apps;
 pub mod filter;
+mod flows;
+mod hops;
 pub mod learned;
 
 pub use filter::KernelFilters;
@@ -73,8 +82,7 @@ pub struct CompiledProfile {
     /// QUIC strategy (only meaningful when action = desync).
     pub quic_strategy: Arc<Strategy>,
     pub voice_strategy: Arc<Strategy>,
-    // implementation-defined extra fields (normalized app matchers, ...)
-    _private: (),
+    scope: apps::AppScope,
 }
 
 impl CompiledProfile {
@@ -83,8 +91,24 @@ impl CompiledProfile {
     /// `domains` and `exclude`; parses every strategy (errors name the field,
     /// e.g. `tls.fallback[1]`).
     pub fn compile(profile: &Profile, paths: &Paths) -> Result<CompiledProfile, PolicyError> {
-        let _ = (profile, paths);
-        todo!("fastdpi-policy: CompiledProfile::compile")
+        let targets = &profile.targets;
+        let mut include = HostList::new();
+        for name in &targets.lists {
+            load_list(&mut include, name, paths)?;
+        }
+        for pattern in &targets.domains {
+            include.insert(pattern);
+        }
+        let exclude: HostList = targets.exclude.iter().map(String::as_str).collect();
+        Ok(CompiledProfile {
+            hosts: HostFilter { all: targets.all, include, exclude },
+            tls: compile_rule("tls", &profile.tls)?,
+            http: compile_rule("http", &profile.http)?,
+            quic_strategy: parse_strategy("quic.strategy", &profile.quic.strategy)?,
+            voice_strategy: parse_strategy("voice.strategy", &profile.voice.strategy)?,
+            scope: apps::AppScope::new(&profile.scope),
+            profile: profile.clone(),
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -99,14 +123,47 @@ impl CompiledProfile {
     /// True when decisions depend on the sending process (apps scope or
     /// exclude-apps non-empty) and the engine must track socket owners.
     pub fn needs_process_info(&self) -> bool {
-        todo!("fastdpi-policy: CompiledProfile::needs_process_info")
+        self.scope.needs_process_info()
     }
 
     /// Case-insensitive match of an exe name against scope rules.
+    ///
+    /// An unknown sender (`None`) is in scope only in global mode.
     pub fn app_in_scope(&self, app: Option<&str>) -> bool {
-        let _ = app;
-        todo!("fastdpi-policy: CompiledProfile::app_in_scope")
+        self.scope.contains(app)
     }
+
+    fn rule(&self, kind: RuleKind) -> &CompiledRule {
+        match kind {
+            RuleKind::Tls => &self.tls,
+            RuleKind::Http => &self.http,
+        }
+    }
+}
+
+fn load_list(list: &mut HostList, name: &str, paths: &Paths) -> Result<(), PolicyError> {
+    let result = if fastdpi_hostlist::builtin::get(name).is_some() {
+        list.load_builtin(name)
+    } else {
+        list.load_file(&paths.resolve_list(name))
+    };
+    result.map(|_| ()).map_err(|e| PolicyError::HostList { name: name.to_string(), message: e.to_string() })
+}
+
+fn parse_strategy(field: &str, spec: &StrategySpec) -> Result<Arc<Strategy>, PolicyError> {
+    spec.parse().map(Arc::new).map_err(|source| PolicyError::Strategy {
+        field: field.to_string(),
+        text: spec.as_str().to_string(),
+        source,
+    })
+}
+
+fn compile_rule(name: &str, rule: &fastdpi_config::TcpRule) -> Result<CompiledRule, PolicyError> {
+    let mut chain = vec![parse_strategy(&format!("{name}.strategy"), &rule.strategy)?];
+    for (i, spec) in rule.fallback.iter().enumerate() {
+        chain.push(parse_strategy(&format!("{name}.fallback[{i}]"), spec)?);
+    }
+    Ok(CompiledRule { enabled: rule.enabled, ports: rule.ports.clone(), chain })
 }
 
 /// Packet metadata supplied by the engine.
@@ -177,9 +234,14 @@ pub struct Outcome {
 #[serde(rename_all = "kebab-case", tag = "type")]
 pub enum OutcomeKind {
     Success,
-    Failure { reason: String },
+    Failure {
+        reason: String,
+    },
     /// Host moved from level `from` to level `to`.
-    Escalated { from: usize, to: usize },
+    Escalated {
+        from: usize,
+        to: usize,
+    },
     /// Host added to the automatic host list.
     AutoListed,
 }
@@ -213,42 +275,101 @@ impl Default for PolicyOptions {
 }
 
 /// The decision engine.
+///
+/// Lock order, wherever more than one is held: `flows` before `learning`.
 pub struct Policy {
-    // implementation-defined: ArcSwap<CompiledProfile>, Mutex<FlowTable>,
-    // Mutex<LearnedStore>, Mutex<HopCache>, overrides, atomics for stats
-    _private: (),
+    profile: ArcSwap<CompiledProfile>,
+    flows: Mutex<FlowTable>,
+    learning: Mutex<Learning>,
+    hops: Mutex<hops::HopCache>,
+    override_strategy: ArcSwapOption<Strategy>,
+    /// `NO_PID` when unset.
+    pid_scope: AtomicU64,
+    options: PolicyOptions,
+    successes: AtomicU64,
+    failures: AtomicU64,
+    escalations: AtomicU64,
+}
+
+const NO_PID: u64 = u64::MAX;
+
+/// Mutable auto-mode state.
+struct Learning {
+    store: LearnedStore,
+    /// Failures per host inside the current `auto.window`. Kept in memory
+    /// only, so a single timeout never reaches the state file.
+    windows: HashMap<String, FailWindow>,
+    /// Outcomes produced inside `decide` (retransmissions), handed out by
+    /// the next `tick`.
+    pending: Vec<Outcome>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FailWindow {
+    count: u32,
+    since: Instant,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Turns the strategy chosen for a packet into a decision.
+fn strategy_decision(strategy: Arc<Strategy>, level: usize, host: Option<Arc<str>>) -> Decision {
+    if strategy.is_drop() {
+        Decision::Drop { host }
+    } else if strategy.is_noop() {
+        Decision::Pass(PassReason::Noop)
+    } else {
+        Decision::Desync { strategy, level, host }
+    }
 }
 
 impl Policy {
     pub fn new(profile: CompiledProfile, learned: LearnedStore, options: PolicyOptions) -> Policy {
-        let _ = (profile, learned, options);
-        todo!("fastdpi-policy: Policy::new")
+        let mut learned = learned;
+        learned.switch_profile(profile.name());
+        Policy {
+            profile: ArcSwap::from_pointee(profile),
+            flows: Mutex::new(FlowTable::new(options.max_flows)),
+            learning: Mutex::new(Learning { store: learned, windows: HashMap::new(), pending: Vec::new() }),
+            hops: Mutex::new(hops::HopCache::default()),
+            override_strategy: ArcSwapOption::empty(),
+            pid_scope: AtomicU64::new(NO_PID),
+            options,
+            successes: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            escalations: AtomicU64::new(0),
+        }
     }
 
     /// Atomically replaces the profile. Tracked flows are kept; learned
     /// state is switched to the new profile's namespace.
     pub fn swap_profile(&self, profile: CompiledProfile) {
-        let _ = profile;
-        todo!("fastdpi-policy: Policy::swap_profile")
+        let name = profile.name().to_string();
+        self.profile.store(Arc::new(profile));
+        let mut learning = self.learning.lock();
+        if learning.store.profile() != name {
+            learning.store.switch_profile(&name);
+            learning.windows.clear();
+        }
     }
 
     pub fn profile(&self) -> Arc<CompiledProfile> {
-        todo!("fastdpi-policy: Policy::profile")
+        self.profile.load_full()
     }
 
     /// Tuner support: when set, every in-scope TLS/HTTP packet is desynced
     /// with this strategy regardless of targets and learning (level 0), and
     /// in-scope QUIC Initials are dropped. `None` restores normal operation.
     pub fn set_override(&self, strategy: Option<Strategy>) {
-        let _ = strategy;
-        todo!("fastdpi-policy: Policy::set_override")
+        self.override_strategy.store(strategy.map(Arc::new));
     }
 
     /// Tuner support: restrict the scope to a single PID (in addition to the
     /// profile scope being ignored). `None` restores the profile scope.
     pub fn set_pid_scope(&self, pid: Option<u32>) {
-        let _ = pid;
-        todo!("fastdpi-policy: Policy::set_pid_scope")
+        self.pid_scope.store(pid.map_or(NO_PID, u64::from), Ordering::Release);
     }
 
     /// Decides what to do with an outbound first-flight packet.
@@ -265,69 +386,487 @@ impl Policy {
     ///   Desync(voice strategy).
     /// * DNS/Unknown → Pass (DNS is handled via [`Policy::dns_should_redirect`]).
     pub fn decide(&self, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
-        let _ = (meta, l7);
-        todo!("fastdpi-policy: Policy::decide")
+        let profile = self.profile.load();
+        if !self.in_scope(&profile, meta) {
+            return Decision::Pass(PassReason::OutOfScope);
+        }
+        match l7 {
+            L7::Tls(_) => self.decide_tcp(&profile, RuleKind::Tls, meta, l7),
+            L7::Http(_) => self.decide_tcp(&profile, RuleKind::Http, meta, l7),
+            L7::Quic(_) => self.decide_quic(&profile, meta, l7),
+            L7::DiscordVoice | L7::Stun => self.decide_voice(&profile, meta, l7),
+            L7::Dns(_) => Decision::Pass(PassReason::RuleDisabled),
+            L7::Unknown => Decision::Pass(PassReason::NoHost),
+        }
     }
 
     /// Feeds an inbound observation for `flow` (normalized, local = this host).
     /// Unknown flows are ignored (returns empty).
     pub fn on_signal(&self, flow: &FlowKey, signal: Signal, now: Instant) -> Vec<Outcome> {
-        let _ = (flow, signal, now);
-        todo!("fastdpi-policy: Policy::on_signal")
+        let profile = self.profile.load();
+        let auto = &profile.profile.auto;
+        let mut flows = self.flows.lock();
+        if signal == Signal::Closed {
+            flows.remove(flow);
+            return Vec::new();
+        }
+        let Some(state) = flows.get_mut(flow) else { return Vec::new() };
+        state.last_seen = now;
+        if state.resolved {
+            return Vec::new();
+        }
+        let verdict: Result<(), String> = match (&signal, state.rule) {
+            (Signal::ServerHello, RuleKind::Tls) => Ok(()),
+            (Signal::HttpResponse { status, location }, RuleKind::Http) => {
+                match http_block_reason(*status, location.as_deref(), state.host.as_deref()) {
+                    Some(reason) => Err(reason),
+                    None => Ok(()),
+                }
+            }
+            (Signal::Reset, _) if auto.reset_is_failure => Err("connection reset by peer".into()),
+            (Signal::Reset, _) => {
+                state.resolved = true;
+                return Vec::new();
+            }
+            // A ServerHello on an HTTP flow or a response on a TLS flow says
+            // nothing about the request fastdpi touched.
+            _ => return Vec::new(),
+        };
+        state.resolved = true;
+        let snapshot = state.clone();
+        let mut learning = self.learning.lock();
+        match verdict {
+            Ok(()) => self.record_success(&mut learning, &snapshot),
+            Err(_) if snapshot.failed_at_level == Some(snapshot.failure_level()) => Vec::new(),
+            Err(reason) => self.record_failure(&profile, &mut learning, &snapshot, flow, &reason, now),
+        }
     }
 
     /// Periodic maintenance (call ~1/s): handshake timeouts → failures,
     /// flow expiry.
+    ///
+    /// Also returns outcomes that `decide` produced for retransmissions.
     pub fn tick(&self, now: Instant) -> Vec<Outcome> {
-        let _ = now;
-        todo!("fastdpi-policy: Policy::tick")
+        let profile = self.profile.load();
+        let mut flows = self.flows.lock();
+        let mut stalled = Vec::new();
+        for (key, state) in flows.iter_mut() {
+            if !state.resolved && now.saturating_duration_since(state.hello_at) >= self.options.handshake_timeout {
+                state.resolved = true;
+                if state.failed_at_level != Some(state.failure_level()) {
+                    stalled.push((*key, state.clone()));
+                }
+            }
+        }
+        flows.expire(now, self.options.flow_ttl);
+
+        let mut learning = self.learning.lock();
+        let mut outcomes = std::mem::take(&mut learning.pending);
+        for (key, state) in stalled {
+            outcomes.extend(self.record_failure(&profile, &mut learning, &state, &key, "no answer (timeout)", now));
+        }
+        let window = Duration::from_secs(profile.profile.auto.window);
+        learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
+        outcomes
     }
 
     /// Records the TTL of an inbound SYN-ACK from `remote` for auto-TTL.
     pub fn record_synack_ttl(&self, remote: IpAddr, ttl: u8) {
-        let _ = (remote, ttl);
-        todo!("fastdpi-policy: Policy::record_synack_ttl")
+        self.hops.lock().record(remote, ttl);
     }
 
     /// Estimated hop count to `remote`: `initial - observed` where initial is
     /// the smallest of 64/128/255 that is >= observed. None if never seen.
     pub fn hops(&self, remote: IpAddr) -> Option<u8> {
-        let _ = remote;
-        todo!("fastdpi-policy: Policy::hops")
+        self.hops.lock().hops(remote)
     }
 
     /// Whether a DNS query for `qname` should be redirected (dns.mode =
     /// redirect and, with only-targets, the name is targeted or auto-listed).
     pub fn dns_should_redirect(&self, qname: &str) -> bool {
-        let _ = qname;
-        todo!("fastdpi-policy: Policy::dns_should_redirect")
+        let profile = self.profile.load();
+        let dns = &profile.profile.dns;
+        if dns.mode != DnsMode::Redirect {
+            return false;
+        }
+        if !dns.only_targets {
+            return true;
+        }
+        let name = qname.trim_end_matches('.').to_ascii_lowercase();
+        profile.hosts.matches(&name) || (!profile.hosts.exclude.matches(&name) && self.is_auto_listed(&name))
     }
 
     pub fn learned(&self) -> Vec<LearnedEntry> {
-        todo!("fastdpi-policy: Policy::learned")
+        self.learning.lock().store.entries()
     }
 
     /// Forgets one host (or everything with None). Returns entries removed.
     pub fn forget(&self, host: Option<&str>) -> usize {
-        let _ = host;
-        todo!("fastdpi-policy: Policy::forget")
+        let mut learning = self.learning.lock();
+        match host {
+            Some(host) => {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                learning.windows.remove(&host);
+                usize::from(learning.store.remove(&host))
+            }
+            None => {
+                learning.windows.clear();
+                learning.store.clear()
+            }
+        }
     }
 
     /// Persists learned state if it changed and `auto.learn` is on.
     /// Returns whether a write happened.
     pub fn save_learned(&self) -> Result<bool, PolicyError> {
-        todo!("fastdpi-policy: Policy::save_learned")
+        if !self.profile.load().profile.auto.learn {
+            return Ok(false);
+        }
+        let mut learning = self.learning.lock();
+        if !learning.store.is_dirty() {
+            return Ok(false);
+        }
+        learning.store.save()?;
+        Ok(learning.store.path().is_some())
     }
 
     pub fn stats(&self) -> PolicyStats {
-        todo!("fastdpi-policy: Policy::stats")
+        let tracked_flows = self.flows.lock().len();
+        let learning = self.learning.lock();
+        let entries = learning.store.entries();
+        PolicyStats {
+            tracked_flows,
+            learned_hosts: entries.len(),
+            auto_listed: entries.iter().filter(|e| e.auto_listed).count(),
+            successes: self.successes.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+            escalations: self.escalations.load(Ordering::Relaxed),
+        }
     }
 
     /// Protocol of a tracked flow, if any (diagnostics).
     pub fn flow_protocol(&self, flow: &FlowKey) -> Option<Protocol> {
-        let _ = flow;
-        todo!("fastdpi-policy: Policy::flow_protocol")
+        self.flows.lock().get(flow).map(|f| f.protocol)
     }
+
+    // ------------------------------------------------------------------
+    // Decisions.
+    // ------------------------------------------------------------------
+
+    fn in_scope(&self, profile: &CompiledProfile, meta: &PacketMeta<'_>) -> bool {
+        match self.pid_scope.load(Ordering::Acquire) {
+            NO_PID => profile.app_in_scope(meta.app),
+            pid => meta.pid.is_some_and(|p| u64::from(p) == pid),
+        }
+    }
+
+    fn is_auto_listed(&self, host: &str) -> bool {
+        self.learning.lock().store.get(host).is_some_and(|e| e.auto_listed)
+    }
+
+    fn decide_tcp(&self, profile: &CompiledProfile, kind: RuleKind, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
+        let host: Option<Arc<str>> = l7.host().map(Arc::from);
+        if let Some(strategy) = self.override_strategy.load_full() {
+            return Decision::Desync { strategy, level: 0, host };
+        }
+        let rule = profile.rule(kind);
+        if !rule.enabled || rule.chain.is_empty() || !rule.ports.contains(meta.flow.remote.port()) {
+            return Decision::Pass(PassReason::RuleDisabled);
+        }
+        let Some(host) = host else {
+            // Without a name there is nothing to target or learn; only
+            // `targets.all` reaches such connections.
+            return if profile.hosts.all {
+                strategy_decision(rule.chain[0].clone(), 0, None)
+            } else {
+                Decision::Pass(PassReason::NoHost)
+            };
+        };
+        if profile.hosts.exclude.matches(&host) {
+            return Decision::Pass(PassReason::Excluded);
+        }
+        let p = &profile.profile;
+        let listed = profile.hosts.all || profile.hosts.include.matches(&host);
+        if !listed && !p.targets.auto_hostlist && !self.is_auto_listed(&host) {
+            return Decision::Pass(PassReason::NotTargeted);
+        }
+
+        let mut flows = self.flows.lock();
+        let mut learning = self.learning.lock();
+
+        // A repeated first segment means the previous attempt got nowhere.
+        if let Some(state) = flows.get_mut(&meta.flow)
+            && state.rule == kind
+            && !state.resolved
+            && meta.tcp_seq.is_some()
+            && state.first_seq == meta.tcp_seq
+        {
+            state.last_seen = meta.now;
+            state.hello_at = meta.now;
+            if p.auto.retransmit_is_failure && state.failed_at_level != Some(state.failure_level()) {
+                state.failed_at_level = Some(state.failure_level());
+                let snapshot = state.clone();
+                let outcomes =
+                    self.record_failure(profile, &mut learning, &snapshot, &meta.flow, "retransmission", meta.now);
+                learning.pending.extend(outcomes);
+            }
+        }
+
+        let entry = learning.store.get(&host);
+        let targeted = listed || entry.is_some_and(|e| e.auto_listed);
+        let (strategy, level) = if targeted {
+            let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 };
+            let level = learned.min(rule.chain.len() - 1);
+            (Some(rule.chain[level].clone()), Some(level))
+        } else {
+            (None, None)
+        };
+        drop(learning);
+
+        self.track(&mut flows, meta, kind, l7.protocol(), &host, strategy.clone(), level);
+        match (strategy, level) {
+            (Some(strategy), Some(level)) => strategy_decision(strategy, level, Some(host)),
+            _ => Decision::Pass(PassReason::Observing),
+        }
+    }
+
+    /// Creates or refreshes the flow entry for a first-flight packet.
+    #[allow(clippy::too_many_arguments)]
+    fn track(
+        &self,
+        flows: &mut FlowTable,
+        meta: &PacketMeta<'_>,
+        kind: RuleKind,
+        protocol: Protocol,
+        host: &Arc<str>,
+        strategy: Option<Arc<Strategy>>,
+        level: Option<usize>,
+    ) {
+        if let Some(state) = flows.get_mut(&meta.flow) {
+            // Same connection, still waiting: refresh what applies now. A
+            // resolved flow seeing a new first segment (HTTP keep-alive, or
+            // a reused port) starts a new attempt below.
+            let new_attempt = state.resolved && meta.tcp_seq != state.first_seq;
+            if !new_attempt {
+                state.strategy = strategy;
+                state.level = level;
+                state.last_seen = meta.now;
+                return;
+            }
+        }
+        let state = FlowState {
+            protocol,
+            rule: kind,
+            host: Some(host.clone()),
+            app: meta.app.map(str::to_string),
+            strategy,
+            level,
+            first_seq: meta.tcp_seq,
+            hello_at: meta.now,
+            resolved: false,
+            failed_at_level: None,
+            last_seen: meta.now,
+        };
+        flows.insert(meta.flow, state, meta.now, self.options.flow_ttl);
+    }
+
+    fn decide_quic(&self, profile: &CompiledProfile, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
+        let host: Option<Arc<str>> = l7.host().map(Arc::from);
+        if self.override_strategy.load().is_some() {
+            // While tuning TCP strategies, keep the browser off HTTP/3.
+            return Decision::Drop { host };
+        }
+        let quic = &profile.profile.quic;
+        if !quic.enabled || quic.action == QuicAction::Pass || !quic.ports.contains(meta.flow.remote.port()) {
+            return Decision::Pass(PassReason::RuleDisabled);
+        }
+        let targeted = match &host {
+            Some(h) if profile.hosts.exclude.matches(h) => return Decision::Pass(PassReason::Excluded),
+            Some(h) => profile.hosts.all || profile.hosts.include.matches(h) || self.is_auto_listed(h),
+            None => profile.hosts.all,
+        };
+        if !targeted {
+            return Decision::Pass(if host.is_some() { PassReason::NotTargeted } else { PassReason::NoHost });
+        }
+        match quic.action {
+            QuicAction::Block => Decision::Drop { host },
+            _ => strategy_decision(profile.quic_strategy.clone(), 0, host),
+        }
+    }
+
+    fn decide_voice(&self, profile: &CompiledProfile, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
+        let voice = &profile.profile.voice;
+        let wanted = match l7 {
+            L7::DiscordVoice => voice.discord,
+            L7::Stun => voice.stun,
+            _ => false,
+        };
+        if !voice.enabled || !wanted || !voice.ports.contains(meta.flow.remote.port()) {
+            return Decision::Pass(PassReason::RuleDisabled);
+        }
+        strategy_decision(profile.voice_strategy.clone(), 0, None)
+    }
+
+    // ------------------------------------------------------------------
+    // Learning.
+    // ------------------------------------------------------------------
+
+    /// `host` is the flow's host name, or the remote address for flows
+    /// without one.
+    fn outcome(state: &FlowState, host: String, kind: OutcomeKind) -> Outcome {
+        Outcome {
+            host,
+            app: state.app.clone(),
+            strategy: state.strategy.as_ref().map(|s| s.to_string()),
+            level: state.level,
+            kind,
+        }
+    }
+
+    fn record_success(&self, learning: &mut Learning, state: &FlowState) -> Vec<Outcome> {
+        let Some(host) = state.host.as_deref() else { return Vec::new() };
+        learning.windows.remove(host);
+        if state.observing() {
+            // The host works without help: nothing to report or learn.
+            return Vec::new();
+        }
+        self.successes.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut entry) = learning.store.get(host).cloned() {
+            let now = unix_now();
+            entry.successes = entry.successes.saturating_add(1);
+            entry.failures = 0;
+            entry.last_success = Some(now);
+            entry.updated = now;
+            learning.store.upsert(entry);
+        }
+        vec![Self::outcome(state, host.to_string(), OutcomeKind::Success)]
+    }
+
+    /// Counts a failure for the flow's host and escalates or auto-lists it
+    /// once `auto.fail-threshold` failures happened within `auto.window`.
+    fn record_failure(
+        &self,
+        profile: &CompiledProfile,
+        learning: &mut Learning,
+        state: &FlowState,
+        flow: &FlowKey,
+        reason: &str,
+        now: Instant,
+    ) -> Vec<Outcome> {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        let label = state.host.as_deref().map_or_else(|| flow.remote.ip().to_string(), str::to_string);
+        let mut outcomes = vec![Self::outcome(state, label, OutcomeKind::Failure { reason: reason.to_string() })];
+        let Some(host) = state.host.as_deref() else { return outcomes };
+        let p = &profile.profile;
+        let observing = state.observing();
+        if observing && !p.targets.auto_hostlist {
+            return outcomes;
+        }
+        if !observing && !p.auto.enabled {
+            return outcomes;
+        }
+
+        let chain_len = profile.rule(state.rule).chain.len().max(1);
+        let entry = learning.store.get(host).cloned();
+        let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
+        if !observing && state.level.is_some_and(|l| l < current) {
+            // Another flow already escalated this host; this failure belongs
+            // to the old level.
+            return outcomes;
+        }
+
+        let window = Duration::from_secs(p.auto.window);
+        let w = learning.windows.entry(host.to_string()).or_insert(FailWindow { count: 0, since: now });
+        if now.saturating_duration_since(w.since) > window {
+            *w = FailWindow { count: 0, since: now };
+        }
+        w.count += 1;
+        let count = w.count;
+        let reached = count >= p.auto.fail_threshold.max(1);
+        let unix = unix_now();
+
+        if observing {
+            if reached && !entry.as_ref().is_some_and(|e| e.auto_listed) {
+                learning.windows.remove(host);
+                learning.store.upsert(LearnedEntry {
+                    host: host.to_string(),
+                    level: entry.as_ref().map_or(0, |e| e.level),
+                    auto_listed: true,
+                    successes: entry.as_ref().map_or(0, |e| e.successes),
+                    failures: 0,
+                    last_success: entry.as_ref().and_then(|e| e.last_success),
+                    last_failure: Some(unix),
+                    updated: unix,
+                });
+                outcomes.push(Self::outcome(state, host.to_string(), OutcomeKind::AutoListed));
+            }
+            return outcomes;
+        }
+
+        let escalate = reached && current + 1 < chain_len;
+        if !escalate && entry.is_none() {
+            // Below the threshold: keep the count in memory only.
+            return outcomes;
+        }
+        let mut entry = entry.unwrap_or(LearnedEntry {
+            host: host.to_string(),
+            level: 0,
+            auto_listed: false,
+            successes: 0,
+            failures: 0,
+            last_success: None,
+            last_failure: None,
+            updated: unix,
+        });
+        entry.failures = count;
+        entry.last_failure = Some(unix);
+        entry.updated = unix;
+        if escalate {
+            learning.windows.remove(host);
+            entry.level = current + 1;
+            entry.failures = 0;
+            self.escalations.fetch_add(1, Ordering::Relaxed);
+            outcomes.push(Self::outcome(
+                state,
+                host.to_string(),
+                OutcomeKind::Escalated { from: current, to: current + 1 },
+            ));
+        }
+        learning.store.upsert(entry);
+        outcomes
+    }
+}
+
+/// Recognises block pages served instead of the real response: HTTP 451, or
+/// a redirect to a different site or a bare IP address (how most ISPs show
+/// their "this site is blocked" notice).
+fn http_block_reason(status: u16, location: Option<&str>, host: Option<&str>) -> Option<String> {
+    if status == 451 {
+        return Some("HTTP 451 (unavailable for legal reasons)".into());
+    }
+    if !(300..400).contains(&status) {
+        return None;
+    }
+    let location = location?.trim();
+    // Relative redirects stay on the same site.
+    if !location.contains("://") && !location.starts_with("//") {
+        return None;
+    }
+    let target = fastdpi_hostlist::normalize_host_input(location)?;
+    if same_site(&target, host?) { None } else { Some(format!("redirected to {target}")) }
+}
+
+/// Same registrable domain, approximated by the last two labels (good enough
+/// to tell `www.example.com` from an ISP block page).
+fn same_site(a: &str, b: &str) -> bool {
+    fn site(host: &str) -> String {
+        if host.parse::<IpAddr>().is_ok() {
+            return host.to_string();
+        }
+        let labels: Vec<&str> = host.trim_end_matches('.').rsplit('.').take(2).collect();
+        labels.into_iter().rev().collect::<Vec<_>>().join(".").to_ascii_lowercase()
+    }
+    site(a) == site(b)
 }
 
 /// Convenience: compile + learned store from disk in one call.
@@ -339,3 +878,6 @@ pub fn load_policy(profile: &Profile, paths: &Paths, options: PolicyOptions) -> 
 
 #[doc(hidden)]
 pub fn _unused(_: &Path) {}
+
+#[cfg(test)]
+mod tests;
