@@ -206,7 +206,12 @@ pub struct AutoArgs {
     /// Per-probe timeout in seconds
     #[arg(long, default_value_t = 4)]
     pub timeout: u64,
-    /// Save the result as a new profile with this name (extends --base)
+    /// Profile to save the result as (built-in names are refused)
+    ///
+    /// The saved profile is a complete copy of --base, without `extends`, in
+    /// which the chain the tuned domains use starts with the winner. A user
+    /// profile of that name is replaced. Nothing is saved with --dry-run or
+    /// when no candidate works.
     #[arg(long, value_name = "NAME", default_value = "auto")]
     pub save_as: String,
     /// Base profile for the saved profile
