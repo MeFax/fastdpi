@@ -462,16 +462,16 @@ the driver. It does the following:
    | `strategy`, `level`, `payload_len` | the default profile's `tls.strategy` (nil if it does not load), `0`, `517` |
 
 4. Prints the decision. A returned strategy is parsed the way the engine parses
-   it.
+   it. An error inside `on_connection` (a Lua error, a return value of the wrong
+   shape, the instruction or memory limit) is printed as
+   `on_connection failed: ...`; the engine would keep its own decision for such a
+   connection.
 
 `on_result` is not called. The exit code is 0 on success, and 1 when the plugin
-fails to load, returns a strategy that does not parse, or ends up disabled. With
-`--json`, the command prints `name`, `version`, `description`, `author`, `hooks`,
-`sample`, `decision`, `strategy_error` and `active`.
-
-One case is easy to miss: an error inside `on_connection` is only logged as a
-warning, and the decision shows as `default`. A single failure does not disable the
-plugin, so the command still exits 0. Read the warning lines above the decision.
+fails to load, its `on_connection` fails, it returns a strategy that does not
+parse, or it ends up disabled. With `--json`, the command prints `name`,
+`version`, `description`, `author`, `hooks`, `sample`, `decision`, `error` (the
+`on_connection` error, or null), `strategy_error` and `active`.
 
 ## Example plugins
 

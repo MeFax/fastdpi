@@ -30,9 +30,14 @@ or the account that started it (see [Elevation and UAC](#elevation-and-uac)).
    TLS to the system address fails and TLS to the trusted address works.
 3. **Probes TLS** on port 443: a full handshake with SNI = the domain, real
    certificate checks and ALPN `h2`/`http/1.1`.
-4. **Probes HTTP** on port 80 with `--http`: HTTP 451, a 3xx redirect to
-   another domain, or known block-page text (Turkish BTK, Roskomnadzor,
-   Iran, generic "has been blocked" wording) is a block page.
+4. **Probes HTTP** on port 80 with `--http`: HTTP 451, a 3xx redirect
+   that looks like a block page, or known block-page text (Turkish BTK,
+   Roskomnadzor, Iran, generic "has been blocked" wording) is a block page.
+   Redirects are judged by the same rules as auto mode's (see
+   [profiles.md](profiles.md#auto)): one that leaves the site for an IP
+   address, a known block-page host, or a host or path that names the
+   block. Ordinary redirects to another site, such as `youtube.com` to
+   `youtu.be` or a site moving to `www`, are not.
 
 | Label | JSON `blocking` | What the probes saw | What to do |
 |---|---|---|---|
@@ -104,7 +109,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `data security` | Warning (elevated, default data directory only): a link, a reparse point, or permissions the next elevated start would have to repair; the first problem is named | `fastdpi on`, `run` or `service install` repairs it, or refuses to start (see [Links in the data directory](#links-in-the-data-directory)) |
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
-| `engine` | Warning: not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on` |
+| `engine` | Failure: the engine failed (its error follows); warning: stopped, not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on`; the engine log says why it failed |
 | `conflicts` | Warning: `also running: goodbyedpi.exe (pid N)` | Stop the other tool: two tools rewriting the same packets break each other |
 
 `conflicts` matches `goodbyedpi.exe`, `winws.exe` (zapret) and any process
