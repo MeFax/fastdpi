@@ -31,42 +31,42 @@ const EXPECTED: [Expected; 5] = [
         ech: false,
     },
     Expected {
-        payload: TLS_FIREFOX_GOOGLE,
-        record_len: 676,
-        handshake_len: 672,
+        payload: TLS_SCHANNEL_GOOGLE,
+        record_len: 456,
+        handshake_len: 452,
         host: "www.google.com",
-        offset: 125,
-        ext_offset: 116,
-        alpn: &["h2", "http/1.1"],
-        ech: true,
+        offset: 131,
+        ext_offset: 122,
+        alpn: &["http/1.1"],
+        ech: false,
     },
     Expected {
-        payload: TLS_IANA,
-        record_len: 512,
-        handshake_len: 508,
+        payload: TLS_OPENSSL_IANA,
+        record_len: 1561,
+        handshake_len: 1557,
         host: "iana.org",
-        offset: 153,
-        ext_offset: 144,
+        offset: 156,
+        ext_offset: 147,
         alpn: &["h2", "http/1.1"],
         ech: false,
     },
     Expected {
-        payload: TLS_CHROME_KYBER_VK,
-        record_len: 1807,
-        handshake_len: 1803,
-        host: "vk.com",
-        offset: 218,
-        ext_offset: 209,
+        payload: TLS_CHROME_DISCORD,
+        record_len: 2010,
+        handshake_len: 2006,
+        host: "discord.com",
+        offset: 133,
+        ext_offset: 124,
         alpn: &["h2", "http/1.1"],
         ech: true,
     },
     Expected {
-        payload: TLS_CHROME_KYBER_RUTRACKER,
-        record_len: 1782,
-        handshake_len: 1778,
-        host: "rutracker.org",
-        offset: 444,
-        ext_offset: 435,
+        payload: TLS_EDGE_YOUTUBE,
+        record_len: 1824,
+        handshake_len: 1820,
+        host: "www.youtube.com",
+        offset: 1467,
+        ext_offset: 1458,
         alpn: &["h2", "http/1.1"],
         ech: true,
     },
@@ -132,11 +132,16 @@ fn every_truncation_reports_a_consistent_prefix() {
 
 #[test]
 fn kyber_hello_split_at_mss_keeps_sni() {
-    // 1812 bytes do not fit one 1460-byte segment.
-    let info = parse_client_hello(&TLS_CHROME_KYBER_VK[..1460]).unwrap();
+    // 2015 bytes do not fit one 1460-byte segment.
+    let info = parse_client_hello(&TLS_CHROME_DISCORD[..1460]).unwrap();
     assert!(!info.complete);
-    assert_eq!(sni(&info).host, "vk.com");
-    assert_eq!(sni(&info).offset, 218);
+    assert_eq!(sni(&info).host, "discord.com");
+    assert_eq!(sni(&info).offset, 133);
+    // With the extension order Edge picked here, the first segment ends
+    // before the name: only the second segment reveals it.
+    let info = parse_client_hello(&TLS_EDGE_YOUTUBE[..1460]).unwrap();
+    assert!(!info.complete);
+    assert_eq!(info.sni, None);
 }
 
 #[test]
@@ -175,27 +180,27 @@ fn split_record_output_still_parses_with_payload_offsets() {
 
 #[test]
 fn split_record_twice() {
-    let once = split_record(TLS_IANA, 100).unwrap();
+    let once = split_record(TLS_OPENSSL_IANA, 100).unwrap();
     let twice = split_record(&once, 50).unwrap();
     let info = parse_client_hello(&twice).unwrap();
     assert!(info.complete);
     assert_eq!(sni(&info).host, "iana.org");
-    assert_eq!(sni(&info).offset, 153 + 10);
+    assert_eq!(sni(&info).offset, 156 + 10);
     // A hello truncated inside a later record is still reported; the
-    // hostname (now at 163..171) counts once its last byte is in.
-    let info = parse_client_hello(&twice[..171]).unwrap();
+    // hostname (now at 166..174) counts once its last byte is in.
+    let info = parse_client_hello(&twice[..174]).unwrap();
     assert!(!info.complete);
     assert_eq!(sni(&info).host, "iana.org");
-    assert_eq!(parse_client_hello(&twice[..170]).unwrap().sni, None);
+    assert_eq!(parse_client_hello(&twice[..173]).unwrap().sni, None);
 }
 
 #[test]
 fn split_record_rejects_bad_positions() {
-    let end = 5 + 512;
+    let end = 5 + 1561;
     for at in [0, 5, end, end + 1, usize::MAX] {
-        assert!(matches!(split_record(TLS_IANA, at), Err(ProtoError::Unsupported(_))), "at {at}");
+        assert!(matches!(split_record(TLS_OPENSSL_IANA, at), Err(ProtoError::Unsupported(_))), "at {at}");
     }
-    assert_eq!(split_record(&TLS_IANA[..300], 100), Err(ProtoError::Truncated));
+    assert_eq!(split_record(&TLS_OPENSSL_IANA[..300], 100), Err(ProtoError::Truncated));
     assert_eq!(split_record(b"GET / HTTP/1.1\r\n", 7), Err(ProtoError::NotMatching("TLS ClientHello")));
 }
 
@@ -223,14 +228,14 @@ fn replace_sni_rewrites_every_enclosing_length() {
 
 #[test]
 fn replace_sni_errors() {
-    assert_eq!(replace_sni(&TLS_IANA[..400], "x.com"), Err(ProtoError::Truncated));
-    assert!(matches!(replace_sni(TLS_IANA, ""), Err(ProtoError::Unsupported(_))));
-    let split = split_record(TLS_IANA, 100).unwrap();
+    assert_eq!(replace_sni(&TLS_OPENSSL_IANA[..400], "x.com"), Err(ProtoError::Truncated));
+    assert!(matches!(replace_sni(TLS_OPENSSL_IANA, ""), Err(ProtoError::Unsupported(_))));
+    let split = split_record(TLS_OPENSSL_IANA, 100).unwrap();
     assert!(matches!(replace_sni(&split, "x.com"), Err(ProtoError::Unsupported(_))));
     let no_sni = build_client_hello(&FakeClientHelloOptions { sni: String::new(), ..Default::default() });
     assert!(matches!(replace_sni(&no_sni, "x.com"), Err(ProtoError::Unsupported(_))));
     let huge = "a".repeat(20_000);
-    assert!(matches!(replace_sni(TLS_IANA, &huge), Err(ProtoError::Unsupported(_))));
+    assert!(matches!(replace_sni(TLS_OPENSSL_IANA, &huge), Err(ProtoError::Unsupported(_))));
 }
 
 #[test]
@@ -341,8 +346,8 @@ fn hello_without_extensions() {
 
 #[test]
 fn non_ascii_sni_is_ignored() {
-    let mut payload = TLS_IANA.to_vec();
-    payload[153] = 0xC3; // UTF-8 lead byte inside "iana.org"
+    let mut payload = TLS_OPENSSL_IANA.to_vec();
+    payload[156] = 0xC3; // UTF-8 lead byte inside "iana.org"
     let info = parse_client_hello(&payload).unwrap();
     assert!(info.complete);
     assert_eq!(info.sni, None);

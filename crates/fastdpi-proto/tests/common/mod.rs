@@ -1,10 +1,15 @@
 //! Test vectors and helpers shared by the integration tests.
 //!
 //! `data/rfc/` holds vectors extracted verbatim from the RFC texts.
-//! `data/captures/` holds real first-flight payloads captured from browsers
-//! and other clients, taken from the `files/fake` directory of the zapret
-//! project (github.com/bol-van/zapret). Expected values for them were
-//! computed with an independent Python implementation, not with this crate.
+//! `data/captures/` holds first-flight payloads recorded for this project
+//! on Windows 11 (December 2026). Each client was pointed at a local
+//! listener under the real host name (Chromium `--host-resolver-rules`,
+//! curl `--connect-to`, `openssl s_client -servername`), so it sent exactly
+//! what it sends to the real site while nothing left the machine. The
+//! `quic_synthetic_*`, short-header, STUN and Discord vectors were generated
+//! from RFC 9000/9001, RFC 5389 and Discord's documented IP discovery format.
+//! Expected values for all of them come from an independent Python decoder,
+//! not from this crate.
 
 #![allow(dead_code)]
 
@@ -14,49 +19,52 @@ pub const RFC9001_CRYPTO_FRAME: &[u8] = include_bytes!("../data/rfc/rfc9001_a2_c
 pub const RFC9369_INITIAL: &[u8] = include_bytes!("../data/rfc/rfc9369_a2_client_initial_protected.bin");
 pub const RFC9369_CRYPTO_FRAME: &[u8] = include_bytes!("../data/rfc/rfc9369_a2_client_initial_crypto_frame.bin");
 
-/// Firefox: ECH, delegated_credentials, record_size_limit.
-pub const TLS_FIREFOX_GOOGLE: &[u8] = include_bytes!("../data/captures/tls_clienthello_www_google_com.bin");
-/// Non-browser client (OpenSSL-style cipher list, NPN, encrypt_then_mac).
-pub const TLS_IANA: &[u8] = include_bytes!("../data/captures/tls_clienthello_iana_org.bin");
-/// Chrome with X25519Kyber768: GREASE, ALPS, randomized extension order.
-pub const TLS_CHROME_KYBER_VK: &[u8] = include_bytes!("../data/captures/tls_clienthello_vk_com_kyber.bin");
-pub const TLS_CHROME_KYBER_RUTRACKER: &[u8] =
-    include_bytes!("../data/captures/tls_clienthello_rutracker_org_kyber.bin");
+/// Chrome: GREASE, ML-KEM key share, ECH GREASE, shuffled extensions. 2015
+/// bytes, so it spans two TCP segments, but the SNI comes early (byte 133).
+pub const TLS_CHROME_DISCORD: &[u8] = include_bytes!("../data/captures/tls_chrome_discord_com.bin");
+/// Edge, same stack: here the shuffle put the SNI at byte 1467, beyond the
+/// first 1460-byte segment.
+pub const TLS_EDGE_YOUTUBE: &[u8] = include_bytes!("../data/captures/tls_edge_www_youtube_com.bin");
+/// Windows Schannel (curl.exe): ALPN http/1.1 only, no ECH.
+pub const TLS_SCHANNEL_GOOGLE: &[u8] = include_bytes!("../data/captures/tls_schannel_www_google_com.bin");
+/// OpenSSL 3.5 s_client: X25519MLKEM768 key share, no GREASE.
+pub const TLS_OPENSSL_IANA: &[u8] = include_bytes!("../data/captures/tls_openssl_iana_org.bin");
 
-/// Chrome, single packet, CRYPTO + PADDING.
-pub const QUIC_CHROME_GOOGLE: &[u8] = include_bytes!("../data/captures/quic_initial_www_google_com.bin");
-/// quiche: 16-byte DCID, 20-byte SCID, datagram padded past the packet.
-pub const QUIC_QUICHE_FACEBOOK: &[u8] = include_bytes!("../data/captures/quic_initial_facebook_com_quiche.bin");
-/// 3-byte SCID, further packets coalesced after the Initial.
-pub const QUIC_VK: &[u8] = include_bytes!("../data/captures/quic_initial_vk_com.bin");
-/// Chrome post-quantum hello over two datagrams, SNI in the second.
-pub const QUIC_KYBER_RUTRACKER_1: &[u8] = include_bytes!("../data/captures/quic_initial_rutracker_org_kyber_1.bin");
-pub const QUIC_KYBER_RUTRACKER_2: &[u8] = include_bytes!("../data/captures/quic_initial_rutracker_org_kyber_2.bin");
-/// Chrome post-quantum hello with chaos protection: shuffled CRYPTO frames,
-/// PING and PADDING interleaved, gaps inside each packet.
-pub const QUIC_KYBER_GOOGLEVIDEO_1: &[u8] = include_bytes!("../data/captures/quic_initial_googlevideo_com_kyber_1.bin");
-pub const QUIC_KYBER_GOOGLEVIDEO_2: &[u8] = include_bytes!("../data/captures/quic_initial_googlevideo_com_kyber_2.bin");
+/// Synthetic v1 Initial: 16-byte DCID, 20-byte SCID, datagram padded past
+/// the packet.
+pub const QUIC_SYNTH_LONG_CIDS: &[u8] = include_bytes!("../data/captures/quic_synthetic_long_cids.bin");
+/// Synthetic v1 Initial: 3-byte SCID, CRYPTO frames out of order, a second
+/// packet coalesced after the Initial.
+pub const QUIC_SYNTH_COALESCED: &[u8] = include_bytes!("../data/captures/quic_synthetic_coalesced.bin");
+/// Chrome post-quantum hello over two Initials with chaos protection
+/// (shuffled CRYPTO frames, PING and PADDING interleaved); SNI in the
+/// second half of the stream.
+pub const QUIC_CHROME_GOOGLE_1: &[u8] = include_bytes!("../data/captures/quic_chrome_www_google_com_1.bin");
+pub const QUIC_CHROME_GOOGLE_2: &[u8] = include_bytes!("../data/captures/quic_chrome_www_google_com_2.bin");
+/// Edge, same stack, a differently split stream; SNI near its end.
+pub const QUIC_EDGE_DISCORD_1: &[u8] = include_bytes!("../data/captures/quic_edge_discord_com_1.bin");
+pub const QUIC_EDGE_DISCORD_2: &[u8] = include_bytes!("../data/captures/quic_edge_discord_com_2.bin");
 pub const QUIC_SHORT_HEADER: &[u8] = include_bytes!("../data/captures/quic_short_header.bin");
 
-pub const HTTP_IANA: &[u8] = include_bytes!("../data/captures/http_iana_org.bin");
-pub const STUN: &[u8] = include_bytes!("../data/captures/stun.bin");
-pub const DISCORD_IP_DISCOVERY: &[u8] = include_bytes!("../data/captures/discord-ip-discovery-with-port.bin");
+/// curl.exe: `GET /` with Host, User-Agent and Accept.
+pub const HTTP_IANA: &[u8] = include_bytes!("../data/captures/http_curl_www_iana_org.bin");
+pub const STUN: &[u8] = include_bytes!("../data/captures/stun_binding_request.bin");
+pub const DISCORD_IP_DISCOVERY: &[u8] = include_bytes!("../data/captures/discord_ip_discovery.bin");
 
 /// Every TLS ClientHello record vector.
 pub const TLS_HELLOS: [&[u8]; 5] =
-    [RFC8448_CLIENT_HELLO, TLS_FIREFOX_GOOGLE, TLS_IANA, TLS_CHROME_KYBER_VK, TLS_CHROME_KYBER_RUTRACKER];
+    [RFC8448_CLIENT_HELLO, TLS_CHROME_DISCORD, TLS_EDGE_YOUTUBE, TLS_SCHANNEL_GOOGLE, TLS_OPENSSL_IANA];
 
 /// Every QUIC Initial datagram vector.
-pub const QUIC_INITIALS: [&[u8]; 9] = [
+pub const QUIC_INITIALS: [&[u8]; 8] = [
     RFC9001_INITIAL,
     RFC9369_INITIAL,
-    QUIC_CHROME_GOOGLE,
-    QUIC_QUICHE_FACEBOOK,
-    QUIC_VK,
-    QUIC_KYBER_RUTRACKER_1,
-    QUIC_KYBER_RUTRACKER_2,
-    QUIC_KYBER_GOOGLEVIDEO_1,
-    QUIC_KYBER_GOOGLEVIDEO_2,
+    QUIC_SYNTH_LONG_CIDS,
+    QUIC_SYNTH_COALESCED,
+    QUIC_CHROME_GOOGLE_1,
+    QUIC_CHROME_GOOGLE_2,
+    QUIC_EDGE_DISCORD_1,
+    QUIC_EDGE_DISCORD_2,
 ];
 
 pub fn hex(s: &str) -> Vec<u8> {

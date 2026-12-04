@@ -40,7 +40,7 @@ fn rfc_client_initials_decrypt() {
 }
 
 #[test]
-fn real_single_packet_initials() {
+fn single_packet_initials() {
     struct Case {
         packet: &'static [u8],
         dcid: &'static str,
@@ -51,27 +51,19 @@ fn real_single_packet_initials() {
     }
     let cases = [
         Case {
-            packet: QUIC_CHROME_GOOGLE,
-            dcid: "78e79846bbf37984",
-            scid: "",
-            handshake_len: 269,
-            sni: ("www.google.com", 113, 104),
+            packet: QUIC_SYNTH_LONG_CIDS,
+            dcid: "3bb838d12b906a24b1249dfc6a2946e0",
+            scid: "8cee29777671fbb034999dc6257ba9bbea524fc5",
+            handshake_len: 245,
+            sni: ("facebook.com", 92, 83),
             alpn: &["h3"],
         },
         Case {
-            packet: QUIC_QUICHE_FACEBOOK,
-            dcid: "3bb838d12b906a24b1249dfc6a2946e0",
-            scid: "8cee29777671fbb034999dc6257ba9bbea524fc5",
-            handshake_len: 266,
-            sni: ("facebook.com", 60, 51),
-            alpn: &["h3", "h3-29", "h3-28", "h3-27"],
-        },
-        Case {
-            packet: QUIC_VK,
+            packet: QUIC_SYNTH_COALESCED,
             dcid: "70ac9c05f49d2bff",
             scid: "41d260",
-            handshake_len: 508,
-            sni: ("st.vk.com", 60, 51),
+            handshake_len: 245,
+            sni: ("facebook.com", 92, 83),
             alpn: &["h3"],
         },
     ];
@@ -94,26 +86,26 @@ fn real_single_packet_initials() {
 /// only reachable once both are combined, in either order.
 #[test]
 fn kyber_hello_across_two_datagrams() {
-    let first = parse_initial(QUIC_KYBER_RUTRACKER_1).unwrap();
+    let first = parse_initial(QUIC_CHROME_GOOGLE_1).unwrap();
     assert_eq!(first.sni, None);
     let hello = first.client_hello.as_ref().unwrap();
     assert!(!hello.complete);
-    assert_eq!(hello.handshake_len, 1769);
+    assert_eq!(hello.handshake_len, 1913);
 
-    // The second packet's CRYPTO data starts at offset 1191.
-    let second = parse_initial(QUIC_KYBER_RUTRACKER_2).unwrap();
+    // The second packet carries no CRYPTO data at offset 0.
+    let second = parse_initial(QUIC_CHROME_GOOGLE_2).unwrap();
     assert_eq!((second.sni, second.client_hello), (None, None));
     assert_eq!(second.dcid, first.dcid);
 
-    for pair in [[QUIC_KYBER_RUTRACKER_1, QUIC_KYBER_RUTRACKER_2], [QUIC_KYBER_RUTRACKER_2, QUIC_KYBER_RUTRACKER_1]] {
+    for pair in [[QUIC_CHROME_GOOGLE_1, QUIC_CHROME_GOOGLE_2], [QUIC_CHROME_GOOGLE_2, QUIC_CHROME_GOOGLE_1]] {
         let info = parse_initials(&pair).unwrap();
-        assert_eq!(info.sni.as_deref(), Some("rutracker.org"));
+        assert_eq!(info.sni.as_deref(), Some("www.google.com"));
         let hello = info.client_hello.as_ref().unwrap();
         assert!(hello.complete);
         assert!(hello.has_ech);
         assert_eq!(hello.alpn, ["h3"]);
         let sni = sni_info(&info.client_hello);
-        assert_eq!((sni.offset, sni.len, sni.ext_offset), (1760, 13, 1751));
+        assert_eq!((sni.offset, sni.len, sni.ext_offset), (1421, 14, 1412));
     }
 }
 
@@ -121,17 +113,17 @@ fn kyber_hello_across_two_datagrams() {
 /// PING/PADDING, leaving gaps inside each packet.
 #[test]
 fn chaos_protected_initials() {
-    let first = parse_initial(QUIC_KYBER_GOOGLEVIDEO_1).unwrap();
+    let first = parse_initial(QUIC_EDGE_DISCORD_1).unwrap();
     assert_eq!(first.sni, None);
     let hello = first.client_hello.as_ref().unwrap();
-    assert_eq!(hello.handshake_len, 2032);
+    assert_eq!(hello.handshake_len, 1781);
     assert!(!hello.complete);
-    assert_eq!(parse_initial(QUIC_KYBER_GOOGLEVIDEO_2).unwrap().client_hello, None);
+    assert_eq!(parse_initial(QUIC_EDGE_DISCORD_2).unwrap().client_hello, None);
 
-    let info = parse_initials(&[QUIC_KYBER_GOOGLEVIDEO_1, QUIC_KYBER_GOOGLEVIDEO_2]).unwrap();
-    assert_eq!(info.sni.as_deref(), Some("rr1---sn-xguxaxjvh-n8me.googlevideo.com"));
+    let info = parse_initials(&[QUIC_EDGE_DISCORD_1, QUIC_EDGE_DISCORD_2]).unwrap();
+    assert_eq!(info.sni.as_deref(), Some("discord.com"));
     let sni = sni_info(&info.client_hello);
-    assert_eq!((sni.offset, sni.len, sni.ext_offset), (213, 39, 204));
+    assert_eq!((sni.offset, sni.len, sni.ext_offset), (1774, 11, 1765));
     assert!(info.client_hello.unwrap().complete);
 }
 
@@ -139,10 +131,10 @@ fn chaos_protected_initials() {
 fn parse_initials_rejects_mixed_connections() {
     assert_eq!(parse_initials(&[]), Err(ProtoError::Truncated));
     assert_eq!(
-        parse_initials(&[QUIC_CHROME_GOOGLE, QUIC_KYBER_RUTRACKER_2]),
+        parse_initials(&[QUIC_SYNTH_LONG_CIDS, QUIC_CHROME_GOOGLE_2]),
         Err(ProtoError::Malformed("QUIC Initials of different connections"))
     );
-    assert_eq!(parse_initials(&[QUIC_CHROME_GOOGLE]).unwrap(), parse_initial(QUIC_CHROME_GOOGLE).unwrap());
+    assert_eq!(parse_initials(&[QUIC_SYNTH_LONG_CIDS]).unwrap(), parse_initial(QUIC_SYNTH_LONG_CIDS).unwrap());
 }
 
 #[test]

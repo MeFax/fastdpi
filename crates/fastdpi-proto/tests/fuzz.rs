@@ -122,7 +122,7 @@ fn corpus() -> Vec<Vec<u8>> {
     corpus.push(dns_response());
     corpus.push(dns::build_query(1, "www.example.com", dns::TYPE_A));
     corpus.push(tls::build_client_hello(&tls::FakeClientHelloOptions::default()));
-    corpus.push(tls::split_record(TLS_IANA, 150).unwrap());
+    corpus.push(tls::split_record(TLS_OPENSSL_IANA, 150).unwrap());
     corpus.push(quic::build_initial(&quic::FakeInitialOptions::default()));
     corpus.push(quic::build_fake_initial(1200, 1));
     corpus.push(b"HTTP/1.1 302 Found\r\nLocation: http://x/\r\n\r\n".to_vec());
