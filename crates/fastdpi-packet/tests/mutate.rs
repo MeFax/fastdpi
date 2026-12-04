@@ -164,3 +164,28 @@ fn udp_checksum_zero_is_sent_as_ones() {
     assert!(p.verify_checksums());
     assert!(checksums_ok(p.as_bytes()));
 }
+
+#[test]
+fn try_with_payload_refuses_oversized_packets() {
+    let p = tcp4(b"x");
+    let huge = vec![0u8; 65535];
+    assert!(matches!(p.try_with_payload(&huge), Err(PacketError::Invalid(_))));
+    let fits = vec![0u8; 65535 - p.info().payload_offset];
+    assert_eq!(p.try_with_payload(&fits).unwrap().len(), 65535);
+}
+
+#[test]
+fn timestamp_option() {
+    // NOP NOP TS(kind 8, len 10, TSval 0x01020304, TSecr 5).
+    let options = vec![1, 1, 8, 10, 1, 2, 3, 4, 0, 0, 0, 5];
+    let mut p =
+        TcpPacketBuilder::new(v4("10.0.0.2:1"), v4("1.1.1.1:443")).options(options).payload(b"hi".to_vec()).build();
+    assert_eq!(p.tcp_timestamp(), Some(0x0102_0304));
+    p.set_tcp_timestamp(7).unwrap();
+    assert_eq!(p.tcp_timestamp(), Some(7));
+    assert!(checksums_ok(p.as_bytes()));
+    let mut plain = tcp4(b"x");
+    assert_eq!(plain.tcp_timestamp(), None);
+    assert!(plain.set_tcp_timestamp(1).is_err());
+    assert_eq!(udp4(b"x").tcp_timestamp(), None);
+}

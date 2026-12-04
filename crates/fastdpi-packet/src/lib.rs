@@ -273,7 +273,17 @@ impl Packet {
     ///
     /// If the resulting packet would exceed [`MAX_PACKET_LEN`] bytes.
     pub fn with_payload(&self, payload: &[u8]) -> Packet {
+        self.try_with_payload(payload).expect("packet with the new payload exceeds 65535 bytes")
+    }
+
+    /// Fallible [`Self::with_payload`]: [`PacketError::Invalid`] instead of a
+    /// panic when the packet would exceed [`MAX_PACKET_LEN`] bytes. Code that
+    /// builds packets from network-sized inputs (fakes, segments) uses this.
+    pub fn try_with_payload(&self, payload: &[u8]) -> Result<Packet, PacketError> {
         let headers = self.info.payload_offset;
+        if headers + payload.len() > MAX_PACKET_LEN {
+            return Err(PacketError::Invalid("packet would exceed 65535 bytes"));
+        }
         let mut buf = Vec::with_capacity(headers + payload.len());
         buf.extend_from_slice(&self.buf[..headers]);
         buf.extend_from_slice(payload);
@@ -281,9 +291,9 @@ impl Packet {
         info.payload_len = payload.len();
         info.total_len = buf.len();
         let mut packet = Packet { buf, info };
-        packet.write_lengths().expect("packet with the new payload exceeds 65535 bytes");
+        packet.write_lengths()?;
         packet.recompute_checksums();
-        packet
+        Ok(packet)
     }
 
     /// TCP only: a segment carrying `payload[start..end]` of this packet.
@@ -447,6 +457,47 @@ impl Packet {
         self.write_lengths()?;
         self.recompute_checksums();
         Ok(())
+    }
+
+    /// TCP only: TSval of the Timestamps option (kind 8, RFC 7323), if the
+    /// header carries one.
+    pub fn tcp_timestamp(&self) -> Option<u32> {
+        let at = self.timestamp_offset()?;
+        Some(u32::from_be_bytes([self.buf[at], self.buf[at + 1], self.buf[at + 2], self.buf[at + 3]]))
+    }
+
+    /// TCP only: rewrites TSval of the Timestamps option and fixes the
+    /// checksum. [`PacketError::Invalid`] when there is no such option.
+    pub fn set_tcp_timestamp(&mut self, tsval: u32) -> Result<(), PacketError> {
+        let at = self.timestamp_offset().ok_or(PacketError::Invalid("no TCP timestamp option"))?;
+        self.put_u32(at, tsval);
+        self.recompute_transport_checksum();
+        Ok(())
+    }
+
+    /// Offset of TSval inside the buffer.
+    fn timestamp_offset(&self) -> Option<usize> {
+        let Transport::Tcp(header) = self.info.transport else { return None };
+        let start = self.info.transport_offset + 20;
+        let end = self.info.transport_offset + header.header_len;
+        let mut i = start;
+        while i < end {
+            match self.buf[i] {
+                0 => return None,
+                1 => i += 1,
+                kind => {
+                    let len = usize::from(*self.buf.get(i + 1)?);
+                    if len < 2 || i + len > end {
+                        return None;
+                    }
+                    if kind == 8 && len == 10 {
+                        return Some(i + 2);
+                    }
+                    i += len;
+                }
+            }
+        }
+        None
     }
 
     /// Recomputes the IPv4 header checksum and the TCP/UDP checksum.
