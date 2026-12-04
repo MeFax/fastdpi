@@ -7,7 +7,6 @@ twimg.com
 twttr.com
 ads-twitter.com
 tweetdeck.com
-twitterstat.us
 # Periscope infrastructure still serves X live video.
 pscp.tv
 periscope.tv
