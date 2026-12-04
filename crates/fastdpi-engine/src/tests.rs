@@ -1003,3 +1003,20 @@ fn engine_starts_toggles_and_stops() {
     engine.shutdown().unwrap();
     assert_eq!(engine.status().state, crate::EngineState::Stopped);
 }
+
+#[test]
+fn decay_events_are_published() {
+    use fastdpi_policy::DecayEvent;
+    let pipeline = pipeline_with(profile(), None);
+    let events = pipeline.events.subscribe(8);
+    pipeline.report_decay(vec![
+        DecayEvent::Deescalated { host: "discord.com".into(), from: 2, to: 1 },
+        DecayEvent::Unlisted { host: "old.example".into() },
+        DecayEvent::Forgotten { host: "gone.example".into(), stale: true },
+    ]);
+    let got: Vec<(EventKind, Option<String>)> = events.try_iter().map(|e| (e.kind, e.host)).collect();
+    assert_eq!(
+        got,
+        [(EventKind::Deescalated, Some("discord.com".into())), (EventKind::Unlisted, Some("old.example".into()))]
+    );
+}

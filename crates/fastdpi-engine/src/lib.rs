@@ -176,6 +176,12 @@ pub struct Stats {
     pub successes: u64,
     pub failures: u64,
     pub escalations: u64,
+    /// Levels lowered again by auto mode's decay.
+    #[serde(default)]
+    pub deescalations: u64,
+    /// Automatically listed hosts that expired.
+    #[serde(default)]
+    pub unlisted: u64,
     pub tracked_flows: u64,
     pub learned_hosts: u64,
 }
@@ -218,6 +224,10 @@ pub enum EventKind {
     Failure,
     Escalated,
     AutoListed,
+    /// Auto mode lowered a host's level after a quiet period.
+    Deescalated,
+    /// An automatically listed host expired from the list.
+    Unlisted,
     Enabled,
     Disabled,
     Paused,

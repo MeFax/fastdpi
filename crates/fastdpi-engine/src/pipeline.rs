@@ -616,6 +616,25 @@ impl Pipeline {
     }
 
     /// Publishes policy outcomes as events and to plugins.
+    /// Publishes what auto mode's decay changed. Deleted entries are only
+    /// logged: they are housekeeping, not something users act on.
+    pub(crate) fn report_decay(&self, events: Vec<fastdpi_policy::DecayEvent>) {
+        use fastdpi_policy::DecayEvent;
+        for event in events {
+            let (kind, detail) = match &event {
+                DecayEvent::Deescalated { from, to, .. } => {
+                    (EventKind::Deescalated, format!("level {from} -> {to} after a quiet period"))
+                }
+                DecayEvent::Unlisted { .. } => (EventKind::Unlisted, "left the automatic host list".to_string()),
+                DecayEvent::Forgotten { host, stale } => {
+                    tracing::debug!(host, stale, "learned entry forgotten");
+                    continue;
+                }
+            };
+            self.emit(kind, None, Some(event.host()), None, None, None, &detail);
+        }
+    }
+
     pub(crate) fn report(&self, outcomes: Vec<PolicyOutcome>) {
         if outcomes.is_empty() {
             return;

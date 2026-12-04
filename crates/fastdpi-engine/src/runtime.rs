@@ -427,6 +427,8 @@ impl Inner {
         stats.successes = policy.successes;
         stats.failures = policy.failures;
         stats.escalations = policy.escalations;
+        stats.deescalations = policy.deescalations;
+        stats.unlisted = policy.unlisted;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
         let plugins =
@@ -646,6 +648,7 @@ impl Inner {
             let tick = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let outcomes = pipeline.policy.tick(now);
                 pipeline.report(outcomes);
+                pipeline.report_decay(pipeline.policy.take_decay_events());
                 if let Some(dns) = pipeline.dns.load().as_ref() {
                     dns.expire(now);
                 }
