@@ -849,6 +849,53 @@ fn check_plan(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext
             expected = offset + bytes.len() as u32;
         }
     }
+    check_server_stream(strategy, packet, out, ctx.hops);
+}
+
+/// What a server makes of the plan, the way `fastdpi-desync`'s own tests
+/// model it: a packet reaches the server when its TTL exceeds the hop count
+/// (with an unknown hop count: when it kept the original TTL), and the
+/// server drops it for a bad checksum, a missing ACK, a different header
+/// size (MD5 option), an older timestamp (PAWS) or a sequence number before
+/// the window. The bytes it accepts must be the original stream, all of it:
+/// "a fake is only sent if the server is certain to reject it".
+///
+/// Fragments and the HTTP Host transforms (which change the real bytes on
+/// purpose) are outside the model, as are packets the server would not
+/// take anyway (no ACK, SYN or RST set, a TTL that does not reach it).
+fn check_server_stream(strategy: &Strategy, packet: &Packet, out: &[Packet], hops: Option<u8>) {
+    let original = packet.info();
+    let Some(tcp) = original.tcp() else { return };
+    let modelled = strategy
+        .actions
+        .iter()
+        .all(|a| !matches!(a, Action::IpFrag(_) | Action::HostCase | Action::HostMixCase | Action::HostRemoveSpace));
+    let accepted = tcp.flags.ack() && !tcp.flags.syn() && !tcp.flags.rst() && hops.is_none_or(|h| original.ttl > h);
+    if !modelled || !accepted || original.is_fragment {
+        return;
+    }
+    let real = packet.payload();
+    let mut covered = vec![false; real.len()];
+    for p in out {
+        let (Some(t), false) = (p.tcp(), p.info().is_fragment) else { continue };
+        let reaches = match hops {
+            Some(h) => p.info().ttl > h,
+            None => p.info().ttl == original.ttl,
+        };
+        let stale = matches!((p.tcp_timestamp(), packet.tcp_timestamp()), (Some(a), Some(b)) if a != b);
+        if !reaches || stale || !p.verify_checksums() || !t.flags.ack() || t.header_len != tcp.header_len {
+            continue;
+        }
+        let start = i64::from(t.seq.wrapping_sub(tcp.seq) as i32);
+        for (i, &byte) in p.payload().iter().enumerate() {
+            let Ok(at) = usize::try_from(start + i as i64) else { continue }; // before the window
+            assert!(at < real.len(), "{strategy} (hops {hops:?}): the server accepts bytes past the stream");
+            assert_eq!(byte, real[at], "{strategy} (hops {hops:?}): the server accepts a fake byte at {at}");
+            covered[at] = true;
+        }
+    }
+    let missing = covered.iter().position(|&c| !c);
+    assert!(missing.is_none(), "{strategy} (hops {hops:?}): the server never gets byte {missing:?} of the stream");
 }
 
 // ---------------------------------------------------------------------------
