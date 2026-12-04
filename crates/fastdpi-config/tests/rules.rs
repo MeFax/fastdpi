@@ -202,7 +202,7 @@ fn turkey_gives_discord_and_roblox_their_own_chains() {
     let names: Vec<&str> = turkey.rules.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, ["discord", "roblox"]);
     for rule in &turkey.rules {
-        assert_eq!(rule.lists, [rule.name.clone()]);
+        assert_eq!(rule.lists, std::slice::from_ref(&rule.name));
         let tls = rule.tls.as_ref().unwrap();
         assert!(tls.strategy.as_str().contains("midsld"), "{}", tls.strategy.as_str());
         assert!(tls.fallback.len() >= 3);
