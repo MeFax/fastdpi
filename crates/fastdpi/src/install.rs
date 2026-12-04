@@ -1,0 +1,268 @@
+//! Where the service binary lives, and the checks behind the warnings about
+//! running elevated from a folder that other accounts can change.
+//!
+//! An elevated or SYSTEM process whose executable (or a DLL next to it)
+//! can be replaced by a standard user hands that user its rights. The
+//! service therefore runs a copy in `%ProgramFiles%\fastdpi`, which only
+//! administrators can change, and every check here reads the ACLs
+//! ([`fastdpi_sys::fsacl::writable_by_non_admins`]) instead of trusting a
+//! path's name.
+
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use fastdpi_sys::fsacl::{self, Exposure};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Folder under `%ProgramFiles%` that the service binary is copied into.
+pub const INSTALL_DIR_NAME: &str = "fastdpi";
+/// File name of the installed binary.
+pub const EXE_NAME: &str = "fastdpi.exe";
+
+/// How often removing a binary that is still mapped is retried, and how
+/// long apart (a service that just stopped can hold its image a moment).
+const REMOVE_RETRIES: u32 = 10;
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// `%ProgramFiles%\fastdpi`.
+pub fn install_dir() -> io::Result<PathBuf> {
+    Ok(fastdpi_sys::install::program_files()?.join(INSTALL_DIR_NAME))
+}
+
+/// Copies `source` to `dir\fastdpi.exe`, creating `dir`. The bytes go to a
+/// temporary file that is then renamed, so a failure never leaves a
+/// truncated binary; alternate streams (the downloaded-from-the-internet
+/// mark) are not copied. Nothing is copied when `source` already is that
+/// file. Returns the installed path.
+pub fn place_binary(source: &Path, dir: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let target = dir.join(EXE_NAME);
+    if same_file(source, &target) {
+        return Ok(target);
+    }
+    let data = fs::read(source)?;
+    let temp = dir.join(format!(".{EXE_NAME}.{}.tmp", std::process::id()));
+    if let Err(e) = fs::write(&temp, &data).and_then(|()| fs::rename(&temp, &target)) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok(target)
+}
+
+/// True when both paths exist and lead to the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// What [`remove_binary`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// There was no installed binary.
+    Absent,
+    Removed,
+    /// The binary is in use (it is this very process, for example): it was
+    /// renamed out of the way and is deleted at the next reboot.
+    AtReboot(PathBuf),
+}
+
+/// Removes `dir\fastdpi.exe`, then `dir` if that leaves it empty.
+pub fn remove_binary(dir: &Path) -> io::Result<Removal> {
+    let target = dir.join(EXE_NAME);
+    if !target.exists() {
+        return Ok(Removal::Absent);
+    }
+    let running = std::env::current_exe().is_ok_and(|exe| same_file(&exe, &target));
+    let mut attempts = 0;
+    loop {
+        if running {
+            break;
+        }
+        match fs::remove_file(&target) {
+            Ok(()) => {
+                let _ = fs::remove_dir(dir);
+                return Ok(Removal::Removed);
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempts < REMOVE_RETRIES => {
+                attempts += 1;
+                std::thread::sleep(REMOVE_RETRY_DELAY);
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+            Err(e) => return Err(e),
+        }
+    }
+    // A mapped image cannot be deleted, but it can be renamed: the name is
+    // free for a reinstall at once, and the reboot deletes only the old
+    // copy, never a newer binary installed under the same name.
+    let parked = dir.join(format!(".{EXE_NAME}.{}.old", std::process::id()));
+    fs::rename(&target, &parked)?;
+    fastdpi_sys::install::delete_at_reboot(&parked)?;
+    // Deleted at the reboot as well if nothing else is in it by then.
+    let _ = fastdpi_sys::install::delete_at_reboot(dir);
+    Ok(Removal::AtReboot(parked))
+}
+
+/// Creates `%ProgramFiles%\fastdpi` with the administrators-only DACL of the
+/// data directory, and returns it. Nothing may have been planted in it:
+/// Program Files must not let other accounts create entries (or one could
+/// have created the folder first, with a DLL inside), and a folder that
+/// already exists must already be limited to administrators. Requires
+/// elevation.
+pub fn prepare_install_dir() -> anyhow::Result<PathBuf> {
+    let program_files = fastdpi_sys::install::program_files()
+        .map_err(|e| Failure::new(format!("cannot locate the Program Files folder: {e}")))?;
+    require_protected(&program_files)?;
+    let dir = program_files.join(INSTALL_DIR_NAME);
+    if dir.exists() {
+        require_protected(&dir)?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| Failure::new(format!("cannot create {}: {e}", dir.display())))?;
+    fsacl::secure_dir(&dir)
+        .map_err(|e| Failure::new(format!("cannot restrict {} to administrators: {e}", dir.display())))?;
+    Ok(dir)
+}
+
+/// Fails unless only administrators can change `path`, its folder and the
+/// folders above (and, for a folder, create entries in it).
+pub fn require_protected(path: &Path) -> anyhow::Result<()> {
+    match fsacl::writable_by_non_admins(path) {
+        Ok(None) => Ok(()),
+        Ok(Some(exposure)) => Err(Failure::new(format!(
+            "refusing to install the service: {} is not limited to administrators ({exposure})",
+            path.display()
+        ))
+        .hint("a service running as SYSTEM may only run files that administrators alone can change")
+        .into()),
+        Err(e) => Err(Failure::new(format!("cannot check who can change {}: {e}", path.display())).into()),
+    }
+}
+
+/// How the running executable could be changed by non-administrators, if
+/// it can (`None` also when that cannot be determined, e.g. off Windows).
+pub fn exe_exposure() -> Option<Exposure> {
+    let exe = std::env::current_exe().ok()?;
+    fsacl::writable_by_non_admins(&exe).ok().flatten()
+}
+
+/// What makes running this binary with administrator rights unsafe: the
+/// executable, or a `--home` data directory (profiles and plugins), can be
+/// changed by other accounts, whose programs could then take over those
+/// rights.
+pub fn elevated_location_warnings(ctx: &Ctx) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(exposure) = exe_exposure() {
+        warnings.push(format!(
+            "fastdpi runs with administrator rights from a folder other accounts can change ({exposure}); \
+             move it to %ProgramFiles%\\fastdpi (see Installing in the README) or use `fastdpi service install`"
+        ));
+    }
+    if ctx.home_explicit
+        && ctx.paths.root.is_dir()
+        && let Ok(Some(exposure)) = fsacl::writable_by_non_admins(&ctx.paths.root)
+    {
+        warnings.push(format!(
+            "the data directory {} can be changed by other accounts ({exposure}); the engine loads its profiles \
+             and plugins with administrator rights",
+            ctx.paths.root.display()
+        ));
+    }
+    warnings
+}
+
+/// Prints [`elevated_location_warnings`] before something runs elevated.
+pub fn warn_if_unsafe_location(ctx: &Ctx) {
+    for warning in elevated_location_warnings(ctx) {
+        crate::ui::warning(warning);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::temp_home;
+
+    #[test]
+    fn binaries_are_copied_atomically_and_only_once() {
+        let home = temp_home("install");
+        let source = home.join("downloaded.exe");
+        fs::write(&source, b"binary v1").unwrap();
+        let dir = home.join("Program Files").join(INSTALL_DIR_NAME);
+
+        let installed = place_binary(&source, &dir).unwrap();
+        assert_eq!(installed, dir.join(EXE_NAME));
+        assert_eq!(fs::read(&installed).unwrap(), b"binary v1");
+        // An existing copy is replaced; no temporary files stay behind.
+        fs::write(&source, b"binary v2").unwrap();
+        place_binary(&source, &dir).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"binary v2");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // Installing the installed copy is a no-op.
+        assert_eq!(place_binary(&installed, &dir).unwrap(), installed);
+        assert_eq!(fs::read(&installed).unwrap(), b"binary v2");
+
+        assert_eq!(remove_binary(&dir).unwrap(), Removal::Removed);
+        assert!(!dir.exists(), "the empty folder goes too");
+        assert_eq!(remove_binary(&dir).unwrap(), Removal::Absent);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn removal_keeps_a_folder_with_other_files() {
+        let home = temp_home("uninstall");
+        let dir = home.join(INSTALL_DIR_NAME);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(EXE_NAME), b"binary").unwrap();
+        fs::write(dir.join("notes.txt"), b"mine").unwrap();
+        assert_eq!(remove_binary(&dir).unwrap(), Removal::Removed);
+        assert!(dir.join("notes.txt").is_file());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn missing_sources_fail_without_leftovers() {
+        let home = temp_home("install-missing");
+        let dir = home.join(INSTALL_DIR_NAME);
+        assert!(place_binary(&home.join("nope.exe"), &dir).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_writable_locations_are_refused() {
+        // A copy in the temp folder belongs to the user running the tests:
+        // exactly the layout that must never become a SYSTEM service.
+        let home = temp_home("install-exposed");
+        let installed = place_binary(&std::env::current_exe().unwrap(), &home.join(INSTALL_DIR_NAME)).unwrap();
+        let err = require_protected(&installed).unwrap_err();
+        let report = crate::error::report(&err);
+        assert!(report.message.starts_with("refusing to install the service"), "{}", report.message);
+        assert!(
+            report.message.contains(&home.file_name().unwrap().to_string_lossy().into_owned()),
+            "{}",
+            report.message
+        );
+        assert!(require_protected(&home.join("missing.exe")).is_err());
+
+        // System binaries pass, and Program Files admits no planted folders.
+        let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        require_protected(&windows.join("System32").join("svchost.exe")).unwrap();
+        require_protected(&fastdpi_sys::install::program_files().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn running_from_the_build_folder_is_flagged() {
+        // The test binary lives in the user's target folder.
+        assert!(exe_exposure().is_some());
+        let home = temp_home("warnings");
+        let ctx = crate::server::tests::test_ctx(&home, "unused");
+        let warnings = elevated_location_warnings(&ctx);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("%ProgramFiles%\\fastdpi"), "{}", warnings[0]);
+        assert!(warnings[1].contains("data directory"), "{}", warnings[1]);
+        let _ = fs::remove_dir_all(&home);
+    }
+}

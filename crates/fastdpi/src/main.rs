@@ -11,6 +11,7 @@ mod ctx;
 mod elevate;
 mod error;
 mod host;
+mod install;
 mod ipc;
 mod logging;
 mod server;

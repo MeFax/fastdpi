@@ -37,6 +37,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             .map_err(|e| Failure::usage(format!("invalid --strategy '{strategy}': {e}")))?;
     }
 
+    crate::install::warn_if_unsafe_location(ctx);
     if !fastdpi_sys::admin::is_elevated() {
         return crate::elevate::relaunch_and_wait(ctx, "`fastdpi run`");
     }

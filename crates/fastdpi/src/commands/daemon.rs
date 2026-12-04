@@ -27,6 +27,9 @@ pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
 /// (not available to services).
 pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyhow::Result<EngineHost> {
     crate::elevate::require_admin("run the engine")?;
+    for warning in crate::install::elevated_location_warnings(ctx) {
+        tracing::warn!("{warning}");
+    }
     ctx.prepare_data_dir()?;
     let config = ctx.config()?;
     let name = args.profile.clone().unwrap_or_else(|| config.default_profile.clone());

@@ -8,7 +8,9 @@ use crate::client::Client;
 use crate::ctx::Ctx;
 use crate::elevate::require_admin;
 use crate::error::Failure;
+use crate::install;
 use crate::ui::{self, Tone};
+use anyhow::Context as _;
 use fastdpi_sys::service::{self, InstallOptions, ServiceState};
 use std::time::Duration;
 
@@ -50,21 +52,59 @@ pub fn service_args(ctx: &Ctx, profile: Option<&str>, controller: Option<&str>) 
     args
 }
 
+/// Installs the service. It runs as SYSTEM and starts at boot, so the
+/// binary it runs must be one that only administrators can change: this one
+/// is copied into `%ProgramFiles%\fastdpi`, which gets the same
+/// administrators-only DACL as the data directory, and the copy is checked
+/// from the ACLs before it is registered.
 fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8> {
     require_admin("install the service")?;
     let store = ctx.store();
     let name = ctx.profile_or_default(profile)?;
     super::require_profile(&store, &name)?;
     super::show_warnings(&store.load(&name)?.validate()?);
+    if service::query(SERVICE_NAME)? != ServiceState::NotInstalled {
+        return Err(Failure::new("the fastdpi service is already installed")
+            .hint("reinstall with `fastdpi service uninstall` first")
+            .into());
+    }
     if Client::connect(&ctx.pipe)?.is_some() {
         return Err(Failure::new("fastdpi is already running in the background")
             .hint("stop it first with `fastdpi stop`; the service runs the engine from now on")
             .into());
     }
     ctx.prepare_data_dir()?;
+    if ctx.home_explicit {
+        // SYSTEM would load profiles and plugins from it.
+        match fastdpi_sys::fsacl::writable_by_non_admins(&ctx.paths.root) {
+            Ok(None) => {}
+            Ok(Some(exposure)) => {
+                return Err(Failure::new(format!(
+                    "the data directory {} can be changed by other accounts: {exposure}",
+                    ctx.paths.root.display()
+                ))
+                .hint("the service loads profiles and plugins from it as SYSTEM: use the default data directory, or one only administrators can change")
+                .into());
+            }
+            Err(e) => {
+                return Err(
+                    anyhow::Error::from(e).context(format!("cannot check who can change {}", ctx.paths.root.display()))
+                );
+            }
+        }
+    }
     super::ensure_driver(ctx)?;
 
-    let exe = std::env::current_exe()?;
+    let dir = install::prepare_install_dir()?;
+    let source = std::env::current_exe()?;
+    let exe = install::place_binary(&source, &dir)
+        .map_err(|e| Failure::new(format!("cannot copy fastdpi to {}: {e}", dir.display())))?;
+    // Decided from the ACLs of the copy and of every folder above it.
+    if let Err(e) = install::require_protected(&exe) {
+        let _ = install::remove_binary(&dir);
+        return Err(e);
+    }
+
     let controller = fastdpi_sys::admin::current_user_sid().ok();
     let args = service_args(ctx, profile, controller.as_deref());
     let opts = InstallOptions {
@@ -88,7 +128,7 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
         "installed the {SERVICE_NAME} service ({}, profile {name})",
         if manual { "manual start" } else { "starts at boot" }
     ));
-    ui::tip(format!("it runs {}", exe.display()));
+    ui::tip(format!("it runs {}, which only administrators can change", exe.display()));
     service::start(SERVICE_NAME, TIMEOUT).map_err(|e| {
         Failure::new(format!("the service was installed but did not start: {e}"))
             .hint(format!("see the log in {}", ctx.logs_dir().display()))
@@ -97,21 +137,29 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
     Ok(0)
 }
 
+/// Stops and removes the service, then the binary `service install` copied
+/// to `%ProgramFiles%\fastdpi`.
 fn uninstall() -> anyhow::Result<u8> {
     require_admin("remove the service")?;
     match service::query(SERVICE_NAME)? {
-        ServiceState::NotInstalled => {
-            ui::note("the fastdpi service is not installed");
-            return Ok(0);
-        }
-        ServiceState::Stopped => {}
-        _ => {
-            service::stop(SERVICE_NAME, TIMEOUT)
-                .map_err(|e| anyhow::Error::from(e).context("cannot stop the service"))?;
+        ServiceState::NotInstalled => ui::note("the fastdpi service is not installed"),
+        state => {
+            if state != ServiceState::Stopped {
+                service::stop(SERVICE_NAME, TIMEOUT)
+                    .map_err(|e| anyhow::Error::from(e).context("cannot stop the service"))?;
+            }
+            service::delete(SERVICE_NAME).map_err(|e| anyhow::Error::from(e).context("cannot remove the service"))?;
+            ui::success("removed the fastdpi service");
         }
     }
-    service::delete(SERVICE_NAME).map_err(|e| anyhow::Error::from(e).context("cannot remove the service"))?;
-    ui::success("removed the fastdpi service");
+    let dir = install::install_dir().context("cannot locate the Program Files folder")?;
+    match install::remove_binary(&dir).with_context(|| format!("cannot remove {}", dir.display()))? {
+        install::Removal::Absent => {}
+        install::Removal::Removed => ui::success(format!("removed {}", dir.join(install::EXE_NAME).display())),
+        install::Removal::AtReboot(path) => {
+            ui::note(format!("{} is in use; it is deleted at the next restart", path.display()))
+        }
+    }
     Ok(0)
 }
 

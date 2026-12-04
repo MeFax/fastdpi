@@ -31,6 +31,7 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
     if args.apply && args.dry_run {
         ui::warning("--apply does nothing with --dry-run (no profile is saved)");
     }
+    crate::install::warn_if_unsafe_location(ctx);
     if !fastdpi_sys::admin::is_elevated() {
         return crate::elevate::relaunch_and_wait(ctx, "`fastdpi auto`");
     }
