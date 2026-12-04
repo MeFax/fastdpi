@@ -1,6 +1,6 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
-use crate::{ConfigError, DnsMode, Profile, QuicAction, ScopeMode, is_valid_name};
+use crate::{ConfigError, DnsMode, IpRange, Profile, QuicAction, ScopeMode, is_valid_name};
 use std::ops::RangeInclusive;
 
 fn invalid(field: impl Into<String>, message: impl Into<String>) -> ConfigError {
@@ -103,6 +103,14 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
             return Err(invalid(format!("targets.lists[{i}]"), "empty list name"));
         }
     }
+    for (i, entry) in p.targets.ips.iter().enumerate() {
+        entry.parse::<IpRange>().map_err(|e| invalid(format!("targets.ips[{i}]"), e))?;
+    }
+    for (i, list) in p.targets.ip_lists.iter().enumerate() {
+        if list.trim().is_empty() {
+            return Err(invalid(format!("targets.ip-lists[{i}]"), "empty list name"));
+        }
+    }
 
     if p.dns.mode == DnsMode::Redirect {
         let upstream = p.dns.upstream;
@@ -165,10 +173,15 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
                 .into(),
         );
     }
-    let has_targets =
-        p.targets.all || !p.targets.lists.is_empty() || !p.targets.domains.is_empty() || p.targets.auto_hostlist;
+    let t = &p.targets;
+    let has_targets = t.all
+        || !t.lists.is_empty()
+        || !t.domains.is_empty()
+        || !t.ips.is_empty()
+        || !t.ip_lists.is_empty()
+        || t.auto_hostlist;
     if !has_targets {
-        warnings.push("no targets: no lists, domains or auto-hostlist, so nothing will be modified".into());
+        warnings.push("no targets: no lists, domains, IPs or auto-hostlist, so nothing will be modified".into());
     }
     if !p.tls.enabled && !p.http.enabled && !p.quic.enabled && !p.voice.enabled {
         warnings.push("every rule is disabled; fastdpi will not modify any traffic".into());

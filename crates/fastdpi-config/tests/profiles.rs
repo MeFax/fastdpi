@@ -291,6 +291,12 @@ fn validation_rules() {
     assert_eq!(field(check(&|p| p.plugins.enabled = vec!["bad name".into()])), "plugins.enabled[0]");
     assert_eq!(field(check(&|p| p.targets.domains = vec!["a b".into()])), "targets.domains[0]");
     assert_eq!(
+        field(check(&|p| p.targets.ips = vec!["203.0.113.0/24".into(), "203.0.113.0/33".into()])),
+        "targets.ips[1]"
+    );
+    assert_eq!(field(check(&|p| p.targets.ip_lists = vec![" ".into()])), "targets.ip-lists[0]");
+    assert!(check(&|p| p.targets.ips = vec!["2001:db8::/32".into(), "10.0.0.1-10.0.0.9".into()]).is_ok());
+    assert_eq!(
         field(check(&|p| {
             p.dns.mode = DnsMode::Redirect;
             p.dns.upstream = "0.0.0.0:53".parse().unwrap();
@@ -308,10 +314,16 @@ fn validation_rules() {
     assert!(warnings.iter().any(|w| w.contains("chrome.exe")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("targets.all")), "{warnings:?}");
     let warnings = check(&|p| {
-        p.targets = Targets { all: false, lists: vec![], domains: vec![], exclude: vec![], auto_hostlist: false };
+        p.targets = Targets { lists: vec![], auto_hostlist: false, ..Targets::default() };
     })
     .unwrap();
     assert!(warnings.iter().any(|w| w.contains("no targets")));
+    let warnings = check(&|p| {
+        p.targets =
+            Targets { lists: vec![], auto_hostlist: false, ips: vec!["203.0.113.7".into()], ..Targets::default() };
+    })
+    .unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("no targets")), "an IP set is a target");
 }
 
 #[test]

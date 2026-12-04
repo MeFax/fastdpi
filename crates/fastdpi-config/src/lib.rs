@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub mod builtin;
 mod fsutil;
+pub mod iprange;
 mod merge;
 pub mod paths;
 pub mod ports;
@@ -24,6 +25,7 @@ pub mod store;
 mod template;
 mod validate;
 
+pub use iprange::IpRange;
 pub use paths::Paths;
 pub use ports::PortSet;
 pub use store::{ProfileEntry, ProfileSource, ProfileStore};
@@ -220,14 +222,30 @@ pub struct Targets {
     pub domains: Vec<String>,
     /// Patterns that are never touched.
     pub exclude: Vec<String>,
+    /// Destination addresses ([`IpRange`] syntax: `203.0.113.7`,
+    /// `203.0.113.0/24`, `2001:db8::/32`, `first-last`) targeted when the
+    /// connection has no usable host name (no SNI, an ECH outer name, a
+    /// bare IP) or its name matches no list. `exclude` still wins over them.
+    pub ips: Vec<String>,
+    /// Files of such addresses, one per line (absolute, or relative to
+    /// `<root>/lists`, `.txt` added when there is no extension).
+    pub ip_lists: Vec<String>,
     /// Automatically add hosts that look blocked (smart mode).
     pub auto_hostlist: bool,
 }
 
 impl Default for Targets {
-    /// `all=false, lists=["discord"], auto-hostlist=true`
+    /// `all=false, lists=["discord"], auto-hostlist=true`, no IP targets
     fn default() -> Self {
-        Self { all: false, lists: vec!["discord".into()], domains: vec![], exclude: vec![], auto_hostlist: true }
+        Self {
+            all: false,
+            lists: vec!["discord".into()],
+            domains: vec![],
+            exclude: vec![],
+            ips: vec![],
+            ip_lists: vec![],
+            auto_hostlist: true,
+        }
     }
 }
 

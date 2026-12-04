@@ -28,6 +28,8 @@ description = {description_q}
 # lists = ["discord", "youtube"]
 # domains = ["example.com", "*.example.net"]
 # exclude = ["bank.example"]
+# ips = ["203.0.113.0/24"]   # destinations without a usable host name
+# ip-lists = ["my-ips"]      # lists/my-ips.txt, one address or CIDR per line
 # auto-hostlist = true
 
 # HTTPS. Find a strategy that works on your network with: fastdpi auto <site>

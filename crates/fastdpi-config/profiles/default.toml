@@ -17,6 +17,12 @@ all = false                # true = every host name
 lists = ["discord", "youtube", "twitter", "telegram"]
 domains = []               # extra patterns, e.g. ["example.com", "*.cdn.example"]
 exclude = []
+# Destination addresses, for connections without a usable host name (no
+# SNI, an ECH outer name, a bare IP) or whose name matches no list:
+# "203.0.113.7", "203.0.113.0/24", "2001:db8::/32" or "first-last".
+# `exclude` still wins when the connection has a name.
+ips = []
+ip-lists = []              # files of such entries in the lists folder, one per line
 auto-hostlist = true       # learn blocked hosts automatically
 
 [tls]
