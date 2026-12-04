@@ -38,6 +38,8 @@ pub const KEY_SEPARATOR: char = '#';
 /// One `[[rules]]` entry, ready for matching.
 #[derive(Debug)]
 pub struct CompiledHostRule {
+    /// Position in the profile's `rules`.
+    pub index: usize,
     /// `name`, or `rules[<index>]` when the rule has none.
     pub label: Arc<str>,
     /// `lists` + `domains`, minus `exclude`.
@@ -131,6 +133,7 @@ fn compile_rule(index: usize, rule: &HostRule, paths: &Paths) -> Result<Compiled
         None => None,
     };
     Ok(CompiledHostRule {
+        index,
         label: Arc::from(rule.label(index)),
         hosts: HostFilter { all: false, include, exclude },
         ips: compile_ips(&at, rule, paths)?,

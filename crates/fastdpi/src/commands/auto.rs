@@ -9,8 +9,9 @@ use crate::ipc::Request;
 use crate::ui::{self, Tone};
 use fastdpi_check::tune::{BypassController, TuneOptions, TuneProgress, TuneProtocol, TuneReport};
 use fastdpi_check::{CheckOptions, ProbeOutcome};
-use fastdpi_config::{Profile, StrategySpec, builtin, is_valid_name};
+use fastdpi_config::{Paths, Profile, StrategyChain, StrategySpec, builtin, is_valid_name};
 use fastdpi_engine::{Engine, EngineOptions, EngineState};
+use serde::Serialize;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -303,43 +304,168 @@ fn outcome_text(outcome: &ProbeOutcome) -> String {
     }
 }
 
+/// Where the winning strategy goes for one tuned domain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Placement {
+    pub domain: String,
+    /// Position of the `[[rules]]` entry whose hosts include the domain;
+    /// None for the profile-level chain.
+    #[serde(skip)]
+    pub index: Option<usize>,
+    /// That rule's label (`discord`, `rules[2]`).
+    pub rule: Option<String>,
+    /// The base's `targets.exclude` names the domain, so no chain applies.
+    pub excluded: bool,
+}
+
+/// Which chain each tuned domain uses in `base`: the first rule matching it
+/// by name, else by its tuned address, else the profile-level chain, as the
+/// policy decides. Only the domains the candidates were tried on (blocked
+/// ones) count; all of them when there are none.
+pub fn placements(base: &Profile, paths: &Paths, report: &TuneReport) -> anyhow::Result<Vec<Placement>> {
+    let compiled = fastdpi_policy::CompiledProfile::compile(base, paths)
+        .map_err(|e| anyhow::Error::from(e).context(format!("cannot compile profile '{}'", base.name)))?;
+    let tuned: Vec<&(String, Option<std::net::IpAddr>)> =
+        report.targets.iter().filter(|(d, ip)| ip.is_some() && !report.already_ok.contains(d)).collect();
+    let targets = if tuned.is_empty() { report.targets.iter().collect() } else { tuned };
+    Ok(targets
+        .into_iter()
+        .map(|(domain, ip)| {
+            let rule = match ip {
+                Some(ip) => compiled.rules.find(Some(domain), *ip),
+                None => compiled.rules.by_name(domain),
+            };
+            Placement {
+                domain: domain.clone(),
+                index: rule.map(|r| r.index),
+                rule: rule.map(|r| r.label.to_string()),
+                excluded: compiled.hosts.exclude.matches(domain),
+            }
+        })
+        .collect())
+}
+
+/// `[best, runners-up..., previous...]` without repeats.
+fn new_chain(best: &str, alternatives: &[String], previous: &[&StrategySpec]) -> StrategyChain {
+    let mut fallback: Vec<String> = Vec::new();
+    for strategy in alternatives.iter().map(String::as_str).chain(previous.iter().map(|s| s.as_str())) {
+        if strategy != best && !fallback.iter().any(|s| s == strategy) {
+            fallback.push(strategy.to_string());
+        }
+    }
+    StrategyChain { strategy: StrategySpec::new(best), fallback: fallback.into_iter().map(StrategySpec::new).collect() }
+}
+
 /// The profile to save: the base with the winning strategy first, the
-/// runners-up next and the base's own chain after them, so auto mode still
-/// has somewhere to escalate to when the winner stops working.
+/// runners-up next and the old chain after them, so auto mode still has
+/// somewhere to escalate to when the winner stops working.
+///
+/// The chain is the one the tuned domains use (see [`placements`]): that
+/// of the rule covering them, which gets a chain of its own if it had none
+/// (starting from the profile-level one), or the profile-level chain. With
+/// domains under several rules, each of those chains is changed.
 pub fn tuned_profile(
     base: &Profile,
     name: &str,
     protocol: TuneProto,
     report: &TuneReport,
     domains: &[String],
+    placements: &[Placement],
 ) -> Option<Profile> {
     let best = report.best.clone()?;
     let mut profile = base.clone();
     profile.name = name.to_string();
     profile.extends = None;
     profile.description = format!("Auto-tuned for {} (base: {})", domains.join(", "), base.name);
-    let rule = match protocol {
-        TuneProto::Tls => &mut profile.tls,
-        TuneProto::Http => &mut profile.http,
-    };
-    let previous: Vec<String> =
-        std::iter::once(&rule.strategy).chain(&rule.fallback).map(|s| s.as_str().to_string()).collect();
-    let mut fallback: Vec<String> = Vec::new();
-    for strategy in report.alternatives.iter().chain(&previous) {
-        if *strategy != best && !fallback.contains(strategy) {
-            fallback.push(strategy.clone());
+    let mut chains: Vec<Option<usize>> = Vec::new();
+    for placement in placements.iter().filter(|p| !p.excluded) {
+        if !chains.contains(&placement.index) {
+            chains.push(placement.index);
         }
     }
-    rule.enabled = true;
-    rule.strategy = StrategySpec::new(best);
-    rule.fallback = fallback.into_iter().map(StrategySpec::new).collect();
+    if chains.is_empty() {
+        chains.push(None);
+    }
+    let level = |p: &Profile| match protocol {
+        TuneProto::Tls => p.tls.clone(),
+        TuneProto::Http => p.http.clone(),
+    };
+    let base_level = level(base);
+    let profile_chain: Vec<&StrategySpec> = std::iter::once(&base_level.strategy).chain(&base_level.fallback).collect();
+    for target in chains {
+        match target.and_then(|i| profile.rules.get_mut(i)) {
+            Some(rule) => {
+                let own = match protocol {
+                    TuneProto::Tls => &mut rule.tls,
+                    TuneProto::Http => &mut rule.http,
+                };
+                let previous: Vec<&StrategySpec> = match &*own {
+                    Some(chain) => std::iter::once(&chain.strategy).chain(&chain.fallback).collect(),
+                    None => profile_chain.clone(),
+                };
+                let chain = new_chain(&best, &report.alternatives, &previous);
+                *own = Some(chain);
+            }
+            None => {
+                let chain = new_chain(&best, &report.alternatives, &profile_chain);
+                let rule = match protocol {
+                    TuneProto::Tls => &mut profile.tls,
+                    TuneProto::Http => &mut profile.http,
+                };
+                rule.strategy = chain.strategy;
+                rule.fallback = chain.fallback;
+            }
+        }
+    }
+    // Rules only choose chains; whether the protocol is handled at all is
+    // the profile-level switch.
+    match protocol {
+        TuneProto::Tls => profile.tls.enabled = true,
+        TuneProto::Http => profile.http.enabled = true,
+    }
     Some(profile)
+}
+
+/// `rule discord's tls chain`, `the profile-level tls chain`.
+fn chain_name(rule: Option<&str>, protocol: TuneProto) -> String {
+    let proto = match protocol {
+        TuneProto::Tls => "tls",
+        TuneProto::Http => "http",
+    };
+    match rule {
+        Some(rule) => format!("rule {rule}'s {proto} chain"),
+        None => format!("the profile-level {proto} chain"),
+    }
+}
+
+/// One line per chain the strategy goes into, with the domains using it
+/// (`rule discord's tls chain for discord.com`), and the domains no chain
+/// applies to because the base excludes them.
+fn placement_lines(placements: &[Placement], protocol: TuneProto) -> (Vec<String>, Vec<&str>) {
+    let mut groups: Vec<(Option<&str>, Vec<&str>)> = Vec::new();
+    let mut excluded = Vec::new();
+    for p in placements {
+        if p.excluded {
+            excluded.push(p.domain.as_str());
+            continue;
+        }
+        match groups.iter_mut().find(|(rule, _)| *rule == p.rule.as_deref()) {
+            Some((_, domains)) => domains.push(&p.domain),
+            None => groups.push((p.rule.as_deref(), vec![&p.domain])),
+        }
+    }
+    let lines = groups
+        .iter()
+        .map(|(rule, domains)| format!("{} for {}", chain_name(*rule, protocol), domains.join(", ")))
+        .collect();
+    (lines, excluded)
 }
 
 fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report: &TuneReport) -> anyhow::Result<u8> {
     let unresolved: Vec<&str> = report.targets.iter().filter(|(_, ip)| ip.is_none()).map(|(d, _)| d.as_str()).collect();
     let nothing_blocked = report.results.is_empty() && unresolved.len() < report.targets.len();
-    let profile = tuned_profile(base, &args.save_as, args.protocol, report, domains);
+    let placements = if report.best.is_some() { placements(base, &ctx.paths, report)? } else { Vec::new() };
+    let profile = tuned_profile(base, &args.save_as, args.protocol, report, domains, &placements);
 
     let mut saved = None;
     if let Some(profile) = &profile
@@ -363,6 +489,7 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
             "report": report,
             "saved": saved,
             "profile": saved.as_ref().map(|_| args.save_as.clone()),
+            "placements": placements,
             "applied": applied,
         }))?;
         return Ok(if report.best.is_some() || nothing_blocked { 0 } else { crate::error::EXIT_ERROR });
@@ -408,6 +535,20 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
     ui::success(format!("best strategy: {}", p.cyan(best)));
     if !report.alternatives.is_empty() {
         ui::note(format!("  also working: {}", report.alternatives.join(" | ")));
+    }
+    let (lines, excluded) = placement_lines(&placements, args.protocol);
+    let lead = if saved.is_some() { "leads" } else { "would lead" };
+    for line in lines {
+        ui::note(format!("  it {lead} {line}"));
+    }
+    if !excluded.is_empty() {
+        ui::warning(format!(
+            "{} {} excluded by targets.exclude of profile {}, so no strategy applies to {}",
+            excluded.join(", "),
+            if excluded.len() == 1 { "is" } else { "are" },
+            base.name,
+            if excluded.len() == 1 { "it" } else { "them" }
+        ));
     }
     match &saved {
         Some(path) => {
@@ -468,12 +609,17 @@ mod tests {
         }
     }
 
+    fn at_profile_level(domain: &str) -> Placement {
+        Placement { domain: domain.into(), index: None, rule: None, excluded: false }
+    }
+
     #[test]
     fn tuned_profile_puts_the_winner_first() {
         let base = Profile::default();
         let domains = vec!["discord.com".to_string()];
+        let here = [at_profile_level("discord.com")];
         let profile =
-            tuned_profile(&base, "auto", TuneProto::Tls, &report(Some("split(1)"), &["disorder(1)"]), &domains)
+            tuned_profile(&base, "auto", TuneProto::Tls, &report(Some("split(1)"), &["disorder(1)"]), &domains, &here)
                 .unwrap();
         assert_eq!(profile.name, "auto");
         assert_eq!(profile.extends, None);
@@ -484,9 +630,15 @@ mod tests {
         assert_eq!(profile.http, base.http);
         profile.validate().unwrap();
 
-        let http =
-            tuned_profile(&base, "auto", TuneProto::Http, &report(Some("hostcase split(host+1)"), &[]), &domains)
-                .unwrap();
+        let http = tuned_profile(
+            &base,
+            "auto",
+            TuneProto::Http,
+            &report(Some("hostcase split(host+1)"), &[]),
+            &domains,
+            &here,
+        )
+        .unwrap();
         assert_eq!(http.http.strategy.as_str(), "hostcase split(host+1)");
         assert!(
             http.http.fallback.iter().all(|s| s.as_str() != "hostcase split(host+1)"),
@@ -494,6 +646,123 @@ mod tests {
         );
         assert_eq!(http.tls, base.tls);
 
-        assert!(tuned_profile(&base, "auto", TuneProto::Tls, &report(None, &[]), &domains).is_none());
+        assert!(tuned_profile(&base, "auto", TuneProto::Tls, &report(None, &[]), &domains, &here).is_none());
+        // Nothing to place (no domain resolved): the profile level.
+        let none = tuned_profile(&base, "auto", TuneProto::Tls, &report(Some("split(1)"), &[]), &domains, &[]).unwrap();
+        assert_eq!(none.tls.strategy.as_str(), "split(1)");
+    }
+
+    fn paths() -> Paths {
+        Paths::with_root(std::env::temp_dir().join("fastdpi-auto-tests-unused"))
+    }
+
+    fn turkey() -> Profile {
+        let text = builtin::get("turkey").unwrap();
+        let mut profile = fastdpi_config::parse_profile(text, "turkey").unwrap();
+        // As the store resolves `extends = "default"`: the default profile's
+        // other sections stay in place.
+        profile.extends = None;
+        profile
+    }
+
+    fn report_for(targets: &[(&str, Option<[u8; 4]>)], already_ok: &[&str]) -> TuneReport {
+        TuneReport {
+            targets: targets.iter().map(|(d, ip)| (d.to_string(), ip.map(std::net::IpAddr::from))).collect(),
+            already_ok: already_ok.iter().map(|d| d.to_string()).collect(),
+            results: vec![],
+            best: Some("split(1)".into()),
+            alternatives: vec!["disorder(1)".into()],
+        }
+    }
+
+    #[test]
+    fn placements_follow_the_rules() {
+        let mut base = turkey();
+        base.targets.exclude = vec!["blocked.example".into()];
+        base.rules.push(fastdpi_config::HostRule { ips: vec!["198.51.100.0/24".into()], ..Default::default() });
+        let report = report_for(
+            &[
+                ("discord.com", Some([162, 159, 135, 232])),
+                ("roblox.com", Some([128, 116, 0, 1])),
+                ("youtube.com", Some([142, 250, 0, 1])),
+                ("by-address.example", Some([198, 51, 100, 7])),
+                ("blocked.example", Some([192, 0, 2, 1])),
+                ("fine.example", Some([192, 0, 2, 2])),
+                ("unresolved.example", None),
+            ],
+            &["fine.example"],
+        );
+        let placed = placements(&base, &paths(), &report).unwrap();
+        let summary: Vec<(&str, Option<&str>, Option<usize>, bool)> =
+            placed.iter().map(|p| (p.domain.as_str(), p.rule.as_deref(), p.index, p.excluded)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("discord.com", Some("discord"), Some(0), false),
+                ("roblox.com", Some("roblox"), Some(1), false),
+                ("youtube.com", None, None, false),
+                ("by-address.example", Some("rules[2]"), Some(2), false),
+                ("blocked.example", None, None, true),
+            ],
+            "already reachable and unresolved domains were not tuned"
+        );
+
+        // Nothing was blocked: every domain counts, unresolved ones by name.
+        let report = report_for(&[("discord.com", None), ("fine.example", Some([192, 0, 2, 2]))], &["fine.example"]);
+        let placed = placements(&base, &paths(), &report).unwrap();
+        assert_eq!(placed.iter().map(|p| p.rule.as_deref()).collect::<Vec<_>>(), [Some("discord"), None]);
+    }
+
+    #[test]
+    fn the_winner_goes_into_the_rule_of_the_tuned_domains() {
+        let base = turkey();
+        let domains = vec!["discord.com".to_string()];
+        let report = report_for(&[("discord.com", Some([162, 159, 135, 232]))], &[]);
+        let placed = placements(&base, &paths(), &report).unwrap();
+        let profile = tuned_profile(&base, "auto", TuneProto::Tls, &report, &domains, &placed).unwrap();
+        profile.validate().unwrap();
+        // The profile level is untouched; the discord rule leads with the
+        // winner and keeps its old chain behind the runners-up.
+        assert_eq!(profile.tls, base.tls);
+        let old = base.rules[0].tls.as_ref().unwrap();
+        let new = profile.rules[0].tls.as_ref().unwrap();
+        assert_eq!(new.strategy.as_str(), "split(1)");
+        assert_eq!(new.fallback[0].as_str(), "disorder(1)");
+        assert_eq!(new.fallback[1], old.strategy);
+        assert_eq!(new.fallback[2..], old.fallback[..]);
+        assert_eq!(profile.rules[1], base.rules[1], "roblox is not touched");
+
+        let (lines, excluded) = placement_lines(&placed, TuneProto::Tls);
+        assert_eq!(lines, ["rule discord's tls chain for discord.com"]);
+        assert!(excluded.is_empty());
+    }
+
+    #[test]
+    fn domains_under_several_chains_change_each() {
+        let mut base = turkey();
+        // A rule without an http chain gets one, built on the profile's.
+        base.rules[0].http = None;
+        let domains = vec!["discord.com".to_string(), "youtube.com".to_string()];
+        let placed = vec![
+            Placement { domain: "discord.com".into(), index: Some(0), rule: Some("discord".into()), excluded: false },
+            at_profile_level("youtube.com"),
+            Placement { domain: "x.example".into(), index: None, rule: None, excluded: true },
+        ];
+        let report = report_for(&[], &[]);
+        let profile = tuned_profile(&base, "auto", TuneProto::Http, &report, &domains, &placed).unwrap();
+        profile.validate().unwrap();
+        assert_eq!(profile.http.strategy.as_str(), "split(1)");
+        let rule = profile.rules[0].http.as_ref().unwrap();
+        assert_eq!(rule.strategy.as_str(), "split(1)");
+        assert_eq!(rule.fallback[0].as_str(), "disorder(1)");
+        assert_eq!(rule.fallback[1], base.http.strategy, "the profile-level chain follows");
+        assert_eq!(profile.rules[0].tls, base.rules[0].tls);
+
+        let (lines, excluded) = placement_lines(&placed, TuneProto::Http);
+        assert_eq!(
+            lines,
+            ["rule discord's http chain for discord.com", "the profile-level http chain for youtube.com"]
+        );
+        assert_eq!(excluded, ["x.example"]);
     }
 }
