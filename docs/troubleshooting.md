@@ -1,8 +1,8 @@
 # Troubleshooting
 
-Symptom, cause, fix. Commands that change the running engine need an
-elevated terminal or the account that started it (see
-[Elevation and UAC](#elevation-and-uac)).
+Symptom, cause, fix. Commands that change the running engine, and `logs`
+and `learned`, which name the hosts it handles, need an elevated terminal
+or the account that started it (see [Elevation and UAC](#elevation-and-uac)).
 
 ## First steps
 
@@ -101,6 +101,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `fastdpi service` | Failure: the service runs a binary other accounts can change | `fastdpi service uninstall`, then `service install` (elevated) |
 | `data directory` | Warning: missing, or read-only for this user | Normal: `on`, `run` and `driver install` create it; only administrators change it |
 | `data directory` | Failure: not writable while elevated | Check the folder's permissions |
+| `data security` | Warning (elevated, default data directory only): a link, a reparse point, or permissions the next elevated start would have to repair; the first problem is named | `fastdpi on`, `run` or `service install` repairs it, or refuses to start (see [Links in the data directory](#links-in-the-data-directory)) |
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
 | `engine` | Warning: not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on` |
@@ -227,10 +228,13 @@ rules say, and drops diverted QUIC. Ctrl+C prints a counter summary.
 
 **Log file.** The background engine, the service and an elevated `run`
 write `<data dir>\logs\fastdpi.log` (default `C:\ProgramData\fastdpi\logs`),
-rotated at 5 MiB into `.1` to `.3`. In `config.toml`, `log-to-file = false`
-turns it off and `log-level` sets the filter (default `info`; a tracing
-filter such as `fastdpi_engine=debug` works). `-v` sets debug and `-vv`
-trace for console and file; `fastdpi on -v` passes it to the daemon.
+rotated at 5 MiB into `.1` to `.3`. In the default data directory only
+administrators can read the `logs` folder, since the log names hosts: open
+it from an elevated terminal or editor. In `config.toml`,
+`log-to-file = false` turns it off and `log-level` sets the filter
+(default `info`; a tracing filter such as `fastdpi_engine=debug` works).
+`-v` sets debug and `-vv` trace for console and file; `fastdpi on -v`
+passes it to the daemon.
 
 | Exit code | Meaning |
 |---|---|
@@ -267,8 +271,13 @@ A host stuck at the last level fails with the whole chain: run
 `fastdpi learned [-p PROFILE]` shows Host, Level, Auto-listed, Successes,
 Failures, Last success and Last failure: from the running engine if it uses
 that profile, else from `<data dir>\state\learned.json` (kept per profile;
-with `auto.learn` on, saved every 30 seconds and at shutdown). An unreadable
+with `auto.learn` on, saved every 30 seconds and at shutdown). A corrupt
 state file is renamed to `learned.json.corrupt` and learning starts fresh.
+Both list the hosts people connect to, so the running engine answers only
+an elevated terminal or the account that started it, and in the default
+data directory only administrators can read the state file: without
+elevation, reading it fails with the hint `the learned state is readable
+by administrators only: run this from an elevated terminal`.
 
 **Rules.** A host matched by a `[[rules]]` entry is learned as `host#rule`,
 for example `discord.com#discord` (`cdn.example#rules[2]` for an unnamed
@@ -278,7 +287,8 @@ to another rule starts at level 0 there; the old entry fades out through
 `auto.forget-after`.
 
 **Forgetting.** `learned --forget HOST` or `--all` (elevated, or the account
-that started the engine):
+that started the engine; without a running engine, the default data
+directory's state file needs an elevated terminal):
 
 - With the engine running that profile, `--forget HOST` removes the plain
   entry and every `HOST#rule` entry.
@@ -294,9 +304,15 @@ The engine runs elevated, so it loads `WinDivert.dll` and `WinDivert64.sys`
 SYSTEM, Administrators and TrustedInstaller can change them or any folder
 above them. It searches `FASTDPI_WINDIVERT_DIR`, the folder of
 `fastdpi.exe`, its `driver` subfolder, then `<data dir>\driver`.
+The folder and both files must be plain: a junction, symbolic link or
+other reparse point is refused even when the files behind it are genuine.
 `fastdpi driver status` lists each folder and, for refused files, why:
 `not limited to administrators: ...`,
-`... is not the pinned WinDivert 2.2.2 release`, `cannot be checked: ...`.
+`... is not the pinned WinDivert 2.2.2 release`,
+`... is a link or other reparse point`, `cannot be checked: ...`.
+`driver install` and `driver remove` refuse a `driver` folder that is a
+link: `the folder is a junction, symbolic link or other reparse point;
+fastdpi does not follow it`.
 
 | Pinned file | SHA-256 |
 |---|---|
@@ -382,10 +398,16 @@ If a game still complains:
 - `permission denied: only an elevated (administrator) process or the
   account that started the engine can change it`: `on`, `off`, `toggle`,
   `use`, `reload`, `stop`, `learned --forget` or `driver unload` came from
-  another account. `status` and `logs` work for everyone.
+  another account.
+- `permission denied: only an elevated (administrator) process or the
+  account that started the engine can see which hosts it handles`: `logs`,
+  or `learned` against the running engine, came from another account. On a
+  shared computer those would show other users' browsing. `status` works
+  for everyone.
 - The data directory is read-only for standard users on purpose: edit
-  profiles and plugins elevated. `--home` / `FASTDPI_HOME` is passed to the
-  elevated window explicitly.
+  profiles and plugins elevated. In the default data directory `state` and
+  `logs` are not even readable without elevation. `--home` /
+  `FASTDPI_HOME` is passed to the elevated window explicitly.
 - `fastdpi runs with administrator rights from a folder other accounts can
   change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
 
@@ -394,12 +416,60 @@ If a game still complains:
 | Message | Fix |
 |---|---|
 | `fastdpi is not running` (exit 3) | `fastdpi on` |
-| `the engine failed to start: ...`, `the engine exited while starting`, `the engine did not answer within 20s` | Read `<data dir>\logs`, or start with `fastdpi run` to see errors directly |
+| `the engine failed to start: ...`, `the engine exited while starting`, `the engine did not answer within 20s` | Read `<data dir>\logs` (elevated), or start with `fastdpi run` to see errors directly |
+| `refusing to talk to \\.\pipe\ProtectedPrefix\Administrators\fastdpi: the pipe was created by X, not by SYSTEM or an administrator` (or `the process serving it (pid N, ...) is not elevated`) | Another program holds fastdpi's control pipe and may be impersonating the engine: end that program (see the pid) or restart Windows, then start fastdpi again |
+| `refusing to use the data directory: ...`, `cannot secure the data directory ...` | A link or a permission problem in the data directory: see [Links in the data directory](#links-in-the-data-directory) |
 | `fastdpi is already running in the background` (`run`, `service install`) | `fastdpi stop` first, or watch it with `fastdpi logs` |
 | `another fastdpi engine is already running` | Control it with `status` / `stop` |
 | `the running engine (fastdpi X) speaks protocol vN, this CLI speaks vM` | `fastdpi stop`, then `fastdpi on` (or restart the service) |
 | `the fastdpi engine is busy and did not accept the connection` | Try again in a moment |
 | `the engine failed: ...` | WinDivert could not be opened: see the codes above, run `fastdpi doctor` |
+
+### Links in the data directory
+
+The engine runs with administrator rights and loads profiles, plugins,
+lists, learned state and driver files from the data directory, so a link
+there would let whoever made it choose what the engine loads. fastdpi
+therefore never follows a junction, symbolic link, mount point or other
+reparse point inside it.
+
+- **The default directory** (`%ProgramData%\fastdpi`) is locked down
+  before elevated code uses it: by `on`, `run`, `auto`, `driver install`,
+  `driver remove`, `service install`, the service itself, and an elevated
+  `learned` that reads the state file. Junctions, symbolic links and mount
+  points are removed, only the link, never what it points to: `removed X
+  from the data directory: it was a link to somewhere else (what it
+  pointed to was not touched)`. A second name of a hard-linked file is
+  removed the same way. Everything gets Administrators as owner: other
+  users may read the folder, but not `state` and `logs`. Each file is
+  rewritten as a new file, so a program that opened it earlier no longer
+  reaches it. An already secure directory is left as it is.
+- **That fails and nothing starts** when the data directory itself, or a
+  folder above it, is a link; when an entry is another kind of reparse
+  point, such as a cloud-storage placeholder (`... is a reparse point (a
+  placeholder or link of some kind) whose contents fastdpi cannot vouch
+  for; replace it with a plain file or folder`); or when another program
+  keeps a file open (`... is in use by another program (close
+  it, or restart Windows, and try again)`).
+- **Then every file is checked** before the engine gets it: `config.toml`,
+  the profiles folder and every profile in it, the plugins and list files
+  the profile names, the `state` folder and `learned.json`, and the `logs`
+  and `driver` folders. A link on the way is refused with `refusing to use
+  the data directory: X is a junction, symbolic link or other reparse
+  point; fastdpi does not follow those in its data directory (replace it
+  with a plain file or folder)`. In the default directory, and for the
+  service, so is a file that other accounts can change. Switching profiles
+  and `reload` go through the same checks. A linked `logs` folder only
+  costs the log file: the engine starts without one.
+- **A `--home` directory** keeps the permissions you gave it (elevated
+  commands warn when other accounts can change it), but links are refused
+  there too.
+- Profile commands that read or write a user profile, `plugin new` and
+  saving `config.toml` refuse links as well, for every user.
+
+To fix it, replace the link with a plain folder or file holding the same
+content, from an elevated terminal. `fastdpi doctor`, run elevated, lists
+what the next elevated start would repair under `data security`.
 
 ### A profile or list does not load
 
@@ -417,9 +487,11 @@ User lists live in `<data dir>\lists`; profiles name them by file name
 (`.txt` added when there is no extension) or absolute path. `profile
 validate` and `doctor` do not open list files, so a missing one first shows
 when the engine starts: `host list 'NAME': failed to read host list ...`
-(or `IP list 'NAME': ...`). `fastdpi list show` marks unreadable files
-`error: ...`; `fastdpi list match HOST` marks unreadable `targets.lists`
-entries with `!`.
+(or `IP list 'NAME': ...`). A list outside the data directory that other
+accounts can change is refused with `the list ... can be changed by other
+accounts` (see [profiles.md](profiles.md#targets)). `fastdpi list show`
+marks unreadable files `error: ...`; `fastdpi list match HOST` marks
+unreadable `targets.lists` entries with `!`.
 
 ### A site is not targeted
 

@@ -81,21 +81,28 @@ rights, so keep it where only administrators can change it:
   registers it to run as SYSTEM. `fastdpi service uninstall` removes the
   service and the copy.
 - Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
-  which the first elevated start restricts to administrators (other users
-  can read it). The engine loads `WinDivert.dll` and `WinDivert64.sys` only
+  which elevated commands restrict to administrators. Other users can read
+  it, except `state` (learned hosts) and `logs`, which name the sites people
+  visit and are readable by administrators only. Junctions and symbolic
+  links in it are removed or refused, never followed (see
+  [troubleshooting](docs/troubleshooting.md#links-in-the-data-directory)).
+  The engine loads `WinDivert.dll` and `WinDivert64.sys` only
   if they match the pinned SHA-256 hashes and sit in a folder non-administrators
   cannot change; copies next to the executable in a user folder are ignored.
-- Every user signed in to the PC can see `status` and `logs`. Changing the
-  running engine (`on`, `off`, `toggle`, `use`, `reload`, `stop`,
-  `learned --forget`, `driver unload`) takes an elevated terminal or the
-  account that started it.
+- Every user signed in to the PC can see `status`. Seeing which hosts the
+  engine handles (`logs`, and `learned` while it runs) and changing it
+  (`on`, `off`, `toggle`, `use`, `reload`, `stop`, `learned --forget`,
+  `driver unload`) takes an elevated terminal or the account that started
+  it. Only SYSTEM and elevated administrators can create the control pipe,
+  `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
+  checks who serves it before it believes an answer.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `on [-p NAME]`, `off [--unload]`, `toggle` | start / enable, disable, toggle the background engine |
-| `status`, `logs [--kind K,...]` | engine state and counters; live event stream |
+| `status`, `logs [--kind K,...]` | engine state and counters; live event stream (elevated, or the account that started the engine) |
 | `use NAME`, `reload`, `stop` | switch profile, re-read profile and plugins, stop the engine |
 | `run` | foreground engine with live events (`--strategy`, `--profile-file`, `--compact`, `--no-plugins`) |
 | `check DOMAINS [--list L]` | DNS / TLS / HTTP diagnosis per domain |

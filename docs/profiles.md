@@ -30,9 +30,15 @@ learns. The engine runs one profile at a time (`fastdpi on -p NAME`,
 | `profiles\<name>.toml` | user profiles |
 | `lists\<name>.txt` | user host lists and IP lists |
 | `plugins\<name>.lua` | plugins |
-| `state\learned.json` | what auto mode learned, per profile |
-| `logs\` | log files |
+| `state\learned.json` | what auto mode learned, per profile (administrators only) |
+| `logs\` | log files (administrators only) |
 | `config.toml` | global settings |
+
+The engine runs with administrator rights, so in the default data
+directory only administrators can change anything, and only they can read
+`state` and `logs`, which name the hosts people connect to. fastdpi never
+follows a junction or symbolic link inside the data directory; see
+[troubleshooting.md](troubleshooting.md#links-in-the-data-directory).
 
 Built-in profiles are compiled into `fastdpi.exe` and read-only:
 
@@ -132,6 +138,12 @@ mode listed it, or when a [rule](#rules) matches it. The addresses in `ips`
 and `ip-lists` target connections that have no usable name (no server
 name, an Encrypted Client Hello outer name, a bare IP) or whose name
 matches nothing; an excluded name still passes.
+
+A file that `lists` or `ip-lists` names by an absolute path outside the
+data directory must be changeable by administrators only when the engine
+uses the default data directory or runs as a service; otherwise the engine
+refuses the profile (`the list ... can be changed by other accounts`). Keep
+list files in `lists\`.
 
 Built-in lists: `discord`, `youtube`, `twitter`, `telegram`, `roblox`,
 `wattpad`, `cloudflare-ech`, and the compositions `tr-blocked` (Turkey),
