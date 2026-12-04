@@ -22,6 +22,7 @@ use fastdpi_proto::quic::QuicInitialInfo;
 use fastdpi_proto::{L7, Protocol};
 use fastdpi_windivert::Address;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -138,6 +139,9 @@ struct Desynced {
     level: usize,
     host: Option<Arc<str>>,
     app: Option<Arc<str>>,
+    /// The judged packet as the plan's real segments carry it, when the
+    /// strategy's HTTP transforms changed it (see [`is_real`]).
+    real: Option<Packet>,
 }
 
 pub(crate) struct Pipeline {
@@ -466,7 +470,13 @@ impl Pipeline {
                         bump(&self.counters.dropped);
                         Judgement::Drop
                     }
-                    Verdict::Replace(packets) => Judgement::Desync(packets, Desynced { strategy, level, host, app }),
+                    Verdict::Replace(packets) => {
+                        let real = match fastdpi_desync::real_packet(&strategy, &packet, l7) {
+                            Cow::Owned(real) => Some(real),
+                            Cow::Borrowed(_) => None,
+                        };
+                        Judgement::Desync(packets, Desynced { strategy, level, host, app, real })
+                    }
                 }
             }
         }
@@ -475,7 +485,8 @@ impl Pipeline {
     /// Counts a desync of `original` into `packets` and reports it.
     fn report_desync(&self, l7: &L7, d: &Desynced, packets: &[Packet], original: &Packet) {
         bump(&self.counters.desynced);
-        let fakes = packets.iter().filter(|p| !is_real(p, original)).count();
+        let real = d.real.as_ref().unwrap_or(original);
+        let fakes = packets.iter().filter(|p| !is_real(p, real)).count();
         self.counters.fakes.fetch_add(fakes as u64, Ordering::Relaxed);
         if self.events.has_subscribers() {
             let text = d.strategy.to_string();
@@ -761,6 +772,10 @@ impl Pipeline {
 /// Whether `p` carries real stream data of `original` (as opposed to a
 /// fake): same TTL, valid checksums, original header size and bytes that
 /// match the original payload at its sequence offset. Fragments are real.
+///
+/// A `seqovl` segment starts before `original`, with a decoy the server
+/// trims; it is real when what follows the decoy is. One that carries
+/// nothing but decoy (a piece [`crate::reasm::fit`] cut off) is a fake.
 pub(crate) fn is_real(p: &Packet, original: &Packet) -> bool {
     if p.info().is_fragment {
         return true;
@@ -770,10 +785,21 @@ pub(crate) fn is_real(p: &Packet, original: &Packet) -> bool {
     }
     match (p.tcp(), original.tcp()) {
         (Some(t), Some(o)) => {
-            let offset = t.seq.wrapping_sub(o.seq) as usize;
-            t.header_len == o.header_len
-                && t.flags.ack() == o.flags.ack()
-                && original.payload().get(offset..offset.saturating_add(p.payload().len())) == Some(p.payload())
+            if t.header_len != o.header_len || t.flags.ack() != o.flags.ack() {
+                return false;
+            }
+            // Where `p` starts relative to the original, in sequence space.
+            let offset = t.seq.wrapping_sub(o.seq) as i32;
+            let (decoy, from) = match usize::try_from(offset) {
+                Ok(from) => (0, from),
+                Err(_) => (offset.unsigned_abs() as usize, 0),
+            };
+            match p.payload().get(decoy..) {
+                Some(data) if !data.is_empty() => {
+                    original.payload().get(from..from.saturating_add(data.len())) == Some(data)
+                }
+                _ => false,
+            }
         }
         _ => p.payload() == original.payload(),
     }

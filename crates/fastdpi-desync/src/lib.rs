@@ -91,7 +91,7 @@ mod tlsfake;
 
 pub use plan::{
     DesyncContext, FakeHello, FakeTtl, Plan, Verdict, apply, auto_ttl, effective_ttl, fake_payload, fake_ttl,
-    plan_packet, resolve_pos,
+    plan_packet, real_packet, resolve_pos,
 };
 pub use strategy::{
     Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError,

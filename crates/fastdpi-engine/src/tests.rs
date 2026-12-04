@@ -194,7 +194,10 @@ fn real_pieces(packets: &[Packet], reference: &Packet) -> Vec<(usize, Vec<u8>)> 
             continue;
         }
         if is_real(p, reference) {
-            pieces.push((p.tcp().unwrap().seq.wrapping_sub(start) as usize, p.payload().to_vec()));
+            // A seqovl segment starts before the stream with a decoy.
+            let offset = p.tcp().unwrap().seq.wrapping_sub(start) as i32;
+            let decoy = if offset < 0 { offset.unsigned_abs() as usize } else { 0 };
+            pieces.push((offset.max(0) as usize, p.payload()[decoy..].to_vec()));
         }
         i += 1;
     }
@@ -247,6 +250,34 @@ fn targeted_tls_is_desynced_and_the_stream_survives() {
     assert_eq!(event.host.as_deref(), Some("discord.com"));
     assert_eq!(event.protocol.as_deref(), Some("tls"));
     assert_eq!(event.strategy.as_deref(), Some("fake(fooling=badseq) split(1)"));
+}
+
+/// The Desync event counts fakes, not segments that differ from the
+/// original: a seqovl segment and HTTP-transformed segments are real.
+#[test]
+fn desync_events_count_only_fakes() {
+    let mut p = profile();
+    p.tls.strategy = "fake(fooling=badseq) split(1) seqovl(681)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let original = hello("discord.com");
+    let packets = sent(run(&pipeline, &original, Instant::now()));
+    assert_eq!(packets.len(), 3);
+    assert_eq!(packets[1].tcp().unwrap().seq, 1000 - 681, "the overlapped segment");
+    assert!(is_real(&packets[1], &original));
+    assert_eq!(events_of(&events, EventKind::Desync)[0].detail, "3 packets, 1 fake");
+    assert_eq!(pipeline.counters.snapshot().fakes, 1);
+
+    let mut p = Profile::default();
+    p.targets.lists = vec!["discord".into()];
+    p.http.strategy = "hostcase split(host+1)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let request = segments(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n", &[], 5000, "162.159.135.232:80");
+    let packets = sent(run(&pipeline, &request[0], Instant::now()));
+    assert_eq!(packets.len(), 2);
+    assert_eq!(events_of(&events, EventKind::Desync)[0].detail, "2 packets, 0 fake");
+    assert_eq!(pipeline.counters.snapshot().fakes, 0);
 }
 
 #[test]

@@ -230,6 +230,14 @@ fn note_fake_hello(fakes: &mut Vec<FakeHello>, l7: &L7, bytes: &[u8], ttl_only: 
     }
 }
 
+/// The real data [`plan_packet`] sends for `packet`: the packet itself, or
+/// a copy with the strategy's HTTP transforms (`hostcase`, `hostmixcase`,
+/// `hostspace`) applied. Real segments of a plan carry pieces of it, which
+/// is how a caller tells them from fakes.
+pub fn real_packet<'a>(strategy: &Strategy, packet: &'a Packet, l7: &'a L7) -> Cow<'a, Packet> {
+    transform_http(strategy, packet, l7).0
+}
+
 /// Applies `hostcase` / `hostmixcase` / `hostspace` in strategy order to a
 /// copy of the HTTP payload. The request is re-parsed after every change
 /// because `hostspace` moves the Host value, and later transforms as well
