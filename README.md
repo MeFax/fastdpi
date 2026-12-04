@@ -114,12 +114,34 @@ A strategy is a small language, for example:
 fake(ttl=auto) disorder(2)                       low-TTL fake hello, then the real one split at byte 2, out of order
 fake(fooling=badseq|badsum) disorder(2)          fakes the server rejects (bad sequence number / checksum)
 fakeddisorder(sni+1, fooling=badseq)             every real segment shadowed by a fake one
+split(1) seqovl(681)                             first segment starts 681 bytes early with decoy bytes the server discards
+fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) fake hello with a fresh random and the real session id
 hostcase split(host+1)                           plain HTTP: "host:" header and a split inside the host name
 ```
 
 Positions can be absolute (`2`, `-5`) or markers (`sni`, `midsni`,
 `endsni`, `host`, `method`, with `+N`/`-N`). Fooling methods: `ttl`,
-`badsum`, `badseq`, `md5sig`, `datanoack`.
+`badsum`, `badseq`, `md5sig`, `datanoack`, `ts`. Fake TLS hellos accept
+`tlsmod=rnd|rndsni|dupsid|padencap` and `tlsrec=<pos>` (split into two
+records); QUIC fakes are decryptable Initials with a decoy server name.
+
+A TCP fake is only sent when the server is certain to reject it: a
+`ttl` fake must provably expire before the server (based on the hop count
+of the server's SYN-ACK), otherwise it gets `badseq` as a backup or is
+not sent at all. The real byte stream is never changed.
+
+Browsers' post-quantum ClientHellos (about 2 KB) and QUIC Initials span
+several packets; fastdpi holds the first packet for a moment, reads the
+server name from the whole hello, and only then decides.
+
+Useful profile keys beyond the strategies:
+
+| Key | Meaning |
+|---|---|
+| `targets.ips`, `targets.ip-lists` | target by destination address (CIDR, ranges, list files), for connections without a usable name |
+| `auto.decay-after`, `auto.decay-successes` | lower a host's level again after a quiet period with successes |
+| `auto.hostlist-expire`, `auto.forget-after` | expire automatically listed hosts and stale learned entries |
+| `advanced.drop-passive-dpi` | drop resets and redirects forged by passive DPI (GoodbyeDPI `-p`); off by default |
 
 ## Building
 
