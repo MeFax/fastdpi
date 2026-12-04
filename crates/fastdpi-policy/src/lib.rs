@@ -802,7 +802,7 @@ impl Policy {
         }
 
         // Levels are learned per chain: under a rule, the key is `host#rule`.
-        let key: Arc<str> = Arc::from(rules::learning_key(&host, matched));
+        let key = rules::learning_key(&host, matched);
         let entry = learning.store.get(&key);
         let targeted = listed || entry.is_some_and(|e| e.auto_listed);
         let (strategy, level) = if targeted {

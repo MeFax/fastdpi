@@ -125,8 +125,8 @@ fn fail(policy: &Policy, host: &str, port: u16, count: u16, now: Instant) -> Vec
 fn keys_carry_the_rule() {
     let profile = CompiledProfile::compile(&profile(), &paths()).unwrap();
     let discord = profile.rules.get("discord").unwrap();
-    assert_eq!(learning_key("discord.com", Some(discord)), "discord.com#discord");
-    assert_eq!(learning_key("blocked.test", None), "blocked.test");
+    assert_eq!(&*learning_key(&Arc::from("discord.com"), Some(discord)), "discord.com#discord");
+    assert_eq!(&*learning_key(&Arc::from("blocked.test"), None), "blocked.test");
     assert_eq!(&*profile.rules.iter().nth(1).unwrap().label, "rules[1]");
     assert_eq!(host_of("discord.com#discord"), "discord.com");
     assert_eq!(host_of("blocked.test"), "blocked.test");

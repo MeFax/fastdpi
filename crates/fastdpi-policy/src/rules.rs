@@ -29,7 +29,6 @@ use crate::{CompiledProfile, IpSet, PolicyError, ipset, load_list, parse_strateg
 use fastdpi_config::{HostRule, IpRange, Paths, QuicAction, StrategyChain};
 use fastdpi_desync::Strategy;
 use fastdpi_hostlist::{HostFilter, HostList};
-use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -163,10 +162,10 @@ fn compile_ips(at: &str, rule: &HostRule, paths: &Paths) -> Result<IpSet, Policy
 
 /// The key auto mode learns `host` under: the host itself on the
 /// profile-level chains, `host#label` under a rule.
-pub fn learning_key<'a>(host: &'a str, rule: Option<&CompiledHostRule>) -> Cow<'a, str> {
+pub fn learning_key(host: &Arc<str>, rule: Option<&CompiledHostRule>) -> Arc<str> {
     match rule {
-        Some(rule) => Cow::Owned(format!("{host}{KEY_SEPARATOR}{}", rule.label)),
-        None => Cow::Borrowed(host),
+        Some(rule) => Arc::from(format!("{host}{KEY_SEPARATOR}{}", rule.label)),
+        None => host.clone(),
     }
 }
 
