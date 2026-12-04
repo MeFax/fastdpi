@@ -1,0 +1,76 @@
+# fastdpi built-in profile: turkey
+#
+# Tuned for Turkish ISPs (Turk Telekom, Superonline, Vodafone, TurkNet,
+# Millenicom, ...). Their filtering has two layers:
+#
+#   1. DNS: queries for blocked names are hijacked on UDP/53 and answered
+#      with a block page address, whichever resolver you configure.
+#   2. SNI inspection of the TLS ClientHello (and Host of plain HTTP).
+#
+# Layer 1 is solved by redirecting DNS for targeted hosts to a resolver on a
+# non-standard port, layer 2 by the TLS chain below, which starts with the
+# GoodbyeDPI modes known to work in Turkey.
+#
+# Keys not listed here use the values documented in the `default` profile.
+
+name = "turkey"
+description = "Turkish ISPs: DNS redirect to 77.88.8.8:1253, tr-blocked/discord/roblox lists, GoodbyeDPI -5/-9 chain"
+
+[targets]
+# `tr-blocked` covers the services commonly blocked in Turkey (Wattpad,
+# Imgur, ...); Discord and Roblox are blocked nationwide and are large
+# enough to have their own lists.
+lists = ["tr-blocked", "discord", "roblox"]
+# New blocks appear regularly; let auto mode pick them up.
+auto-hostlist = true
+
+[tls]
+# GoodbyeDPI `-5` (auto-TTL fake + reverse fragmentation at 2 bytes) is the
+# most reliable mode on Turkish DPIs.
+strategy = "fake(ttl=auto) disorder(2)"
+fallback = [
+  # GoodbyeDPI `-9`: wrong-seq + wrong-checksum fakes, reverse fragments.
+  "fake(fooling=badseq|badsum) disorder(2)",
+  # The popular `--set-ttl 5` variant: some lines measure the hop count
+  # badly, a fixed TTL of 5 reliably dies right after the ISP's DPI.
+  "fake(ttl=5) split(2)",
+  # Stronger: TTL+badseq fakes twice, segments around the SNI reversed.
+  "fake(ttl=auto, fooling=ttl|badseq, repeat=2) disorder(1, midsni)",
+  # MD5-signed fake in front of each half of a split SNI.
+  "fakedsplit(midsni, fooling=md5sig)",
+  # Last resort: fake burst plus IP fragmentation of the ClientHello.
+  "fake(ttl=auto, repeat=3) ipfrag(24)",
+]
+
+[http]
+strategy = "hostcase split(host+1)"
+fallback = [
+  "hostmixcase hostspace split(method+2)",
+  "fake(fooling=badsum) split(host+1)",
+]
+
+[quic]
+# Block QUIC Initials for targeted hosts (GoodbyeDPI `-q`): browsers fall
+# back to TCP, where the TLS chain applies.
+action = "block"
+
+[voice]
+# Discord voice: a burst of low-TTL fakes in front of the IP-discovery and
+# STUN packets keeps the DPI from fingerprinting the voice session. The
+# fakes never reach the voice server, so other UDP traffic is unaffected.
+enabled = true
+
+[dns]
+mode = "redirect"
+# Yandex DNS on its alternative port 1253, which Turkish ISPs do not
+# intercept (same as GoodbyeDPI's `turkey_dnsredir.cmd`).
+upstream = "77.88.8.8:1253"
+upstream-v6 = "[2a02:6b8::feed:0ff]:1253"
+# Only targeted and auto-listed hosts are resolved there; everything else
+# keeps using your normal resolver (and its CDN locality).
+only-targets = true
+
+[advanced]
+# Fixed TTL used before the hop count to a server is known; 5 is the value
+# that the Turkish GoodbyeDPI scripts settled on.
+fallback-ttl = 5

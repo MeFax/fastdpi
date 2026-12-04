@@ -1,0 +1,6 @@
+# common - popular services in one list
+#
+# Scope: the union of the built-in discord, youtube, roblox, twitter,
+# telegram and wattpad lists. Those lists are appended to this file when
+# fastdpi is built, so add a domain here only if it belongs to none of
+# them.

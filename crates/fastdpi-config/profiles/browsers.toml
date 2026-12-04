@@ -1,0 +1,43 @@
+# fastdpi built-in profile: browsers
+#
+# GoodbyeDPI-style "everything", but only for web browsers: every site a
+# browser opens is desynchronized, while games, launchers, chat apps and
+# every other process are never touched.
+#
+# Keys not listed here use the values documented in the `default` profile.
+
+name = "browsers"
+description = "Browsers only: every host visited by a common browser, with auto escalation"
+
+[scope]
+mode = "apps"
+apps = [
+  "chrome.exe",     # Google Chrome
+  "chromium.exe",   # Chromium builds
+  "msedge.exe",     # Microsoft Edge
+  "firefox.exe",    # Mozilla Firefox
+  "brave.exe",      # Brave
+  "opera.exe",      # Opera and Opera GX
+  "vivaldi.exe",    # Vivaldi
+  "yandex.exe",     # Yandex Browser launcher
+  "browser.exe",    # Yandex Browser main process
+  "zen.exe",        # Zen Browser
+  "librewolf.exe",  # LibreWolf
+  "waterfox.exe",   # Waterfox
+  "floorp.exe",     # Floorp
+  "thorium.exe",    # Thorium
+  "arc.exe",        # Arc
+]
+# `msedgewebview2.exe` is deliberately absent: it is the embedded browser
+# of countless desktop apps, including game launchers.
+
+[targets]
+# Every host the browsers connect to. The strategies are invisible to
+# servers, so this is safe for ordinary sites, and nothing has to be listed.
+all = true
+# Kept on so that switching `all` off still learns blocked hosts.
+auto-hostlist = true
+
+[quic]
+# Browsers fall back to TCP immediately when QUIC Initials are dropped.
+action = "block"

@@ -1,9 +1,9 @@
 //! Protocol classification of first-flight payloads.
 
-use crate::dns::DnsQuestion;
-use crate::http::HttpRequestInfo;
-use crate::quic::QuicInitialInfo;
-use crate::tls::ClientHelloInfo;
+use crate::dns::{self, DnsQuestion};
+use crate::http::{self, HttpRequestInfo};
+use crate::quic::{self, QuicInitialInfo};
+use crate::tls::{self, ClientHelloInfo};
 
 /// Application protocol families fastdpi knows how to handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -20,8 +20,15 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub const ALL: [Protocol; 7] =
-        [Protocol::Tls, Protocol::Http, Protocol::Quic, Protocol::Dns, Protocol::DiscordVoice, Protocol::Stun, Protocol::Unknown];
+    pub const ALL: [Protocol; 7] = [
+        Protocol::Tls,
+        Protocol::Http,
+        Protocol::Quic,
+        Protocol::Dns,
+        Protocol::DiscordVoice,
+        Protocol::Stun,
+        Protocol::Unknown,
+    ];
 
     /// Lowercase identifier: "tls", "http", "quic", "dns", "discord", "stun", "unknown".
     pub fn as_str(&self) -> &'static str {
@@ -108,6 +115,59 @@ pub fn is_stun(payload: &[u8]) -> bool {
 /// yields `L7::Quic` with `sni: None`), Discord IP discovery, STUN.
 /// Anything else is `L7::Unknown`.
 pub fn inspect(protocol: u8, dst_port: u16, payload: &[u8]) -> L7 {
-    let _ = (protocol, dst_port, payload);
-    todo!("fastdpi-proto: l7::inspect")
+    match protocol {
+        IPPROTO_TCP => inspect_tcp(payload),
+        IPPROTO_UDP => inspect_udp(dst_port, payload),
+        _ => L7::Unknown,
+    }
+}
+
+const IPPROTO_TCP: u8 = 6;
+const IPPROTO_UDP: u8 = 17;
+
+fn inspect_tcp(payload: &[u8]) -> L7 {
+    if tls::is_client_hello(payload) {
+        if let Ok(info) = tls::parse_client_hello(payload) {
+            return L7::Tls(info);
+        }
+    } else if http::is_http_request(payload) {
+        if let Ok(info) = http::parse_request(payload) {
+            return L7::Http(info);
+        }
+    }
+    L7::Unknown
+}
+
+fn inspect_udp(dst_port: u16, payload: &[u8]) -> L7 {
+    if dst_port == 53 {
+        if let Ok(q) = dns::parse_query(payload) {
+            return L7::Dns(q);
+        }
+    }
+    if quic::is_initial(payload) {
+        return L7::Quic(
+            quic::parse_initial(payload).unwrap_or_else(|_| quic_header_only(payload)),
+        );
+    }
+    if is_discord_ip_discovery(payload) {
+        return L7::DiscordVoice;
+    }
+    if is_stun(payload) {
+        return L7::Stun;
+    }
+    L7::Unknown
+}
+
+/// Header fields of an Initial whose protection could not be removed. Falls
+/// back to just the version when even the header is unusable.
+fn quic_header_only(payload: &[u8]) -> QuicInitialInfo {
+    quic::parse_initial_header(payload).unwrap_or_else(|_| QuicInitialInfo {
+        version: payload
+            .get(1..5)
+            .map_or(0, |v| u32::from_be_bytes([v[0], v[1], v[2], v[3]])),
+        dcid: Vec::new(),
+        scid: Vec::new(),
+        sni: None,
+        client_hello: None,
+    })
 }

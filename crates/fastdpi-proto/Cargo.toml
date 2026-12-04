@@ -11,3 +11,7 @@ authors.workspace = true
 [dependencies]
 thiserror.workspace = true
 ring.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+webpki-roots.workspace = true

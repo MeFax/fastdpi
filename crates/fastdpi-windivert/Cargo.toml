@@ -16,3 +16,7 @@ ureq.workspace = true
 sha2.workspace = true
 hex.workspace = true
 zip.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# SetLastError for the in-process WinDivert test double.
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }

@@ -46,10 +46,55 @@ pub const ANTICHEAT_PROCESSES: &[&str] = &[
     "SGuard64.exe",
 ];
 
+/// Embedded built-in profile sources, sorted by name.
+static PROFILES: &[(&str, &str)] = &[
+    ("aggressive", include_str!("../profiles/aggressive.toml")),
+    ("browsers", include_str!("../profiles/browsers.toml")),
+    ("default", include_str!("../profiles/default.toml")),
+    ("discord", include_str!("../profiles/discord.toml")),
+    ("game-safe", include_str!("../profiles/game-safe.toml")),
+    ("minimal", include_str!("../profiles/minimal.toml")),
+    ("turkey", include_str!("../profiles/turkey.toml")),
+];
+
 /// `(name, toml source)` of every built-in profile, sorted by name.
 pub fn profiles() -> &'static [(&'static str, &'static str)] {
-    todo!("fastdpi-config: builtin::profiles")
+    PROFILES
 }
+
+/// Names of every built-in profile, sorted.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    PROFILES.iter().map(|(n, _)| *n)
+}
+
+/// Executable names of the common web browsers (as used by the `browsers`,
+/// `discord` and `game-safe` profiles).
+pub const BROWSER_PROCESSES: &[&str] = &[
+    "chrome.exe",
+    "chromium.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "yandex.exe",
+    "browser.exe",
+    "zen.exe",
+    "librewolf.exe",
+    "waterfox.exe",
+    "floorp.exe",
+    "thorium.exe",
+    "arc.exe",
+];
+
+/// Executable names of the Discord desktop clients. Squirrel's generic
+/// `Update.exe` is deliberately not included.
+pub const DISCORD_PROCESSES: &[&str] = &[
+    "Discord.exe",
+    "DiscordPTB.exe",
+    "DiscordCanary.exe",
+    "DiscordDevelopment.exe",
+];
 
 /// Built-in profile source by name.
 pub fn get(name: &str) -> Option<&'static str> {

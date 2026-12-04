@@ -1,0 +1,8 @@
+# cloudflare-ech - Cloudflare Encrypted Client Hello
+#
+# Scope: the public ("outer") server name Cloudflare puts in the TLS
+# ClientHello when Encrypted Client Hello is used. With ECH the real
+# destination is encrypted, so censors that block ECH match this name;
+# desync has to target it for ECH connections to Cloudflare sites to work.
+
+cloudflare-ech.com

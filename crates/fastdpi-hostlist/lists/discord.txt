@@ -1,0 +1,36 @@
+# discord - Discord (discord.com)
+#
+# Scope: everything the Discord desktop, mobile and web clients need over
+# TLS: website and REST API, the realtime gateway, invites and short links,
+# attachments and the CDN, the media proxy, voice-server signalling,
+# embedded activities and the status page.
+#
+# Every entry also matches its subdomains (gateway.discord.gg,
+# cdn.discordapp.com, media.discordapp.net, ...). Voice and video media
+# themselves travel over UDP to bare IP addresses and carry no host name.
+
+# Website, REST API, client updates
+discord.com
+discordapp.com
+discord.co
+discord.dev
+
+# Invites, gifts, server templates and short links
+discord.gg
+discord.gift
+discord.new
+dis.gd
+
+# CDN, attachments and the media proxy
+discordapp.net
+discordcdn.com
+discord-attachments-uploads-prd.storage.googleapis.com
+
+# Voice-server signalling (region endpoints under discord.media)
+discord.media
+
+# Embedded activities (<application-id>.discordsays.com)
+discordsays.com
+
+# Status page
+discordstatus.com

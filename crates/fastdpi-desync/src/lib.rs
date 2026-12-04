@@ -62,7 +62,12 @@ pub mod presets;
 pub mod strategy;
 
 pub use plan::{DesyncContext, Verdict, apply, effective_ttl, fake_payload, resolve_pos};
-pub use strategy::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, StrategyError, TtlSpec};
+pub use strategy::{
+    Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, StrategyError, TtlSpec,
+};
 
 #[doc(hidden)]
 pub fn _assert_types(_: &Packet, _: &L7) {}
+
+#[cfg(test)]
+mod tests;

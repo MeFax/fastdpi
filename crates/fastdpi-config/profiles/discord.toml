@@ -1,0 +1,61 @@
+# fastdpi built-in profile: discord
+#
+# Only Discord: the desktop clients plus browsers (for discord.com in a
+# tab), only Discord's domains, and voice enabled. Nothing else on the
+# machine is touched, so it combines safely with games and other tools.
+#
+# Keys not listed here use the values documented in the `default` profile.
+
+name = "discord"
+description = "Discord only: Discord clients + browsers, discord list, voice enabled"
+
+[scope]
+mode = "apps"
+apps = [
+  # Stable, Public Test Build, Canary and the development build.
+  "Discord.exe",
+  "DiscordPTB.exe",
+  "DiscordCanary.exe",
+  "DiscordDevelopment.exe",
+  # Popular third-party desktop client.
+  "Vesktop.exe",
+  # Browsers, for Discord on the web.
+  "chrome.exe",
+  "chromium.exe",
+  "msedge.exe",
+  "firefox.exe",
+  "brave.exe",
+  "opera.exe",
+  "vivaldi.exe",
+  "yandex.exe",
+  "browser.exe",
+  "zen.exe",
+  "librewolf.exe",
+  "waterfox.exe",
+  "floorp.exe",
+  "thorium.exe",
+  "arc.exe",
+]
+# Note: Discord's installer/updater is the generic Squirrel `Update.exe`,
+# which many other applications ship under the same name, so it is
+# deliberately not listed. Updates still work: the client downloads them
+# itself through Discord.exe.
+
+[targets]
+all = false
+lists = ["discord"]
+# Stay focused on Discord: do not learn other hosts the browsers visit.
+auto-hostlist = false
+
+[voice]
+# Voice servers are reached over UDP; their IP-discovery and STUN packets
+# are fingerprinted by some DPIs (e.g. TSPU). A burst of low-TTL fakes in
+# front of them breaks that fingerprint without reaching the server.
+enabled = true
+discord = true
+stun = true
+
+# DNS stays off. On networks that also poison Discord's DNS (Turkey), use
+# the `turkey` profile or add:
+#   [dns]
+#   mode = "redirect"

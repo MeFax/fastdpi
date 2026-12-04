@@ -1,0 +1,23 @@
+# twitter - Twitter / X (x.com)
+#
+# Scope: the website and API under both brand names, images, video and
+# static assets, the t.co link shortener and the advertising scripts the
+# site loads.
+#
+# Every entry also matches its subdomains (api.x.com, pbs.twimg.com,
+# video.twimg.com, ...).
+
+# Website and API
+x.com
+twitter.com
+twttr.com
+tweetdeck.com
+
+# Images, video and static assets
+twimg.com
+
+# Link shortener
+t.co
+
+# Advertising and conversion scripts loaded by the site
+ads-twitter.com

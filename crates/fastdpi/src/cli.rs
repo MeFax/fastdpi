@@ -14,7 +14,14 @@ Quick start:
   fastdpi run -p turkey              run in the foreground with a live event log";
 
 #[derive(Debug, Parser)]
-#[command(name = "fastdpi", version, about = ABOUT, after_help = AFTER_HELP, propagate_version = true)]
+#[command(
+    name = "fastdpi",
+    bin_name = "fastdpi",
+    version,
+    about = ABOUT,
+    after_help = AFTER_HELP,
+    propagate_version = true
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -38,12 +45,23 @@ pub struct GlobalArgs {
     pub quiet: bool,
 
     /// Disable colors
-    #[arg(long, global = true, env = "NO_COLOR")]
+    #[arg(
+        long,
+        global = true,
+        env = "NO_COLOR",
+        value_parser = clap::builder::FalseyValueParser::new(),
+        hide_env_values = true
+    )]
     pub no_color: bool,
 
     /// Machine-readable JSON output where supported
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Internal: this process is an elevated relaunch (pauses before its
+    /// console window closes)
+    #[arg(long, global = true, hide = true)]
+    pub relaunched: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -125,14 +143,16 @@ pub struct OffArgs {
 
 #[derive(Debug, Args)]
 pub struct LogsArgs {
-    /// Only show these event kinds (comma separated: desync,drop,success,failure,...)
-    #[arg(long, value_delimiter = ',')]
+    /// Only show these event kinds (comma separated): desync, drop,
+    /// dns-redirect, success, failure, escalated, auto-listed, enabled,
+    /// disabled, paused, resumed, reloaded, plugin-error, error
+    #[arg(long, value_delimiter = ',', value_name = "KINDS")]
     pub kind: Vec<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Profile to run
+    /// Profile to run (default: config.toml default-profile)
     #[arg(short, long)]
     pub profile: Option<String>,
     /// Profile file path instead of a name
@@ -152,9 +172,10 @@ pub struct RunArgs {
 #[derive(Debug, Args)]
 pub struct CheckArgs {
     /// Domains or URLs to check
+    #[arg(value_name = "DOMAIN")]
     pub domains: Vec<String>,
     /// Also check every domain of a built-in or file host list
-    #[arg(short, long)]
+    #[arg(short, long, value_name = "LIST")]
     pub list: Option<String>,
     /// Per-step timeout in seconds
     #[arg(long, default_value_t = 5)]
@@ -176,6 +197,7 @@ pub enum TuneProto {
 #[derive(Debug, Args)]
 pub struct AutoArgs {
     /// Domains that must become reachable (default: discord.com youtube.com)
+    #[arg(value_name = "DOMAIN")]
     pub domains: Vec<String>,
     /// Protocol to tune
     #[arg(long, value_enum, default_value_t = TuneProto::Tls)]
@@ -325,3 +347,7 @@ pub struct DaemonArgs {
     #[arg(short, long)]
     pub profile: Option<String>,
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

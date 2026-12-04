@@ -1,0 +1,19 @@
+# roblox - Roblox (roblox.com)
+#
+# Scope: the Roblox website and the web APIs used by the client, Studio
+# and the mobile apps (*.roblox.com), the asset, thumbnail and installer
+# CDN (*.rbxcdn.com) and other Roblox-operated domains.
+#
+# Every entry also matches its subdomains. In-game traffic goes over UDP
+# to bare IP addresses and carries no host name.
+
+# Website and APIs
+roblox.com
+rbx.com
+robloxlabs.com
+
+# CDN: installers, assets, thumbnails
+rbxcdn.com
+
+# Deep links shared from the apps
+ro.blox.com

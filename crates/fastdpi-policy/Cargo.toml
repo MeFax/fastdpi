@@ -20,3 +20,8 @@ fastdpi-proto.workspace = true
 fastdpi-hostlist.workspace = true
 fastdpi-desync.workspace = true
 fastdpi-config.workspace = true
+
+[dev-dependencies]
+# Validates generated filters with the real WinDivertHelperCompileFilter when
+# a WinDivert.dll is available (the test skips otherwise).
+fastdpi-windivert.workspace = true

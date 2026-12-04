@@ -1,0 +1,182 @@
+# fastdpi built-in profile: default
+#
+# The balanced profile `fastdpi on` starts with. This file is the reference
+# for every profile key: each section lists all of its keys with the value
+# that is used whenever a profile leaves the key out.
+#
+# Design goals:
+#   * work out of the box on the common DPI boxes (TSPU, Turkish ISP DPI,
+#     the usual SNI filters) for the services that are blocked most often;
+#   * touch as little traffic as possible: only hosts on the curated lists,
+#     plus hosts that auto mode has seen being blocked;
+#   * never get in the way of games: anti-cheat protected games pause
+#     fastdpi completely.
+#
+# Customize with `fastdpi profile new <name> --from default` instead of
+# editing a copy of this file: a child profile only lists what it changes.
+
+name = "default"
+description = "Balanced: curated lists + auto-hostlist, fake+disorder for TLS, QUIC blocked for targets"
+
+# Which processes are affected.
+[scope]
+# "global" = every process except `exclude-apps`; "apps" = only `apps`.
+# Global is fine here because only targeted hosts are modified.
+mode = "global"
+# Executable file names, case-insensitive; a trailing * is a prefix
+# wildcard ("Discord*"). Only used when mode = "apps".
+apps = []
+# Never touched, in both modes.
+exclude-apps = []
+
+# Which destinations are affected.
+[targets]
+# true = every hostname (minus `exclude`). Off: unlisted hosts pass untouched.
+all = false
+# Built-in curated lists (`fastdpi lists`) or files under <root>/lists.
+# `common` is the union of the popular blocked services; Discord and
+# YouTube are named explicitly because they are the most frequently blocked
+# or throttled ones.
+lists = ["discord", "youtube", "common"]
+# Inline host patterns, e.g. "example.com" (includes subdomains).
+domains = []
+# Patterns that are never touched, even when listed above.
+exclude = []
+# Smart mode: a host whose TLS handshakes keep failing (RST / no answer /
+# retransmits) is added to the targets automatically.
+auto-hostlist = true
+
+# HTTPS (TLS over TCP): the ClientHello carries the SNI that DPI inspects.
+[tls]
+enabled = true
+ports = "443"
+# Level 0. A low-TTL fake ClientHello (TTL = measured hops - 1, so it
+# expires after the DPI but before the server) desynchronizes the DPI's
+# view, then the real ClientHello is sent as two segments in reverse order
+# (split after byte 2). This is GoodbyeDPI `-5` and works on most DPIs while
+# being invisible to the server.
+strategy = "fake(ttl=auto) disorder(2)"
+# Escalation chain used by auto mode, from gentle to heavy:
+fallback = [
+  # GoodbyeDPI `-9`: fakes the server drops for a wrong sequence number and
+  # a broken checksum, for paths where TTL fakes do not reach the DPI.
+  "fake(fooling=badseq|badsum) disorder(2)",
+  # Every real segment is preceded by an MD5-signed fake of the same size,
+  # the split is in the middle of the SNI so no segment contains it whole.
+  "fakedsplit(midsni, fooling=md5sig)",
+  # Two MD5 fakes, then segments around the SNI in reverse order.
+  "fake(fooling=md5sig, repeat=2) disorder(1, midsni)",
+  # Last resort: a burst of TTL fakes and IP-level fragmentation of the
+  # ClientHello so the SNI is only in the second IP fragment.
+  "fake(ttl=auto, repeat=3) ipfrag(24)",
+]
+
+# Plain HTTP: the Host header is what DPI inspects.
+[http]
+enabled = true
+ports = "80"
+# `Host:` -> `hoSt:` (servers treat header names case-insensitively, naive
+# DPIs do not) and split the request right after the first Host byte.
+strategy = "hostcase split(host+1)"
+fallback = [
+  # Mixed-case host value, no space after the colon, split inside the method.
+  "hostmixcase hostspace split(method+2)",
+  # Bad-checksum fake request in front of the split real one.
+  "fake(fooling=badsum) split(host+1)",
+]
+
+# QUIC (HTTP/3 over UDP). DPI reads the SNI from the Initial packet.
+[quic]
+enabled = true
+ports = "443"
+# "pass" | "block" | "desync". Blocking the Initial for targeted hosts makes
+# browsers fall back to TCP within milliseconds, where the TLS strategies
+# above apply. This is the most reliable option.
+action = "block"
+# Used only when action = "desync".
+strategy = "fake(repeat=6)"
+
+# Voice / RTC over UDP (Discord IP discovery, STUN).
+[voice]
+# Off by default: only needed where voice is blocked (see the `discord`
+# profile).
+enabled = false
+# Discord voice IP-discovery packets.
+discord = true
+# STUN binding requests (WebRTC).
+stun = true
+ports = "19294-19344, 50000-65535"
+# Six low-TTL fakes in front of the first packet of the voice session.
+strategy = "fake(repeat=6, ttl=auto)"
+
+# DNS. Many ISPs answer queries for blocked names with a block page.
+[dns]
+# "off" | "redirect". Redirect rewrites plain UDP/53 queries to `upstream`.
+mode = "off"
+# A resolver on a non-standard port, which ISP DNS interception does not
+# catch (Yandex DNS on 1253).
+upstream = "77.88.8.8:1253"
+# IPv6 upstream; without it IPv6 queries pass untouched.
+# upstream-v6 = "[2a02:6b8::feed:0ff]:1253"
+# Only redirect queries for targeted (and auto-listed) hosts.
+only-targets = true
+
+# Smart mode: per-host escalation along the fallback chains.
+[auto]
+enabled = true
+# Remember what worked per host across restarts (<root>/state/learned.json).
+learn = true
+# Failures within `window` seconds before a host moves one level up.
+fail-threshold = 2
+window = 120
+# A RST right after our ClientHello means the DPI killed the connection.
+reset-is-failure = true
+# The OS retransmitting the ClientHello means it was silently dropped.
+retransmit-is-failure = true
+
+# Anti-cheat safety: kernel anti-cheats may flag packet drivers. While one
+# of these processes runs, fastdpi stops intercepting entirely.
+[anticheat]
+# "off" | "pause"
+mode = "pause"
+# Also stop the WinDivert driver service while paused, so nothing of
+# fastdpi is loaded in the kernel while the game runs.
+unload-driver = true
+# Only processes that run *while a protected game runs* belong here, never
+# always-on services, or fastdpi would stay paused forever.
+processes = [
+  "EasyAntiCheat.exe",
+  "EasyAntiCheat_EOS.exe",
+  "BEService.exe",
+  "BEService_x64.exe",
+  "EAAntiCheat.GameService.exe",
+  "VALORANT-Win64-Shipping.exe",
+  "League of Legends.exe",
+  "FACEIT.exe",
+  "GameMon.des",
+  "GameMon64.des",
+  "xxd-0.xem",
+  "SGuard64.exe",
+]
+# Seconds to wait after the last of them exits before resuming.
+resume-delay = 10
+
+# Lua plugins from <root>/plugins/<name>.lua, loaded in this order.
+[plugins]
+enabled = []
+# Per-plugin settings go into [plugins.settings.<name>] tables.
+
+# Engine tuning. The defaults suit everything from a laptop to a router PC.
+[advanced]
+# Packet worker threads (1-16). Only first-flight packets reach userspace,
+# so two workers are plenty even on gigabit links.
+workers = 2
+# WinDivert queue length (packets, 32-16384) and time (ms, 100-16000).
+queue-length = 8192
+queue-time = 2000
+# TTL for `ttl=auto` fakes while the hop count is still unknown.
+fallback-ttl = 5
+# Tracked flows before the least recently used are evicted.
+max-flows = 65536
+# WinDivert handle priority (-30000..30000); 0 cooperates with other tools.
+priority = 0

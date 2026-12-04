@@ -1,0 +1,13 @@
+# wattpad - Wattpad (wattpad.com)
+#
+# Scope: the website, API, story images and static assets (all under
+# wattpad.com) and the official short-link domain.
+#
+# Every entry also matches its subdomains (www.wattpad.com,
+# api.wattpad.com, img.wattpad.com, ...).
+
+# Website, API, images and static assets
+wattpad.com
+
+# Short links
+w.tt

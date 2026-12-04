@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WINDIVERT_URL: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked -p fastdpi
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}"
+          $dist = "dist\fastdpi-$ver-windows-x64"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          Invoke-WebRequest $env:WINDIVERT_URL -OutFile "$env:RUNNER_TEMP\wd.zip"
+          Expand-Archive "$env:RUNNER_TEMP\wd.zip" -DestinationPath "$env:RUNNER_TEMP\wd"
+          $wd = "$env:RUNNER_TEMP\wd\WinDivert-2.2.2-A"
+          Copy-Item target\release\fastdpi.exe $dist
+          Copy-Item "$wd\x64\WinDivert.dll", "$wd\x64\WinDivert64.sys" $dist
+          Copy-Item "$wd\LICENSE" "$dist\WinDivert-LICENSE.txt"
+          Copy-Item README.md, README.tr.md, LICENSE-MIT, LICENSE-APACHE $dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force "$dist\plugins" | Out-Null
+          Copy-Item plugins\*.lua "$dist\plugins" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$dist\*" -DestinationPath "dist\fastdpi-$ver-windows-x64.zip"
+          Get-FileHash "dist\fastdpi-$ver-windows-x64.zip" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  fastdpi-$ver-windows-x64.zip" } | Out-File -Encoding ascii "dist\SHA256SUMS.txt"
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

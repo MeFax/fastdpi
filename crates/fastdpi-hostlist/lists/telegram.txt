@@ -1,0 +1,28 @@
+# telegram - Telegram (telegram.org)
+#
+# Scope: Telegram Web (web.telegram.org and its per-datacenter
+# subdomains), public t.me-style links, video messages, Telegraph
+# articles, the desktop updater and other Telegram-run sites.
+#
+# Every entry also matches its subdomains. The native apps talk MTProto to
+# bare IP addresses; host lists only cover their TLS/HTTP side.
+
+# Website, Telegram Web and documentation
+telegram.org
+
+# Public links (t.me/<name>)
+t.me
+telegram.me
+telegram.dog
+
+# Video messages and Telegraph articles
+telesco.pe
+telegra.ph
+
+# Desktop client updates
+tdesktop.com
+
+# Telegram-run sites: Fragment marketplace, contests, comments widget
+fragment.com
+contest.com
+comments.app

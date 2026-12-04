@@ -12,3 +12,16 @@ pub mod netstat;
 pub mod pipe;
 pub mod process;
 pub mod service;
+
+mod cmdline;
+#[cfg(windows)]
+mod win;
+
+/// Error returned by every fallible operation on platforms other than Windows.
+#[cfg(not(windows))]
+pub(crate) fn unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this operation is only supported on Windows",
+    )
+}

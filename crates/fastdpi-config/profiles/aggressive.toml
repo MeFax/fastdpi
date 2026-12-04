@@ -1,0 +1,47 @@
+# fastdpi built-in profile: aggressive
+#
+# For heavily filtered networks: every host of every process, several kinds
+# of fake packets in front of a reordered ClientHello, QUIC blocked, voice
+# on, and auto mode escalating after a single failure.
+#
+# It costs a few extra packets per connection and may slow down the first
+# connection to some servers; prefer `default` or `browsers` when they work.
+# Anti-cheat protected games still pause fastdpi (see [anticheat] in the
+# `default` profile).
+#
+# Keys not listed here use the values documented in the `default` profile.
+
+name = "aggressive"
+description = "All hosts, multi-fake + disorder, QUIC blocked, fast escalation"
+
+[targets]
+# Every hostname of every process (scope stays global).
+all = true
+
+[tls]
+# Two TTL fakes and two badseq+badsum fakes cover both kinds of DPI (those
+# that honour TTL and those that only check sequence numbers), then the
+# real ClientHello goes out in reverse order around the SNI.
+strategy = "fake(ttl=auto, repeat=2) fake(fooling=badseq|badsum, repeat=2) disorder(1, midsni)"
+fallback = [
+  # A fooled fake before each real segment, real segments in reverse order.
+  "fakeddisorder(1, midsni, fooling=badseq|md5sig, repeat=2)",
+  # TTL fakes plus data-without-ACK fakes, then a faked split at the SNI.
+  "fake(ttl=auto, repeat=4) fake(fooling=datanoack|badsum) fakedsplit(sni+1, fooling=md5sig)",
+  # Heaviest: fake burst + IP fragmentation of the ClientHello.
+  "fake(ttl=auto, repeat=6) fake(fooling=md5sig, repeat=2) ipfrag(24)",
+]
+
+[http]
+strategy = "hostmixcase hostspace fake(fooling=badsum) disorder(host+1)"
+fallback = ["hostcase fake(ttl=auto, repeat=3) split(method+2)"]
+
+[quic]
+action = "block"
+
+[voice]
+enabled = true
+
+[auto]
+# Escalate after one failure instead of two.
+fail-threshold = 1

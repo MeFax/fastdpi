@@ -15,6 +15,9 @@ pub mod l7;
 pub mod quic;
 pub mod tls;
 
+mod rng;
+mod wire;
+
 pub use l7::{L7, Protocol, inspect};
 
 /// Errors shared by all parsers.

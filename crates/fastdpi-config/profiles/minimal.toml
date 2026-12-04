@@ -1,0 +1,31 @@
+# fastdpi built-in profile: minimal
+#
+# The least invasive profile: no fake packets at all, QUIC untouched, only
+# TCP segmentation of the first request. Use it on networks with simple SNI
+# filters, or to rule out fastdpi when debugging a site.
+#
+# Keys not listed here use the values documented in the `default` profile.
+
+name = "minimal"
+description = "Least invasive: split(1) only, no fake packets, QUIC untouched"
+
+[tls]
+# Splitting the ClientHello after its first byte defeats DPIs that only
+# look at the first segment of a connection.
+strategy = "split(1)"
+# Auto mode only escalates to other fake-free variants.
+fallback = [
+  "split(2)",
+  "split(sni+1)",
+  "disorder(2)",
+  "disorder(1, midsni)",
+]
+
+[http]
+# Split right after the first byte of the Host value; no header tampering.
+strategy = "split(host+1)"
+fallback = ["split(method+2)", "disorder(host+1)"]
+
+[quic]
+# Leave QUIC (HTTP/3) completely alone.
+action = "pass"

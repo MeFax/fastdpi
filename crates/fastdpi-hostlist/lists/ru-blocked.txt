@@ -1,0 +1,46 @@
+# ru-blocked - services commonly reported blocked or throttled in Russia
+#
+# Scope: services under a widely reported nationwide block or throttling.
+# The built-in youtube, discord, twitter and cloudflare-ech lists are
+# appended to this file when fastdpi is built; the entries below are the
+# other services.
+
+# Instagram
+instagram.com
+cdninstagram.com
+instagr.am
+ig.me
+
+# Facebook and Messenger
+facebook.com
+facebook.net
+fb.com
+fb.me
+fbcdn.net
+fbsbx.com
+messenger.com
+m.me
+
+# LinkedIn
+linkedin.com
+licdn.com
+lnkd.in
+
+# Signal (service endpoints, sticker/attachment CDNs, group and user links)
+signal.org
+signal.group
+signal.me
+whispersystems.org
+
+# Viber
+viber.com
+
+# Proton Mail
+proton.me
+protonmail.com
+
+# Tor Project website (bridges and downloads)
+torproject.org
+
+# RuTracker
+rutracker.org

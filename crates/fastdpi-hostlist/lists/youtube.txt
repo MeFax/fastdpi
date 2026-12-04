@@ -1,0 +1,32 @@
+# youtube - YouTube (youtube.com)
+#
+# Scope: the YouTube website and short links, the embedded player, the
+# InnerTube API used by the web, mobile and TV clients, the video stream
+# servers, thumbnails, channel art and avatars.
+#
+# Every entry also matches its subdomains (www.youtube.com, i.ytimg.com,
+# rr1---sn-xxxx.googlevideo.com, ...). Shared Google domains such as
+# googleapis.com or googleusercontent.com are deliberately not listed;
+# only their YouTube-specific hosts are.
+
+# Website, kids site and short links
+youtube.com
+youtu.be
+yt.be
+youtube-nocookie.com
+youtubekids.com
+
+# Video stream servers
+googlevideo.com
+
+# Thumbnails, channel art and avatars
+ytimg.com
+ggpht.com
+yt3.googleusercontent.com
+
+# APIs used by the players and apps
+youtubei.googleapis.com
+youtube.googleapis.com
+youtubeembeddedplayer.googleapis.com
+# Web Anti-Abuse attestation used by the web player
+jnn-pa.googleapis.com

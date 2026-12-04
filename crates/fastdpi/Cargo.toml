@@ -41,6 +41,9 @@ fastdpi-windivert.workspace = true
 fastdpi-sys.workspace = true
 fastdpi-policy.workspace = true
 fastdpi-engine.workspace = true
+# Format-preserving edits of user profiles (`fastdpi plugin enable/disable`).
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 
 [target."cfg(windows)".dependencies]
 windows-service.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Time", "Win32_System_Registry"] }

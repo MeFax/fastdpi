@@ -1,0 +1,12 @@
+# tr-blocked - services commonly reported blocked in Turkey
+#
+# Scope: services under a long-standing, widely reported nationwide
+# access ban. The built-in discord, roblox and wattpad lists are appended
+# to this file when fastdpi is built; the entries below are the other
+# services. Short-lived or regional blocks are deliberately left out.
+
+# Eksi Sozluk
+eksisozluk.com
+
+# Imgur (image hosting; i.imgur.com is covered as a subdomain)
+imgur.com
