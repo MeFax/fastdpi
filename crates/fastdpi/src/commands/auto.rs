@@ -305,15 +305,17 @@ fn outcome_text(outcome: &ProbeOutcome) -> String {
 }
 
 /// What to try when no candidate passed. Every candidate has been tried by
-/// then (the tuner only stops early at a winner), so `--full` cannot help.
+/// then (the tuner only stops early at a winner); `--full` would only run
+/// the probes a candidate skips after its first failure, so it cannot find
+/// a winner either.
 fn no_winner_hint(report: &TuneReport) -> String {
     let tuned = report.targets.iter().filter(|(d, ip)| ip.is_some() && !report.already_ok.contains(d)).count();
     let partial = report.results.iter().any(|r| r.successes > 0);
     let mut hint = String::new();
     if tuned > 1 && partial {
         hint.push_str(
-            "some candidates worked for some of the domains: tune them one at a time (`fastdpi auto DOMAIN`, \
-             then `--base auto` for the next so the first result is kept); ",
+            "a candidate must unblock every domain at once, and some got part of the way: tune the domains one \
+             at a time (`fastdpi auto DOMAIN`, then `--base auto` for the next so the first result is kept); ",
         );
     }
     hint.push_str("if `fastdpi check DOMAIN` reports an IP block, no DPI strategy can help");
