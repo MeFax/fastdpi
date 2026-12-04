@@ -635,7 +635,8 @@ impl Policy {
     }
 
     /// Estimated hop count to `remote`: `initial - observed` where initial is
-    /// the smallest of 64/128/255 that is >= observed. None if never seen.
+    /// the smallest of 64/128 that is >= observed, trusted up to 29 hops as
+    /// GoodbyeDPI does. None if never seen or implausible.
     pub fn hops(&self, remote: IpAddr) -> Option<u8> {
         self.hops.lock().hops(remote)
     }

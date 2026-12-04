@@ -852,6 +852,41 @@ fn sniffed_packets_feed_the_policy() {
     pipeline.on_sniffed(&[1, 2, 3], now);
 }
 
+fn synack(original: &Packet, ttl: u8) -> Packet {
+    TcpPacketBuilder::new(original.dst(), original.src())
+        .seq(5_000_000)
+        .ack(original.tcp().unwrap().seq)
+        .ttl(ttl)
+        .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
+        .build()
+}
+
+#[test]
+fn synacks_take_the_ordered_path_and_set_the_fake_ttl() {
+    let mut p = profile();
+    p.tls.strategy = "fake disorder(2)".into();
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let server = original.dst().ip();
+    // The SYN-ACK is diverted: recorded, then re-injected unchanged, so the
+    // client cannot send its hello before the distance is known.
+    let reply = synack(&original, 111);
+    assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
+    assert_eq!(pipeline.policy.hops(server), Some(17));
+    assert_eq!(
+        crate::runtime::worker_for(reply.as_bytes(), false, 4),
+        crate::runtime::worker_for(original.as_bytes(), true, 4),
+        "the SYN-ACK goes to the worker of its flow"
+    );
+    let packets = sent(run(&pipeline, &original, now));
+    let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+    assert_eq!(fake.info().ttl, 10, "17 hops: GoodbyeDPI's auto-TTL caps at 10");
+    // A SYN-ACK from an unknown distance leaves the estimate alone.
+    let odd = synack(&hello("x.example"), 250);
+    assert!(matches!(pipeline.process(odd.as_bytes(), inbound(), now), Action::Reinject));
+}
+
 #[test]
 fn socket_events_fill_the_owner_table() {
     let pipeline = pipeline_with(profile(), None);

@@ -15,6 +15,8 @@
 //!           or tcp.Payload[0] == 0x44 or tcp.Payload[0] == 0x4F or tcp.Payload[0] == 0x43))
 //!   or (outbound and tcp and (<tls ports> or <http ports>) and tcp.PayloadLength > 0)
 //!                                                         -- continuation segments
+//!   or (inbound and tcp and tcp.Syn and tcp.Ack and (<tls/http ports on tcp.SrcPort>))
+//!                                                         -- SYN-ACKs, for auto-TTL
 //!   or (outbound and udp and <quic ports> and udp.PayloadLength >= 1200
 //!      and udp.Payload[0] >= 0xC0)                                  -- quic action != pass
 //!   or (outbound and udp and udp.DstPort == 53)                     -- dns redirect
@@ -44,6 +46,14 @@
 //! flight is done. The two clauses before it are implied by it; they stay
 //! to spell out what starts a first flight.
 //!
+//! **SYN-ACKs.** `ttl=auto` needs the distance to the server, which the
+//! SYN-ACK's TTL gives. Read on the sniff handle, it raced the ClientHello:
+//! the client answers the SYN-ACK at once, and the hello was often planned
+//! before the sniffer thread had recorded the TTL. Diverted, the SYN-ACK
+//! reaches the client only after the engine recorded it (and re-injected
+//! it), so the hello cannot be sent before. GoodbyeDPI diverts them for the
+//! same reason. It is one packet per connection.
+//!
 //! **Passive DPI** (`advanced.drop-passive-dpi`, GoodbyeDPI `-p`). A
 //! passive DPI box cannot drop packets, so it races the server with a forged
 //! TCP reset (HTTPS and HTTP) or an HTTP 302 redirect to a block page. Those
@@ -54,12 +64,12 @@
 //! (`Location: http://` and `Connection: close`). Private, link-local and
 //! loopback sources are never matched.
 //!
-//! `sniff` (NETWORK layer, SNIFF|RECV_ONLY) collects feedback for auto mode
-//! and auto-TTL; None when TLS and HTTP are both disabled:
+//! `sniff` (NETWORK layer, SNIFF|RECV_ONLY) collects feedback for auto mode;
+//! None when TLS and HTTP are both disabled:
 //!
 //! ```text
 //! inbound and !loopback and tcp and (<tls ports on tcp.SrcPort> or <http ports on tcp.SrcPort>) and (
-//!   (tcp.Syn and tcp.Ack) or tcp.Rst
+//!   tcp.Rst
 //!   or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)
 //!   or (<http ports on tcp.SrcPort> and tcp.PayloadLength > 8 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54))
 //! ```
@@ -150,6 +160,9 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     }
     if let Some(ports) = either(tls, http, "tcp.DstPort") {
         parts.push(format!("(outbound and tcp and {ports} and tcp.PayloadLength > 0)"));
+    }
+    if let Some(ports) = either(tls, http, "tcp.SrcPort") {
+        parts.push(format!("(inbound and tcp and tcp.Syn and tcp.Ack and {ports})"));
     }
     if let Some(ports) = active(p.quic.enabled && p.quic.action != QuicAction::Pass, &p.quic.ports) {
         // Long header (0x80) with the fixed bit (0x40): every QUIC v1/v2
@@ -252,7 +265,7 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>) -> Option<String>
         (None, Some(h)) => src(h),
         (Some(t), Some(h)) => format!("({} or {})", src(t), src(h)),
     };
-    let mut signals = vec!["(tcp.Syn and tcp.Ack)".to_string(), "tcp.Rst".to_string()];
+    let mut signals = vec!["tcp.Rst".to_string()];
     if tls.is_some() {
         signals.push("(tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)".into());
     }
@@ -336,6 +349,30 @@ mod tests {
             p.http.enabled = false;
         });
         assert!(!f.divert.contains("tcp.Rst"));
+    }
+
+    #[test]
+    fn synacks_are_diverted_not_sniffed() {
+        let f = filters(|_| {});
+        assert!(
+            f.divert.contains(
+                "(inbound and tcp and tcp.Syn and tcp.Ack and ((tcp.SrcPort == 443) or (tcp.SrcPort == 80)))"
+            ),
+            "{}",
+            f.divert
+        );
+        let sniff = f.sniff.unwrap();
+        assert!(!sniff.contains("tcp.Syn"), "{sniff}");
+        assert!(balanced(&sniff) && balanced(&f.divert));
+
+        let f = filters(|p| p.http.enabled = false);
+        assert!(f.divert.contains("(inbound and tcp and tcp.Syn and tcp.Ack and (tcp.SrcPort == 443))"));
+        let f = filters(|p| {
+            p.tls.enabled = false;
+            p.http.enabled = false;
+        });
+        assert!(!f.divert.contains("tcp.Syn"));
+        assert_eq!(f.sniff, None);
     }
 
     #[test]

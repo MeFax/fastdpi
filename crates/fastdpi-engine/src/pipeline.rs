@@ -195,9 +195,17 @@ impl Pipeline {
         }
     }
 
-    /// Inbound: replies from the DNS upstream, and what passive DPI forged.
+    /// Inbound: SYN-ACKs (auto-TTL), replies from the DNS upstream, and
+    /// what passive DPI forged.
     fn inbound(&self, bytes: &[u8], info: &PacketInfo, addr: Address, now: Instant) -> Action {
-        if info.is_tcp() {
+        if let Some(tcp) = info.tcp() {
+            if tcp.flags.syn() && tcp.flags.ack() {
+                // Diverted rather than sniffed so the distance is known before
+                // the client can answer with its hello: it sees the SYN-ACK
+                // only once this returns and the packet is re-injected.
+                self.policy.record_synack_ttl(info.src, info.ttl);
+                return Action::Reinject;
+            }
             if self.is_passive_dpi(bytes, info) {
                 bump(&self.counters.passive_dropped);
                 return Action::Drop;

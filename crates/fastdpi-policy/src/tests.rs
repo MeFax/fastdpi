@@ -736,6 +736,16 @@ fn hop_estimates() {
 }
 
 #[test]
+fn implausible_ttls_give_no_estimate() {
+    let policy = policy_with(base_profile());
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    for ttl in [250, 70, 20] {
+        policy.record_synack_ttl(ip, ttl);
+        assert_eq!(policy.hops(ip), None, "ttl {ttl}");
+    }
+}
+
+#[test]
 fn dns_redirection() {
     let policy = policy_with(base_profile());
     assert!(!policy.dns_should_redirect("discord.com"));
