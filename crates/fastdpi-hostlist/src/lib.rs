@@ -460,7 +460,11 @@ fn hint(pattern: &str) -> Option<String> {
 
 /// The pattern on one list-file line, or None for blank and comment lines.
 fn pattern_of_line(line: &str) -> Option<&str> {
-    let line = line.trim();
+    // A byte order mark can start any line, not just the file: lists made
+    // by concatenating files carry one per file. Left in, it made the name
+    // an IDN label of its own, and the file and text loaders disagreed on
+    // how many to drop (found by fuzzing).
+    let line = line.trim_start_matches('\u{feff}').trim();
     if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
         return None;
     }

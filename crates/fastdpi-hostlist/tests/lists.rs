@@ -138,3 +138,20 @@ fn load_file_reports_io_errors_with_the_path() {
     }
     assert!(err.to_string().contains("does-not-exist.txt"));
 }
+
+#[test]
+fn concatenated_lists_keep_their_names() {
+    // `cat a.txt b.txt` of two UTF-8 files with a byte order mark puts the
+    // second one at the start of a line; a doubled one is a file saved
+    // twice with a BOM. Found by fuzzing: the mark became part of the name,
+    // and loading from a file or from text disagreed.
+    let text = "\u{feff}\u{feff}first.example\n\u{feff}second.example\n";
+    let path = temp_file("concatenated.txt", text.as_bytes());
+    let mut from_file = HostList::new();
+    from_file.load_file(&path).expect("load");
+    let mut from_text = HostList::new();
+    from_text.extend_from_str(text);
+    for hosts in [&from_file, &from_text] {
+        assert_eq!(hosts.patterns(), ["first.example", "second.example"]);
+    }
+}
