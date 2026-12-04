@@ -1,0 +1,5 @@
+# Cloudflare Encrypted Client Hello. With ECH the cleartext (outer) SNI of
+# every ECH-enabled Cloudflare site is this public name, so censors that
+# block ECH match on it. Desyncing it lets ECH connections through while
+# the real host name stays encrypted.
+cloudflare-ech.com

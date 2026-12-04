@@ -1,0 +1,7 @@
+# Roblox: site, APIs, game and asset CDN, test environments and share
+# links. Subdomains match automatically.
+roblox.com
+rbxcdn.com
+rbx.com
+robloxlabs.com
+ro.blox.com

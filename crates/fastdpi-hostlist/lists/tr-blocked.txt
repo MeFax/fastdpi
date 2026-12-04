@@ -1,0 +1,10 @@
+# Services commonly blocked in Turkey. builtin.rs appends the discord,
+# roblox and wattpad lists (all blocked there since 2024) after these.
+# Ekşi Sözlük
+eksisozluk.com
+# WikiLeaks
+wikileaks.org
+# Tor Project (website, bridge distribution)
+torproject.org
+# Grindr
+grindr.com

@@ -1,0 +1,13 @@
+# Twitter / X: site, short links, media and static assets, ads scripts,
+# status page and live video. Subdomains match automatically.
+x.com
+twitter.com
+t.co
+twimg.com
+twttr.com
+ads-twitter.com
+tweetdeck.com
+twitterstat.us
+# Periscope infrastructure still serves X live video.
+pscp.tv
+periscope.tv

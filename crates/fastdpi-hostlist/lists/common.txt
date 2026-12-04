@@ -1,0 +1,3 @@
+# common: the popular services in one list. builtin.rs appends the discord,
+# youtube, twitter, telegram and roblox lists to this header at compile
+# time, so it never drifts from them.

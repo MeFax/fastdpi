@@ -1,0 +1,46 @@
+# Services commonly blocked or throttled in Russia. builtin.rs appends the
+# youtube, discord, twitter, telegram, roblox and cloudflare-ech lists
+# after these.
+# Facebook and Messenger
+facebook.com
+facebook.net
+fb.com
+fb.me
+fbcdn.net
+fbsbx.com
+messenger.com
+m.me
+# Instagram
+instagram.com
+cdninstagram.com
+instagr.am
+# WhatsApp
+whatsapp.com
+whatsapp.net
+wa.me
+# LinkedIn
+linkedin.com
+licdn.com
+lnkd.in
+# Signal
+signal.org
+signal.me
+signal.group
+signal.art
+whispersystems.org
+# Viber
+viber.com
+# Tor Project
+torproject.org
+# RuTracker
+rutracker.org
+# ntc.party (censorship circumvention forum)
+ntc.party
+# News
+meduza.io
+tvrain.tv
+bbc.com
+bbc.co.uk
+bbci.co.uk
+dw.com
+svoboda.org

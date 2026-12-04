@@ -10,3 +10,4 @@ authors.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+rustc-hash = "2"

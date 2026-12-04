@@ -1,0 +1,12 @@
+# YouTube: site, short links, embeds, thumbnails and avatars, the video
+# CDN and the API used by the apps. Subdomains match automatically.
+youtube.com
+youtu.be
+youtube-nocookie.com
+youtubekids.com
+ytimg.com
+ggpht.com
+googlevideo.com
+youtubei.googleapis.com
+youtube.googleapis.com
+yt3.googleusercontent.com
