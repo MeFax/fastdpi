@@ -276,6 +276,86 @@ fn event_bus_is_lossy_and_drops_departed_subscribers() {
     assert!(!bus.has_subscribers());
 }
 
+fn passive_profile(on: bool) -> Profile {
+    let mut p = profile();
+    p.advanced.drop_passive_dpi = on;
+    p
+}
+
+const CLIENT: &str = "10.0.0.2:50000";
+
+/// This host, in the address family of `remote`.
+fn client_for(remote: &str) -> SocketAddr {
+    if addr(remote).is_ipv6() { addr("[2a02:6b8::2]:50000") } else { addr(CLIENT) }
+}
+
+fn reset_from(src: &str, ip_id: u16) -> Packet {
+    let flags = TcpFlags(TcpFlags::RST | TcpFlags::ACK);
+    TcpPacketBuilder::new(addr(src), client_for(src)).flags(flags).ip_id(ip_id).build()
+}
+
+fn redirect_from(src: &str, ip_id: u16) -> Packet {
+    let body = "HTTP/1.1 302 Found\r\nLocation: http://blocked.example/\r\nConnection: close\r\n\r\n";
+    TcpPacketBuilder::new(addr(src), client_for(src)).ip_id(ip_id).payload(body).build()
+}
+
+#[test]
+fn passive_dpi_resets_and_redirects_are_dropped_when_enabled() {
+    let on = pipeline_with(passive_profile(true), None);
+    let off = pipeline_with(passive_profile(false), None);
+    let now = Instant::now();
+    let drop = |p: &Pipeline, packet: &Packet| matches!(p.process(packet.as_bytes(), false, now), Action::Drop);
+
+    assert!(drop(&on, &reset_from("1.2.3.4:443", 0)));
+    assert!(drop(&on, &reset_from("1.2.3.4:80", 0xF)));
+    assert!(!drop(&on, &reset_from("1.2.3.4:443", 0x10)), "a real stack's ID");
+    assert!(!drop(&on, &reset_from("1.2.3.4:8443", 1)), "not a TLS/HTTP port");
+    assert!(!drop(&on, &reset_from("192.168.1.10:443", 1)), "the LAN");
+    assert!(!drop(&on, &reset_from("[2a00:1450::1]:443", 1)), "resets only over IPv4");
+    assert!(!drop(&off, &reset_from("1.2.3.4:443", 0)), "off by default");
+
+    assert!(drop(&on, &redirect_from("1.2.3.4:80", 1)));
+    assert!(!drop(&on, &redirect_from("1.2.3.4:80", 0x1234)));
+    assert!(!drop(&on, &redirect_from("1.2.3.4:443", 1)), "redirects only from HTTP ports");
+    assert!(!drop(&off, &redirect_from("1.2.3.4:80", 1)));
+    let v6 = redirect_from("[2a00:1450::1]:80", 0);
+    assert!(drop(&on, &v6), "IPv6 with flow label 0");
+    let mut labelled = v6.into_bytes();
+    labelled[1] |= 0x01;
+    assert!(!matches!(on.process(&labelled, false, now), Action::Drop), "IPv6 with a flow label");
+    let ok = TcpPacketBuilder::new(addr("1.2.3.4:80"), addr(CLIENT))
+        .ip_id(1)
+        .payload("HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n")
+        .build();
+    assert!(!drop(&on, &ok), "a relative redirect is the site's own");
+    assert_eq!(on.counters.snapshot().passive_dropped, 4);
+}
+
+#[test]
+fn forged_resets_are_no_feedback() {
+    let pipeline = pipeline_with(passive_profile(true), None);
+    let now = Instant::now();
+    let packet = hello("discord.com");
+    pipeline.process(packet.as_bytes(), true, now);
+    let from_server = |ip_id: u16| {
+        TcpPacketBuilder::new(packet.dst(), packet.src()).flags(TcpFlags(TcpFlags::RST)).ip_id(ip_id).build()
+    };
+    pipeline.on_sniffed(from_server(3).as_bytes(), now);
+    assert_eq!(pipeline.policy.stats().failures, 0, "dropped, so not the server's answer");
+    pipeline.on_sniffed(from_server(0x5151).as_bytes(), now);
+    assert_eq!(pipeline.policy.stats().failures, 1);
+}
+
+#[test]
+fn passive_dpi_option_needs_a_tcp_rule() {
+    let mut p = Profile::default();
+    p.advanced.drop_passive_dpi = true;
+    assert!(p.validate().unwrap().iter().all(|w| !w.contains("drop-passive-dpi")));
+    p.tls.enabled = false;
+    p.http.enabled = false;
+    assert!(p.validate().unwrap().iter().any(|w| w.contains("drop-passive-dpi")));
+}
+
 #[test]
 fn pipeline_never_panics_on_random_input() {
     let pipeline = pipeline_with(profile(), None);

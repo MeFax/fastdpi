@@ -42,6 +42,7 @@ pub(crate) struct Counters {
     pub voice: AtomicU64,
     pub errors: AtomicU64,
     pub panics: AtomicU64,
+    pub passive_dropped: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -65,6 +66,7 @@ impl Counters {
             voice: get(&self.voice),
             errors: get(&self.errors),
             panics: get(&self.panics),
+            passive_dropped: get(&self.passive_dropped),
             ..Stats::default()
         }
     }
@@ -91,8 +93,15 @@ impl Pipeline {
         let info = *packet.info();
 
         if !outbound {
-            // The only inbound packets diverted are replies from the DNS
+            // Inbound: what passive DPI forged, and replies from the DNS
             // upstream.
+            if info.is_tcp() {
+                if self.is_passive_dpi(bytes, &info) {
+                    bump(&self.counters.passive_dropped);
+                    return Action::Drop;
+                }
+                return Action::Reinject;
+            }
             let restored = self.dns.load().as_ref().and_then(|dns| dns.restore_reply(&packet, now));
             return restored.map_or(Action::Reinject, |p| Action::Send(vec![p]));
         }
@@ -175,6 +184,11 @@ impl Pipeline {
         }
     }
 
+    fn is_passive_dpi(&self, bytes: &[u8], info: &PacketInfo) -> bool {
+        let profile = self.policy.profile();
+        profile.profile.advanced.drop_passive_dpi && crate::passive::is_injected(bytes, info, &profile.profile)
+    }
+
     fn dns_query(&self, packet: &Packet, now: Instant) -> Action {
         let Some(dns) = self.dns.load_full() else { return Action::Reinject };
         let Ok(question) = fastdpi_proto::dns::parse_query(packet.payload()) else { return Action::Reinject };
@@ -255,6 +269,11 @@ impl Pipeline {
         let Some(tcp) = info.tcp() else { return };
         if tcp.flags.syn() && tcp.flags.ack() {
             self.policy.record_synack_ttl(info.src, info.ttl);
+            return;
+        }
+        // What passive DPI forged is dropped on the divert handle and must
+        // not count as the server's answer either.
+        if self.is_passive_dpi(bytes, info) {
             return;
         }
         let payload = packet.payload();

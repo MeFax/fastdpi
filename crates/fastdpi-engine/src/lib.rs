@@ -9,7 +9,8 @@
 //!   packet is processed inside `catch_unwind`; on panic or any error the
 //!   original packet is re-injected unchanged, so the engine can never black
 //!   hole traffic. Outbound DNS queries / inbound DNS replies are handled by
-//!   the DNS redirector instead of the policy.
+//!   the DNS redirector instead of the policy; inbound resets and redirects
+//!   forged by passive DPI are dropped when `advanced.drop-passive-dpi` is on.
 //! * **sniffer** – `recv` on the *sniff* handle (SNIFF|RECV_ONLY): SYN-ACK
 //!   TTLs → `Policy::record_synack_ttl`, RST / ServerHello / HTTP response →
 //!   `Policy::on_signal`.
@@ -50,6 +51,7 @@ pub mod dns;
 mod events;
 pub mod flows;
 mod guard;
+mod passive;
 mod pipeline;
 mod runtime;
 
@@ -138,6 +140,8 @@ pub struct Stats {
     pub voice: u64,
     pub errors: u64,
     pub panics: u64,
+    /// Resets and redirects forged by passive DPI that were dropped.
+    pub passive_dropped: u64,
     pub successes: u64,
     pub failures: u64,
     pub escalations: u64,
