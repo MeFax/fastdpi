@@ -4,9 +4,18 @@ Fast, profile-driven, pluggable DPI circumvention engine for Windows, written in
 
 fastdpi works around deep packet inspection (DPI) that blocks sites by their
 name, in the same family as [zapret](https://github.com/bol-van/zapret) and
-[GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI). It runs locally,
-needs no server or VPN, and only touches the first packets of the
-connections it targets: everything else stays in the kernel fast path.
+[GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI). It runs locally and
+needs no server or VPN. Its kernel filter diverts to it every outbound TCP
+segment that carries data to the profile's TLS and HTTP ports (443 and 80
+by default) and the SYN-ACKs that answer them, plus outbound QUIC Initials
+(blocked by default), and DNS queries, voice-chat probes or forged resets
+when the profile turns those features on. Only the first flight of each
+connection (its ClientHello or HTTP request head) is parsed and, for the
+hosts the profile targets, desynced; every other diverted segment goes back
+unchanged after one flow-table lookup. Inbound data, other ports, other UDP
+traffic and loopback stay in the kernel fast path (auto mode reads copies
+of a few server packets, such as resets and ServerHellos, without holding
+them).
 
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
   silent drops, IP blocks and HTTP block pages apart, without admin rights.
