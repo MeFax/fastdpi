@@ -572,9 +572,10 @@ discord.com failed with fake(ttl=auto) disorder(2) (connection reset by peer) fr
 - **Plugins decide about traffic.** A plugin can pass, drop or desync any
   connection it is shown. It can also log what it sees: host names, programs,
   process IDs and addresses. Only enable plugins you have read.
-- **The default data directory is admin-only.** Elevated commands (`on`, `run`,
-  `auto`, `driver install`, `driver remove`, `service install`) lock
-  `%ProgramData%\fastdpi` down before they use it: everything gets Administrators
+- **The data directory is admin-only.** Elevated commands (`on`, `run`,
+  `auto`, the `profile` and `plugin` commands that change something, `driver
+  install`, `driver remove`, `service install`) lock `%ProgramData%\fastdpi`, or
+  the directory `--home` names, down before they use it: everything gets Administrators
   as its owner, SYSTEM and Administrators have full control, and Users can read and
   execute, except in `state` and `logs`, which only SYSTEM and Administrators can
   read. Links planted in the directory are removed. Standard users can read
@@ -582,18 +583,18 @@ discord.com failed with fake(ttl=auto) disorder(2) (connection reset by peer) fr
   cannot add or change plugins.
 - **Each plugin is checked before it loads.** Before the engine loads a profile,
   it checks every plugin the profile enables: no junction, symbolic link or other
-  reparse point on the way, and, in the default directory or for the service, no
-  account other than administrators able to change it. A plugin that fails the
+  reparse point on the way, and no account other than administrators able to
+  change it. A plugin that fails the
   check keeps the profile from loading (see
   [troubleshooting](troubleshooting.md#links-in-the-data-directory)).
-- **`--home` and `FASTDPI_HOME`.** A data directory chosen this way keeps the
-  permissions you gave it, but links are refused there too. Elevated commands
-  load its plugins with administrator rights and only warn when other accounts
-  can change them, so whoever can write there can run code as an administrator;
-  `fastdpi service install` refuses to install while that is true.
-  `FASTDPI_HOME` in your user environment reaches the programs you elevate.
+- **`--home` and `FASTDPI_HOME`.** A data directory chosen this way is locked
+  down like the default one before an elevated command loads its plugins.
+  Elevated commands refuse it instead when other accounts could put another
+  folder in its place (a folder above it lets them delete or rename what is
+  in it, as every folder in a user profile does), or when it holds anything
+  besides fastdpi's own files. `FASTDPI_HOME` in your user environment
+  reaches the programs you elevate.
 - **Logs name hosts.** Plugin log lines go to the engine log file under
-  `<data dir>\logs`. In the default data directory only administrators can read
-  it; in a `--home` directory, whoever its permissions allow. Log no more than you
+  `<data dir>\logs`, which only administrators can read. Log no more than you
   need. For problems with the engine itself, see
   [troubleshooting](troubleshooting.md).

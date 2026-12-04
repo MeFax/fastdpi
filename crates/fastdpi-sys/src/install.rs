@@ -28,6 +28,14 @@ pub fn program_data() -> io::Result<PathBuf> {
     imp::program_data()
 }
 
+/// The folder Windows runs from (`C:\Windows`), as the kernel reports it
+/// (`GetSystemWindowsDirectoryW`), never `%SystemRoot%` or `%windir%` from
+/// the caller's environment, which a user's own settings reach in the
+/// programs they elevate. `Unsupported` off Windows.
+pub fn windows_dir() -> io::Result<PathBuf> {
+    imp::windows_dir()
+}
+
 /// Expands `%SystemDrive%`, `%SystemRoot%` and `%windir%` (any case) in
 /// `defined` with `windows` (`C:\Windows`) and its drive; `None` when another
 /// variable is left, or the result is not an absolute drive path.
@@ -123,7 +131,7 @@ mod imp {
 
     /// The folder Windows runs from, as the kernel reports it (not
     /// `%SystemRoot%`).
-    fn windows_dir() -> io::Result<PathBuf> {
+    pub(super) fn windows_dir() -> io::Result<PathBuf> {
         let mut buffer = vec![0u16; 260];
         loop {
             let capacity = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
@@ -256,6 +264,10 @@ mod imp {
     }
 
     pub(super) fn program_data() -> io::Result<PathBuf> {
+        Err(crate::unsupported())
+    }
+
+    pub(super) fn windows_dir() -> io::Result<PathBuf> {
         Err(crate::unsupported())
     }
 

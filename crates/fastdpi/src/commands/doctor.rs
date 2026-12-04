@@ -106,7 +106,14 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     });
 
     // What the next elevated start would have to repair (or refuse).
-    if elevated && !ctx.home_explicit && root.is_dir() {
+    // A `--home` directory may be refused outright (see `prepare_data_dir`).
+    let refused = (elevated && ctx.home_explicit && root.is_dir())
+        .then(|| crate::ctx::check_chosen_home(root).err())
+        .flatten()
+        .map(|e| crate::error::report(&e));
+    if let Some(refusal) = refused {
+        findings.push(finding("data security", Level::Fail, refusal.message, refusal.hint.as_deref()));
+    } else if elevated && root.is_dir() {
         findings.push(match fastdpi_sys::datadir::audit(root, &crate::datadir::LAYOUT) {
             Ok(problems) if problems.is_empty() => finding(
                 "data security",

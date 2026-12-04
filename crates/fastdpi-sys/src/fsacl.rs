@@ -88,6 +88,16 @@ pub fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
     imp::writable_by_non_admins(path)
 }
 
+/// [`writable_by_non_admins`] for the folders above `path` only, which need
+/// not exist (the nearest one that does and every folder above it are
+/// checked): the first account other than SYSTEM, Administrators and
+/// TrustedInstaller that could delete, rename or re-permission one of them,
+/// and so put a folder of its choice where `path` is. Nothing is said about
+/// `path` itself. `Unsupported` off Windows.
+pub fn ancestors_writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
+    imp::ancestors_writable_by_non_admins(path)
+}
+
 /// True when `path` itself, not what it may lead to, is a reparse point:
 /// a junction, symbolic link or mount point, or another kind such as a cloud
 /// placeholder whose contents a program supplies on access. Off Windows: a
@@ -500,10 +510,22 @@ mod imp {
         }
     }
 
+    pub(super) fn ancestors_writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
+        let absolute = std::path::absolute(path)?;
+        let Some(nearest) = absolute.ancestors().skip(1).find(|folder| folder.exists()) else { return Ok(None) };
+        walk_up(&std::fs::canonicalize(nearest)?, Role::Ancestor)
+    }
+
     pub(super) fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
         let canonical = std::fs::canonicalize(path)?;
-        let mut role = if std::fs::metadata(&canonical)?.is_dir() { Role::Dir } else { Role::File };
-        let mut current = Some(canonical.as_path());
+        let role = if std::fs::metadata(&canonical)?.is_dir() { Role::Dir } else { Role::File };
+        walk_up(&canonical, role)
+    }
+
+    /// Judges `canonical` in `role`, and every folder above it as an
+    /// ancestor (the volume root as such).
+    fn walk_up(canonical: &Path, mut role: Role) -> io::Result<Option<Exposure>> {
+        let mut current = Some(canonical);
         while let Some(object) = current {
             let parent = object.parent();
             let effective = if role == Role::Ancestor && parent.is_none() { Role::Root } else { role };
@@ -725,6 +747,25 @@ mod imp {
             let _ = std::fs::remove_dir_all(&dir);
             assert!(writable_by_non_admins(&file).is_err(), "missing paths are errors");
         }
+
+        #[test]
+        fn folders_above_a_path_are_judged_on_their_own() {
+            // The user running the tests owns the temp folder: it could
+            // move a data directory there away and put another in its place.
+            let below_temp = std::env::temp_dir().join("fastdpi-missing-home").join("fastdpi");
+            let exposure = ancestors_writable_by_non_admins(&below_temp).unwrap().expect("the temp folder is exposed");
+            assert!(!exposure.path.ends_with("fastdpi-missing-home"), "missing folders are skipped: {exposure}");
+            // Nobody but administrators can replace what is below Windows
+            // or %ProgramData%, even though users may create folders in the
+            // latter; the path itself is not judged.
+            let windows = crate::install::windows_dir().unwrap();
+            assert_eq!(
+                ancestors_writable_by_non_admins(&windows.join("System32").join("no-such-folder")).unwrap(),
+                None
+            );
+            let program_data = crate::install::program_data().unwrap();
+            assert_eq!(ancestors_writable_by_non_admins(&program_data.join("fastdpi")).unwrap(), None);
+        }
     }
 }
 
@@ -739,6 +780,10 @@ mod imp {
     }
 
     pub(super) fn writable_by_non_admins(_: &Path) -> io::Result<Option<Exposure>> {
+        Err(crate::unsupported())
+    }
+
+    pub(super) fn ancestors_writable_by_non_admins(_: &Path) -> io::Result<Option<Exposure>> {
         Err(crate::unsupported())
     }
 }

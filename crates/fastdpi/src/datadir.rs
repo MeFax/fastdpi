@@ -1,20 +1,21 @@
 //! The data directory as the elevated engine uses it.
 //!
 //! [`Ctx::prepare_data_dir`](crate::ctx::Ctx::prepare_data_dir) locks the
-//! default data directory down ([`fastdpi_sys::datadir::secure`]): links
-//! planted in it are removed, other accounts may only read its public part,
-//! and `state` and `logs` (which name the hosts users connect to) are
-//! readable by SYSTEM and administrators only.
+//! data directory down before anything elevated uses it
+//! ([`fastdpi_sys::datadir::secure`]): links planted in it are removed,
+//! other accounts may only read its public part, and `state` and `logs`
+//! (which name the hosts users connect to) are readable by SYSTEM and
+//! administrators only. That includes a directory chosen with `--home` or
+//! `FASTDPI_HOME`, which is refused instead when a folder above it lets
+//! other accounts replace it, or when it holds anything but a data
+//! directory's files ([`foreign_entries`]).
 //!
 //! [`EngineFiles`] then checks every file before the engine gets it: the
 //! configuration, every user profile, the plugins and host lists the
 //! profile names, the learned state and the folders for logs and the driver.
-//! Nothing may be reached through a link or another reparse point; for the
-//! default directory, and for the service, nothing may be changeable by
-//! other accounts either. A directory chosen with `--home` is the user's
-//! choice: its permissions only produce a warning
-//! ([`crate::install::elevated_location_warnings`]), unless the service
-//! runs from it.
+//! Nothing may be reached through a link or another reparse point, and in
+//! an elevated process (or the service) nothing may be changeable by other
+//! accounts either.
 
 use crate::ctx::Ctx;
 use crate::error::Failure;
@@ -27,6 +28,35 @@ use std::sync::Arc;
 /// read.
 pub const LAYOUT: Layout<'static> =
     Layout { dirs: &["profiles", "plugins", "lists", "state", "logs", "driver"], private: &["state", "logs"] };
+
+/// True for a name that belongs at the top of a data directory: the
+/// [`LAYOUT`] folders, `config.toml`, the daemon's start-failure record, and
+/// the temporary files of a write that was interrupted (`.<name>.<…>.tmp`).
+pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let known = LAYOUT.dirs.iter().copied().chain(["config.toml", crate::host::START_ERROR_FILE]);
+    known.into_iter().any(|known| name.eq_ignore_ascii_case(known))
+        || (name.starts_with('.') && name.to_ascii_lowercase().ends_with(".tmp"))
+}
+
+/// The entries at the top of `root` that are not part of a data directory
+/// ([`is_data_dir_entry`]), sorted; none when `root` does not exist.
+pub fn foreign_entries(root: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut foreign = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if !is_data_dir_entry(&name) {
+            foreign.push(name.to_string_lossy().into_owned());
+        }
+    }
+    foreign.sort();
+    Ok(foreign)
+}
 
 /// Checked access to what the engine loads from the data directory.
 #[derive(Debug, Clone)]
@@ -186,6 +216,25 @@ mod tests {
         assert_eq!(names, LAYOUT.dirs);
         assert!(LAYOUT.private.iter().all(|p| LAYOUT.dirs.contains(p)));
         assert_eq!(paths.learned_file().parent(), Some(paths.state_dir().as_path()));
+    }
+
+    #[test]
+    fn only_data_directory_entries_belong_at_the_top() {
+        for name in ["profiles", "Plugins", "state", "config.toml", "daemon-error.json", ".config.toml.0123.tmp"] {
+            assert!(is_data_dir_entry(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "Documents", ".git", "config.toml.bak", "desktop.ini"] {
+            assert!(!is_data_dir_entry(std::ffi::OsStr::new(name)), "{name}");
+        }
+        let home = temp_home("foreign");
+        assert_eq!(foreign_entries(&home.join("missing")).unwrap(), Vec::<String>::new());
+        Paths::with_root(&home).ensure().unwrap();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        assert_eq!(foreign_entries(&home).unwrap(), Vec::<String>::new());
+        std::fs::write(home.join("notes.txt"), "").unwrap();
+        std::fs::create_dir(home.join("Photos")).unwrap();
+        assert_eq!(foreign_entries(&home).unwrap(), ["Photos", "notes.txt"]);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

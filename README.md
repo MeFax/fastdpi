@@ -113,14 +113,19 @@ rights, so keep it where only administrators can change it:
   if they match the pinned SHA-256 hashes and sit in a folder non-administrators
   cannot change; copies next to the executable in a user folder are ignored.
 - `--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
-  you choose, and elevated `on`, `run` and `auto` then load its profiles and
-  Lua plugins with administrator rights without locking it down: links are
-  refused there, but other accounts' write access only gets a warning.
-  `FASTDPI_HOME` in your user environment reaches the programs you elevate,
-  too. Only point them at a folder that nothing you do not trust can
-  change. `fastdpi service install` refuses a `--home` folder unless only
-  administrators can change it and read its `state` and `logs`; create it
-  from an elevated terminal, so that no other account ever had it open.
+  you choose. Elevated commands treat it like the default one: they lock it
+  down (or rebuild it) before they use it, so afterwards your own account
+  changes it from an elevated terminal too. They refuse it, without
+  changing anything, when a folder above it lets other accounts delete or
+  rename what is in it, since they could then put another folder in its
+  place (any folder in your user profile does), or when it holds anything
+  besides fastdpi's own files. `FASTDPI_HOME` in your user environment
+  reaches the programs you elevate, too.
+- Every write to the data directory, including the learned state the
+  engine saves every 30 seconds, goes to a new file with a random name
+  that then replaces the old one through checked handles, and deletes go
+  through checked handles too: a link that appears in the meantime is
+  refused, never followed.
 - Every user signed in to the PC can see `status`. Seeing which hosts the
   engine handles (`logs`, and `learned` while it runs) and changing it
   (`on`, `off` with or without `--unload`, `toggle`, `use`, `reload`,

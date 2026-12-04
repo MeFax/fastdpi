@@ -146,9 +146,11 @@ pub fn exe_exposure() -> Option<Exposure> {
 }
 
 /// What makes running this binary with administrator rights unsafe: the
-/// executable, or a `--home` data directory (profiles and plugins), can be
-/// changed by other accounts, whose programs could then take over those
-/// rights.
+/// executable can be changed by other accounts, whose programs could then
+/// take over those rights; or a `--home` data directory (profiles and
+/// plugins) can, which the elevated process locks down first, or refuses
+/// when a folder above it lets other accounts replace it
+/// ([`Ctx::prepare_data_dir`]).
 pub fn elevated_location_warnings(ctx: &Ctx) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(exposure) = exe_exposure() {
@@ -161,9 +163,15 @@ pub fn elevated_location_warnings(ctx: &Ctx) -> Vec<String> {
         && ctx.paths.root.is_dir()
         && let Ok(Some(exposure)) = fsacl::writable_by_non_admins(&ctx.paths.root)
     {
+        let next = if matches!(fsacl::ancestors_writable_by_non_admins(&ctx.paths.root), Ok(None)) {
+            "fastdpi restricts it to administrators before it runs with their rights (change it from an elevated \
+             terminal afterwards)"
+        } else {
+            "fastdpi refuses to run with administrator rights from it, because other accounts could put another \
+             folder in its place"
+        };
         warnings.push(format!(
-            "the data directory {} can be changed by other accounts ({exposure}); the engine loads its profiles \
-             and plugins with administrator rights",
+            "the data directory {} can be changed by other accounts ({exposure}); {next}",
             ctx.paths.root.display()
         ));
     }

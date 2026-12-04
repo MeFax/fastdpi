@@ -472,8 +472,8 @@ If a game still complains:
 - The data directory is read-only for standard users on purpose: edit
   profiles and plugins elevated. In the default data directory `state` and
   `logs` are not even readable without elevation. `--home` /
-  `FASTDPI_HOME` is passed to the elevated window explicitly, and the
-  elevated engine trusts that folder as it is (see
+  `FASTDPI_HOME` is passed to the elevated window explicitly, and that
+  folder gets the same treatment there (see
   [Links in the data directory](#links-in-the-data-directory)).
 - `fastdpi runs with administrator rights from a folder other accounts can
   change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
@@ -501,10 +501,11 @@ there would let whoever made it choose what the engine loads. fastdpi
 therefore never follows a junction, symbolic link, mount point or other
 reparse point inside it.
 
-- **The default directory** (`%ProgramData%\fastdpi`) is locked down
-  before elevated code uses it: by `on`, `run`, `auto`, `driver install`,
-  `driver remove`, `service install`, the service itself, and an elevated
-  `learned` that reads the state file. Junctions, symbolic links and mount
+- **The data directory** (`%ProgramData%\fastdpi`, or the one `--home`
+  names) is locked down before elevated code uses it: by `on`, `run`,
+  `auto`, the `profile` and `plugin` commands that change something,
+  `driver install`, `driver remove`, `service install`, the service
+  itself, and an elevated `learned` that reads the state file. Junctions, symbolic links and mount
   points are removed, only the link, never what it points to: `removed X
   from the data directory: it was a link to somewhere else (what it
   pointed to was not touched)`. A second name of a hard-linked file is
@@ -549,23 +550,32 @@ reparse point inside it.
   and `driver` folders. A link on the way is refused with `refusing to use
   the data directory: X is a junction, symbolic link or other reparse
   point; fastdpi does not follow those in its data directory (replace it
-  with a plain file or folder)`. In the default directory, and for the
-  service, so is a file that other accounts can change. Switching profiles
-  and `reload` go through the same checks. A linked `logs` folder only
-  costs the log file: the engine starts without one.
-- **A `--home` directory** (or `FASTDPI_HOME`) keeps the permissions you
-  gave it and is neither locked down nor rebuilt: links are refused there
-  too, but an elevated `on`, `run` or `auto` loads its profiles and
-  plugins with administrator rights even when other accounts can change
-  them, with only a warning (`the data directory X can be changed by
-  other accounts ...`). `FASTDPI_HOME` set in your user environment
-  reaches the programs you elevate as well. The service only runs from a
-  `--home` directory that administrators alone can change, and whose
-  `state` and `logs` only they can read; create it from an elevated
-  terminal, so no other account ever had it open, since fastdpi does not
-  rebuild it.
-- Profile commands that read or write a user profile, `plugin new` and
-  saving `config.toml` refuse links as well, for every user.
+  with a plain file or folder)`. With administrator rights, so is a file
+  that other accounts can change. Switching profiles and `reload` go
+  through the same checks. A linked `logs` folder only costs the log file:
+  the engine starts without one.
+- **A `--home` directory** (or `FASTDPI_HOME`) is locked down, or rebuilt,
+  like the default one. Before anything changes, elevated commands refuse
+  it when a folder above it lets other accounts delete or rename what is
+  in it, which no permissions on the directory itself can stop: `refusing
+  to use the data directory X with administrator rights: BUILTIN\Users
+  can delete or rename what is in Y, so another account could put a
+  folder of its choice in its place`. Every folder in a user profile is
+  like that for its owner, so choose a folder created from an elevated
+  terminal (under `%ProgramData%`, say), or leave `--home` out. They also
+  refuse a folder holding anything but fastdpi's own files, which they
+  would otherwise restrict to administrators: `refusing to use X as the
+  data directory: it holds Y, which is not part of one ...`. `FASTDPI_HOME`
+  set in your user environment reaches the programs you elevate as well.
+  Without elevation, `on`, `run` and `auto` warn about such a folder before
+  they ask for rights (`the data directory X can be changed by other
+  accounts ...`).
+- Profile commands that read or write a user profile, the plugin commands
+  and saving `config.toml` refuse links as well, for every user. Every
+  write, the learned state the engine saves every 30 seconds included,
+  goes to a new file with a random name that replaces the old one through
+  checked handles, and deletes go through checked handles: a link that
+  appears meanwhile is refused, never followed.
 
 To fix it, replace the link with a plain folder or file holding the same
 content, from an elevated terminal. `fastdpi doctor`, run elevated, lists

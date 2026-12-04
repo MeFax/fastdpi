@@ -6,7 +6,7 @@ use crate::error::Failure;
 use anyhow::Context as _;
 use fastdpi_config::{GeneralConfig, Paths, ProfileStore};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Overrides the control pipe name (tests and side-by-side installs).
 pub const PIPE_ENV: &str = "FASTDPI_PIPE";
@@ -73,24 +73,34 @@ impl Ctx {
     }
 
     /// True when everything the engine loads from the data directory must
-    /// be changeable by administrators only: the default directory, which
-    /// [`prepare_data_dir`](Self::prepare_data_dir) locks down, and any
-    /// directory the service runs from.
+    /// be changeable by administrators only: the default directory, any
+    /// directory an elevated process uses (which
+    /// [`prepare_data_dir`](Self::prepare_data_dir) locks down, `--home`
+    /// included) and any directory the service runs from.
     pub fn protected_data(&self) -> bool {
-        !self.home_explicit || self.service
+        !self.home_explicit || self.service || fastdpi_sys::admin::is_elevated()
     }
 
-    /// Creates the data directory layout. When elevated and using the
-    /// default location (`%ProgramData%\fastdpi`), also locks it down
+    /// Creates the data directory layout. When elevated, also locks it down
     /// ([`fastdpi_sys::datadir::secure`]): links planted in it are removed,
     /// only administrators may change anything, and only they may read the
     /// learned state and the logs. Failing that, nothing elevated may use
-    /// it. A directory chosen with `--home` is left as the user set it up,
-    /// apart from links, which are refused everywhere.
+    /// it.
+    ///
+    /// A directory chosen with `--home` or `FASTDPI_HOME` gets the same,
+    /// since an administrator's engine loads its profiles and plugins and
+    /// rewrites its learned state: it is refused instead, before anything
+    /// changes, when a folder above it lets another account move it away
+    /// and put its own in its place, or when it holds anything but a data
+    /// directory's files (fastdpi does not lock down a folder with other
+    /// contents).
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
         let root = &self.paths.root;
-        if !fastdpi_sys::admin::is_elevated() || self.home_explicit {
+        if !fastdpi_sys::admin::is_elevated() {
             return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
+        }
+        if self.home_explicit {
+            check_chosen_home(root)?;
         }
         // `secure` creates a missing root itself, with its final permissions
         // from the start: one created here would inherit what
@@ -125,6 +135,17 @@ impl Ctx {
         }
         if secured.changed {
             tracing::info!("secured the data directory {} ({} files rewritten)", root.display(), secured.refreshed);
+        }
+        if self.home_explicit {
+            // Folders `secure` created above it inherit what their parent
+            // passes on: the whole path is judged once more.
+            match fastdpi_sys::fsacl::writable_by_non_admins(root) {
+                Ok(None) => {}
+                Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
+                Err(e) => {
+                    return Err(Failure::new(format!("cannot check who can change {}: {e}", root.display())).into());
+                }
+            }
         }
         Ok(())
     }
@@ -175,6 +196,53 @@ impl Ctx {
     }
 }
 
+/// Refuses a data directory chosen with `--home` that an elevated process
+/// must not lock down and use: one in a folder that lets another account
+/// move it away and put its own in its place (no permissions on the
+/// directory itself can prevent that), or one that holds anything but a
+/// data directory's files. Changes nothing.
+pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
+    match fastdpi_sys::fsacl::ancestors_writable_by_non_admins(root) {
+        Ok(None) => {}
+        Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
+        Err(e) => return Err(Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()),
+    }
+    let foreign = crate::datadir::foreign_entries(root)
+        .map_err(|e| Failure::new(format!("cannot list the data directory {}: {e}", root.display())))?;
+    if let Some(first) = foreign.first() {
+        let more = match foreign.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        return Err(Failure::new(format!(
+            "refusing to use {} as the data directory: it holds {first}{more}, which is not part of one, and \
+             fastdpi restricts its data directory to administrators before it runs with their rights",
+            root.display()
+        ))
+        .hint(
+            "point --home (or FASTDPI_HOME) at a folder of its own, empty or missing, or leave it out to use \
+             %ProgramData%\\fastdpi",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The refusal of a `--home` directory that another account could replace
+/// or change.
+fn exposed_home(root: &Path, exposure: &fastdpi_sys::fsacl::Exposure) -> anyhow::Error {
+    Failure::new(format!(
+        "refusing to use the data directory {} with administrator rights: {exposure}, so another account could \
+         put a folder of its choice in its place",
+        root.display()
+    ))
+    .hint(
+        "choose a --home (or FASTDPI_HOME) in a folder only administrators can change, such as one created from \
+         an elevated terminal under %ProgramData%, or leave it out to use %ProgramData%\\fastdpi",
+    )
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +260,22 @@ mod tests {
         assert_eq!(args[0], "--home");
         assert_eq!(PathBuf::from(&args[1]), ctx.paths.root);
         assert_eq!(args[2], "-v");
+    }
+
+    #[test]
+    fn chosen_homes_that_others_could_replace_are_refused_untouched() {
+        // The temp folder belongs to the user running the tests, who could
+        // move a data directory there away and put another in its place.
+        let home = crate::server::tests::temp_home("chosen-home");
+        std::fs::write(home.join("notes.txt"), "mine").unwrap();
+        let err = check_chosen_home(&home.join("fastdpi")).unwrap_err();
+        let report = crate::error::report(&err);
+        assert!(report.message.starts_with("refusing to use the data directory"), "{}", report.message);
+        assert!(report.message.contains("put a folder of its choice in its place"), "{}", report.message);
+        assert!(report.hint.unwrap().contains("--home"));
+        assert!(!home.join("fastdpi").exists(), "nothing was created");
+        assert!(Ctx::new(global(None)).protected_data(), "the default directory is always protected");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
