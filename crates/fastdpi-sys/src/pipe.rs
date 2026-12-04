@@ -13,10 +13,30 @@
 //! The interactive-user grant leaves out `FILE_CREATE_PIPE_INSTANCE` (which
 //! `GW` would include), so a standard user cannot add a rogue server
 //! instance to the daemon's pipe; the pipe's owner keeps full access so a
-//! non-elevated server (tests) can still create its own instances. Clients
-//! connect with identification-level impersonation only: enough for the
-//! server to read who the client is ([`PipeStream::peer_token`]), not to act
-//! as the client.
+//! non-elevated server (tests) can still create its own instances.
+//!
+//! # Who the client is
+//!
+//! The server reads the client's account and elevation from the token it
+//! may impersonate ([`PipeStream::peer_token`]), and only believes a token
+//! at impersonation level. Any program can get identification-level tokens
+//! of identities it does not hold: the elevated "linked" token of its own
+//! administrator account, or one of any account through an S4U logon. A
+//! client that let the server see such a token would pass for an elevated
+//! administrator or the engine's controller. Windows refuses that today (a
+//! thread impersonating one fails the access check when it opens the pipe,
+//! and its writes fail with `ERROR_BAD_IMPERSONATION_LEVEL` under dynamic
+//! tracking), but nothing documents it; a token at impersonation level, on
+//! the other hand, only programs that already have the rights can raise one
+//! to.
+//!
+//! Clients therefore allow impersonation ([`PipeStream::connect`]), with
+//! dynamic tracking: Windows captures the token only when the client first
+//! writes, and the server cannot impersonate before it has read something,
+//! while clients write nothing before they have verified the server
+//! ([`PipeStream::verify_server`]). A verified server runs as SYSTEM, as an
+//! elevated administrator or as the client's own account, and gains nothing
+//! from acting as the client.
 //!
 //! # Squatting
 //!
@@ -174,6 +194,10 @@ pub struct PipeStream {
 impl PipeStream {
     /// Connects to a server, waiting up to `timeout` for a free instance.
     /// `NotFound` when no server is running.
+    ///
+    /// The server may impersonate the client, which it needs to believe who
+    /// the client is (see the module docs): verify it with
+    /// [`verify_server`](Self::verify_server) before writing anything.
     pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeStream> {
         Ok(PipeStream { inner: imp::Stream::connect(&full_name(name), timeout)? })
     }
@@ -189,16 +213,19 @@ impl PipeStream {
         self.inner.peer_pid()
     }
 
-    /// Who the client is: the account and elevation of the token it opened
-    /// the pipe with, captured by the system at connect time (so, unlike
-    /// [`peer_pid`](Self::peer_pid), not fooled by PID reuse). Server side
-    /// only (`Unsupported` on a client's stream).
+    /// Who the client is: the account and elevation of the token the system
+    /// captured for it (so, unlike [`peer_pid`](Self::peer_pid), not fooled
+    /// by PID reuse). Server side only (`Unsupported` on a client's stream).
+    ///
+    /// Only a token the client allowed impersonation with counts
+    /// (`PermissionDenied` otherwise): an identification-level token may be
+    /// one the client does not hold (see the module docs).
     ///
     /// Windows only lets the server identify the client once something has
     /// been read from the pipe (`ERROR_CANNOT_IMPERSONATE` before). The
-    /// calling thread impersonates the client at identification level for
-    /// the duration of the call; if it cannot revert, the process aborts
-    /// rather than continue under the client's identity.
+    /// calling thread impersonates the client for the duration of the call;
+    /// if it cannot revert, the process aborts rather than continue under
+    /// the client's identity.
     pub fn peer_token(&self) -> io::Result<PeerToken> {
         self.inner.peer_token()
     }
@@ -326,10 +353,14 @@ mod imp {
         ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
         ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, HANDLE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, RevertToSelf, SECURITY_IMPERSONATION_LEVEL, SecurityImpersonation, TOKEN_QUERY,
+        TokenImpersonationLevel,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_WRITE_DATA,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
+        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_CONTEXT_TRACKING, SECURITY_EFFECTIVE_ONLY,
+        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -363,6 +394,12 @@ mod imp {
     /// What a client needs, and no more: the interactive-user ACE above must
     /// cover it.
     const CLIENT_ACCESS: u32 = GENERIC_READ | FILE_WRITE_DATA;
+    /// How a client lets the server see it (see the module docs):
+    /// impersonation, so its identity can be believed; dynamic tracking, so
+    /// the token is captured when the client writes (after verifying the
+    /// server), not when it connects; enabled groups and privileges only.
+    const CLIENT_QOS: u32 =
+        SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION | SECURITY_CONTEXT_TRACKING | SECURITY_EFFECTIVE_ONLY;
 
     fn closed_error() -> io::Error {
         io::Error::new(io::ErrorKind::ConnectionAborted, "pipe listener closed")
@@ -569,12 +606,17 @@ mod imp {
         }
 
         pub(crate) fn connect(name: &str, timeout: Duration) -> io::Result<Self> {
+            Self::connect_with(name, timeout, CLIENT_QOS)
+        }
+
+        /// [`connect`](Self::connect) with the security quality of service
+        /// flags `qos` (tests play clients that allow less).
+        fn connect_with(name: &str, timeout: Duration, qos: u32) -> io::Result<Self> {
             let wide_name = wide(name);
             let deadline = Instant::now().checked_add(timeout);
             loop {
                 // SAFETY: NUL-terminated name; the handle is taken over right
-                // away. SECURITY_IDENTIFICATION keeps the server from acting
-                // as this client.
+                // away.
                 let pipe = unsafe {
                     owned_handle(CreateFileW(
                         wide_name.as_ptr(),
@@ -582,7 +624,7 @@ mod imp {
                         0,
                         ptr::null(),
                         OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                        FILE_FLAG_OVERLAPPED | qos,
                         ptr::null_mut(),
                     ))
                 };
@@ -644,7 +686,7 @@ mod imp {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "only the server can identify its peer"));
             }
             // SAFETY: valid server-side pipe handle. The thread runs with the
-            // client's identification-level token until RevertToSelf below.
+            // client's token until RevertToSelf below.
             if unsafe { ImpersonateNamedPipeClient(self.pipe.as_raw_handle()) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -666,6 +708,14 @@ mod imp {
             // SAFETY: OpenThreadToken succeeded, so `token` is a valid handle
             // that only we hold.
             let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            // A copy at the level the thread impersonated at, which is the
+            // level the client allowed and its own token supported.
+            if impersonation_level(&token)? < SecurityImpersonation {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the client allowed only identification, so its token may be one it does not hold",
+                ));
+            }
             Ok(PeerToken { user_sid: token_user_sid(&token)?, elevated: token_elevated(&token)? })
         }
 
@@ -821,6 +871,28 @@ mod imp {
             }
             Ok(transferred as usize)
         }
+    }
+
+    /// TokenImpersonationLevel of an impersonation token opened with
+    /// TOKEN_QUERY.
+    fn impersonation_level(token: &OwnedHandle) -> io::Result<SECURITY_IMPERSONATION_LEVEL> {
+        let mut level: SECURITY_IMPERSONATION_LEVEL = 0;
+        let mut returned = 0u32;
+        // SAFETY: the buffer is a SECURITY_IMPERSONATION_LEVEL of exactly the
+        // size passed.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenImpersonationLevel,
+                (&raw mut level).cast(),
+                size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(level)
     }
 
     /// Time left until `deadline`, or `TimedOut` once it has passed.
@@ -1009,6 +1081,141 @@ mod imp {
             assert_eq!(identity.pid, Some(std::process::id()));
             assert_eq!(identity.token, Some(PeerToken { user_sid: me.clone(), elevated }));
             server.join().unwrap();
+        }
+
+        /// A server that serves one client: reads a few bytes, then says
+        /// who [`Stream::peer_token`] takes the client for.
+        fn identify_one(name: &str) -> thread::JoinHandle<io::Result<PeerToken>> {
+            let listener = Listener::bind(name, None).unwrap();
+            thread::spawn(move || {
+                let mut stream = listener.accept()?;
+                let mut buf = [0u8; 4];
+                stream.read(&mut buf)?;
+                stream.peer_token()
+            })
+        }
+
+        fn pipe_name(tag: &str) -> String {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            super::super::full_name(&format!("fastdpi-{tag}-test-{}-{n}", std::process::id()))
+        }
+
+        #[test]
+        fn clients_are_identified_by_the_token_they_hold() {
+            let name = pipe_name("peer");
+            let server = identify_one(&name);
+            let mut client = Stream::connect(&name, Duration::from_secs(5)).unwrap();
+            client.write(b"ping").unwrap();
+            let me = crate::admin::current_user_sid().unwrap();
+            assert_eq!(
+                server.join().unwrap().unwrap(),
+                PeerToken { user_sid: me, elevated: crate::admin::is_elevated() }
+            );
+        }
+
+        #[test]
+        fn clients_that_allow_only_identification_are_not_identified() {
+            for qos in [
+                SECURITY_SQOS_PRESENT | windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION,
+                SECURITY_SQOS_PRESENT
+                    | windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION
+                    | SECURITY_CONTEXT_TRACKING,
+            ] {
+                let name = pipe_name("identification");
+                let server = identify_one(&name);
+                let mut client = Stream::connect_with(&name, Duration::from_secs(5), qos).unwrap();
+                client.write(b"ping").unwrap();
+                let err = server.join().unwrap().unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{qos:#x}: {err}");
+            }
+        }
+
+        /// Identification-level tokens any program can get: this process's
+        /// own, copied at that level, and the elevated linked token of an
+        /// administrator account running without elevation (when there is
+        /// one: the attack the server must not fall for).
+        fn borrowed_tokens() -> Vec<(&'static str, OwnedHandle)> {
+            use windows_sys::Win32::Security::{
+                DuplicateTokenEx, SecurityIdentification, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN,
+                TokenImpersonation, TokenLinkedToken,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+            let mut tokens = Vec::new();
+            let mut own: HANDLE = ptr::null_mut();
+            // SAFETY: pseudo-handle of this process; `own` receives a handle.
+            assert_ne!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own) }, 0);
+            // SAFETY: the call succeeded, so `own` is a handle only we hold.
+            let own = unsafe { OwnedHandle::from_raw_handle(own) };
+            let mut copy: HANDLE = ptr::null_mut();
+            // SAFETY: valid token handle opened with TOKEN_DUPLICATE; `copy`
+            // receives a new handle.
+            let ok = unsafe {
+                DuplicateTokenEx(
+                    own.as_raw_handle(),
+                    TOKEN_IMPERSONATE | TOKEN_QUERY,
+                    ptr::null(),
+                    SecurityIdentification,
+                    TokenImpersonation,
+                    &mut copy,
+                )
+            };
+            assert_ne!(ok, 0);
+            // SAFETY: the call succeeded, so `copy` is a handle only we hold.
+            tokens.push(("own token at identification level", unsafe { OwnedHandle::from_raw_handle(copy) }));
+            let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: ptr::null_mut() };
+            let mut returned = 0u32;
+            // SAFETY: the buffer is a TOKEN_LINKED_TOKEN of exactly the size
+            // passed; on success it holds a new handle.
+            let ok = unsafe {
+                GetTokenInformation(
+                    own.as_raw_handle(),
+                    TokenLinkedToken,
+                    (&raw mut linked).cast(),
+                    size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                    &mut returned,
+                )
+            };
+            if ok != 0 && !linked.LinkedToken.is_null() {
+                // SAFETY: the call succeeded, so the handle is ours.
+                tokens.push(("linked token", unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) }));
+            }
+            tokens
+        }
+
+        #[test]
+        fn tokens_a_client_only_borrowed_are_not_believed() {
+            use windows_sys::Win32::Foundation::ERROR_BAD_IMPERSONATION_LEVEL;
+            use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+            use windows_sys::Win32::System::Threading::SetThreadToken;
+            for (what, token) in borrowed_tokens() {
+                let name = pipe_name("borrowed");
+                let server = identify_one(&name);
+                // Dynamic tracking: the token the thread impersonates when
+                // it writes is the one the server sees.
+                let qos = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | SECURITY_CONTEXT_TRACKING;
+                let mut client = Stream::connect_with(&name, Duration::from_secs(5), qos).unwrap();
+                // SAFETY: the current thread and a valid impersonation token
+                // handle; reverted right after the write.
+                assert_ne!(unsafe { SetThreadToken(ptr::null(), token.as_raw_handle()) }, 0, "{what}");
+                let written = client.write(b"ping");
+                // SAFETY: plain call; ends the impersonation started above.
+                assert_ne!(unsafe { RevertToSelf() }, 0);
+                match written {
+                    // Current Windows versions refuse to capture it at all.
+                    Err(e) if e.raw_os_error() == Some(ERROR_BAD_IMPERSONATION_LEVEL as i32) => {
+                        drop(client);
+                        assert!(server.join().unwrap().is_err(), "{what}: nothing was read");
+                    }
+                    Err(e) => panic!("{what}: {e}"),
+                    // Where they do not, the server refuses to believe it.
+                    Ok(_) => {
+                        let err = server.join().unwrap().expect_err(what);
+                        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{what}: {err}");
+                    }
+                }
+            }
         }
 
         #[test]

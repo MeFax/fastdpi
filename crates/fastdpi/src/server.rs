@@ -591,8 +591,9 @@ impl Connection {
     }
 }
 
-/// The client's account and elevation, `None` when they cannot be read
-/// (the client is then treated as unprivileged).
+/// The client's account and elevation, `None` when they cannot be read or
+/// may not be believed, because the client allowed only identification
+/// (see [`fastdpi_sys::pipe`]): the client is then treated as unprivileged.
 fn identify(stream: &PipeStream) -> Option<PeerToken> {
     match stream.peer_token() {
         Ok(token) => Some(token),
