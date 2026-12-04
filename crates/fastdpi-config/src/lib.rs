@@ -551,8 +551,8 @@ pub struct AntiCheatConfig {
 
 impl Default for AntiCheatConfig {
     /// mode pause, unload-driver true, resume-delay 10, processes = the
-    /// known kernel anti-cheat user-mode components (EasyAntiCheat*,
-    /// BEService*, vgc.exe, FACEIT*, EAAntiCheat*, ...), see
+    /// known kernel anti-cheat user-mode components and protected games
+    /// (EasyAntiCheat*, BEService*, VALORANT, FACEIT, EAAntiCheat*, ...), see
     /// [`builtin::ANTICHEAT_PROCESSES`].
     fn default() -> Self {
         Self {
