@@ -16,6 +16,14 @@ pub enum Marker {
     MidHost,
     EndHost,
     Method,
+    /// Start of the second-level domain in the TLS server name or the HTTP
+    /// Host (`youtube` in `www.youtube.com`, `example` in `example.com.tr`);
+    /// see [`second_level_domain`].
+    Sld,
+    /// Middle of the second-level domain.
+    MidSld,
+    /// End of the second-level domain: the byte after its last character.
+    EndSld,
 }
 
 /// A position inside a payload: marker plus signed offset.
@@ -36,7 +44,7 @@ impl Pos {
 
 impl Marker {
     /// Every named marker with its text form (`Abs` has none).
-    const NAMED: [(Marker, &'static str); 8] = [
+    const NAMED: [(Marker, &'static str); 11] = [
         (Marker::Sni, "sni"),
         (Marker::MidSni, "midsni"),
         (Marker::EndSni, "endsni"),
@@ -45,6 +53,9 @@ impl Marker {
         (Marker::MidHost, "midhost"),
         (Marker::EndHost, "endhost"),
         (Marker::Method, "method"),
+        (Marker::Sld, "sld"),
+        (Marker::MidSld, "midsld"),
+        (Marker::EndSld, "endsld"),
     ];
 
     /// Text form; empty for [`Marker::Abs`].
@@ -57,7 +68,51 @@ impl Marker {
     }
 }
 
-/// Text forms: `2`, `-5`, `sni`, `sni+1`, `midsni-2`, `endhost`, `method+2`.
+/// Two-label public suffixes under which names are registered, so that
+/// the second-level domain of `example.com.tr` is `example`, not `com`.
+/// Covers the common country code suffixes; anything else counts as a
+/// one-label TLD.
+#[rustfmt::skip]
+const TWO_LABEL_SUFFIXES: &[&str] = &[
+    // Turkey
+    "av.tr", "bbs.tr", "bel.tr", "biz.tr", "com.tr", "dr.tr", "edu.tr", "gen.tr", "gov.tr", "info.tr", "k12.tr",
+    "name.tr", "net.tr", "org.tr", "pol.tr", "tel.tr", "tsk.tr", "tv.tr", "web.tr",
+    // United Kingdom
+    "ac.uk", "co.uk", "gov.uk", "ltd.uk", "me.uk", "net.uk", "nhs.uk", "org.uk", "plc.uk", "police.uk", "sch.uk",
+    // Elsewhere
+    "com.ar", "com.au", "net.au", "org.au", "edu.au", "gov.au", "com.az", "com.br", "net.br", "org.br", "gov.br",
+    "com.cn", "net.cn", "org.cn", "com.co", "com.cy", "com.eg", "com.gr", "com.hk", "co.id", "co.il", "co.in",
+    "net.in", "org.in", "ac.jp", "co.jp", "go.jp", "ne.jp", "or.jp", "co.ke", "co.kr", "or.kr", "com.mx",
+    "com.my", "com.ng", "co.nz", "com.ph", "com.pk", "com.pl", "com.sa", "com.sg", "co.th", "com.tw", "com.ua",
+    "com.vn", "co.za",
+];
+
+/// Byte range of the second-level domain in a host name: the label in
+/// front of the public suffix. The suffix is the last label, or the last
+/// two for the known two-label suffixes (`com.tr`, `co.uk`, `com.br`, ...).
+/// A compact heuristic, not the Public Suffix List.
+///
+/// `www.youtube.com` → `youtube`; `api.example.com.tr` → `example`;
+/// `com.tr` → `com`. None for a single label, an IP address, an empty
+/// label in that position or a name that is not ASCII. A trailing dot is
+/// ignored.
+pub fn second_level_domain(host: &str) -> Option<std::ops::Range<usize>> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if !host.is_ascii() || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let label_start = |end: usize| host[..end].rfind('.').map_or(0, |dot| dot + 1);
+    let mut end = host.rfind('.')?;
+    let mut start = label_start(end);
+    if start > 0 && TWO_LABEL_SUFFIXES.iter().any(|s| s.eq_ignore_ascii_case(&host[start..])) {
+        end = start - 1;
+        start = label_start(end);
+    }
+    (start < end).then_some(start..end)
+}
+
+/// Text forms: `2`, `-5`, `sni`, `sni+1`, `midsni-2`, `endhost`, `method+2`,
+/// `midsld`.
 impl FromStr for Pos {
     type Err = StrategyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -98,7 +153,7 @@ fn parse_pos(s: &str) -> Result<Pos, String> {
     };
     let marker = Marker::from_name(name).ok_or_else(|| {
         format!(
-            "unknown position '{s}' (expected a number or sni, midsni, endsni, sniext, host, midhost, endhost, method)"
+            "unknown position '{s}' (expected a number or sni, midsni, endsni, sniext, host, midhost, endhost,              method, sld, midsld, endsld)"
         )
     })?;
     Ok(Pos::marker(marker, offset))

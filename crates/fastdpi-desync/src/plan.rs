@@ -341,19 +341,21 @@ pub fn resolve_pos(pos: &Pos, l7: &L7, payload_len: usize) -> Option<usize> {
 
 /// Payload offset a named marker points at, before its `+N`/`-N`.
 fn marker_offset(marker: Marker, l7: &L7) -> Option<usize> {
-    // (start, len) of the TLS server name or the HTTP Host value.
-    let (start, len, ext) = match l7 {
+    // (start, len) of the TLS server name or the HTTP Host value, and the
+    // name itself (lowercased, same bytes otherwise).
+    let (start, len, ext, name) = match l7 {
         L7::Tls(hello) => {
             let sni = hello.sni.as_ref()?;
-            (sni.offset, sni.len, Some(sni.ext_offset))
+            (sni.offset, sni.len, Some(sni.ext_offset), Some(sni.host.as_str()))
         }
         L7::Http(request) => {
             if marker == Marker::Method {
                 return Some(0);
             }
             // The Host line plays the role the server_name extension plays
-            // in TLS.
-            (request.host_value_offset?, request.host_value_len, request.host_line_offset)
+            // in TLS. The parsed name is the start of the raw value, which
+            // may go on with ":port".
+            (request.host_value_offset?, request.host_value_len, request.host_line_offset, request.host.as_deref())
         }
         _ => return None,
     };
@@ -362,6 +364,14 @@ fn marker_offset(marker: Marker, l7: &L7) -> Option<usize> {
         Marker::MidSni | Marker::MidHost => Some(start + len / 2),
         Marker::EndSni | Marker::EndHost => Some(start + len),
         Marker::SniExt => ext,
+        Marker::Sld | Marker::MidSld | Marker::EndSld => {
+            let sld = crate::strategy::second_level_domain(name?).filter(|sld| sld.end <= len)?;
+            Some(match marker {
+                Marker::Sld => start + sld.start,
+                Marker::MidSld => start + sld.start + sld.len() / 2,
+                _ => start + sld.end,
+            })
+        }
         Marker::Method | Marker::Abs => None,
     }
 }
