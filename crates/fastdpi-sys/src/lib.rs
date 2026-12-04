@@ -8,6 +8,7 @@ pub mod admin;
 pub mod console;
 pub mod fsacl;
 pub mod hotkey;
+pub mod install;
 pub mod netstat;
 pub mod pipe;
 pub mod process;

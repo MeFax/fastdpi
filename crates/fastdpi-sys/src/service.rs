@@ -72,31 +72,53 @@ pub fn install(opts: &InstallOptions<'_>) -> io::Result<()> {
     imp::install(opts)
 }
 
+/// The command line a service is registered with (its `ImagePath`), or
+/// `None` when it is not installed. Needs no elevation.
+pub fn command_line(name: &str) -> io::Result<Option<String>> {
+    imp::command_line(name)
+}
+
+/// The program a service command line starts: the quoted part, or for an
+/// unquoted line everything up to and including the first `.exe` (the SCM
+/// tries shorter space-separated prefixes too, which is why unquoted paths
+/// with spaces are unsafe), else the first word.
+pub fn program_path(command_line: &str) -> std::path::PathBuf {
+    let line = command_line.trim_start();
+    if let Some(quoted) = line.strip_prefix('"') {
+        return quoted.split('"').next().unwrap_or_default().into();
+    }
+    let lower = line.to_ascii_lowercase();
+    match lower.find(".exe") {
+        Some(end) => line[..end + 4].into(),
+        None => line.split_whitespace().next().unwrap_or_default().into(),
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{InstallOptions, ServiceState};
     use crate::cmdline;
-    use crate::win::{last_error, os_error, wide};
+    use crate::win::{from_wide_ptr, last_error, os_error, wide};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::thread;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        ERROR_DUPLICATE_SERVICE_NAME, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL,
-        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
-        TRUE,
+        ERROR_DUPLICATE_SERVICE_NAME, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE, TRUE,
     };
     use windows_sys::Win32::Storage::FileSystem::DELETE;
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-        OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT,
-        SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
-        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_STOP,
-        SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG,
-        SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
-        SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED,
-        SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART,
+        SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+        SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+        SERVICE_CONTROL_STOP, SERVICE_DEMAND_START, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+        SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
+        SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+        SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
     };
 
     /// Service Control Manager handle, closed on drop.
@@ -244,6 +266,34 @@ mod imp {
         Ok(())
     }
 
+    pub(super) fn command_line(name: &str) -> io::Result<Option<String>> {
+        let Some(service) = open_service(name, SERVICE_QUERY_CONFIG)? else {
+            return Ok(None);
+        };
+        let mut needed = 0u32;
+        // SAFETY: a size query with no buffer; only `needed` is written.
+        if unsafe { QueryServiceConfigW(service.0, ptr::null_mut(), 0, &mut needed) } == 0
+            && last_error() != ERROR_INSUFFICIENT_BUFFER
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // u64 units keep the structure (pointers first) aligned.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>()).max(1)];
+        let len = (buffer.len() * size_of::<u64>()) as u32;
+        // SAFETY: the buffer holds `len` bytes, at least `needed`.
+        if unsafe { QueryServiceConfigW(service.0, buffer.as_mut_ptr().cast(), len, &mut needed) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: on success the buffer starts with a QUERY_SERVICE_CONFIGW
+        // whose strings point into the same buffer.
+        let config = unsafe { &*buffer.as_ptr().cast::<QUERY_SERVICE_CONFIGW>() };
+        if config.lpBinaryPathName.is_null() {
+            return Ok(Some(String::new()));
+        }
+        // SAFETY: a NUL-terminated string inside `buffer`, which is alive.
+        Ok(Some(unsafe { from_wide_ptr(config.lpBinaryPathName) }.to_string_lossy().into_owned()))
+    }
+
     pub(super) fn install(opts: &InstallOptions<'_>) -> io::Result<()> {
         // The SCM resolves relative paths against System32.
         let executable = std::path::absolute(opts.executable)?;
@@ -354,6 +404,34 @@ mod imp {
     pub(super) fn install(_: &InstallOptions<'_>) -> io::Result<()> {
         Err(crate::unsupported())
     }
+
+    pub(super) fn command_line(_: &str) -> io::Result<Option<String>> {
+        Err(crate::unsupported())
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn program_paths_are_taken_from_command_lines() {
+        let cases = [
+            (
+                r#""C:\Program Files\fastdpi\fastdpi.exe" service-run --profile x"#,
+                r"C:\Program Files\fastdpi\fastdpi.exe",
+            ),
+            (r#"  "C:\a b\x.exe""#, r"C:\a b\x.exe"),
+            (r"C:\Program Files\fastdpi\fastdpi.EXE service-run", r"C:\Program Files\fastdpi\fastdpi.EXE"),
+            (r"C:\Windows\system32\svchost.exe -k netsvcs", r"C:\Windows\system32\svchost.exe"),
+            (r"\SystemRoot\System32\drivers\x.sys", r"\SystemRoot\System32\drivers\x.sys"),
+            ("", ""),
+        ];
+        for (line, program) in cases {
+            assert_eq!(program_path(line), Path::new(program), "{line}");
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -378,6 +456,13 @@ mod tests {
     #[test]
     fn windivert_query_does_not_fail() {
         query(WINDIVERT_SERVICE).unwrap();
+    }
+
+    #[test]
+    fn command_lines_of_installed_services_are_readable() {
+        let line = command_line("EventLog").unwrap().expect("EventLog is installed");
+        assert!(program_path(&line).to_string_lossy().to_ascii_lowercase().ends_with("svchost.exe"), "{line}");
+        assert_eq!(command_line(MISSING).unwrap(), None);
     }
 
     #[test]
