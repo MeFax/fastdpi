@@ -74,6 +74,14 @@ fn exercise(input: &[u8], rng: &mut Rng) {
     let _ = dns::parse_header(input);
     let _ = dns::parse_query(input);
     let _ = dns::parse_response_addrs(input);
+    if let Ok(tc) = dns::truncated_response(input, Some(1232)) {
+        assert_eq!(dns::extensions(&tc).map(|e| e.udp_size.map(|(size, _)| size)), Ok(Some(1232)));
+    }
+    let mut clamped = input.to_vec();
+    match dns::clamp_udp_payload_size(&mut clamped, 1232) {
+        Ok(Some(size)) => assert!(size <= 1232 || dns::extensions(input).is_ok_and(|e| e.signed)),
+        _ => assert_eq!(clamped, input, "only a clamp changes the message"),
+    }
 
     if quic::is_initial(input)
         && let Ok(info) = quic::parse_initial(input)

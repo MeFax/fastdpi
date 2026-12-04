@@ -9,8 +9,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub const TYPE_A: u16 = 1;
 pub const TYPE_AAAA: u16 = 28;
 pub const TYPE_HTTPS: u16 = 65;
+/// The EDNS(0) pseudo-record (RFC 6891).
+pub const TYPE_OPT: u16 = 41;
+/// SIG(0) (RFC 2931) and TSIG (RFC 8945): records that sign the whole
+/// message, so that changing any byte of it breaks the signature.
+const TYPE_SIG: u16 = 24;
+const TYPE_TSIG: u16 = 250;
 
-const CLASS_IN: u16 = 1;
+pub const CLASS_IN: u16 = 1;
+/// OPCODE of a standard query (RFC 1035 §4.1.1); 5 is an UPDATE.
+pub const OPCODE_QUERY: u8 = 0;
+/// The TC (truncated) bit of the header flags.
+const FLAG_TC: u16 = 0x0200;
 const HEADER_LEN: usize = 12;
 /// RFC 1035 §2.3.4: names are at most 255 octets on the wire.
 const MAX_NAME_LEN: usize = 255;
@@ -25,6 +35,111 @@ pub struct DnsQuestion {
     pub qname: String,
     pub qtype: u16,
     pub qclass: u16,
+}
+
+impl DnsQuestion {
+    /// The header's OPCODE: [`OPCODE_QUERY`] for a standard query.
+    pub fn opcode(&self) -> u8 {
+        ((self.flags >> 11) & 0x0F) as u8
+    }
+}
+
+/// What the additional section of a message carries besides data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Extensions {
+    /// The UDP payload size the first OPT record advertises (RFC 6891
+    /// §6.2.3), and the offset of that field (the record's CLASS) in the
+    /// message.
+    pub udp_size: Option<(u16, usize)>,
+    /// A TSIG or SIG(0) record signs the message.
+    pub signed: bool,
+}
+
+/// Walks every record of a message and reports its OPT record and
+/// signatures. A message cut short anywhere is [`ProtoError::Truncated`].
+pub fn extensions(msg: &[u8]) -> Result<Extensions, ProtoError> {
+    let header = Header::parse(msg)?;
+    let mut pos = HEADER_LEN;
+    for _ in 0..header.qdcount {
+        pos = walk_name(msg, pos, |_| {})? + 4; // QTYPE + QCLASS
+        if pos > msg.len() {
+            return Err(ProtoError::Truncated);
+        }
+    }
+    let additional = u32::from(header.ancount) + u32::from(header.nscount);
+    let mut found = Extensions::default();
+    for index in 0..additional + u32::from(header.arcount) {
+        pos = walk_name(msg, pos, |_| {})?;
+        let rtype = get_u16(msg, pos).ok_or(ProtoError::Truncated)?;
+        let class = get_u16(msg, pos + 2).ok_or(ProtoError::Truncated)?;
+        let rdlen = usize::from(get_u16(msg, pos + 8).ok_or(ProtoError::Truncated)?);
+        let end = pos + 10 + rdlen;
+        if end > msg.len() {
+            return Err(ProtoError::Truncated);
+        }
+        if index >= additional {
+            match rtype {
+                TYPE_OPT if found.udp_size.is_none() => found.udp_size = Some((class, pos + 2)),
+                TYPE_SIG | TYPE_TSIG => found.signed = true,
+                _ => {}
+            }
+        }
+        pos = end;
+    }
+    Ok(found)
+}
+
+/// Lowers the UDP payload size the OPT record of `msg` advertises to `max`
+/// when it is larger, so that answers come in packets of at most `max`
+/// bytes of DNS (1232, the DNS Flag Day 2020 value, fits any path without
+/// fragmentation). A signed message is left as it is.
+///
+/// Returns the size the message advertises afterwards, or None when it has
+/// no OPT record (the answer is then limited to 512 bytes, RFC 1035).
+pub fn clamp_udp_payload_size(msg: &mut [u8], max: u16) -> Result<Option<u16>, ProtoError> {
+    let found = extensions(msg)?;
+    let Some((size, at)) = found.udp_size else { return Ok(None) };
+    if size <= max || found.signed {
+        return Ok(Some(size));
+    }
+    msg.get_mut(at..at + 2).ok_or(ProtoError::Truncated)?.copy_from_slice(&max.to_be_bytes());
+    Ok(Some(max))
+}
+
+/// An empty response with the TC bit set, built from the start of a
+/// response (its header and question are enough): it tells the client the
+/// answer did not fit and to ask again over TCP (RFC 7766 §5).
+///
+/// The header is kept as it is but for TC and the record counts. With
+/// `udp_size`, an OPT record advertising it is added, as a response to a
+/// query with one must carry one (RFC 6891 §7).
+pub fn truncated_response(head: &[u8], udp_size: Option<u16>) -> Result<Vec<u8>, ProtoError> {
+    let header = Header::parse(head)?;
+    if !header.is_response() {
+        return Err(ProtoError::NotMatching("DNS response"));
+    }
+    if header.qdcount != 1 {
+        return Err(ProtoError::Malformed("DNS response without one question"));
+    }
+    let mut out = Vec::with_capacity(HEADER_LEN + MAX_NAME_LEN + 4 + 11);
+    out.extend_from_slice(&header.id.to_be_bytes());
+    out.extend_from_slice(&(header.flags | FLAG_TC).to_be_bytes());
+    out.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, u8::from(udp_size.is_some())]);
+    // The name is copied label by label, so compression pointers into the
+    // original message do not come along.
+    let name_end = walk_name(head, HEADER_LEN, |label| {
+        out.push(label.len() as u8); // at most 63: the walk only yields labels
+        out.extend_from_slice(label);
+    })?;
+    out.push(0);
+    out.extend_from_slice(head.get(name_end..name_end + 4).ok_or(ProtoError::Truncated)?);
+    if let Some(size) = udp_size {
+        out.push(0); // root name
+        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // extended RCODE, version, flags; no options
+    }
+    Ok(out)
 }
 
 /// Parses a DNS *query* (QR bit clear) and returns its first question.
@@ -135,6 +250,8 @@ struct Header {
     flags: u16,
     qdcount: u16,
     ancount: u16,
+    nscount: u16,
+    arcount: u16,
 }
 
 impl Header {
@@ -143,7 +260,14 @@ impl Header {
         if payload.len() < HEADER_LEN {
             return Err(ProtoError::Truncated);
         }
-        Ok(Self { id: field(0)?, flags: field(2)?, qdcount: field(4)?, ancount: field(6)? })
+        Ok(Self {
+            id: field(0)?,
+            flags: field(2)?,
+            qdcount: field(4)?,
+            ancount: field(6)?,
+            nscount: field(8)?,
+            arcount: field(10)?,
+        })
     }
 
     fn is_response(&self) -> bool {
@@ -257,6 +381,119 @@ mod tests {
         let q = build_query(1, "a.b", TYPE_A);
         assert_eq!(parse_query(&q[..q.len() - 1]), Err(ProtoError::Truncated));
         assert_eq!(parse_response_addrs(&q), Err(ProtoError::NotMatching("DNS response")));
+    }
+
+    /// `msg` with `record` appended to its additional section.
+    fn with_additional(mut msg: Vec<u8>, record: &[u8]) -> Vec<u8> {
+        msg[11] += 1;
+        msg.extend_from_slice(record);
+        msg
+    }
+
+    /// An OPT record advertising `size`, with a cookie option (RFC 7873).
+    fn opt(size: u16) -> Vec<u8> {
+        let mut record = vec![0, 0, 41];
+        record.extend_from_slice(&size.to_be_bytes());
+        record.extend_from_slice(&[0, 0, 0x80, 0, 0, 12, 0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]);
+        record
+    }
+
+    const A_RECORD: [u8; 15] = [0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1];
+    const TSIG_RECORD: [u8; 15] = [3, b'k', b'e', b'y', 0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn edns_payload_size_is_clamped() {
+        let plain = build_query(1, "discord.com", TYPE_A);
+        let opt_at = plain.len() + 3;
+        assert_eq!(extensions(&plain), Ok(Extensions::default()));
+
+        // Larger than the limit: lowered, nothing else changes.
+        let big = with_additional(plain.clone(), &opt(4096));
+        assert_eq!(extensions(&big), Ok(Extensions { udp_size: Some((4096, opt_at)), signed: false }));
+        let mut clamped = big.clone();
+        assert_eq!(clamp_udp_payload_size(&mut clamped, 1232), Ok(Some(1232)));
+        assert_eq!(&clamped[opt_at..opt_at + 2], &1232u16.to_be_bytes());
+        assert_eq!((&clamped[..opt_at], &clamped[opt_at + 2..]), (&big[..opt_at], &big[opt_at + 2..]));
+        assert_eq!(parse_query(&clamped), parse_query(&big));
+
+        // At or below the limit, or no OPT record at all: untouched.
+        for size in [1232, 1200, 512, 0] {
+            let mut small = with_additional(plain.clone(), &opt(size));
+            let before = small.clone();
+            assert_eq!(clamp_udp_payload_size(&mut small, 1232), Ok(Some(size)));
+            assert_eq!(small, before, "{size}");
+        }
+        let mut none = plain.clone();
+        assert_eq!(clamp_udp_payload_size(&mut none, 1232), Ok(None));
+        assert_eq!(none, plain);
+
+        // The OPT record after another additional record is found; one in
+        // the answer section is not EDNS.
+        let behind = with_additional(with_additional(plain.clone(), &A_RECORD), &opt(4096));
+        assert_eq!(extensions(&behind).unwrap().udp_size, Some((4096, opt_at + A_RECORD.len())));
+        let mut answer = plain.clone();
+        answer[7] = 1;
+        answer.extend_from_slice(&opt(4096));
+        assert_eq!(extensions(&answer), Ok(Extensions::default()));
+
+        // A signed query keeps every byte.
+        let mut signed = with_additional(big.clone(), &TSIG_RECORD);
+        assert_eq!(extensions(&signed), Ok(Extensions { udp_size: Some((4096, opt_at)), signed: true }));
+        assert_eq!(clamp_udp_payload_size(&mut signed, 1232), Ok(Some(4096)));
+        assert_eq!(signed, with_additional(big.clone(), &TSIG_RECORD));
+
+        // A record cut short is an error and nothing is written.
+        let mut cut = big[..big.len() - 1].to_vec();
+        assert_eq!(clamp_udp_payload_size(&mut cut, 1232), Err(ProtoError::Truncated));
+        assert_eq!(cut, big[..big.len() - 1]);
+        let mut lying = plain.clone();
+        lying[11] = 1; // an additional record that is not there
+        assert_eq!(clamp_udp_payload_size(&mut lying, 1232), Err(ProtoError::Truncated));
+    }
+
+    #[test]
+    fn truncated_responses_keep_the_question() {
+        // The first 300 bytes of a large answer with a compressed question.
+        let mut answer = build_query(0x7777, "big.example.com", TYPE_HTTPS);
+        answer[2] |= 0x81; // QR, RD
+        answer[3] = 0x80; // RA
+        answer[7] = 9;
+        answer.resize(300, 0xAB);
+        for udp_size in [None, Some(1232)] {
+            let tc = truncated_response(&answer, udp_size).unwrap();
+            assert_eq!(parse_header(&tc), Some((0x7777, true, 0)));
+            assert_eq!(u16::from_be_bytes([tc[2], tc[3]]), 0x8380, "QR, TC, RD and RA");
+            assert_eq!(&tc[4..10], &[0, 1, 0, 0, 0, 0]);
+            let question_end = HEADER_LEN + "big.example.com".len() + 2 + 4;
+            assert_eq!(&tc[HEADER_LEN..question_end], &answer[HEADER_LEN..question_end]);
+            let found = extensions(&tc).unwrap();
+            assert_eq!(found.udp_size.map(|(size, _)| size), udp_size);
+            assert_eq!(tc.len(), question_end + if udp_size.is_some() { 11 } else { 0 });
+        }
+
+        // A question name compressed into the header is copied as labels.
+        // NSCOUNT 0x0161 reads as the label "a", ARCOUNT 0 ends the name.
+        let mut pointer = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 1, b'a', 0, 0];
+        pointer.extend_from_slice(&[0xC0, 8, 0, 1, 0, 1]);
+        let tc = truncated_response(&pointer, None).unwrap();
+        assert_eq!(&tc[HEADER_LEN..], &[1, b'a', 0, 0, 1, 0, 1]);
+        assert_eq!(&tc[4..12], &[0, 1, 0, 0, 0, 0, 0, 0]);
+
+        let query = build_query(1, "a.b", TYPE_A);
+        assert_eq!(truncated_response(&query, None), Err(ProtoError::NotMatching("DNS response")));
+        let mut no_question = answer.clone();
+        no_question[5] = 0;
+        assert!(matches!(truncated_response(&no_question, None), Err(ProtoError::Malformed(_))));
+        assert_eq!(truncated_response(&answer[..20], None), Err(ProtoError::Truncated));
+        assert_eq!(truncated_response(&answer[..HEADER_LEN + 17 + 3], None), Err(ProtoError::Truncated));
+    }
+
+    #[test]
+    fn opcode() {
+        let mut q = build_query(1, "a.b", TYPE_A);
+        assert_eq!(parse_query(&q).unwrap().opcode(), OPCODE_QUERY);
+        q[2] = 0x28; // UPDATE
+        assert_eq!(parse_query(&q).unwrap().opcode(), 5);
     }
 
     #[test]
