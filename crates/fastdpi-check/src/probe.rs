@@ -1,6 +1,6 @@
 //! TLS / HTTP reachability probes.
 
-use crate::verdict::{block_page_marker, same_site, url_host};
+use crate::verdict::block_page_marker;
 use crate::{ProbeOutcome, ProbeResult};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -175,9 +175,12 @@ fn browser_hello(addr: SocketAddr, sni: &str, timeout: Duration, start: Instant)
 /// How much of the response is read to look for block-page markers.
 const MAX_HTTP_READ: usize = 64 * 1024;
 
-/// `GET / HTTP/1.1` with `Host: host` to `addr` (port 80). A 3xx whose
-/// Location points to another registrable domain, or a body containing
-/// known block-page markers, yields BlockPage.
+/// `GET / HTTP/1.1` with `Host: host` to `addr` (port 80). HTTP 451, a 3xx
+/// whose Location looks like a block page by the rules auto mode uses
+/// ([`fastdpi_policy::blockpage`]: an IP literal, a known block-page host,
+/// a host or path that names the block; never an ordinary redirect to
+/// another site such as `youtube.com` → `youtu.be`), or a body containing
+/// known block-page text yields BlockPage.
 pub fn probe_http(addr: SocketAddr, host: &str, timeout: Duration) -> ProbeResult {
     let start = Instant::now();
     let outcome = http_request(addr, host, timeout, start);
@@ -232,10 +235,9 @@ fn http_request(addr: SocketAddr, host: &str, timeout: Duration, start: Instant)
     }
     if (300..400).contains(&info.status)
         && let Some(location) = &info.location
-        && let Some(target) = url_host(location)
-        && !same_site(&target, host)
+        && let Some(reason) = fastdpi_policy::blockpage::block_page_redirect(location, Some(host))
     {
-        return ProbeOutcome::BlockPage(format!("redirect to {location}"));
+        return ProbeOutcome::BlockPage(reason);
     }
     if let Some(marker) = block_page_marker(&String::from_utf8_lossy(&response)) {
         return ProbeOutcome::BlockPage(format!("block page text \"{marker}\""));

@@ -1,5 +1,9 @@
 //! Recognising censorship in plain HTTP responses.
 //!
+//! Auto mode uses these rules to judge a host's answers, and
+//! `fastdpi check --http` uses [`block_page_redirect`] to judge redirects,
+//! so the diagnosis and the engine agree.
+//!
 //! A response counts against a host when it is HTTP 451 (unavailable for
 //! legal reasons, which several Russian ISPs inject verbatim) or a redirect
 //! that *looks like a block page*. Ordinary redirects never count, however
@@ -153,8 +157,9 @@ pub(crate) fn classify_response(status: u16, location: Option<&str>, host: Optio
 }
 
 /// Why a redirect to `location` (the raw `Location` header) from a request
-/// for `host` looks like a block page, or None for an ordinary redirect.
-pub(crate) fn block_page_redirect(location: &str, host: Option<&str>) -> Option<String> {
+/// for `host` looks like a block page, or None for an ordinary redirect
+/// (see the module docs).
+pub fn block_page_redirect(location: &str, host: Option<&str>) -> Option<String> {
     let location = location.trim();
     // Relative redirects stay on the same server.
     if !location.contains("://") && !location.starts_with("//") {

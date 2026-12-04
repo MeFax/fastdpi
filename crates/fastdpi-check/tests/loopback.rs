@@ -134,8 +134,16 @@ fn http_outcomes() {
     let relative = http_server("HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n");
     assert!(probe_http(relative, "example.com", TIMEOUT).outcome.is_ok());
 
+    // Ordinary redirects to another site are not block pages.
+    for (location, host) in [("https://youtu.be/", "youtube.com"), ("https://www.example.org/", "bit.ly")] {
+        let response: &'static str = format!("HTTP/1.1 301 Moved\r\nLocation: {location}\r\n\r\n").leak();
+        let outcome = probe_http(http_server(response), host, TIMEOUT).outcome;
+        assert!(outcome.is_ok(), "{location}: {outcome:?}");
+    }
+
     for (response, needle) in [
         ("HTTP/1.1 302 Found\r\nLocation: http://195.175.254.2/\r\n\r\n", "195.175.254.2"),
+        ("HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?id=17\r\n\r\n", "known block page host"),
         ("HTTP/1.1 451 Unavailable\r\n\r\n", "451"),
         (
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html>Bu internet sitesi hakkında 5651 sayılı Kanun kapsamında</html>",

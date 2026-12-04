@@ -17,3 +17,5 @@ webpki-roots.workspace = true
 ureq.workspace = true
 serde_json.workspace = true
 fastdpi-proto.workspace = true
+# Block-page redirect rules, shared with auto mode.
+fastdpi-policy.workspace = true

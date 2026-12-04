@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 mod apps;
-mod blockpage;
+pub mod blockpage;
 pub mod decay;
 pub mod filter;
 mod flows;

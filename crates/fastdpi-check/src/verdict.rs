@@ -173,30 +173,6 @@ pub fn block_page_marker(body: &str) -> Option<&'static str> {
     BLOCK_PAGE_MARKERS.iter().copied().find(|m| lower.contains(&m.to_lowercase()))
 }
 
-/// Same registrable domain, approximated by the last two labels.
-pub fn same_site(a: &str, b: &str) -> bool {
-    fn site(host: &str) -> String {
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        if host.parse::<IpAddr>().is_ok() {
-            return host;
-        }
-        let labels: Vec<&str> = host.rsplit('.').take(2).collect();
-        labels.into_iter().rev().collect::<Vec<_>>().join(".")
-    }
-    site(a) == site(b)
-}
-
-/// Host part of an absolute URL (`http://a.example:8080/x` → `a.example`);
-/// None for relative references.
-pub fn url_host(url: &str) -> Option<String> {
-    let rest = url.trim().split_once("://").map(|(_, r)| r).or_else(|| url.trim().strip_prefix("//"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    let host =
-        if let Some(v6) = host_port.strip_prefix('[') { v6.split(']').next()? } else { host_port.split(':').next()? };
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,13 +291,5 @@ mod tests {
         assert!(block_page_marker("<html>Bu internet sitesi hakkında 5651 sayılı kanun...</html>").is_some());
         assert!(block_page_marker("ACCESS TO THIS SITE HAS BEEN BLOCKED").is_some());
         assert!(block_page_marker("<html>Welcome to example.com</html>").is_none());
-        assert_eq!(url_host("http://195.175.254.2/").as_deref(), Some("195.175.254.2"));
-        assert_eq!(url_host("https://User@WWW.Example.com:8443/a?b").as_deref(), Some("www.example.com"));
-        assert_eq!(url_host("//cdn.example.net/x").as_deref(), Some("cdn.example.net"));
-        assert_eq!(url_host("http://[2001:db8::1]:80/").as_deref(), Some("2001:db8::1"));
-        assert_eq!(url_host("/relative"), None);
-        assert!(same_site("www.discord.com", "discord.com"));
-        assert!(!same_site("blockpage.example", "discord.com"));
-        assert!(!same_site("195.175.254.2", "discord.com"));
     }
 }

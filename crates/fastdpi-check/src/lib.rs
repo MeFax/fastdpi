@@ -12,8 +12,10 @@
 //! 2. **TLS** – TCP connect to the (trusted) address on 443 and perform a real
 //!    rustls handshake with SNI = domain (webpki roots). Outcome classified as
 //!    ok / reset / timeout / refused / alert / certificate error.
-//! 3. **HTTP** (optional) – `GET /` on port 80 with Host = domain; a
-//!    redirect to a different host or a known block page marks blocking.
+//! 3. **HTTP** (optional) – `GET /` on port 80 with Host = domain; HTTP
+//!    451, block-page text, or a redirect that looks like a block page by
+//!    auto mode's rules ([`fastdpi_policy::blockpage`]) marks blocking.
+//!    Ordinary redirects to another site (`youtube.com` → `youtu.be`) do not.
 //!
 //! The verdict combines these into a [`Blocking`] kind and human advice.
 //!
