@@ -99,7 +99,8 @@ impl Ctx {
         let secured = fastdpi_sys::datadir::secure(root, &crate::datadir::LAYOUT).map_err(|e| {
             Failure::new(format!("cannot secure the data directory {}: {e}", root.display())).hint(
                 "fastdpi runs with administrator rights and does not use a data directory that other accounts \
-                 could have changed; fix what is named above (`fastdpi doctor` lists it)",
+                 could have changed; fix what is named above (`fastdpi doctor` lists it), but leave permissions \
+                 and owners to fastdpi: changing them by hand does not take back access a program already has",
             )
         })?;
         if secured.rebuilt {

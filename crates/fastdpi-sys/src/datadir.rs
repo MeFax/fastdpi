@@ -35,6 +35,12 @@
 //!   is audited again afterwards. A directory that is already secure is
 //!   left alone.
 //!
+//!   Whether repaired or rebuilt, every entry is changed, deleted or read
+//!   only through a handle shown to be at its place in the tree, and the
+//!   folders being walked stay open (the root without sharing deletion), so
+//!   nothing swapped in meanwhile leads the privileged walk outside the
+//!   tree.
+//!
 //! * [`DataRoot`] checks each file before it is used: inside the root by
 //!   its path, no link or other reparse point on the way, a single name,
 //!   opened while denying writers, actually located where its path says
@@ -233,7 +239,7 @@ mod imp {
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::ptr;
@@ -244,10 +250,10 @@ mod imp {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL,
-        SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
     };
 
     /// Open the object a path names, never what it may point to; directories
@@ -547,8 +553,7 @@ mod imp {
             if survey.compromised {
                 rebuild(&root, layout, who, &mut report)?;
             } else {
-                lock(&root, layout, who, &mut report)?;
-                refresh(&root, Node::Root, layout, who, &mut report)?;
+                repair(&root, layout, who, &mut report, true)?;
             }
             survey = self::survey(&root, layout, who)?;
             if survey.findings.is_empty() {
@@ -655,12 +660,13 @@ mod imp {
         }
 
         let old = swap(&fresh, root, parent, name)?;
-        // In place, nobody else has anything open in it: now the public
-        // part may become readable.
-        lock(root, layout, who, &mut copy)?;
         if let Err(e) = fs::remove_dir_all(&old) {
             tracing::warn!("cannot delete the old data directory, now {}: {e}", old.display());
         }
+        // In place, nobody else has anything open in it: now the public
+        // part may become readable. Only descriptors are written, through
+        // handles without data or delete access, which nothing can refuse.
+        repair(root, layout, who, &mut copy, false)?;
         report.rebuilt = true;
         report.removed_links.append(&mut copy.removed_links);
         report.removed_hard_links.append(&mut copy.removed_hard_links);
@@ -840,19 +846,10 @@ mod imp {
         report: &mut Secured,
     ) -> io::Result<()> {
         for (path, name) in entries(src)? {
-            let file = match open_no_follow(&path, GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(with_path(&path, "cannot read", e)),
+            let access = GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+            let Some((file, expected)) = open_entry(&path, &name, src_final, access, FILE_SHARE_READ)? else {
+                continue;
             };
-            let expected = format!("{src_final}\\{}", name.to_string_lossy().to_lowercase());
-            let actual = final_path(&file)?.to_lowercase();
-            if actual != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("{} leads to {actual}, outside the data directory", path.display()),
-                ));
-            }
             let info = handle_info(&file)?;
             if is_reparse(&info) {
                 if !is_link(&file)? {
@@ -894,20 +891,37 @@ mod imp {
         set_security(&out, node, who)
     }
 
-    /// One top-down pass: every directory is locked before its entries are
-    /// listed, so nothing new can appear in it while it is walked.
-    fn lock(root: &Path, layout: &Layout<'_>, who: &Principals, report: &mut Secured) -> io::Result<()> {
-        let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let file = open_no_follow(root, access, SHARE_ALL).map_err(|e| with_path(root, "cannot open", e))?;
-        let info = handle_info(&file)?;
+    /// Repairs the tree where it is: one top-down pass that locks every
+    /// folder before listing its entries (so nothing new can appear in it
+    /// while it is walked) and, with `rewrite`, one that rewrites every
+    /// file. The root stays open without sharing deletion throughout, so
+    /// nobody can rename it and put something else in its place meanwhile;
+    /// each folder stays open while its entries are handled, which keeps it
+    /// from being renamed too; and every entry is used only once its handle
+    /// is shown to be where the walk expects it ([`open_entry`]). Whatever a
+    /// program holding an old handle swaps in, nothing outside the tree is
+    /// changed.
+    fn repair(
+        root: &Path,
+        layout: &Layout<'_>,
+        who: &Principals,
+        report: &mut Secured,
+        rewrite: bool,
+    ) -> io::Result<()> {
+        // Listing access: Windows only enforces sharing between handles
+        // that have some data (or delete) access.
+        let access = FILE_LIST_DIRECTORY | READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let pinned = open_no_follow(root, access, FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .map_err(|e| with_path(root, "cannot open", e))?;
+        let info = handle_info(&pinned)?;
         if is_reparse(&info) {
-            return Err(if is_link(&file)? { link_error(root) } else { reparse_error(root) });
+            return Err(if is_link(&pinned)? { link_error(root) } else { reparse_error(root) });
         }
         if !is_dir(&info) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a directory", root.display())));
         }
-        set_security(&file, Node::Root, who).map_err(|e| with_path(root, "cannot set the permissions of", e))?;
-        drop(file);
+        let root_final = final_path(&pinned)?.to_lowercase();
+        set_security(&pinned, Node::Root, who).map_err(|e| with_path(root, "cannot set the permissions of", e))?;
         for dir in layout.dirs {
             let path = root.join(dir);
             match fs::create_dir(&path) {
@@ -916,30 +930,86 @@ mod imp {
                 Err(e) => return Err(with_path(&path, "cannot create", e)),
             }
         }
-        lock_entries(root, Node::Root, layout, who, report)
+        lock_entries(root, &root_final, Node::Root, layout, who, report)?;
+        if rewrite {
+            refresh(root, &root_final, Node::Root, layout, who, report)?;
+        }
+        drop(pinned);
+        Ok(())
+    }
+
+    /// Opens `path`, the entry `name` of a folder whose final path
+    /// (lower-cased) is `dir_final`, without following it, and checks that
+    /// the handle is at `dir_final\name`. Returns it with that path; `None`
+    /// when the entry is gone.
+    fn open_entry(
+        path: &Path,
+        name: &OsStr,
+        dir_final: &str,
+        access: u32,
+        share: u32,
+    ) -> io::Result<Option<(File, String)>> {
+        let file = match open_no_follow(path, access, share) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(with_path(path, "cannot open", e)),
+        };
+        let here = format!("{dir_final}\\{}", name.to_string_lossy().to_lowercase());
+        check_place(&file, path, &here)?;
+        Ok(Some((file, here)))
+    }
+
+    /// Fails unless the handle `file` (opened as `path`) is at `here`.
+    fn check_place(file: &File, path: &Path, here: &str) -> io::Result<()> {
+        let actual = final_path(file)?.to_lowercase();
+        if actual != here {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} leads to {actual}, outside the data directory", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn file_id(info: &BY_HANDLE_FILE_INFORMATION) -> (u32, u32, u32) {
+        (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
+    }
+
+    /// Deletes the name `path` (at `here`) of the object behind `file`: a
+    /// link, or a file with more names. Opened again for deletion, and only
+    /// deleted if that is still the same object at the same place.
+    fn remove_name(file: &File, path: &Path, here: &str) -> io::Result<()> {
+        let again = retry_in_use(|| open_no_follow(path, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL))?;
+        check_place(&again, path, here)?;
+        if file_id(&handle_info(&again)?) != file_id(&handle_info(file)?) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} was replaced while the data directory was being secured", path.display()),
+            ));
+        }
+        delete(&again)
     }
 
     fn lock_entries(
         dir: &Path,
+        dir_final: &str,
         node: Node,
         layout: &Layout<'_>,
         who: &Principals,
         report: &mut Secured,
     ) -> io::Result<()> {
         for (path, name) in entries(dir)? {
-            let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-            let file = match open_no_follow(&path, access, SHARE_ALL) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(with_path(&path, "cannot open", e)),
-            };
+            // No data or delete access: nothing that shares the entry can
+            // conflict with this handle.
+            let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+            let Some((file, here)) = open_entry(&path, &name, dir_final, access, SHARE_ALL)? else { continue };
             let info = handle_info(&file)?;
             if is_reparse(&info) {
                 if !is_link(&file)? {
                     return Err(reparse_error(&path));
                 }
                 // The link goes; what it points to is never touched.
-                delete(&file).map_err(|e| with_path(&path, "cannot remove the link", e))?;
+                remove_name(&file, &path, &here).map_err(|e| with_path(&path, "cannot remove the link", e))?;
                 tracing::warn!("removed the link {} from the data directory", path.display());
                 report.removed_links.push(path);
                 continue;
@@ -948,49 +1018,59 @@ mod imp {
             if !is_dir && info.nNumberOfLinks > 1 {
                 // Its permissions are shared with the other names, which
                 // may be anywhere: leave the file alone, drop this name.
-                delete(&file).map_err(|e| with_path(&path, "cannot remove the hard link", e))?;
+                remove_name(&file, &path, &here).map_err(|e| with_path(&path, "cannot remove the hard link", e))?;
                 tracing::warn!("removed the hard link {} from the data directory", path.display());
                 report.removed_hard_links.push(path);
                 continue;
             }
             let child = node.child(&name, is_dir, layout);
             set_security(&file, child, who).map_err(|e| with_path(&path, "cannot set the permissions of", e))?;
-            drop(file);
             if is_dir {
-                lock_entries(&path, child, layout, who, report)?;
+                // `file` stays open meanwhile (see `repair`).
+                lock_entries(&path, &here, child, layout, who, report)?;
             }
         }
         Ok(())
     }
 
     /// Rewrites every file as a new one (see the module docs).
-    fn refresh(dir: &Path, node: Node, layout: &Layout<'_>, who: &Principals, report: &mut Secured) -> io::Result<()> {
+    fn refresh(
+        dir: &Path,
+        dir_final: &str,
+        node: Node,
+        layout: &Layout<'_>,
+        who: &Principals,
+        report: &mut Secured,
+    ) -> io::Result<()> {
         for (path, name) in entries(dir)? {
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(with_path(&path, "cannot inspect", e)),
-            };
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+            let Some((file, here)) = open_entry(&path, &name, dir_final, access, SHARE_ALL)? else { continue };
+            let info = handle_info(&file)?;
+            if is_reparse(&info) {
                 continue; // Appeared since the lock; the audit reports it.
             }
-            let child = node.child(&name, meta.is_dir(), layout);
-            if meta.is_dir() {
-                refresh(&path, child, layout, who, report)?;
-            } else if meta.is_file() {
-                refresh_file(&path, child, who)?;
+            let child = node.child(&name, is_dir(&info), layout);
+            if is_dir(&info) {
+                // `file` stays open meanwhile (see `repair`).
+                refresh(&path, &here, child, layout, who, report)?;
+            } else {
+                drop(file);
+                refresh_file(&path, &here, child, who)?;
                 report.refreshed += 1;
             }
         }
         Ok(())
     }
 
-    fn refresh_file(path: &Path, node: Node, who: &Principals) -> io::Result<()> {
+    /// Rewrites the file `path`, which must be at `here` (its final path,
+    /// lower-cased), as a new file with the descriptor of `node`.
+    fn refresh_file(path: &Path, here: &str, node: Node, who: &Principals) -> io::Result<()> {
         let data = {
             // Denying writers: if anyone still has it open for writing,
             // this fails instead of copying what they may change.
             let mut file = open_no_follow(path, GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ)
                 .map_err(|e| with_path(path, "cannot read", e))?;
+            check_place(&file, path, here)?;
             let info = handle_info(&file)?;
             if is_reparse(&info) || info.nNumberOfLinks > 1 {
                 return Ok(()); // Changed since the lock; the audit reports it.
@@ -1137,6 +1217,8 @@ mod imp {
     fn survey_entries(dir: &Path, node: Node, layout: &Layout<'_>, who: &Principals, survey: &mut Survey) {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
+            // Gone since it was seen (a file the engine replaces, say).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => return survey.unknown(dir, format!("cannot be listed ({e})")),
         };
         for entry in entries {
@@ -1157,6 +1239,9 @@ mod imp {
     fn inspect(path: &Path, node: Node, who: &Principals, survey: &mut Survey) -> bool {
         let file = match open_no_follow(path, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) {
             Ok(file) => file,
+            // Listed, then gone (a file the engine replaces, say): neither
+            // a problem nor a sign of another account.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && node != Node::Root => return false,
             Err(e) => {
                 survey.unknown(path, format!("cannot be checked ({e})"));
                 return false;
@@ -1406,13 +1491,17 @@ mod imp {
             set_dacl(path, &private_dacl("(A;;FA;;;WD)"));
         }
 
-        fn file_id(path: &Path) -> (u32, u32, u32) {
+        fn id_at(path: &Path) -> (u32, u32, u32) {
             id_of(&open_no_follow(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap())
         }
 
         fn id_of(file: &File) -> (u32, u32, u32) {
-            let info = handle_info(file).unwrap();
-            (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
+            file_id(&handle_info(file).unwrap())
+        }
+
+        /// Where `path` really is, as the walks compare it.
+        fn place_of(path: &Path) -> String {
+            final_path(&open_no_follow(path, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap()).unwrap().to_lowercase()
         }
 
         fn compromised(root: &Path) -> bool {
@@ -1639,12 +1728,14 @@ mod imp {
             let held =
                 open_no_follow(&sys, GENERIC_READ | READ_CONTROL | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_WRITE)
                     .unwrap();
-            let err = refresh_file(&sys, Node::File { private: false }, &Principals::current_user()).unwrap_err();
+            let here = place_of(&sys);
+            let err =
+                refresh_file(&sys, &here, Node::File { private: false }, &Principals::current_user()).unwrap_err();
             // Windows reports it as access denied (or a sharing violation).
             assert!(err.to_string().contains("WinDivert64.sys"), "{err}");
             assert_eq!(fs::read_dir(&home.0).unwrap().count(), 1, "no temporary copy is left behind");
             drop(held);
-            refresh_file(&sys, Node::File { private: false }, &Principals::current_user()).unwrap();
+            refresh_file(&sys, &here, Node::File { private: false }, &Principals::current_user()).unwrap();
             assert_eq!(fs::read(&sys).unwrap(), b"driver image");
         }
 
@@ -1728,7 +1819,7 @@ mod imp {
             let report = secure_as_me(&root).unwrap();
             assert!(report.changed && report.rebuilt, "{report:?}");
             assert_eq!(report.refreshed, 2);
-            assert_ne!(id_of(&old), file_id(&root), "the old handle reaches a folder no longer in use");
+            assert_ne!(id_of(&old), id_at(&root), "the old handle reaches a folder no longer in use");
             assert_eq!(fs::read(root.join("profiles").join("mine.toml")).unwrap(), b"extends = \"default\"\n");
             assert_eq!(fs::read(root.join("state").join("learned.json")).unwrap(), b"{}");
             assert_eq!(audit_as_me(&root), [], "secure afterwards");
@@ -1775,13 +1866,49 @@ mod imp {
             // Only the file: no folder could have been changed, so the
             // tree is repaired where it is.
             set_dacl(&list, &private_dacl("(A;;FA;;;WD)"));
-            let root_id = file_id(&root);
+            let root_id = id_at(&root);
             assert!(!audit_as_me(&root).is_empty());
             assert!(!compromised(&root));
             let report = secure_as_me(&root).unwrap();
             assert!(report.changed && !report.rebuilt, "{report:?}");
-            assert_eq!(file_id(&root), root_id);
+            assert_eq!(id_at(&root), root_id);
             assert_eq!(fs::read(&list).unwrap(), b"example.com\n");
+            assert_eq!(audit_as_me(&root), []);
+        }
+
+        #[test]
+        fn in_place_repairs_stay_inside_the_tree() {
+            let home = TempDir::new("in-place-escape");
+            let tree = home.0.join("tree");
+            fs::create_dir_all(tree.join("lists")).unwrap();
+            fs::write(tree.join("lists").join("mine.txt"), b"example.com\n").unwrap();
+            // What the walks meet when a folder was swapped for a link after
+            // it was listed: entries that are not where they are expected.
+            let me = Principals::current_user();
+            let mut report = Secured::default();
+            let elsewhere = r"\\?\c:\elsewhere";
+            for result in [
+                lock_entries(&tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
+                refresh(&tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("outside the data directory"), "{err}");
+            }
+            assert_eq!(report, Secured::default(), "nothing was touched");
+
+            // A program that could rename the root while it is walked (and
+            // put something else in its place) stops the repair instead.
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("lists")).unwrap();
+            let list = root.join("lists").join("mine.txt");
+            fs::write(&list, b"example.com\n").unwrap();
+            set_dacl(&list, &private_dacl("(A;;FA;;;WD)"));
+            assert!(!compromised(&root));
+            let renamer = open_no_follow(&root, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap();
+            let err = secure_as_me(&root).unwrap_err();
+            assert!(err.to_string().contains("in use by another program"), "{err}");
+            drop(renamer);
+            assert!(!secure_as_me(&root).unwrap().rebuilt);
             assert_eq!(audit_as_me(&root), []);
         }
 
@@ -1885,7 +2012,7 @@ mod imp {
             let root = home.0.join("fastdpi");
             fs::create_dir_all(root.join("lists")).unwrap();
             fs::write(root.join("lists").join("mine.txt"), b"example.com\n").unwrap();
-            let before = file_id(&root);
+            let before = id_at(&root);
             let fresh = home.0.join("fresh");
             fs::create_dir_all(fresh.join("lists")).unwrap();
             // Open inside the new tree, as a reader who got in early would
@@ -1894,7 +2021,7 @@ mod imp {
             let err = swap(&fresh, &root, &home.0, OsStr::new("fastdpi")).unwrap_err();
             assert!(err.to_string().contains("cannot put the rebuilt data directory in place"), "{err}");
             assert!(!err.to_string().contains("the old one"), "the old tree was put back: {err}");
-            assert_eq!(file_id(&root), before);
+            assert_eq!(id_at(&root), before);
             assert_eq!(fs::read(root.join("lists").join("mine.txt")).unwrap(), b"example.com\n");
             drop(held);
             assert!(!home.names().iter().any(|n| n.contains("fastdpi-old")), "{:?}", home.names());
