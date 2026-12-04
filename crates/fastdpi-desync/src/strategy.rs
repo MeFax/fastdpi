@@ -204,22 +204,31 @@ impl Fooling {
 /// TTL selection for fakes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TtlSpec {
-    /// `hops + delta`, clamped to `min..=max`, where `hops` is the measured
-    /// distance to the server. Text: `auto` (= `auto:-1:3:20`) or
+    /// GoodbyeDPI's auto-TTL with its defaults (`--auto-ttl 1-4-10`, which
+    /// implies `--min-ttl 3`): `hops` minus a margin that grows with the
+    /// distance, from 1 hop for a server 3 hops away to 4 hops from 8 hops
+    /// on, and never more than 10. Below 3 hops no TTL is trusted. `hops` is
+    /// the measured distance to the server. Text: `auto`.
+    ///
+    /// The margin matters because the distance is measured on the way back
+    /// (from the SYN-ACK TTL) and routes are often asymmetric: a fake one
+    /// hop short of the return path can still reach the server.
+    Auto,
+    /// `hops + delta`, clamped to `min..=max`. Text:
     /// `auto:<delta>:<min>:<max>`.
-    Auto { delta: i8, min: u8, max: u8 },
+    AutoDelta { delta: i8, min: u8, max: u8 },
     /// Fixed value 1..=255.
     Fixed(u8),
 }
 
 impl TtlSpec {
-    pub const AUTO: TtlSpec = TtlSpec::Auto { delta: -1, min: 3, max: 20 };
+    pub const AUTO: TtlSpec = TtlSpec::Auto;
 
     fn validate(&self) -> Result<(), String> {
         match *self {
             TtlSpec::Fixed(0) => Err("ttl must be between 1 and 255".into()),
-            TtlSpec::Auto { min: 0, .. } => Err("auto ttl minimum must be at least 1".into()),
-            TtlSpec::Auto { min, max, .. } if min > max => {
+            TtlSpec::AutoDelta { min: 0, .. } => Err("auto ttl minimum must be at least 1".into()),
+            TtlSpec::AutoDelta { min, max, .. } if min > max => {
                 Err(format!("auto ttl minimum {min} is larger than the maximum {max}"))
             }
             _ => Ok(()),
@@ -230,8 +239,8 @@ impl TtlSpec {
 impl fmt::Display for TtlSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            TtlSpec::AUTO => f.write_str("auto"),
-            TtlSpec::Auto { delta, min, max } => write!(f, "auto:{delta}:{min}:{max}"),
+            TtlSpec::Auto => f.write_str("auto"),
+            TtlSpec::AutoDelta { delta, min, max } => write!(f, "auto:{delta}:{min}:{max}"),
             TtlSpec::Fixed(n) => write!(f, "{n}"),
         }
     }
@@ -247,7 +256,7 @@ impl FromStr for TtlSpec {
             let [delta, min, max] = parts.as_slice() else {
                 return Err(format!("invalid ttl '{s}': expected auto:<delta>:<min>:<max>"));
             };
-            TtlSpec::Auto {
+            TtlSpec::AutoDelta {
                 delta: delta.parse().map_err(|_| format!("invalid auto ttl delta '{delta}' (-128..=127)"))?,
                 min: min.parse().map_err(|_| format!("invalid auto ttl minimum '{min}' (1..=255)"))?,
                 max: max.parse().map_err(|_| format!("invalid auto ttl maximum '{max}' (1..=255)"))?,
@@ -348,7 +357,9 @@ pub enum TlsMod {
     /// Random server name of the same length.
     RndSni,
     /// Session id copied from the real hello (DPIs that track the session id
-    /// see the fake and the real hello as one).
+    /// see the fake and the real hello as one). Without it every fake gets a
+    /// fresh session id, which is how a fake that reached the server is
+    /// recognised in the server's answer; with it that check is off.
     DupSid,
     /// The fake's padding extension is lengthened to cover the real hello
     /// that follows at the same sequence number, so a DPI reassembling the

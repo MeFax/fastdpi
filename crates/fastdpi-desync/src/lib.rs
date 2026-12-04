@@ -45,6 +45,18 @@
 //! `tlsmod=rnd|rndsni|dupsid|padencap` and `tlsrec=<pos>` (fake TLS hellos).
 //! `fake` without options means `fake(ttl=auto, fooling=ttl)`.
 //!
+//! `ttl=auto` is GoodbyeDPI's auto-TTL (`--auto-ttl 1-4-10`): the hop count
+//! to the server, measured from its SYN-ACK, less a margin of 1 to 4 hops
+//! that grows with the distance, and at most 10 ([`auto_ttl`]). The margin
+//! covers asymmetric routes, where the way back (which the SYN-ACK TTL
+//! measures) is longer than the way there. `auto:<delta>:<min>:<max>` is
+//! `hops + delta` clamped to `min..=max`, without that margin.
+//!
+//! Every fake TLS hello carries a fresh session id (unless `tlsmod=dupsid`
+//! copies the real one). A TLS 1.3 server echoes the session id of the
+//! hello it answers, so [`plan_packet`] reports the fakes' ids: a
+//! ServerHello that echoes one of them proves the fake reached the server.
+//!
 //! At most one segmentation action (`split`/`disorder`/`fakedsplit`/
 //! `fakeddisorder`) is allowed per strategy; `drop`/`pass` must be alone.
 //!
@@ -58,7 +70,10 @@
 //! before the receive window, which the server discards).
 //!
 //! A TCP fake is sent only if the server is certain to reject it; see
-//! [`fake_ttl`] for when a TTL counts as safe.
+//! [`fake_ttl`] for when a TTL counts as safe. A TTL is trusted only when
+//! the hop count is known and the TTL expires before the server; a guessed
+//! one (unknown hop count) gets `badseq` as a backup, and a server too close
+//! for any TTL (`auto`: fewer than 3 hops) gets no TTL-only fake at all.
 
 use fastdpi_packet::Packet;
 use fastdpi_proto::L7;
@@ -68,7 +83,10 @@ pub mod presets;
 pub mod strategy;
 mod tlsfake;
 
-pub use plan::{DesyncContext, FakeTtl, Verdict, apply, effective_ttl, fake_payload, fake_ttl, resolve_pos};
+pub use plan::{
+    DesyncContext, FakeHello, FakeTtl, Plan, Verdict, apply, auto_ttl, effective_ttl, fake_payload, fake_ttl,
+    plan_packet, resolve_pos,
+};
 pub use strategy::{
     Action, FakeOpts, FakePayload, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError, TlsMod, TtlSpec,
 };

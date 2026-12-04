@@ -1,6 +1,6 @@
 use fastdpi_desync::{
-    DesyncContext, FakeOpts, FakePayload, FakeTtl, Marker, Pos, Strategy, TtlSpec, Verdict, apply, effective_ttl,
-    fake_payload, fake_ttl, presets, resolve_pos,
+    DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, Marker, Pos, Strategy, TtlSpec, Verdict, apply, auto_ttl,
+    effective_ttl, fake_payload, fake_ttl, plan_packet, presets, resolve_pos,
 };
 use fastdpi_packet::{Packet, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
@@ -158,7 +158,7 @@ fn ttl_fakes_precede_real_data() {
     let parts = plan("fake disorder(1)", &packet, &l7);
     assert_eq!(parts.len(), 3);
     let fake = &parts[0];
-    assert_eq!(fake.info().ttl, 11, "auto ttl = hops(12) - 1");
+    assert_eq!(fake.info().ttl, 8, "auto ttl: 12 hops less a margin of 4");
     assert_eq!(fake.tcp().unwrap().seq, SEQ);
     assert!(fake.verify_checksums());
     let fake_hello = tls::parse_client_hello(fake.payload()).unwrap();
@@ -229,7 +229,7 @@ fn faked_segmentation_interleaves_same_size_fakes() {
     assert_eq!(parts.len(), 6);
     assert_eq!(parts[2].tcp().unwrap().seq, SEQ + 10);
     assert_eq!(parts[5].tcp().unwrap().seq, SEQ);
-    assert_eq!(parts[0].info().ttl, 11);
+    assert_eq!(parts[0].info().ttl, 8);
 }
 
 #[test]
@@ -303,15 +303,59 @@ fn ttl_selection() {
     let auto = TtlSpec::AUTO;
     assert_eq!(effective_ttl(TtlSpec::Fixed(7), Some(20), 5), 7);
     assert_eq!(effective_ttl(TtlSpec::Fixed(0), None, 5), 1, "never 0");
-    assert_eq!(effective_ttl(auto, Some(12), 5), 11);
-    assert_eq!(effective_ttl(auto, Some(1), 5), 3, "clamped to min");
-    assert_eq!(effective_ttl(auto, Some(200), 5), 20, "clamped to max");
+    assert_eq!(effective_ttl(auto, Some(12), 5), 8, "12 hops: a margin of 4");
+    assert_eq!(effective_ttl(auto, Some(5), 5), 3);
+    assert_eq!(effective_ttl(auto, Some(2), 5), 1, "too close for any TTL");
+    assert_eq!(effective_ttl(auto, Some(200), 5), 10, "capped at 10");
     assert_eq!(effective_ttl(auto, None, 6), 6, "fallback");
     assert_eq!(effective_ttl(auto, None, 0), 1, "never 0");
-    assert_eq!(effective_ttl(TtlSpec::Auto { delta: 5, min: 1, max: 255 }, Some(253), 5), 255);
-    assert_eq!(effective_ttl(TtlSpec::Auto { delta: -127, min: 0, max: 255 }, Some(3), 5), 1);
+    let delta = |delta, min, max| TtlSpec::AutoDelta { delta, min, max };
+    assert_eq!(effective_ttl(delta(-1, 3, 20), Some(12), 5), 11);
+    assert_eq!(effective_ttl(delta(-1, 3, 20), Some(1), 5), 3, "clamped to min");
+    assert_eq!(effective_ttl(delta(-1, 3, 20), Some(200), 5), 20, "clamped to max");
+    assert_eq!(effective_ttl(delta(-1, 3, 20), None, 6), 6, "fallback");
+    assert_eq!(effective_ttl(delta(5, 1, 255), Some(253), 5), 255);
+    assert_eq!(effective_ttl(delta(-127, 0, 255), Some(3), 5), 1);
     // Hand-built nonsense must not panic.
-    let _ = effective_ttl(TtlSpec::Auto { delta: 0, min: 9, max: 3 }, Some(5), 5);
+    let _ = effective_ttl(delta(0, 9, 3), Some(5), 5);
+}
+
+/// GoodbyeDPI's `tcp_get_auto_ttl(ttl, 1, 4, 3, 10)` for every distance
+/// (computed from its formula, `nhops` being the distance).
+#[test]
+fn auto_ttl_follows_goodbyedpi() {
+    let expected: [(u8, Option<u8>); 16] = [
+        (0, None),
+        (1, None),
+        (2, None),
+        (3, Some(2)),
+        (4, Some(2)),
+        (5, Some(3)),
+        (6, Some(4)),
+        (7, Some(4)),
+        (8, Some(4)),
+        (9, Some(5)),
+        (10, Some(6)),
+        (12, Some(8)),
+        (14, Some(10)),
+        (16, Some(10)),
+        (29, Some(10)),
+        (255, Some(10)),
+    ];
+    for (hops, ttl) in expected {
+        assert_eq!(auto_ttl(hops), ttl, "{hops} hops");
+    }
+    for hops in 0..=255u8 {
+        if let Some(ttl) = auto_ttl(hops) {
+            let margin = hops - ttl;
+            assert!((1..=10).contains(&ttl), "{hops}: {ttl}");
+            assert!(margin >= 1, "{hops}: the fake never gets as far as the server");
+            assert!(hops > 10 || (1..=4).contains(&margin), "{hops}: margin {margin}");
+        }
+    }
+    // The margin never shrinks as the server gets further away.
+    let margins: Vec<u8> = (3..=10).map(|h| h - auto_ttl(h).unwrap()).collect();
+    assert!(margins.windows(2).all(|w| w[0] <= w[1]), "{margins:?}");
 }
 
 #[test]
@@ -381,7 +425,7 @@ fn quic_fakes_and_udp_rules() {
         assert!(fake.info().is_udp());
         assert_eq!(fake.payload().len(), initial.len());
         assert_eq!((fake.src(), fake.dst()), (packet.src(), packet.dst()));
-        assert_eq!(fake.info().ttl, 11);
+        assert_eq!(fake.info().ttl, 8);
     }
     assert_eq!(parts[2], packet);
 
@@ -422,12 +466,17 @@ fn plan_with(strategy: &str, packet: &Packet, l7: &L7, hops: Option<u8>) -> Vec<
 #[test]
 fn ttl_decisions() {
     let auto = TtlSpec::AUTO;
-    assert_eq!(fake_ttl(auto, Some(12), 5), FakeTtl::Safe(11));
-    assert_eq!(fake_ttl(auto, Some(3), 5), FakeTtl::Safe(3), "ttl 3 dies at the third router");
-    assert_eq!(fake_ttl(auto, Some(2), 5), FakeTtl::Unsafe, "the minimum of 3 would reach the server");
+    assert_eq!(fake_ttl(auto, Some(12), 5), FakeTtl::Safe(8));
+    assert_eq!(fake_ttl(auto, Some(16), 5), FakeTtl::Safe(10));
+    assert_eq!(fake_ttl(auto, Some(3), 5), FakeTtl::Safe(2), "ttl 2 dies at the second router");
+    assert_eq!(fake_ttl(auto, Some(2), 5), FakeTtl::Unsafe, "closer than GoodbyeDPI's --min-ttl 3");
     assert_eq!(fake_ttl(auto, Some(1), 5), FakeTtl::Unsafe);
     assert_eq!(fake_ttl(auto, Some(0), 5), FakeTtl::Unsafe);
     assert_eq!(fake_ttl(auto, None, 5), FakeTtl::Unverified(5));
+    let old_default = TtlSpec::AutoDelta { delta: -1, min: 3, max: 20 };
+    assert_eq!(fake_ttl(old_default, Some(12), 5), FakeTtl::Safe(11));
+    assert_eq!(fake_ttl(old_default, Some(3), 5), FakeTtl::Safe(3));
+    assert_eq!(fake_ttl(old_default, Some(2), 5), FakeTtl::Unsafe, "the minimum of 3 would reach the server");
     assert_eq!(fake_ttl(TtlSpec::Fixed(8), Some(6), 5), FakeTtl::Unsafe);
     assert_eq!(fake_ttl(TtlSpec::Fixed(4), Some(6), 5), FakeTtl::Safe(4));
     assert_eq!(fake_ttl(TtlSpec::Fixed(4), None, 5), FakeTtl::Unverified(4));
@@ -438,7 +487,7 @@ fn ttl_fakes_that_could_reach_the_server_get_badseq() {
     let (packet, l7) = tls_case();
     // Known, far server: the TTL alone fools it.
     let fake = &plan_with("fake disorder(1)", &packet, &l7, Some(12))[0];
-    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (11, SEQ));
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (8, SEQ));
     // Server two hops away: no TTL can be trusted, the fake keeps the real
     // TTL and is moved out of the window instead.
     let fake = &plan_with("fake disorder(1)", &packet, &l7, Some(2))[0];
@@ -554,4 +603,97 @@ fn ipfrag_after_split_fragments_the_segment_holding_the_position() {
     // The tail starts at payload offset 1, so the server name sits at
     // sni_at - 1 inside it; behind the 20-byte TCP header, rounded down to 8.
     assert_eq!(parts[1].len(), 20 + ((20 + sni_at - 1) & !7));
+}
+
+fn session_id_of(payload: &[u8]) -> tls::SessionId {
+    tls::parse_client_hello(payload).unwrap().session_id.unwrap()
+}
+
+fn planned(strategy: &str, packet: &Packet, l7: &L7, hops: Option<u8>) -> (Vec<Packet>, Vec<FakeHello>) {
+    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99 };
+    let strategy: Strategy = strategy.parse().unwrap();
+    let plan = plan_packet(&strategy, packet, l7, &ctx);
+    assert_eq!(plan.verdict, apply(&strategy, packet, l7, &ctx), "apply is the verdict of plan_packet");
+    match plan.verdict {
+        Verdict::Replace(packets) => (packets, plan.fakes),
+        other => panic!("expected Replace, got {other:?}"),
+    }
+}
+
+#[test]
+fn tls_fakes_get_a_fresh_session_id_and_are_reported() {
+    let (packet, l7) = tls_case();
+    let real = session_id_of(packet.payload());
+
+    // A TTL-only fake: if the server answers it, the TTL was too high.
+    let (parts, fakes) = planned("fake disorder(1)", &packet, &l7, Some(12));
+    let fake = session_id_of(parts[0].payload());
+    assert_ne!(fake, real);
+    assert_eq!(fake.len(), real.len(), "same shape as the real hello");
+    assert_eq!(fakes, [FakeHello { session_id: fake, ttl_only: Some(8) }]);
+    assert_eq!(tls::parse_client_hello(parts[0].payload()).unwrap().sni.unwrap().host, "www.google.com");
+
+    // Fooling the server rejects anyway, or a TTL that is only a guess (it
+    // gets badseq as a backup): reported, but not as TTL-only.
+    for (strategy, hops) in [("fake(fooling=ttl|badsum) disorder(1)", Some(12)), ("fake disorder(1)", None)] {
+        let (_, fakes) = planned(strategy, &packet, &l7, hops);
+        assert_eq!(fakes.len(), 1, "{strategy}");
+        assert_eq!(fakes[0].ttl_only, None, "{strategy}");
+    }
+
+    // Two fake actions: two fresh ids; repeats of one fake share its id.
+    let (_, fakes) =
+        planned("fake(repeat=3) fake(fooling=badseq, payload=sni:decoy.test) split(1)", &packet, &l7, Some(12));
+    assert_eq!(fakes.len(), 2);
+    assert_ne!(fakes[0].session_id, fakes[1].session_id);
+    assert!(fakes.iter().all(|f| f.session_id != real));
+
+    // Faked segmentation: the fake stream is reported once.
+    let (parts, fakes) = planned("fakeddisorder(sni+1)", &packet, &l7, Some(12));
+    let stream: Vec<u8> = parts
+        .iter()
+        .filter(|p| !is_real(p, &packet))
+        .map(|p| (p.tcp().unwrap().seq.wrapping_sub(SEQ) as usize, p.payload().to_vec()))
+        .fold(vec![0; packet.payload().len()], |mut stream, (at, bytes)| {
+            stream[at..at + bytes.len()].copy_from_slice(&bytes);
+            stream
+        });
+    assert_eq!(fakes, [FakeHello { session_id: tls::SessionId::new(&stream[44..76]).unwrap(), ttl_only: Some(8) }]);
+
+    // A different seed, a different id: fakes differ across connections.
+    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 100 };
+    let other = plan_packet(&"fake disorder(1)".parse().unwrap(), &packet, &l7, &ctx).fakes;
+    assert_ne!(other[0].session_id, fake);
+}
+
+#[test]
+fn fakes_the_echo_cannot_tell_apart_are_not_reported() {
+    let (packet, l7) = tls_case();
+    // dupsid copies the real session id on purpose.
+    let (parts, fakes) = planned("fake(tlsmod=dupsid) disorder(1)", &packet, &l7, Some(12));
+    assert_eq!(session_id_of(parts[0].payload()), session_id_of(packet.payload()));
+    assert!(fakes.is_empty());
+    // Not a hello at all.
+    for strategy in ["fake(payload=random) disorder(1)", "fake(payload=hex:1603) disorder(1)", "split(1)"] {
+        assert!(planned(strategy, &packet, &l7, Some(12)).1.is_empty(), "{strategy}");
+    }
+    // A real hello without a session id gives the fake none either.
+    let mut bare = client_hello();
+    bare.drain(44..76);
+    bare[43] = 0;
+    for (at, width) in [(3usize, 2usize), (6, 3)] {
+        let value = bare[at..at + width].iter().fold(0usize, |a, &b| a << 8 | usize::from(b)) - 32;
+        for i in 0..width {
+            bare[at + i] = (value >> (8 * (width - 1 - i))) as u8;
+        }
+    }
+    let info = tls::parse_client_hello(&bare).unwrap();
+    assert!(info.complete && info.session_id.unwrap().is_empty());
+    let (parts, fakes) = planned("fake disorder(1)", &tcp(&bare), &L7::Tls(info), Some(12));
+    assert!(session_id_of(parts[0].payload()).is_empty());
+    assert!(fakes.is_empty());
+    // Other protocols.
+    let request = http::build_request(HOST, "/");
+    let http_l7 = L7::Http(http::parse_request(&request).unwrap());
+    assert!(planned("fake disorder(1)", &tcp(&request), &http_l7, Some(12)).1.is_empty());
 }

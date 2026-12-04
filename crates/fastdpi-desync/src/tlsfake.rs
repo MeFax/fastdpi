@@ -70,6 +70,14 @@ fn grow(b: &mut [u8], at: usize, width: usize, delta: usize) -> bool {
 
 const EXT_PADDING: u16 = 0x0015;
 
+/// Gives a fake hello a random session id of the same length (an empty one
+/// stays empty), so it never carries the real hello's.
+pub(crate) fn fresh_session_id(fake: &mut [u8], seed: u64) {
+    if let Some(l) = layout(fake) {
+        SplitMix64::new(seed ^ 0x5e55_10d0_f4ce_0001).fill(&mut fake[l.session_id]);
+    }
+}
+
 /// Applies `mods` to a fake hello. `real` is the real payload the fake
 /// stands in for.
 pub(crate) fn apply_mods(fake: &mut [u8], mods: &[TlsMod], real: &[u8], seed: u64) {
@@ -147,6 +155,26 @@ mod tests {
         let info = tls::parse_client_hello(&fake).unwrap();
         assert_eq!(info.sni.unwrap().host, "www.google.com");
         assert!(info.complete);
+    }
+
+    #[test]
+    fn fresh_session_id_keeps_the_length() {
+        let real = hello("discord.com", 7, None);
+        let mut fake = real.clone();
+        fresh_session_id(&mut fake, 1);
+        let (r, f) = (layout(&real).unwrap(), layout(&fake).unwrap());
+        assert_eq!(f.session_id, r.session_id, "same place and length");
+        assert_ne!(&fake[f.session_id.clone()], &real[r.session_id.clone()]);
+        assert_eq!(fake[..44], real[..44]);
+        assert_eq!(fake[76..], real[76..]);
+        let mut other = real.clone();
+        fresh_session_id(&mut other, 2);
+        assert_ne!(other, fake, "seed matters");
+        for mut junk in [vec![], vec![0x16, 3, 1, 0, 9, 1], vec![0xab; 100]] {
+            let before = junk.clone();
+            fresh_session_id(&mut junk, 1);
+            assert_eq!(junk, before);
+        }
     }
 
     #[test]

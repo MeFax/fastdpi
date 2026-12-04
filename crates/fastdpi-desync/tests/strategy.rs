@@ -82,9 +82,15 @@ fn fake_defaults_and_normalization() {
     let Action::Fake(opts) = &parse("fake(ttl=auto:-2:4:16, repeat=5, payload=sni:Example.COM)").actions[0] else {
         panic!()
     };
-    assert_eq!(opts.ttl, Some(TtlSpec::Auto { delta: -2, min: 4, max: 16 }));
+    assert_eq!(opts.ttl, Some(TtlSpec::AutoDelta { delta: -2, min: 4, max: 16 }));
     assert_eq!(opts.repeat, 5);
     assert_eq!(opts.payload, FakePayload::Sni("example.com".into()));
+
+    // The explicit form keeps its meaning, also when it spells out the old
+    // default: only the bare `auto` scales the margin.
+    let Action::Fake(opts) = &parse("fake(ttl=auto:-1:3:20)").actions[0] else { panic!() };
+    assert_eq!(opts.ttl, Some(TtlSpec::AutoDelta { delta: -1, min: 3, max: 20 }));
+    assert_eq!(parse("fake(ttl=AUTO)").to_string(), "fake");
 
     let Action::Fake(opts) = &parse("fake(payload=hex:16030100FF)").actions[0] else { panic!() };
     assert_eq!(opts.payload, FakePayload::Hex(vec![0x16, 0x03, 0x01, 0x00, 0xff]));
@@ -103,7 +109,7 @@ fn canonical_printing() {
         ("  hostcase   hostmixcase\tsplit(host+1)  ", "hostcase hostmixcase split(host+1)"),
         ("fakeddisorder(1)", "fakeddisorder(1)"),
         ("fake(payload=hex:AbCd)", "fake(payload=hex:abcd)"),
-        ("fake(ttl=auto:-1:3:20)", "fake"),
+        ("fake(ttl=auto:-1:3:20)", "fake(ttl=auto:-1:3:20)"),
         ("fake(ttl=auto:2:1:9)", "fake(ttl=auto:2:1:9)"),
         ("ipfrag(sni-3)", "ipfrag(sni-3)"),
         ("SPLIT(SNI+1)", "split(sni+1)"),

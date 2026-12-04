@@ -3,7 +3,7 @@
 use crate::strategy::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, TtlSpec};
 use crate::tlsfake;
 use fastdpi_packet::{Packet, SplitMix64, TcpFlags};
-use fastdpi_proto::tls::FakeClientHelloOptions;
+use fastdpi_proto::tls::{FakeClientHelloOptions, SessionId};
 use fastdpi_proto::{L7, http, quic, tls};
 use std::borrow::Cow;
 
@@ -36,6 +36,28 @@ pub enum Verdict {
     Replace(Vec<Packet>),
 }
 
+/// A [`Verdict`] and what the caller needs to know about its fakes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub verdict: Verdict,
+    /// The fake TLS ClientHellos in the verdict, one entry per distinct
+    /// session id. Every TLS fake gets a fresh session id (unless
+    /// `tlsmod=dupsid` copies the real one), and a TLS 1.3 server echoes
+    /// the session id of the hello it answers: a ServerHello echoing one of
+    /// these shows that the fake reached the server.
+    pub fakes: Vec<FakeHello>,
+}
+
+/// One fake TLS ClientHello of a [`Plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FakeHello {
+    pub session_id: SessionId,
+    /// The TTL the fake was sent with, when that TTL was all that should
+    /// keep it from the server (no fooling the server rejects on any path).
+    /// If the server answers such a fake, the hop estimate was too high.
+    pub ttl_only: Option<u8>,
+}
+
 /// Host used by `payload=auto` fakes.
 const DEFAULT_FAKE_HOST: &str = "www.google.com";
 
@@ -64,25 +86,34 @@ const BADSEQ_ACK_DELTA: u32 = 66_000;
 /// the header has no room left) is not sent: the server would accept it as
 /// stream data.
 pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext) -> Verdict {
+    plan_packet(strategy, packet, l7, ctx).verdict
+}
+
+/// [`apply`], also reporting the fake TLS hellos it sends (see [`Plan`]).
+pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext) -> Plan {
+    let verdict = |verdict| Plan { verdict, fakes: Vec::new() };
     if strategy.is_drop() {
-        return Verdict::Drop;
+        return verdict(Verdict::Drop);
     }
     let info = packet.info();
     let tcp = info.is_tcp();
     if strategy.is_noop() || !(tcp || info.is_udp()) || info.is_fragment || info.payload_len == 0 {
-        return Verdict::Pass;
+        return verdict(Verdict::Pass);
     }
 
     let (real, l7) = transform_http(strategy, packet, l7);
     let payload = real.payload();
     let mut out = Vec::new();
+    let mut fakes = Vec::new();
 
     for (index, action) in strategy.actions.iter().enumerate() {
         if let Action::Fake(opts) = action {
             let bytes = fake_payload(opts, &l7, payload, action_seed(ctx.seed, index));
             // A fake that cannot be built (it would exceed 64 KiB) is skipped.
-            if let Ok(fake) = real.try_with_payload(&bytes) {
-                push_fakes(&mut out, fake, opts, ctx);
+            if let Ok(fake) = real.try_with_payload(&bytes)
+                && let Some(ttl_only) = push_fakes(&mut out, fake, opts, ctx)
+            {
+                note_fake_hello(&mut fakes, &l7, &bytes, ttl_only);
             }
         }
     }
@@ -125,6 +156,9 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         order.reverse();
     }
     let mut first_real = 0;
+    // TTL-only state of the segment fakes that were sent (all are fooled
+    // alike), for the report.
+    let mut stream_sent = None;
     // (index in `out`, payload offset) of each real segment, in stream order
     // once sorted.
     let mut real_at: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
@@ -132,8 +166,9 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         let (start, end, segment) = &segments[i];
         if let (Some(opts), Some(stream)) = (faked, &fake_stream)
             && let Ok(fake) = segment.try_with_payload(&slice_padded(stream, *start, *end))
+            && let Some(ttl_only) = push_fakes(&mut out, fake, opts, ctx)
         {
-            push_fakes(&mut out, fake, opts, ctx);
+            stream_sent = Some(ttl_only);
         }
         if i == 0 {
             first_real = out.len();
@@ -160,7 +195,29 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         }
     }
 
-    if out.len() == 1 && out[0] == *packet { Verdict::Pass } else { Verdict::Replace(out) }
+    if let (Some(ttl_only), Some(stream)) = (stream_sent, &fake_stream) {
+        note_fake_hello(&mut fakes, &l7, stream, ttl_only);
+    }
+
+    if out.len() == 1 && out[0] == *packet {
+        verdict(Verdict::Pass)
+    } else {
+        Plan { verdict: Verdict::Replace(out), fakes }
+    }
+}
+
+/// Records the session id of a fake TLS hello that was sent. Fakes the
+/// server's echo cannot tell from the real hello (no session id, or the
+/// real one copied by `tlsmod=dupsid`) are left out.
+fn note_fake_hello(fakes: &mut Vec<FakeHello>, l7: &L7, bytes: &[u8], ttl_only: Option<u8>) {
+    let L7::Tls(real) = l7 else { return };
+    let Some(session_id) = tls::parse_client_hello(bytes).ok().and_then(|h| h.session_id) else { return };
+    if !session_id.is_empty()
+        && real.session_id != Some(session_id)
+        && !fakes.iter().any(|f| f.session_id == session_id)
+    {
+        fakes.push(FakeHello { session_id, ttl_only });
+    }
 }
 
 /// Applies `hostcase` / `hostmixcase` / `hostspace` in strategy order to a
@@ -248,11 +305,13 @@ fn seq_overlap(segment: &Packet, n: usize, decoy: &[u8]) -> Option<Packet> {
     Some(overlapped)
 }
 
-/// Fools `fake` according to `opts` and appends `repeat` copies.
-fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) {
-    if let Some(fooled) = fool(fake, opts, ctx) {
-        out.extend(std::iter::repeat_n(fooled, usize::from(opts.repeat.max(1))));
-    }
+/// Fools `fake` according to `opts` and appends `repeat` copies. Returns
+/// None when the fake is not sent, otherwise its TTL when that TTL is all
+/// that keeps it from the server.
+fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Option<u8>> {
+    let (fooled, ttl_only) = fool(fake, opts, ctx)?;
+    out.extend(std::iter::repeat_n(fooled, usize::from(opts.repeat.max(1))));
+    Some(ttl_only)
 }
 
 /// Applies every fooling method that fits the transport.
@@ -263,7 +322,10 @@ fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &Desync
 /// guess (unknown hop count) or that would reach the server gets badseq as
 /// a backup; if nothing works the fake is not sent, because the server
 /// would accept it as stream data.
-fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Packet> {
+///
+/// Returns the fooled fake and, when a safe TTL is all that keeps it from
+/// the server, that TTL.
+fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packet, Option<u8>)> {
     let mut ttl_safe = false;
     let mut needs_backup = false;
     if opts.has(Fooling::Ttl) {
@@ -285,7 +347,7 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Packet
         if opts.has(Fooling::BadSum) {
             fake.corrupt_transport_checksum();
         }
-        return Some(fake);
+        return Some((fake, None));
     };
     let mut rejected = false;
     if opts.has(Fooling::DataNoAck) {
@@ -317,7 +379,8 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Packet
         fake.corrupt_transport_checksum();
         rejected = true;
     }
-    (rejected || ttl_safe).then_some(fake)
+    let ttl_only = (ttl_safe && !rejected).then(|| fake.info().ttl);
+    (rejected || ttl_safe).then_some((fake, ttl_only))
 }
 
 /// Distinct, deterministic seed per action so two fakes in one strategy do
@@ -398,6 +461,10 @@ pub fn fake_payload(opts: &FakeOpts, l7: &L7, real_payload: &[u8], seed: u64) ->
                 Ok(fake) if hello.complete => fake,
                 _ => tls::build_client_hello(&FakeClientHelloOptions { sni: host.to_owned(), seed, pad_to: Some(len) }),
             };
+            // Never the real session id (unless tlsmod=dupsid asks for it):
+            // a server that answers the fake then echoes an id the real
+            // hello did not have, which shows the fake got through.
+            tlsfake::fresh_session_id(&mut fake, seed);
             tlsfake::apply_mods(&mut fake, &opts.tls_mods, real_payload, seed);
             match &opts.tls_record {
                 Some(pos) => tlsfake::split_record_at(fake, pos),
@@ -427,31 +494,67 @@ pub enum FakeTtl {
     Unsafe,
 }
 
+/// GoodbyeDPI's `--auto-ttl 1-4-10`: the margin is 1 hop close by and
+/// grows to 4 with the distance (`a1`, `a2`), the TTL is at most 10.
+const AUTO_TTL_NEAR: u8 = 1;
+const AUTO_TTL_FAR: u8 = 4;
+const AUTO_TTL_MAX: u8 = 10;
+/// GoodbyeDPI's `--min-ttl 3`, implied by `--auto-ttl`: closer servers get
+/// no TTL-only fakes at all.
+const AUTO_TTL_MIN_HOPS: u8 = 3;
+
+/// TTL of a `ttl=auto` fake for a server `hops` routers away, as
+/// GoodbyeDPI's `tcp_get_auto_ttl` computes it with its defaults: `hops -
+/// 4` from 8 hops on, `hops - 1 - trunc(3 * hops / 10)` below (a margin of
+/// 1 at 3 hops, 2 at 4..=6, 3 at 7), capped at 10. None for a server
+/// closer than 3 hops, where no TTL is trusted.
+///
+/// GoodbyeDPI does this in `uint8_t`, so a distance below 4 wraps around
+/// and ends up at the cap; here it gets the margin the formula intends.
+pub fn auto_ttl(hops: u8) -> Option<u8> {
+    if hops <= AUTO_TTL_NEAR || hops < AUTO_TTL_MIN_HOPS {
+        return None;
+    }
+    let ttl = if hops >= 2 * AUTO_TTL_FAR {
+        hops - AUTO_TTL_FAR
+    } else {
+        // Integer division truncates like GoodbyeDPI's trunc().
+        let scale = u16::from(AUTO_TTL_FAR - AUTO_TTL_NEAR) * u16::from(hops) / 10;
+        hops - AUTO_TTL_NEAR - scale as u8
+    };
+    Some(ttl.min(AUTO_TTL_MAX))
+}
+
 /// TTL decision for a fake. A packet sent with TTL `t` crosses `t - 1`
 /// routers and is dropped by the next one, so it reaches a server `hops`
 /// routers away exactly when `t > hops`. Like GoodbyeDPI's auto-TTL, no TTL
-/// is trusted for a server one hop away or closer.
+/// is trusted for a server one hop away or closer, and `auto` trusts none
+/// below 3 hops (see [`auto_ttl`]).
 pub fn fake_ttl(spec: TtlSpec, hops: Option<u8>, fallback: u8) -> FakeTtl {
-    match hops {
-        None => FakeTtl::Unverified(effective_ttl(spec, None, fallback)),
-        Some(hops) => {
+    match (spec, hops) {
+        (_, None) => FakeTtl::Unverified(effective_ttl(spec, None, fallback)),
+        (TtlSpec::Auto, Some(hops)) => auto_ttl(hops).map_or(FakeTtl::Unsafe, FakeTtl::Safe),
+        (_, Some(hops)) => {
             let ttl = effective_ttl(spec, Some(hops), fallback);
             if hops <= 1 || ttl > hops { FakeTtl::Unsafe } else { FakeTtl::Safe(ttl) }
         }
     }
 }
 
-/// TTL to put on a fake: `Fixed(n)` → n; `Auto` → `hops + delta` clamped to
-/// `min..=max`, or `fallback` when hops are unknown. Never returns 0.
+/// TTL to put on a fake: `Fixed(n)` → n; `Auto` → [`auto_ttl`] (1 for a
+/// server too close to trust a TTL); `AutoDelta` → `hops + delta` clamped
+/// to `min..=max`; either auto form → `fallback` when hops are unknown.
+/// Never returns 0.
 pub fn effective_ttl(spec: TtlSpec, hops: Option<u8>, fallback: u8) -> u8 {
     let ttl = match (spec, hops) {
         (TtlSpec::Fixed(n), _) => n,
+        (TtlSpec::Auto, Some(hops)) => auto_ttl(hops).unwrap_or(1),
         // max-then-min instead of clamp: clamp panics when min > max, and a
         // hand-built spec is not guaranteed to be validated.
-        (TtlSpec::Auto { delta, min, max }, Some(hops)) => {
+        (TtlSpec::AutoDelta { delta, min, max }, Some(hops)) => {
             (i16::from(hops) + i16::from(delta)).max(i16::from(min)).min(i16::from(max)).clamp(0, 255) as u8
         }
-        (TtlSpec::Auto { .. }, None) => fallback,
+        (TtlSpec::Auto | TtlSpec::AutoDelta { .. }, None) => fallback,
     };
     ttl.max(1)
 }
