@@ -39,11 +39,11 @@ upstream-v6 = "[2a02:6b8::feed:ff]:1253"
 only-targets = false
 
 # Discord and Roblox get chains of their own, checked before the profile-level
-# [tls] above. Auto mode learns their levels apart from the rest of
-# tr-blocked (shown as "discord.com#discord" in `fastdpi learned`), so one
-# service escalating does not drag the other sites up with it. Their chains
-# start with zapret-style cuts inside the registered name (midsld) and keep
-# the GoodbyeDPI modes as fallbacks. HTTP and QUIC come from the profile.
+# [tls] above. Instead of climbing the general chain level by level, their
+# hosts start with zapret-style cuts inside the registered name (midsld) and
+# keep the GoodbyeDPI modes as fallbacks. Auto mode keeps their levels per
+# rule, shown as "discord.com#discord" in `fastdpi learned`, so a level never
+# indexes the wrong chain. HTTP and QUIC come from the profile.
 # Both lists stay in [targets] too: removing these rules in a profile that
 # extends this one (`rules = []`) leaves the services on the [tls] chain.
 
