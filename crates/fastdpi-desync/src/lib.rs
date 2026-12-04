@@ -18,9 +18,13 @@
 //!
 //! `N` absolute payload offset (`-N` counts from the end), and markers with an
 //! optional `+N`/`-N` offset: `sni`, `midsni`, `endsni`, `sniext`, `host`,
-//! `midhost`, `endhost`, `method`. For TLS the `host*` markers are aliases of
-//! the `sni*` markers; for HTTP the `sni*` markers are aliases of `host*`
-//! (the Host header value). `method` is the start of the HTTP request (0).
+//! `midhost`, `endhost`, `method`, `sld`, `midsld`, `endsld`. For TLS the
+//! `host*` markers are aliases of the `sni*` markers; for HTTP the `sni*`
+//! markers are aliases of `host*` (the Host header value). `method` is the
+//! start of the HTTP request (0). `sld`, `midsld` and `endsld` are the start,
+//! middle and end of the second-level domain inside that name (`youtube` in
+//! `www.youtube.com`, `example` in `example.com.tr`; see
+//! [`strategy::second_level_domain`]), zapret's markers of the same names.
 //! A position that cannot be resolved for the packet at hand is ignored; if
 //! no position resolves, a split action degrades to "no split".
 //!
