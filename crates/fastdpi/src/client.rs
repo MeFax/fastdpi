@@ -30,7 +30,13 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects and exchanges hellos. `Ok(None)` when no daemon is running.
+    /// Connects, checks who serves the pipe and exchanges hellos. `Ok(None)`
+    /// when no daemon is running.
+    ///
+    /// Nothing is sent before the server is verified
+    /// ([`PipeStream::verify_server`]): a pipe created by another account,
+    /// or served by a process without elevation, is a failure, never an
+    /// engine whose answers are believed.
     pub fn connect(pipe: &str) -> anyhow::Result<Option<Client>> {
         let stream = match PipeStream::connect(pipe, CONNECT_TIMEOUT) {
             Ok(stream) => stream,
@@ -42,6 +48,7 @@ impl Client {
             }
             Err(e) => return Err(anyhow::Error::from(e).context("cannot connect to the fastdpi engine")),
         };
+        let server = stream.verify_server().map_err(|e| untrusted(pipe, &e))?;
         let reader = Some(BufReader::new(stream.try_clone()?));
         let mut client = Client { writer: stream, reader, daemon_version: String::new(), daemon_pid: 0 };
         client.send(&Request::Hello { version: PROTOCOL_VERSION })?;
@@ -55,7 +62,8 @@ impl Client {
                     .into());
                 }
                 client.daemon_version = daemon_version;
-                client.daemon_pid = pid;
+                // What the system reports, rather than what the server says.
+                client.daemon_pid = server.pid.unwrap_or(pid);
                 Ok(Some(client))
             }
             Response::Error { message } => {
@@ -132,6 +140,19 @@ impl Client {
     }
 }
 
+/// The failure for a pipe whose server could not be verified.
+fn untrusted(pipe: &str, error: &io::Error) -> anyhow::Error {
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        return Failure::new(format!("refusing to talk to {pipe}: {error}"))
+            .hint(
+                "another program holds fastdpi's control pipe and may be impersonating the engine; \
+                 end that program (see the pid) or restart Windows, then start fastdpi again",
+            )
+            .into();
+    }
+    Failure::new(format!("cannot verify who serves {pipe}: {error}")).into()
+}
+
 /// The failure for an error answer; refused state changes get a hint.
 pub fn refusal(message: String) -> anyhow::Error {
     if message.starts_with(ipc::DENIED) {
@@ -169,5 +190,26 @@ impl Iterator for Events {
             }
             return Some(serde_json::from_str(line).map_err(|e| anyhow::anyhow!("unreadable event: {e}")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untrusted_servers_are_failures_with_a_way_out() {
+        let why = io::Error::new(io::ErrorKind::PermissionDenied, "the pipe was created by EVIL\\mallory");
+        let report = crate::error::report(&untrusted(r"\\.\pipe\x", &why));
+        assert!(report.message.starts_with(r"refusing to talk to \\.\pipe\x"), "{}", report.message);
+        assert!(report.message.contains("mallory"), "{}", report.message);
+        assert!(report.hint.unwrap().contains("impersonating"));
+        let other = crate::error::report(&untrusted("p", &io::Error::other("boom")));
+        assert!(other.message.starts_with("cannot verify who serves p"), "{}", other.message);
+    }
+
+    #[test]
+    fn the_default_pipe_is_one_only_administrators_can_create() {
+        assert!(fastdpi_sys::pipe::PIPE_NAME.starts_with(r"\\.\pipe\ProtectedPrefix\Administrators\"));
     }
 }

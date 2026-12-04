@@ -1,7 +1,12 @@
 //! Control protocol between the CLI and the daemon/service.
 //!
-//! Transport: `fastdpi_sys::pipe` (`\\.\pipe\fastdpi`), newline-delimited
-//! JSON. The client sends one [`Request`] line and reads one [`Response`]
+//! Transport: `fastdpi_sys::pipe`
+//! (`\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, a name only SYSTEM
+//! and elevated administrators can create), newline-delimited JSON. The
+//! client first checks who serves the pipe (owned by SYSTEM or the
+//! Administrators group, served by an elevated process; see
+//! `fastdpi_sys::pipe::judge_server`) and believes nothing from any other
+//! server. It then sends one [`Request`] line and reads one [`Response`]
 //! line; for [`Request::Subscribe`] the server then keeps writing one
 //! `EngineEvent` JSON per line until the client disconnects.
 //!

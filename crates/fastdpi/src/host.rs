@@ -189,6 +189,9 @@ impl EngineHost {
             Ok(server) => Some(server),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 if opts.require_pipe {
+                    // A holder that is not an elevated fastdpi is reported
+                    // as such (only possible outside the protected prefix).
+                    crate::client::Client::connect(&ctx.pipe)?;
                     return Err(Failure::new("another fastdpi engine is already running")
                         .hint("control it with `fastdpi status` / `fastdpi stop`")
                         .into());
