@@ -1,0 +1,54 @@
+//! The `[dns]` keys that limit what the redirect takes.
+
+use fastdpi_config::*;
+
+fn dns(text: &str) -> Result<Profile, ConfigError> {
+    let profile = parse_profile(&format!("name = \"t\"\n[dns]\n{text}"), "t.toml")?;
+    profile.validate().map(|_| profile)
+}
+
+fn invalid_field(text: &str) -> String {
+    match dns(text) {
+        Err(ConfigError::Invalid { field, .. }) => field,
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+#[test]
+fn defaults_leave_tunnels_alone_and_add_nothing() {
+    let d = DnsConfig::default();
+    assert!(d.exclude_tunnels);
+    assert!(d.exclude_suffixes.is_empty() && d.exclude_servers.is_empty());
+    // turkey redirects every query but inherits the exclusions.
+    let turkey = parse_profile(builtin::get("turkey").unwrap(), "turkey.toml").unwrap();
+    assert!(!turkey.dns.only_targets && turkey.dns.exclude_tunnels);
+    let text = Profile::default().to_toml();
+    assert!(text.contains("exclude-suffixes = []") && text.contains("exclude-tunnels = true"), "{text}");
+}
+
+#[test]
+fn suffixes_are_normalized() {
+    let p = dns(r#"exclude-suffixes = ["corp.example.com", ".AD.Example.org.", " vpn ", "_msdcs.x-y.test"]"#).unwrap();
+    assert_eq!(p.dns.suffixes(), ["corp.example.com", "ad.example.org", "vpn", "_msdcs.x-y.test"]);
+    for bad in ["", ".", "*.corp.example", "a..b", "şirket.local", "a b", "corp/24", &"x".repeat(64)] {
+        let field = invalid_field(&format!("exclude-suffixes = [\"ok.example\", {bad:?}]"));
+        assert_eq!(field, "dns.exclude-suffixes[1]", "{bad:?}");
+    }
+    let long = vec!["a".repeat(63); 4].join(".");
+    assert_eq!(invalid_field(&format!("exclude-suffixes = [{long:?}]")), "dns.exclude-suffixes[0]");
+}
+
+#[test]
+fn servers_take_addresses_blocks_and_ranges() {
+    let p = dns(r#"exclude-servers = ["10.0.0.0/8", "192.168.1.53", "fd00::/8", "100.100.100.100-100.100.100.101"]"#)
+        .unwrap();
+    let servers = p.dns.servers();
+    assert_eq!(servers.len(), 4);
+    let ip = |s: &str| s.parse().unwrap();
+    assert!(servers[0].contains(ip("10.1.2.3")) && !servers[0].contains(ip("11.0.0.1")));
+    assert!(servers[2].contains(ip("fd12::53")) && !servers[2].contains(ip("fe80::1")));
+    for bad in ["10.0.0.1:53", "[fd00::1]", "corp.example", "10.0.0.0/33"] {
+        assert_eq!(invalid_field(&format!("exclude-servers = [{bad:?}]")), "dns.exclude-servers[0]", "{bad}");
+    }
+    assert!(dns("exclude-tunnels = false").is_ok_and(|p| !p.dns.exclude_tunnels));
+}

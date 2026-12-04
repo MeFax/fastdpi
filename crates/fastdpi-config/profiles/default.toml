@@ -79,6 +79,11 @@ strategy = "fake(repeat=6, ttl=auto)"
 mode = "off"               # "redirect" sends plain DNS to `upstream`
 upstream = "77.88.8.8:1253"
 only-targets = true
+# Local names (single labels, .local, .lan, .home.arpa, .internal, ...) and
+# reverse lookups of private addresses always go to the system's resolver.
+exclude-suffixes = []      # more such suffixes, e.g. ["corp.example.com"]
+exclude-servers = []       # resolvers never redirected, e.g. ["10.8.0.1", "fd00::/8"]
+exclude-tunnels = true     # leave queries sent through a VPN or tunnel adapter alone
 
 [auto]
 enabled = true

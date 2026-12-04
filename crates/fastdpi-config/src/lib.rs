@@ -496,12 +496,65 @@ pub struct DnsConfig {
     pub upstream_v6: Option<SocketAddr>,
     /// Only redirect queries for targeted hosts (otherwise all queries).
     pub only_targets: bool,
+    /// Name suffixes whose queries always go to the server the system
+    /// asked, on top of the built-in local and special-use names
+    /// (`corp.example.com` covers the name and every name under it).
+    pub exclude_suffixes: Vec<String>,
+    /// Resolvers whose queries are never redirected: addresses, CIDR blocks
+    /// or ranges, as in `targets.ips` (a company or VPN resolver).
+    pub exclude_servers: Vec<String>,
+    /// Leave queries sent through a VPN or tunnel adapter to the tunnel's
+    /// resolver.
+    pub exclude_tunnels: bool,
 }
 
 impl Default for DnsConfig {
     fn default() -> Self {
-        Self { mode: DnsMode::Off, upstream: "77.88.8.8:1253".parse().unwrap(), upstream_v6: None, only_targets: true }
+        Self {
+            mode: DnsMode::Off,
+            upstream: "77.88.8.8:1253".parse().unwrap(),
+            upstream_v6: None,
+            only_targets: true,
+            exclude_suffixes: vec![],
+            exclude_servers: vec![],
+            exclude_tunnels: true,
+        }
     }
+}
+
+impl DnsConfig {
+    /// `exclude-suffixes` as the redirect matches them: lowercase, without
+    /// leading or trailing dots. Entries that do not validate are left out.
+    pub fn suffixes(&self) -> Vec<String> {
+        self.exclude_suffixes.iter().filter_map(|entry| dns_suffix(entry).ok()).collect()
+    }
+
+    /// `exclude-servers` as address ranges. Entries that do not validate
+    /// are left out.
+    pub fn servers(&self) -> Vec<IpRange> {
+        self.exclude_servers.iter().filter_map(|entry| entry.parse().ok()).collect()
+    }
+}
+
+/// An `exclude-suffixes` entry as a lowercase name suffix: `corp.example`,
+/// `.corp.example` and `corp.example.` are the same suffix.
+pub(crate) fn dns_suffix(entry: &str) -> Result<String, String> {
+    let entry = entry.trim();
+    if entry.contains('*') {
+        return Err(format!("'{entry}': write the suffix without '*'; it covers every name under it"));
+    }
+    if !entry.is_ascii() {
+        return Err(format!("'{entry}': write an internationalized name in its xn-- form"));
+    }
+    let suffix = entry.strip_prefix('.').unwrap_or(entry);
+    let suffix = suffix.strip_suffix('.').unwrap_or(suffix).to_ascii_lowercase();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if suffix.len() > 253 || !suffix.split('.').all(label_ok) {
+        return Err(format!("'{entry}' is not a domain name suffix such as \"corp.example.com\""));
+    }
+    Ok(suffix)
 }
 
 /// Adaptive ("smart") behaviour.

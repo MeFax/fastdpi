@@ -39,7 +39,10 @@ mode = "redirect"
 upstream = "77.88.8.8:1253"
 upstream-v6 = "[2a02:6b8::feed:ff]:1253"
 # Hijacked DNS answers point at the ISP's block page, so the connection never
-# reaches a DPI that auto mode could detect: redirect every query.
+# reaches a DPI that auto mode could detect: redirect every query. Local
+# names, reverse lookups of private addresses and queries sent through a VPN
+# still go to the system's resolver (see exclude-suffixes, exclude-servers
+# and exclude-tunnels in the default profile).
 only-targets = false
 
 # Discord and Roblox get chains of their own, checked before the profile-level

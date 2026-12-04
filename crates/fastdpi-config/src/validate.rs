@@ -203,6 +203,12 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
             "must be an IPv6 address with a port, e.g. \"[2a02:6b8::feed:ff]:1253\"",
         ));
     }
+    for (i, entry) in p.dns.exclude_suffixes.iter().enumerate() {
+        crate::dns_suffix(entry).map_err(|e| invalid(format!("dns.exclude-suffixes[{i}]"), e))?;
+    }
+    for (i, entry) in p.dns.exclude_servers.iter().enumerate() {
+        entry.parse::<IpRange>().map_err(|e| invalid(format!("dns.exclude-servers[{i}]"), e))?;
+    }
 
     in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;
     in_range("auto.window", p.auto.window, AUTO_WINDOW_S)?;
