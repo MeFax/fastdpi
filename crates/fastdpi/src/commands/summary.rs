@@ -113,11 +113,20 @@ pub fn rows(p: Painter, profile: &Profile, strategy_override: Option<&str>) -> V
 
     match strategy_override {
         Some(strategy) => {
-            // `run --strategy`: one strategy for everything in scope.
-            let forced = format!("{} {}", p.cyan(strategy), p.yellow("(--strategy override)"));
-            rows.push(("tls", forced.clone()));
-            rows.push(("http", forced));
-            rows.push(("quic", p.yellow("dropped (--strategy override)")));
+            // `run --strategy`: one strategy for everything in scope that
+            // the profile diverts at all.
+            let forced = |enabled: bool| {
+                if enabled {
+                    format!("{} {}", p.cyan(strategy), p.yellow("(--strategy override)"))
+                } else {
+                    p.dim("off")
+                }
+            };
+            rows.push(("tls", forced(profile.tls.enabled)));
+            rows.push(("http", forced(profile.http.enabled)));
+            let quic =
+                if profile.intercepts_quic() { p.yellow("dropped (--strategy override)") } else { p.dim("pass") };
+            rows.push(("quic", quic));
             if !profile.rules.is_empty() {
                 rows.push(("rules", p.dim("not used while --strategy is set")));
             }
@@ -227,6 +236,13 @@ mod tests {
         assert!(out.contains("http    |split(1) (--strategy override)"), "{out}");
         assert!(out.contains("quic    |dropped (--strategy override)"), "{out}");
         assert!(out.contains("rules   |not used while --strategy is set"), "{out}");
+
+        // What the profile does not divert, the override does not reach.
+        let mut off = profile;
+        off.http.enabled = false;
+        off.quic.action = QuicAction::Pass;
+        let out = text(&rows(plain(), &off, Some("split(1)")));
+        assert!(out.contains("http    |off\n") && out.contains("quic    |pass\n"), "{out}");
     }
 
     #[test]
