@@ -47,6 +47,7 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
             Some("fine for check and status; the engine itself needs administrator rights"),
         )
     });
+    findings.push(install_location(elevated));
 
     let driver = super::driver::driver_status(ctx);
     findings.push(match (&driver.located, &driver.rejected) {
@@ -80,6 +81,7 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         };
         finding("driver service", Level::Ok, detail, None)
     });
+    findings.push(service_registration());
 
     let root = &ctx.paths.root;
     findings.push(if !root.is_dir() {
@@ -170,6 +172,71 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     });
 
     findings
+}
+
+const HINT_LOCATION: &str =
+    r"move fastdpi.exe to %ProgramFiles%\fastdpi (see Installing in the README), or use `fastdpi service install`";
+
+/// Whether accounts other than administrators can change the running
+/// executable, which on/run/auto (and the daemon) run with administrator
+/// rights: they could take those rights over.
+fn install_location(elevated: bool) -> Finding {
+    let Ok(exe) = std::env::current_exe() else {
+        return finding("install location", Level::Warn, "cannot locate the running executable", None);
+    };
+    match fastdpi_sys::fsacl::writable_by_non_admins(&exe) {
+        Ok(None) => {
+            finding("install location", Level::Ok, format!("only administrators can change {}", exe.display()), None)
+        }
+        Ok(Some(exposure)) => {
+            let detail = if elevated {
+                format!("running as administrator from a folder other accounts can change: {exposure}")
+            } else {
+                format!("on, run and auto run this file as administrator, but other accounts can change it: {exposure}")
+            };
+            finding("install location", Level::Warn, detail, Some(HINT_LOCATION))
+        }
+        Err(e) => finding(
+            "install location",
+            Level::Warn,
+            format!("cannot check who can change {}: {e}", exe.display()),
+            None,
+        ),
+    }
+}
+
+/// The binary an installed fastdpi service runs as SYSTEM must not be
+/// changeable by other accounts (services installed by older versions ran
+/// the binary wherever it was unpacked).
+fn service_registration() -> Finding {
+    let line = match fastdpi_sys::service::command_line(super::service::SERVICE_NAME) {
+        Ok(Some(line)) => line,
+        Ok(None) => return finding("fastdpi service", Level::Ok, "not installed", None),
+        Err(e) => {
+            return finding("fastdpi service", Level::Warn, format!("cannot read its configuration: {e}"), None);
+        }
+    };
+    let program = fastdpi_sys::service::program_path(&line);
+    match fastdpi_sys::fsacl::writable_by_non_admins(&program) {
+        Ok(None) => finding(
+            "fastdpi service",
+            Level::Ok,
+            format!("runs {}, which only administrators can change", program.display()),
+            None,
+        ),
+        Ok(Some(exposure)) => finding(
+            "fastdpi service",
+            Level::Fail,
+            format!("runs {} as SYSTEM, but other accounts can change it: {exposure}", program.display()),
+            Some("reinstall it from an elevated terminal: `fastdpi service uninstall`, then `fastdpi service install`"),
+        ),
+        Err(e) => finding(
+            "fastdpi service",
+            Level::Warn,
+            format!("cannot check who can change {}: {e}", program.display()),
+            None,
+        ),
+    }
 }
 
 pub fn doctor(ctx: &Ctx) -> anyhow::Result<u8> {

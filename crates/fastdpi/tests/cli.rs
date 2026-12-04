@@ -412,12 +412,26 @@ fn doctor_runs() {
     let home = Home::new("doctor");
     let run = home.run(&["doctor"]);
     assert!(run.code == 0 || run.code == 1, "{run:#?}");
-    for check in ["elevation", "windivert", "data directory", "config", "default profile", "engine", "conflicts"] {
+    for check in [
+        "elevation",
+        "install location",
+        "windivert",
+        "fastdpi service",
+        "data directory",
+        "config",
+        "default profile",
+        "engine",
+        "conflicts",
+    ] {
         assert!(run.stdout.contains(check), "{check}: {run:#?}");
     }
     assert!(run.stdout.contains("not running"), "{run:#?}");
     let findings = home.run(&["doctor", "--json"]).json();
-    assert_eq!(findings.as_array().unwrap().len(), 8);
+    assert_eq!(findings.as_array().unwrap().len(), 10);
+    // The test binary is built into the user's own target folder.
+    let location = findings.as_array().unwrap().iter().find(|f| f["check"] == "install location").unwrap();
+    assert_eq!(location["level"], "warn", "{location}");
+    assert!(location["hint"].as_str().unwrap().contains("ProgramFiles"), "{location}");
 
     // A broken config.toml and a missing default profile are failures.
     std::fs::write(home.path("config.toml"), "default-profile = \"gone\"\n").unwrap();
