@@ -738,6 +738,7 @@ pub mod tests {
             home_explicit: true,
             pipe: pipe.to_string(),
             service: false,
+            elevated: false,
         }
     }
 

@@ -20,6 +20,9 @@ pub struct Ctx {
     pub pipe: String,
     /// This process is the Windows service.
     pub service: bool,
+    /// This process runs with administrator rights, read once at start
+    /// (tests build contexts that are not, whoever runs them).
+    pub elevated: bool,
 }
 
 impl Ctx {
@@ -34,7 +37,7 @@ impl Ctx {
             .ok()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| fastdpi_sys::pipe::PIPE_NAME.to_string());
-        Ctx { global, paths, home_explicit, pipe, service: false }
+        Ctx { global, paths, home_explicit, pipe, service: false, elevated: fastdpi_sys::admin::is_elevated() }
     }
 
     pub fn json(&self) -> bool {
@@ -78,7 +81,7 @@ impl Ctx {
     /// [`prepare_data_dir`](Self::prepare_data_dir) locks down, `--home`
     /// included) and any directory the service runs from.
     pub fn protected_data(&self) -> bool {
-        !self.home_explicit || self.service || fastdpi_sys::admin::is_elevated()
+        !self.home_explicit || self.service || self.elevated
     }
 
     /// Creates the data directory layout. When elevated, also locks it down
@@ -96,7 +99,7 @@ impl Ctx {
     /// contents).
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
         let root = &self.paths.root;
-        if !fastdpi_sys::admin::is_elevated() {
+        if !self.elevated {
             return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
         }
         if self.home_explicit {
@@ -158,7 +161,7 @@ impl Ctx {
     /// redirected by a link swapped in at the right moment. The writes
     /// themselves never follow links either ([`Self::writable_root`]).
     pub fn prepare_for_changes(&self) -> anyhow::Result<()> {
-        if fastdpi_sys::admin::is_elevated() { self.prepare_data_dir() } else { Ok(()) }
+        if self.elevated { self.prepare_data_dir() } else { Ok(()) }
     }
 
     /// The data directory (created when missing) for checked writes:
