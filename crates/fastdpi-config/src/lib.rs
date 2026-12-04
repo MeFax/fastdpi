@@ -275,6 +275,7 @@ impl Default for TcpRule {
                 "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
                 "fakeddisorder(sni+1, fooling=badseq)",
                 "fake(fooling=badseq|md5sig, repeat=6) fakedsplit(1, midsni, fooling=badseq)",
+                "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
             ]),
         }
     }

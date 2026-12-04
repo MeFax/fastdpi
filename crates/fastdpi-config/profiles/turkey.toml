@@ -18,6 +18,8 @@ fallback = [
     "fake(fooling=badsum) disorder(2)",                # goodbyedpi -7
     "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
     "fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) disorder(1)",
+    "fake(fooling=badseq, tlsmod=rndsni) split(1) seqovl(681)",
 ]
 
 [http]

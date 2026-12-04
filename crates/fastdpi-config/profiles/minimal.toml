@@ -7,7 +7,7 @@ extends = "default"
 
 [tls]
 strategy = "split(1)"
-fallback = ["split(sni+1)", "disorder(1)", "disorder(1, midsni)"]
+fallback = ["split(sni+1)", "disorder(1)", "disorder(1, midsni)", "split(1) seqovl(681)"]
 
 [http]
 strategy = "split(host+1)"
