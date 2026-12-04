@@ -21,6 +21,7 @@ pub mod plugin;
 pub mod profile;
 pub mod run;
 pub mod service;
+pub mod summary;
 
 pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
     match command {

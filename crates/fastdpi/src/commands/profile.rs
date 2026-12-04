@@ -107,10 +107,24 @@ fn show(ctx: &Ctx, name: &str, raw: bool) -> anyhow::Result<u8> {
     if ctx.json() {
         ui::print_json(&profile)?;
     } else {
+        print!("{}", summary_comment(ui::out(), &profile));
         print!("{}", profile.to_toml());
         show_warnings(&profile.validate()?);
     }
     Ok(0)
+}
+
+/// The profile at a glance, which chain each rule uses included, as TOML
+/// comments: the output stays a valid profile.
+fn summary_comment(p: ui::Painter, profile: &fastdpi_config::Profile) -> String {
+    let mut text = p.dim(format!("# Profile {} at a glance (resolved; the full profile follows):", profile.name));
+    text.push('\n');
+    for (label, value) in super::summary::rows(p, profile, None) {
+        text.push_str(&format!("{}{value}\n", p.dim(format!("#   {label:<9} "))));
+    }
+    text.push_str(&p.dim("#"));
+    text.push_str("\n\n");
+    text
 }
 
 fn new(ctx: &Ctx, name: &str, from: &str, description: &str) -> anyhow::Result<u8> {
@@ -324,6 +338,20 @@ mod tests {
         );
         assert_eq!(split_command("  vim   -u NONE "), ["vim", "-u", "NONE"]);
         assert_eq!(split_command(r#"ed """#), ["ed", ""]);
+    }
+
+    #[test]
+    fn show_starts_with_a_summary_in_comments() {
+        let text = fastdpi_config::builtin::get("turkey").unwrap();
+        let mut profile = fastdpi_config::parse_profile(text, "turkey").unwrap();
+        profile.extends = None;
+        let comment = summary_comment(ui::out(), &profile);
+        assert!(comment.lines().all(|l| l.is_empty() || l.starts_with('#')), "{comment}");
+        assert!(comment.contains("#   rules     discord (lists discord) → tls "), "{comment}");
+        assert!(comment.contains("#             roblox (lists roblox) → tls "), "{comment}");
+        // Still a profile.
+        let shown = format!("{comment}{}", profile.to_toml());
+        assert_eq!(fastdpi_config::parse_profile(&shown, "shown").unwrap(), profile);
     }
 
     #[test]

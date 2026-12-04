@@ -9,7 +9,7 @@ use crate::error::Failure;
 use crate::host::{EngineHost, HostOptions, ProfileOrigin};
 use crate::server::StopReason;
 use crate::ui;
-use fastdpi_config::{Profile, QuicAction, ScopeMode};
+use fastdpi_config::Profile;
 use fastdpi_engine::{EngineStatus, EventKind};
 
 pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
@@ -126,62 +126,8 @@ fn print_header(profile: &Profile, host: &EngineHost, args: &RunArgs) {
     }
     println!("{title}");
 
-    let scope = match profile.scope.mode {
-        ScopeMode::Global => "all programs".to_string(),
-        ScopeMode::Apps => format!("only {}", profile.scope.apps.join(", ")),
-    };
-    let scope = if profile.scope.exclude_apps.is_empty() {
-        scope
-    } else {
-        format!("{scope} (except {})", profile.scope.exclude_apps.join(", "))
-    };
-    row("scope", scope);
-
-    let t = &profile.targets;
-    let mut targets = Vec::new();
-    if t.all {
-        targets.push("every host".to_string());
-    }
-    if !t.lists.is_empty() {
-        targets.push(format!("lists {}", t.lists.join(", ")));
-    }
-    if !t.domains.is_empty() {
-        targets.push(format!("{} domain(s)", t.domains.len()));
-    }
-    if !t.exclude.is_empty() {
-        targets.push(format!("{} excluded", t.exclude.len()));
-    }
-    targets.push(format!("auto-hostlist {}", if t.auto_hostlist { "on" } else { "off" }));
-    row("targets", targets.join(" · "));
-
-    let chain = |strategy: &str, fallbacks: usize| {
-        let mut text = p.cyan(strategy);
-        if fallbacks > 0 {
-            text.push_str(&p.dim(format!(" (+{fallbacks} fallbacks)")));
-        }
-        text
-    };
-    match &args.strategy {
-        Some(strategy) => row("tls", format!("{} {}", p.cyan(strategy), p.yellow("(--strategy override)"))),
-        None if profile.tls.enabled => row("tls", chain(profile.tls.strategy.as_str(), profile.tls.fallback.len())),
-        None => row("tls", p.dim("off")),
-    }
-    if profile.http.enabled {
-        row("http", chain(profile.http.strategy.as_str(), profile.http.fallback.len()));
-    }
-    if profile.quic.enabled {
-        let quic = match profile.quic.action {
-            QuicAction::Pass => "pass".to_string(),
-            QuicAction::Block => "block (browsers fall back to TCP)".to_string(),
-            QuicAction::Desync => format!("desync {}", p.cyan(profile.quic.strategy.as_str())),
-        };
-        row("quic", quic);
-    }
-    if profile.voice.enabled {
-        row("voice", p.cyan(profile.voice.strategy.as_str()));
-    }
-    if profile.dns.mode == fastdpi_config::DnsMode::Redirect {
-        row("dns", format!("redirect → {}", profile.dns.upstream));
+    for (label, value) in super::summary::rows(p, profile, args.strategy.as_deref()) {
+        row(label, value);
     }
     let status = host.engine.status();
     row("plugins", if status.plugins.is_empty() { p.dim("none") } else { status.plugins.join(", ") });
