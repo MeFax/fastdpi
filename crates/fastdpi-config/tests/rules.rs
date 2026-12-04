@@ -204,9 +204,13 @@ fn turkey_gives_discord_and_roblox_their_own_chains() {
     for rule in &turkey.rules {
         assert_eq!(rule.lists, std::slice::from_ref(&rule.name));
         let tls = rule.tls.as_ref().unwrap();
-        assert!(tls.strategy.as_str().contains("midsld"), "{}", tls.strategy.as_str());
+        // Field tests: the Turkish DPI ignores badseq-only fakes, so every
+        // chain starts with a TTL-limited one and cuts inside the name early.
+        assert!(tls.strategy.as_str().starts_with("fake(ttl=auto)"), "{}", tls.strategy.as_str());
+        let chain = std::iter::once(&tls.strategy).chain(&tls.fallback).take(2);
+        assert!(chain.into_iter().any(|s| s.as_str().contains("midsld")), "{rule:?}");
         assert!(tls.fallback.len() >= 3);
-        assert_ne!(tls.strategy, turkey.tls.strategy);
+        assert_ne!(tls.fallback, turkey.tls.fallback);
         assert!(rule.http.is_none() && rule.quic.is_none(), "HTTP and QUIC come from the profile");
     }
     // The top-level keys are unchanged.
