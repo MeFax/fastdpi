@@ -7,17 +7,18 @@ use crate::error::Failure;
 use crate::ipc::{Request, Response};
 use crate::ui::{self, Tone};
 use anyhow::Context as _;
-use fastdpi_config::Paths;
+use fastdpi_config::{HostRule, IpRange, Paths, QuicAction};
 use fastdpi_hostlist::{HostList, builtin};
 use fastdpi_policy::LearnedStore;
 use serde::Serialize;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 pub fn dispatch(ctx: &Ctx, command: ListCommand) -> anyhow::Result<u8> {
     match command {
         ListCommand::Show => show(ctx),
         ListCommand::Cat { name } => cat(ctx, &name),
-        ListCommand::Match { host, profile } => matches(ctx, &host, profile.as_deref()),
+        ListCommand::Match { host, ip, profile } => matches(ctx, &host, ip.as_deref(), profile.as_deref()),
     }
 }
 
@@ -127,52 +128,234 @@ fn cat(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ListMatch {
-    /// `list <name>`, `domains` or `exclude`.
+    /// `list <name>`, `domains`, `ips` or `ip-list <name>`.
     pub source: String,
-    pub rule: Option<String>,
+    /// The pattern or address range that matched.
+    pub pattern: Option<String>,
     pub error: Option<String>,
+}
+
+/// The `[[rules]]` entry a connection falls under.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RuleMatch {
+    /// Position in the profile's `rules`.
+    pub index: usize,
+    /// The rule's name, or `rules[N]`.
+    pub rule: String,
+    /// `name` (lists, domains) or `address` (ips, ip-lists).
+    pub by: &'static str,
+    /// What in the rule matched.
+    pub matched: ListMatch,
+}
+
+/// A strategy chain as the connection would get it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ChainInfo {
+    /// The rule it comes from; None for the profile-level section.
+    pub rule: Option<String>,
+    /// False when the protocol is off in the profile.
+    pub enabled: bool,
+    /// `[strategy, fallback...]` (TLS, HTTP), or the QUIC action and,
+    /// for `desync`, its strategy.
+    pub chain: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct MatchReport {
-    pub host: String,
+    /// The host name; None when an address alone was given.
+    pub host: Option<String>,
+    /// The destination address, when given.
+    pub ip: Option<IpAddr>,
     pub profile: String,
     pub all: bool,
     pub auto_listed: bool,
+    /// `targets.lists` and `targets.domains` against the name,
+    /// `targets.ips` and `targets.ip-lists` against the address.
     pub matches: Vec<ListMatch>,
     pub excluded_by: Option<String>,
+    /// The rule that decides, as the engine picks it: by name first, then
+    /// by address.
+    pub rule: Option<RuleMatch>,
+    /// Rule lists that could not be read (the engine would not start).
+    pub rule_errors: Vec<ListMatch>,
     pub targeted: bool,
+    /// The chains a targeted connection uses; None when it is not targeted.
+    pub tls: Option<ChainInfo>,
+    pub http: Option<ChainInfo>,
+    pub quic: Option<ChainInfo>,
+    /// The key auto mode learns the host under (`host#rule` under a rule).
+    pub learning_key: Option<String>,
 }
 
-/// Which lists and rules of `profile` target `host`.
-pub fn match_report(paths: &Paths, profile: &fastdpi_config::Profile, host: &str, auto_listed: bool) -> MatchReport {
+/// Which lists, address targets and rules of `profile` target `host` (or
+/// the connection to `ip` without a name), and with which chains.
+pub fn match_report(
+    paths: &Paths,
+    profile: &fastdpi_config::Profile,
+    host: Option<&str>,
+    ip: Option<IpAddr>,
+    auto_listed: bool,
+) -> MatchReport {
     let targets = &profile.targets;
     let mut matches = Vec::new();
-    for name in &targets.lists {
-        let (rule, error) = match load_profile_list(paths, name) {
-            Ok(list) => (list.matching_rule(host), None),
-            Err(e) => (None, Some(e)),
-        };
-        matches.push(ListMatch { source: format!("list {name}"), rule, error });
+    if let Some(host) = host {
+        for name in &targets.lists {
+            let (pattern, error) = match load_profile_list(paths, name) {
+                Ok(list) => (list.matching_rule(host), None),
+                Err(e) => (None, Some(e)),
+            };
+            matches.push(ListMatch { source: format!("list {name}"), pattern, error });
+        }
+        if !targets.domains.is_empty() {
+            let inline: HostList = targets.domains.iter().map(String::as_str).collect();
+            matches.push(ListMatch { source: "domains".into(), pattern: inline.matching_rule(host), error: None });
+        }
     }
-    if !targets.domains.is_empty() {
-        let inline: HostList = targets.domains.iter().map(String::as_str).collect();
-        matches.push(ListMatch { source: "domains".into(), rule: inline.matching_rule(host), error: None });
+    if let Some(ip) = ip {
+        matches.extend(address_matches(paths, &targets.ips, &targets.ip_lists, ip));
     }
     let exclude: HostList = targets.exclude.iter().map(String::as_str).collect();
-    let excluded_by = exclude.matching_rule(host);
-    let included = matches.iter().any(|m| m.rule.is_some());
+    let excluded_by = host.and_then(|h| exclude.matching_rule(h));
+    let (rule, rule_errors) = find_rule(paths, &profile.rules, host, ip);
+    let listed = matches.iter().any(|m| m.pattern.is_some());
+    let targeted = excluded_by.is_none() && (rule.is_some() || targets.all || listed || auto_listed);
+
+    let label = rule.as_ref().map(|r| r.rule.clone());
+    let own = rule.as_ref().map(|r| &profile.rules[r.index]);
+    let tcp = |level: &fastdpi_config::TcpRule, own: Option<&fastdpi_config::StrategyChain>| {
+        let (rule, specs): (_, Vec<String>) = match own {
+            Some(c) => (label.clone(), c.specs().map(|(_, s)| s.as_str().to_string()).collect()),
+            None => (None, std::iter::once(&level.strategy).chain(&level.fallback).map(|s| s.0.clone()).collect()),
+        };
+        ChainInfo { rule, enabled: level.enabled, chain: specs }
+    };
+    let quic = {
+        let rule_quic = own.and_then(|r| r.quic.as_ref());
+        let action = rule_quic.and_then(|q| q.action).unwrap_or(profile.quic.action);
+        let strategy = rule_quic.and_then(|q| q.strategy.as_ref()).unwrap_or(&profile.quic.strategy);
+        let from_rule = rule_quic.is_some_and(|q| q.action.is_some() || q.strategy.is_some());
+        let mut chain = vec![quic_action_name(action).to_string()];
+        if action == QuicAction::Desync {
+            chain.push(strategy.0.clone());
+        }
+        ChainInfo { rule: if from_rule { label.clone() } else { None }, enabled: profile.quic.enabled, chain }
+    };
+    let learning_key = host.map(|h| match &label {
+        Some(label) => format!("{h}{}{label}", fastdpi_policy::rules::KEY_SEPARATOR),
+        None => h.to_string(),
+    });
     MatchReport {
-        host: host.to_string(),
+        host: host.map(str::to_string),
+        ip,
         profile: profile.name.clone(),
         all: targets.all,
         auto_listed,
-        targeted: excluded_by.is_none() && (targets.all || included || auto_listed),
         matches,
         excluded_by,
+        tls: targeted.then(|| tcp(&profile.tls, own.and_then(|r| r.tls.as_ref()))),
+        http: targeted.then(|| tcp(&profile.http, own.and_then(|r| r.http.as_ref()))),
+        quic: targeted.then_some(quic),
+        learning_key: learning_key.filter(|_| targeted),
+        rule,
+        rule_errors,
+        targeted,
     }
+}
+
+fn quic_action_name(action: QuicAction) -> &'static str {
+    match action {
+        QuicAction::Pass => "pass",
+        QuicAction::Block => "block",
+        QuicAction::Desync => "desync",
+    }
+}
+
+/// `ips` entries and `ip-lists` files holding `ip`, one match per source.
+fn address_matches(paths: &Paths, ips: &[String], ip_lists: &[String], ip: IpAddr) -> Vec<ListMatch> {
+    let mut out = Vec::new();
+    if !ips.is_empty() {
+        let pattern = ips.iter().find(|e| e.parse::<IpRange>().is_ok_and(|r| r.contains(ip))).cloned();
+        out.push(ListMatch { source: "ips".into(), pattern, error: None });
+    }
+    for name in ip_lists {
+        let path = paths.resolve_list(name);
+        let (pattern, error) = match fastdpi_policy::ipset::load_list(&path) {
+            Ok((ranges, _)) => (ranges.into_iter().find(|r| r.contains(ip)).map(|r| r.to_string()), None),
+            Err(e) => (None, Some(format!("{}: {e}", path.display()))),
+        };
+        out.push(ListMatch { source: format!("ip-list {name}"), pattern, error });
+    }
+    out
+}
+
+/// The rule the engine picks: the first whose lists or domains hold the
+/// name (and whose `exclude` does not), else the first holding the address
+/// (unless its `exclude` names the host). Also returns the rule lists that
+/// could not be read.
+fn find_rule(
+    paths: &Paths,
+    rules: &[HostRule],
+    host: Option<&str>,
+    ip: Option<IpAddr>,
+) -> (Option<RuleMatch>, Vec<ListMatch>) {
+    let mut errors = Vec::new();
+    let excluded = |rule: &HostRule| {
+        let exclude: HostList = rule.exclude.iter().map(String::as_str).collect();
+        host.is_some_and(|h| exclude.matches(h))
+    };
+    if let Some(host) = host {
+        for (index, rule) in rules.iter().enumerate() {
+            let mut found = None;
+            for name in &rule.lists {
+                match load_profile_list(paths, name) {
+                    Ok(list) => {
+                        if let Some(pattern) = list.matching_rule(host) {
+                            found.get_or_insert(ListMatch {
+                                source: format!("list {name}"),
+                                pattern: Some(pattern),
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(e) => errors.push(ListMatch {
+                        source: format!("{} list {name}", rule.label(index)),
+                        pattern: None,
+                        error: Some(e),
+                    }),
+                }
+            }
+            if found.is_none() {
+                let inline: HostList = rule.domains.iter().map(String::as_str).collect();
+                found = inline.matching_rule(host).map(|pattern| ListMatch {
+                    source: "domains".into(),
+                    pattern: Some(pattern),
+                    error: None,
+                });
+            }
+            if let Some(matched) = found
+                && !excluded(rule)
+            {
+                return (Some(RuleMatch { index, rule: rule.label(index), by: "name", matched }), errors);
+            }
+        }
+    }
+    if let Some(ip) = ip {
+        for (index, rule) in rules.iter().enumerate() {
+            if excluded(rule) {
+                continue;
+            }
+            for m in address_matches(paths, &rule.ips, &rule.ip_lists, ip) {
+                if m.error.is_some() {
+                    errors.push(ListMatch { source: format!("{} {}", rule.label(index), m.source), ..m });
+                } else if m.pattern.is_some() {
+                    return (Some(RuleMatch { index, rule: rule.label(index), by: "address", matched: m }), errors);
+                }
+            }
+        }
+    }
+    (None, errors)
 }
 
 /// Lists as the policy loads them: built-in name, else the lists folder.
@@ -187,40 +370,70 @@ fn load_profile_list(paths: &Paths, name: &str) -> Result<HostList, String> {
 }
 
 /// Learned entries of `profile`: live from a running engine using it, else
-/// from the state file.
-fn learned_entries(ctx: &Ctx, profile: &str) -> Vec<fastdpi_policy::LearnedEntry> {
+/// from the state file. None when neither may be read: the engine shows
+/// them only to authorized clients, the file only to administrators.
+fn learned_entries(ctx: &Ctx, profile: &str) -> Option<Vec<fastdpi_policy::LearnedEntry>> {
     if let Ok(Some(mut client)) = Client::connect(&ctx.pipe)
         && client.status().is_ok_and(|s| s.profile == profile)
         && let Ok(Response::Learned { entries }) = client.request(&Request::Learned)
     {
-        return entries;
+        return Some(entries);
     }
-    LearnedStore::load(&ctx.paths.learned_file(), profile).map(|store| store.entries()).unwrap_or_default()
+    LearnedStore::load(&ctx.paths.learned_file(), profile).map(|store| store.entries()).ok()
 }
 
-fn matches(ctx: &Ctx, input: &str, profile: Option<&str>) -> anyhow::Result<u8> {
-    let host = fastdpi_hostlist::normalize_host_input(input)
-        .ok_or_else(|| Failure::usage(format!("'{input}' is not a host name or URL")))?;
+/// A host name, URL or IP address, and the address given with `--ip`.
+fn match_target(input: &str, ip: Option<&str>) -> anyhow::Result<(Option<String>, Option<IpAddr>)> {
+    let normalized = fastdpi_hostlist::normalize_host_input(input)
+        .ok_or_else(|| Failure::usage(format!("'{input}' is not a host name, URL or IP address")))?;
+    let given = match ip {
+        Some(text) => Some(
+            text.trim()
+                .parse::<IpAddr>()
+                .map_err(|_| Failure::usage(format!("--ip: '{text}' is not an IP address")))?,
+        ),
+        None => None,
+    };
+    match normalized.parse::<IpAddr>() {
+        Ok(addr) if given.is_some_and(|g| g != addr) => {
+            Err(Failure::usage(format!("{input} is an address already; --ip gives another one")).into())
+        }
+        Ok(addr) => Ok((None, Some(addr))),
+        Err(_) => Ok((Some(normalized), given)),
+    }
+}
+
+fn matches(ctx: &Ctx, input: &str, ip: Option<&str>, profile: Option<&str>) -> anyhow::Result<u8> {
+    let (host, ip) = match_target(input, ip)?;
     let name = ctx.profile_or_default(profile)?;
     let store = ctx.store();
     super::require_profile(&store, &name)?;
     let profile = store.load(&name).with_context(|| format!("cannot load profile '{name}'"))?;
-    let auto_listed = learned_entries(ctx, &profile.name).iter().any(|e| e.host == host && e.auto_listed);
-    let report = match_report(&ctx.paths, &profile, &host, auto_listed);
+    let learned = if host.is_some() { learned_entries(ctx, &profile.name) } else { Some(Vec::new()) };
+    let auto_listed = host
+        .as_ref()
+        .is_some_and(|host| learned.as_deref().unwrap_or_default().iter().any(|e| e.host == *host && e.auto_listed));
+    let report = match_report(&ctx.paths, &profile, host.as_deref(), ip, auto_listed);
     if ctx.json() {
         ui::print_json(&report)?;
         return Ok(0);
     }
 
     let p = ui::out();
-    println!("{} in profile {}", p.bold(&report.host), p.bold(&report.profile));
-    for m in &report.matches {
-        let line = match (&m.rule, &m.error) {
-            (Some(rule), _) => format!("{} {:<22} matches {}", p.mark(Tone::Ok), m.source, p.green(rule)),
-            (None, Some(error)) => format!("{} {:<22} {}", p.mark(Tone::Warn), m.source, p.yellow(error)),
-            (None, None) => format!("{} {:<22} {}", p.dim("·"), m.source, p.dim("no match")),
-        };
-        println!("  {line}");
+    let subject = match (&report.host, report.ip) {
+        (Some(host), Some(ip)) => format!("{} at {ip}", p.bold(host)),
+        (Some(host), None) => p.bold(host),
+        (None, Some(ip)) => format!("{} {}", p.bold(ip), p.dim("(an address without a host name)")),
+        (None, None) => unreachable!("match_target gives a host or an address"),
+    };
+    println!("{subject} in profile {}", p.bold(&report.profile));
+    let line = |m: &ListMatch| match (&m.pattern, &m.error) {
+        (Some(pattern), _) => format!("{} {:<22} matches {}", p.mark(Tone::Ok), m.source, p.green(pattern)),
+        (None, Some(error)) => format!("{} {:<22} {}", p.mark(Tone::Warn), m.source, p.yellow(error)),
+        (None, None) => format!("{} {:<22} {}", p.dim("·"), m.source, p.dim("no match")),
+    };
+    for m in report.matches.iter().chain(&report.rule_errors) {
+        println!("  {}", line(m));
     }
     if report.all {
         println!("  {} {:<22} every host is targeted", p.mark(Tone::Ok), "targets.all");
@@ -228,17 +441,66 @@ fn matches(ctx: &Ctx, input: &str, profile: Option<&str>) -> anyhow::Result<u8> 
     if report.auto_listed {
         println!("  {} {:<22} added by auto mode", p.mark(Tone::Ok), "auto-hostlist");
     }
+    match &report.rule {
+        Some(rule) => println!(
+            "  {} {:<22} matches {} by {} ({} {})",
+            p.mark(Tone::Ok),
+            format!("rule {}", rule.rule),
+            p.green(rule.matched.pattern.as_deref().unwrap_or_default()),
+            rule.by,
+            rule.matched.source,
+            p.dim(format!("· rules[{}]", rule.index))
+        ),
+        None if !profile.rules.is_empty() => println!("  {} {:<22} {}", p.dim("·"), "rules", p.dim("no match")),
+        None => {}
+    }
     match &report.excluded_by {
-        Some(rule) => println!("  {} {:<22} matches {}", p.mark(Tone::Bad), "exclude", p.red(rule)),
-        None if !profile.targets.exclude.is_empty() => {
+        Some(pattern) => println!("  {} {:<22} matches {}", p.mark(Tone::Bad), "exclude", p.red(pattern)),
+        None if report.host.is_some() && !profile.targets.exclude.is_empty() => {
             println!("  {} {:<22} {}", p.dim("·"), "exclude", p.dim("no match"))
         }
         None => {}
     }
     let verdict = if report.targeted { p.green("yes") } else { p.yellow("no") };
     println!("{} targeted: {verdict}", p.cyan("→"));
-    if !report.targeted && report.excluded_by.is_none() && profile.targets.auto_hostlist {
+    let chain_text = |info: &ChainInfo| {
+        let from = match &info.rule {
+            Some(rule) => format!("rule {rule}"),
+            None => "profile-level".to_string(),
+        };
+        if !info.enabled {
+            return format!("{} {}", p.dim(from), p.dim("off"));
+        }
+        let mut text = format!("{} {}", p.dim(format!("{from}:")), p.cyan(&info.chain[0]));
+        if info.chain.len() > 1 {
+            text.push_str(&p.dim(format!(" (+{} fallbacks)", info.chain.len() - 1)));
+        }
+        text
+    };
+    for (label, info) in [("tls", &report.tls), ("http", &report.http), ("quic", &report.quic)] {
+        if let Some(info) = info {
+            println!("  {label:<5} {}", chain_text(info));
+        }
+    }
+    if let Some(key) = &report.learning_key {
+        let level = learned.as_deref().unwrap_or_default().iter().find(|e| e.host == *key).map(|e| e.level);
+        let level = level.map_or(String::new(), |l| format!(", now at level {l}"));
+        println!("  {}", p.dim(format!("auto mode learns it as {key}{level}")));
+    }
+    if learned.is_none() {
+        ui::note(
+            "what auto mode learned is private to administrators and the account running the engine: \
+             auto-listed hosts and levels are not shown (run elevated to include them)",
+        );
+    }
+    if !report.targeted && report.excluded_by.is_none() && report.host.is_some() && profile.targets.auto_hostlist {
         ui::tip("auto-hostlist is on: the host is added automatically if it looks blocked");
+    }
+    let has_ip_targets = !profile.targets.ips.is_empty()
+        || !profile.targets.ip_lists.is_empty()
+        || profile.rules.iter().any(|r| !r.ips.is_empty() || !r.ip_lists.is_empty());
+    if report.ip.is_none() && has_ip_targets {
+        ui::tip("the profile also targets addresses: add `--ip ADDRESS` to test the one the host resolves to");
     }
     Ok(0)
 }
@@ -246,32 +508,135 @@ fn matches(ctx: &Ctx, input: &str, profile: Option<&str>) -> anyhow::Result<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastdpi_config::{RuleQuic, StrategyChain};
+
+    fn paths() -> Paths {
+        Paths::with_root(std::env::temp_dir().join("fastdpi-no-such-home"))
+    }
+
+    fn report(profile: &fastdpi_config::Profile, host: &str, auto_listed: bool) -> MatchReport {
+        match_report(&paths(), profile, Some(host), None, auto_listed)
+    }
 
     #[test]
     fn match_report_covers_lists_domains_and_exclude() {
-        let paths = Paths::with_root(std::env::temp_dir().join("fastdpi-no-such-home"));
         let mut profile = fastdpi_config::Profile::default();
         profile.targets.lists = vec!["discord".into(), "missing-file".into()];
         profile.targets.domains = vec!["example.org".into()];
         profile.targets.exclude = vec!["cdn.discordapp.com".into()];
 
-        let report = match_report(&paths, &profile, "discord.com", false);
-        assert!(report.targeted);
-        assert!(report.matches[0].rule.is_some());
-        assert!(report.matches[1].error.is_some());
-        assert_eq!(report.matches[2].rule, None);
+        let r = report(&profile, "discord.com", false);
+        assert!(r.targeted);
+        assert!(r.matches[0].pattern.is_some());
+        assert!(r.matches[1].error.is_some());
+        assert_eq!(r.matches[2].pattern, None);
+        assert_eq!(r.tls.as_ref().unwrap().chain[0], profile.tls.strategy.as_str());
+        assert_eq!(r.learning_key.as_deref(), Some("discord.com"));
 
-        let report = match_report(&paths, &profile, "www.example.org", false);
-        assert_eq!(report.matches[2].rule.as_deref(), Some("example.org"));
-        assert!(report.targeted);
+        let r = report(&profile, "www.example.org", false);
+        assert_eq!(r.matches[2].pattern.as_deref(), Some("example.org"));
+        assert!(r.targeted);
 
-        let report = match_report(&paths, &profile, "cdn.discordapp.com", false);
-        assert_eq!(report.excluded_by.as_deref(), Some("cdn.discordapp.com"));
-        assert!(!report.targeted);
+        let r = report(&profile, "cdn.discordapp.com", false);
+        assert_eq!(r.excluded_by.as_deref(), Some("cdn.discordapp.com"));
+        assert!(!r.targeted && r.tls.is_none() && r.learning_key.is_none());
 
-        assert!(!match_report(&paths, &profile, "unrelated.test", false).targeted);
-        assert!(match_report(&paths, &profile, "unrelated.test", true).targeted);
+        assert!(!report(&profile, "unrelated.test", false).targeted);
+        assert!(report(&profile, "unrelated.test", true).targeted);
         profile.targets.all = true;
-        assert!(match_report(&paths, &profile, "unrelated.test", false).targeted);
+        assert!(report(&profile, "unrelated.test", false).targeted);
+    }
+
+    fn with_rules() -> fastdpi_config::Profile {
+        let mut profile = fastdpi_config::Profile::default();
+        profile.targets.lists = vec![];
+        profile.targets.ips = vec!["192.0.2.0/24".into()];
+        profile.targets.exclude = vec!["never.example".into()];
+        profile.rules = vec![
+            HostRule {
+                name: "discord".into(),
+                lists: vec!["discord".into()],
+                exclude: vec!["status.discord.com".into()],
+                tls: Some(StrategyChain { strategy: "split(2)".into(), fallback: vec!["disorder(1)".into()] }),
+                ..HostRule::default()
+            },
+            HostRule {
+                domains: vec!["game.example".into()],
+                ips: vec!["198.51.100.0/24".into()],
+                quic: Some(RuleQuic { action: Some(QuicAction::Desync), strategy: Some("fake(repeat=2)".into()) }),
+                ..HostRule::default()
+            },
+        ];
+        profile
+    }
+
+    #[test]
+    fn rules_decide_by_name_then_by_address() {
+        let profile = with_rules();
+        let r = report(&profile, "discord.com", false);
+        let rule = r.rule.as_ref().unwrap();
+        assert_eq!((rule.index, rule.rule.as_str(), rule.by), (0, "discord", "name"));
+        assert_eq!(rule.matched.source, "list discord");
+        assert!(r.targeted, "a rule targets its hosts");
+        let tls = r.tls.as_ref().unwrap();
+        assert_eq!(tls.rule.as_deref(), Some("discord"));
+        assert_eq!(tls.chain, ["split(2)", "disorder(1)"]);
+        let http = r.http.as_ref().unwrap();
+        assert_eq!((http.rule.as_deref(), http.chain[0].as_str()), (None, profile.http.strategy.as_str()));
+        assert_eq!(r.quic.as_ref().unwrap().chain, ["block"]);
+        assert_eq!(r.learning_key.as_deref(), Some("discord.com#discord"));
+
+        // The rule's exclude skips it; nothing else targets the host.
+        let r = report(&profile, "status.discord.com", false);
+        assert!(r.rule.is_none() && !r.targeted);
+
+        // By address, for a name no rule lists, and for an address alone.
+        let ip: IpAddr = "198.51.100.9".parse().unwrap();
+        let r = match_report(&paths(), &profile, Some("other.example"), Some(ip), false);
+        let rule = r.rule.as_ref().unwrap();
+        assert_eq!(
+            (rule.rule.as_str(), rule.by, rule.matched.pattern.as_deref()),
+            ("rules[1]", "address", Some("198.51.100.0/24"))
+        );
+        assert_eq!(r.quic.as_ref().unwrap().chain, ["desync", "fake(repeat=2)"]);
+        assert_eq!(r.quic.as_ref().unwrap().rule.as_deref(), Some("rules[1]"));
+        assert_eq!(r.learning_key.as_deref(), Some("other.example#rules[1]"));
+        let r = match_report(&paths(), &profile, None, Some(ip), false);
+        assert!(r.targeted && r.rule.is_some() && r.learning_key.is_none());
+        // A name a rule lists wins over the address.
+        let r = match_report(&paths(), &profile, Some("discord.com"), Some(ip), false);
+        assert_eq!(r.rule.unwrap().rule, "discord");
+    }
+
+    #[test]
+    fn address_targets() {
+        let profile = with_rules();
+        let ip: IpAddr = "192.0.2.77".parse().unwrap();
+        let r = match_report(&paths(), &profile, None, Some(ip), false);
+        assert_eq!(r.matches, [ListMatch { source: "ips".into(), pattern: Some("192.0.2.0/24".into()), error: None }]);
+        assert!(r.targeted && r.rule.is_none());
+        assert_eq!(r.tls.unwrap().rule, None);
+        let r = match_report(&paths(), &profile, None, Some("203.0.113.1".parse().unwrap()), false);
+        assert!(!r.targeted);
+        // The profile's exclude wins over the address.
+        let r = match_report(&paths(), &profile, Some("never.example"), Some(ip), false);
+        assert!(!r.targeted);
+
+        let mut profile = profile;
+        profile.targets.ip_lists = vec!["no-such-list".into()];
+        let r = match_report(&paths(), &profile, None, Some(ip), false);
+        assert!(r.matches[1].error.is_some(), "{:?}", r.matches);
+    }
+
+    #[test]
+    fn match_targets() {
+        assert_eq!(match_target("https://Discord.com/app", None).unwrap(), (Some("discord.com".into()), None));
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(match_target("192.0.2.1", None).unwrap(), (None, Some(ip)));
+        assert_eq!(match_target("discord.com", Some("192.0.2.1")).unwrap(), (Some("discord.com".into()), Some(ip)));
+        assert_eq!(match_target("[2001:db8::1]", None).unwrap().1, Some("2001:db8::1".parse().unwrap()));
+        assert!(match_target("discord.com", Some("nope")).is_err());
+        assert!(match_target("192.0.2.1", Some("192.0.2.2")).is_err());
+        assert!(match_target("not a host", None).is_err());
     }
 }

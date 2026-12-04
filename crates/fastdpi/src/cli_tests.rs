@@ -205,7 +205,7 @@ fn list_commands() {
     assert!(matches!(command(&["list", "cat", "discord"]), Command::List(ListCommand::Cat { .. })));
     assert!(matches!(
         command(&["list", "match", "discord.com", "-p", "turkey"]),
-        Command::List(ListCommand::Match { host, profile: Some(p) }) if host == "discord.com" && p == "turkey"
+        Command::List(ListCommand::Match { host, ip: None, profile: Some(p) }) if host == "discord.com" && p == "turkey"
     ));
 }
 

@@ -278,9 +278,13 @@ pub enum ListCommand {
     Show,
     /// Print the patterns of a list
     Cat { name: String },
-    /// Test which list / rule matches a host
+    /// Test whether a host or address is targeted, and by which list, rule and chain
     Match {
+        /// Host name, URL or IP address
         host: String,
+        /// The address the host connects to, for IP targets and rules
+        #[arg(long, value_name = "ADDRESS")]
+        ip: Option<String>,
         #[arg(short, long)]
         profile: Option<String>,
     },
