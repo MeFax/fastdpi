@@ -724,6 +724,40 @@ fn a_gap_releases_the_held_segments_unchanged() {
 }
 
 #[test]
+fn a_segment_straddling_the_flight_start_does_not_overtake_it() {
+    // A retransmission that joins bytes from before the flight (the tail
+    // of an earlier record or request) to the start of the held one: sent
+    // at once, it would give the server held bytes ahead of the flight
+    // (found by the engine_flights fuzz target). Everything goes out as it
+    // came instead.
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[700, MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let straddling = TcpPacketBuilder::new(addr(CLIENT), addr(SERVER))
+        .seq(1000 - 5)
+        .ack(77)
+        .ttl(128)
+        .flags(TcpFlags(TcpFlags::ACK))
+        .payload([&[0x17; 5][..], &TLS_EDGE_YOUTUBE[..100]].concat())
+        .build();
+    let out = sends(run(&pipeline, &straddling, now), &straddling);
+    assert_eq!(out, vec![segs[0].clone(), straddling], "the held segment first, then the straddling one");
+    assert_eq!(pipeline.flights.held(), 0);
+    // Bytes wholly before the flight still pass at once.
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let before = TcpPacketBuilder::new(addr(CLIENT), addr(SERVER))
+        .seq(1000 - 5)
+        .ack(77)
+        .ttl(128)
+        .flags(TcpFlags(TcpFlags::ACK))
+        .payload(vec![0x17; 5])
+        .build();
+    assert!(matches!(run(&pipeline, &before, now), Action::Reinject));
+    assert_eq!(pipeline.flights.held(), 1);
+}
+
+#[test]
 fn held_segments_are_reinjected_in_order_on_timeout() {
     let pipeline = pipeline_with(youtube("fake split(1)"), None);
     let now = Instant::now();

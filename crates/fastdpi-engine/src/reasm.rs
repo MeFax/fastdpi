@@ -485,10 +485,15 @@ impl Shard {
         let start = i64::from(seg.seq.wrapping_sub(hold.start_seq) as i32);
         let end = start + seg.payload.len() as i64;
         let held = hold.stream.len() as i64;
-        if end <= held {
+        if start >= 0 && end <= held {
+            return Step::Duplicate;
+        }
+        if end <= 0 {
             // Bytes from before the flight (an earlier request on this
-            // connection being retransmitted) precede everything held.
-            return if start >= 0 { Step::Duplicate } else { Step::Pass };
+            // connection being retransmitted) precede everything held. A
+            // segment that also carries held bytes must not go out ahead of
+            // them: it straddles the start, below.
+            return Step::Pass;
         }
         if start > held || start < 0 {
             // A gap (or data straddling the flight start): the bytes in
