@@ -344,6 +344,10 @@ impl Packet {
     /// IPv4 options without the "copied" bit stay in the first fragment only
     /// (RFC 791); IPv6 hop-by-hop and routing headers form the unfragmentable
     /// part and are repeated in both fragments (RFC 8200).
+    ///
+    /// A cut inside the transport header is allowed (tests build such tiny
+    /// fragments, RFC 1858), but a caller that sends fragments should keep
+    /// the whole header in the first one: many firewalls drop the others.
     pub fn ip_fragment(&self, offset: usize) -> Result<[Packet; 2], PacketError> {
         if self.info.is_fragment {
             return Err(PacketError::Invalid("packet is already fragmented"));

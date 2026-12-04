@@ -766,7 +766,11 @@ fn fit_fragments(
         let piece = &pieces[i];
         let from = piece.tcp().map_or(0, |t| t.seq.wrapping_sub(start) as usize);
         let header = piece.info().payload_offset - piece.info().transport_offset;
-        if let Ok([a, b]) = piece.ip_fragment(header + split - from)
+        // As in the planner: fragments split at multiples of 8 bytes, and a
+        // split near the piece's start must not cut its TCP header (found by
+        // fuzzing), so the first fragment always ends after it.
+        let first_cut = (header + 7) & !7;
+        if let Ok([a, b]) = piece.ip_fragment((header + split - from).max(first_cut))
             && a.len() <= max_len
             && b.len() <= max_len
         {

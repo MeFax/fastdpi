@@ -212,7 +212,11 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         let (index, start) = real_at.iter().copied().rev().find(|&(_, start)| start <= at).unwrap_or((first_real, 0));
         let target = &out[index];
         let transport_header = target.info().payload_offset - target.info().transport_offset;
-        if let Ok([a, b]) = target.ip_fragment(transport_header + (at - start)) {
+        // Fragments split at multiples of 8 bytes; a position close to the
+        // segment's start would put the cut inside the TCP header, so the
+        // first fragment always ends after it.
+        let first_cut = (transport_header + 7) & !7;
+        if let Ok([a, b]) = target.ip_fragment((transport_header + (at - start)).max(first_cut)) {
             out.splice(index..=index, [a, b]);
         }
     }

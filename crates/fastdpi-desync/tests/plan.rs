@@ -272,6 +272,15 @@ fn ipfrag_fragments_the_first_real_packet() {
     assert!(!parts[0].info().is_fragment);
     assert!(parts[1].info().is_fragment && parts[2].info().is_fragment);
 
+    // A position near the start would cut the TCP header (fragments split
+    // at multiples of 8): the first fragment still ends after the header.
+    for strategy in ["ipfrag(1)", "ipfrag(3)", "split(5) ipfrag(6)"] {
+        let parts = plan(strategy, &packet, &l7);
+        let first = parts.iter().find(|p| p.info().is_fragment).unwrap();
+        assert!(first.tcp().is_some(), "{strategy}: the first fragment has the TCP header");
+        assert_eq!(first.len(), 20 + 24, "{strategy}");
+    }
+
     // A position that does not fit leaves the packet whole.
     let ctx = DesyncContext::default();
     assert_eq!(apply(&"ipfrag(-1)".parse().unwrap(), &packet, &l7, &ctx), Verdict::Pass);
