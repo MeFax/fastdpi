@@ -10,6 +10,7 @@ pub mod datadir;
 pub mod fsacl;
 pub mod hotkey;
 pub mod install;
+pub mod netif;
 pub mod netstat;
 pub mod pipe;
 pub mod process;
