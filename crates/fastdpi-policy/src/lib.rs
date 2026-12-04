@@ -830,22 +830,16 @@ impl Policy {
         self.learning.lock().store.detailed()
     }
 
-    /// Forgets one host (or everything with None). Returns entries removed.
+    /// Forgets one host, its entries under every rule included, or with a
+    /// learning key (`discord.com#discord`) only that entry; everything with
+    /// None. Returns entries removed.
     pub fn forget(&self, host: Option<&str>) -> usize {
         let mut learning = self.learning.lock();
         match host {
-            Some(host) => {
-                let host = host.trim_end_matches('.').to_ascii_lowercase();
-                // The plain entry and the host's entries under every rule.
-                let keys: Vec<String> = learning
-                    .store
-                    .entries()
-                    .into_iter()
-                    .map(|e| e.host)
-                    .filter(|k| rules::host_of(k) == host)
-                    .collect();
-                learning.windows.retain(|k, _| rules::host_of(k) != host);
-                keys.iter().map(|k| usize::from(learning.store.remove(k))).sum()
+            Some(target) => {
+                let target = rules::normalize_key(target);
+                learning.windows.retain(|key, _| !rules::forgets(&target, key));
+                learning.store.forget(&target)
             }
             None => {
                 learning.windows.clear();

@@ -179,6 +179,28 @@ pub fn rule_of(key: &str) -> Option<&str> {
     key.split_once(KEY_SEPARATOR).map(|(_, rule)| rule)
 }
 
+/// Whether forgetting `target` removes the entry learned under `key`. A
+/// plain host name takes the host's entry and its entries under every rule;
+/// a learning key (`discord.com#discord`) takes only that entry.
+pub fn forgets(target: &str, key: &str) -> bool {
+    if target.contains(KEY_SEPARATOR) { key == target } else { host_of(key) == target }
+}
+
+/// A host name or learning key as the user typed it, in the form keys are
+/// stored in: the host lowercase without a trailing dot, the rule label as
+/// given (labels are case-sensitive).
+pub fn normalize_key(input: &str) -> String {
+    let (host, rule) = match input.split_once(KEY_SEPARATOR) {
+        Some((host, rule)) => (host, Some(rule)),
+        None => (input, None),
+    };
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    match rule {
+        Some(rule) => format!("{host}{KEY_SEPARATOR}{}", rule.trim()),
+        None => host,
+    }
+}
+
 impl CompiledProfile {
     /// The rule a TLS/HTTP connection falls under, if any, and the chain
     /// its levels index: the rule's own chain for `kind`, else the

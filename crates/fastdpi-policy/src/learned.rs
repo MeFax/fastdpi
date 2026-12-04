@@ -244,6 +244,18 @@ impl LearnedStore {
         removed
     }
 
+    /// Removes what forgetting `target` means (see [`crate::rules::forgets`]):
+    /// a host's plain entry and its entries under every rule, or the one
+    /// entry of a `host#rule` key. `target` must be normalized
+    /// ([`crate::rules::normalize_key`]). Returns the entries removed.
+    pub fn forget(&mut self, target: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| !crate::rules::forgets(target, key));
+        let removed = before - self.entries.len();
+        self.dirty |= removed > 0;
+        removed
+    }
+
     pub fn clear(&mut self) -> usize {
         let n = self.entries.len();
         self.entries.clear();
@@ -488,6 +500,24 @@ mod tests {
         let events = store.maintain(2000, &rules);
         assert_eq!(events, [DecayEvent::Forgotten { host: "a.com".into(), stale: true }]);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn forget_takes_a_host_under_every_rule_or_one_key() {
+        let mut store = LearnedStore::in_memory("p");
+        for key in ["a.com", "a.com#discord", "a.com#rules[1]", "b.a.com", "b.com#discord"] {
+            store.upsert(entry(key, 1));
+        }
+        store.save().unwrap();
+        assert_eq!(store.forget("a.com#discord"), 1);
+        assert!(store.is_dirty());
+        assert_eq!(store.forget("a.com#discord"), 0);
+        // The plain name, and the entries under the rules left; never a
+        // subdomain.
+        assert_eq!(store.forget("a.com"), 2);
+        let keys: Vec<String> = store.entries().into_iter().map(|e| e.host).collect();
+        assert_eq!(keys, ["b.a.com", "b.com#discord"]);
+        assert_eq!(store.forget("c.com"), 0);
     }
 
     #[test]

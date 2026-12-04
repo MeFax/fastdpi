@@ -268,6 +268,30 @@ fn forget_removes_every_key_of_a_host() {
 }
 
 #[test]
+fn forget_can_name_one_rule_entry() {
+    let policy = policy();
+    let now = Instant::now();
+    fail(&policy, "discord.com", 2000, 2, now);
+    let mut learned = policy.learning.lock();
+    let plain =
+        LearnedEntry { host: "discord.com".into(), ..learned.store.get("discord.com#discord").unwrap().clone() };
+    learned.store.upsert(plain);
+    drop(learned);
+    assert_eq!(policy.forget(Some("discord.com#other")), 0);
+    assert_eq!(policy.forget(Some("Discord.COM.#discord")), 1);
+    let keys: Vec<String> = policy.learned().into_iter().map(|e| e.host).collect();
+    assert_eq!(keys, ["discord.com"]);
+}
+
+#[test]
+fn learning_keys_normalize_the_host_only() {
+    assert_eq!(normalize_key(" Discord.COM. "), "discord.com");
+    assert_eq!(normalize_key("Discord.com.#Rule_1"), "discord.com#Rule_1");
+    assert!(forgets("a.com", "a.com#x") && forgets("a.com", "a.com") && !forgets("a.com", "b.a.com"));
+    assert!(forgets("a.com#x", "a.com#x") && !forgets("a.com#x", "a.com") && !forgets("a.com#x", "a.com#y"));
+}
+
+#[test]
 fn quic_follows_the_rule() {
     let mut p = profile();
     p.rules[0].quic = Some(RuleQuic { action: Some(QuicAction::Pass), strategy: None });
