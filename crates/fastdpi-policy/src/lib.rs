@@ -914,7 +914,27 @@ impl Policy {
         std::mem::take(&mut self.learning.lock().decay_events)
     }
 
-    /// Records the TTL of an inbound SYN-ACK from `remote` for auto-TTL.
+    /// An inbound SYN-ACK of `flow` (`local` is the client) with sequence
+    /// number `seq`, acknowledging `ack`, received with `ttl`. Its TTL
+    /// becomes the hop estimate for the server only once the client's first
+    /// data segment confirms it ([`Policy::confirm_synack`]), so a forged
+    /// SYN-ACK cannot steer the TTL of fakes (see `hops`).
+    pub fn record_synack(&self, flow: &FlowKey, seq: u32, ack: u32, ttl: u8, now: Instant) {
+        self.hops.lock().synack(*flow, seq, ack, ttl, now);
+    }
+
+    /// The client's first data segment of `flow` (its hello), with its
+    /// `seq` and `ack`: when it answers the SYN-ACK recorded for the flow,
+    /// that SYN-ACK's TTL sets the hop estimate. Call it before planning the
+    /// hello. True when a SYN-ACK was confirmed.
+    pub fn confirm_synack(&self, flow: &FlowKey, seq: u32, ack: u32, now: Instant) -> bool {
+        self.hops.lock().confirm(flow, seq, ack, now)
+    }
+
+    /// Records the TTL of a SYN-ACK from `remote` that is known to be
+    /// genuine, for auto-TTL. The engine goes through
+    /// [`Policy::record_synack`] and [`Policy::confirm_synack`], which check
+    /// that.
     pub fn record_synack_ttl(&self, remote: IpAddr, ttl: u8) {
         self.hops.lock().record(remote, ttl);
     }

@@ -15,11 +15,14 @@
 //!   traffic. Outbound DNS queries / inbound DNS replies are handled by the
 //!   DNS redirector instead of the policy; inbound resets and redirects
 //!   forged by passive DPI are dropped when `advanced.drop-passive-dpi` is on.
-//!   Inbound SYN-ACKs from TLS/HTTP ports are diverted too: their TTL goes to
-//!   `Policy::record_synack_ttl` before they are re-injected, so the client
+//!   Inbound SYN-ACKs from TLS/HTTP ports are diverted too: they go to
+//!   `Policy::record_synack` before they are re-injected, so the client
 //!   cannot send its hello (and `ttl=auto` plan it) before the distance to
-//!   the server is known. The fakes of a plan are reported to
-//!   `Policy::note_fakes`, so a ServerHello answering one is recognised.
+//!   the server is known. Their TTL counts only once the client's hello
+//!   answers them (`Policy::confirm_synack`, right before the hello is
+//!   planned), so forged SYN-ACKs cannot set it. The fakes of a plan are
+//!   reported to `Policy::note_fakes`, so a ServerHello answering one is
+//!   recognised.
 //! * **hold timer** – re-injects held first flights (below) whose rest did
 //!   not arrive within 150 ms, unchanged and in order.
 //! * **sniffer** – `recv` on the *sniff* handle (SNIFF|RECV_ONLY): RST,

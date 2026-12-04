@@ -212,8 +212,11 @@ impl Pipeline {
             if tcp.flags.syn() && tcp.flags.ack() {
                 // Diverted rather than sniffed so the distance is known before
                 // the client can answer with its hello: it sees the SYN-ACK
-                // only once this returns and the packet is re-injected.
-                self.policy.record_synack_ttl(info.src, info.ttl);
+                // only once this returns and the packet is re-injected. Its
+                // TTL counts once the client's hello confirms it
+                // (`outbound_tcp`), so a forged one cannot set it.
+                let flow = FlowKey::from_info(info, false);
+                self.policy.record_synack(&flow, tcp.seq, tcp.ack, info.ttl, now);
                 return Action::Reinject;
             }
             if self.is_passive_dpi(bytes, info) {
@@ -272,6 +275,12 @@ impl Pipeline {
             return Action::Reinject;
         }
         let key = FlowKey::from_info(info, true);
+        if kind.is_some() {
+            // The client's first data segment answers the SYN-ACK: only now
+            // does its TTL count for the hop estimate, just in time for this
+            // hello's plan.
+            self.policy.confirm_synack(&key, tcp.seq, tcp.ack, now);
+        }
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };
         match self.flights.step(key, segment, kind, now) {
             Step::Pass => Action::Reinject,
@@ -651,7 +660,7 @@ impl Pipeline {
         }
         if tcp.flags.syn() && tcp.flags.ack() {
             // Diverted nowadays (see `inbound`); harmless if one turns up here.
-            self.policy.record_synack_ttl(info.src, info.ttl);
+            self.policy.record_synack(&packet.flow(false), tcp.seq, tcp.ack, info.ttl, now);
             return;
         }
         // What passive DPI forged is dropped on the divert handle and must

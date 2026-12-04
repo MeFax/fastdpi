@@ -1271,10 +1271,12 @@ fn from_server(original: &Packet, seq: u32, flags: u8, payload: &[u8]) -> Packet
         .build()
 }
 
+/// The SYN-ACK that `original`, the client's first data segment, answers.
 fn synack(original: &Packet, ttl: u8) -> Packet {
+    let tcp = original.tcp().unwrap();
     TcpPacketBuilder::new(original.dst(), original.src())
-        .seq(5_000_000)
-        .ack(original.tcp().unwrap().seq)
+        .seq(tcp.ack.wrapping_sub(1))
+        .ack(tcp.seq)
         .ttl(ttl)
         .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
         .build()
@@ -1317,18 +1319,58 @@ fn synacks_take_the_ordered_path_and_set_the_fake_ttl() {
     // client cannot send its hello before the distance is known.
     let reply = synack(&original, 111);
     assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
-    assert_eq!(pipeline.policy.hops(server), Some(17));
+    assert_eq!(pipeline.policy.hops(server), None, "counted once the client answers it");
     assert_eq!(
         crate::runtime::worker_for(reply.as_bytes(), false, 4),
         crate::runtime::worker_for(original.as_bytes(), true, 4),
         "the SYN-ACK goes to the worker of its flow"
     );
+    // The hello answers it, and is planned with the distance it gives.
     let packets = sent(run(&pipeline, &original, now));
+    assert_eq!(pipeline.policy.hops(server), Some(17));
     let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
     assert_eq!(fake.info().ttl, 10, "17 hops: GoodbyeDPI's auto-TTL caps at 10");
     // A SYN-ACK from an unknown distance leaves the estimate alone.
     let odd = synack(&hello("x.example"), 250);
     assert!(matches!(pipeline.process(odd.as_bytes(), inbound(), now), Action::Reinject));
+}
+
+#[test]
+fn forged_synacks_do_not_steer_the_fake_ttl() {
+    let mut p = profile();
+    p.tls.strategy = "fake disorder(2)".into();
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let server = original.dst().ip();
+    // Anyone can send a SYN-ACK in the server's name; this one claims the
+    // server is one hop away, which would turn TTL fakes off.
+    let mut forged = synack(&original, 63);
+    forged.set_tcp_seq(0x1234_5678);
+    forged.set_tcp_ack(0x0BAD_F00D);
+    assert!(matches!(pipeline.process(forged.as_bytes(), inbound(), now), Action::Reinject));
+    let packets = sent(run(&pipeline, &original, now));
+    assert_eq!(pipeline.policy.hops(server), None, "the hello did not answer it");
+    let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+    assert_eq!(fake.info().ttl, 5, "the fallback TTL, as if no SYN-ACK had come");
+    assert_ne!(fake.tcp().unwrap().seq, original.tcp().unwrap().seq, "a guessed TTL gets badseq");
+
+    // A sniffed SYN-ACK goes the same way: a forged one is ignored, the
+    // genuine one of the next connection counts once its hello answers it.
+    let connection = |port: u16| {
+        let mut p = hello("discord.com");
+        p.set_src(SocketAddr::new(original.src().ip(), port)).unwrap();
+        p
+    };
+    let (second, third) = (connection(50001), connection(50002));
+    let mut forged = synack(&second, 63);
+    forged.set_tcp_ack(1);
+    pipeline.on_sniffed(forged.as_bytes(), false, now);
+    let _ = run(&pipeline, &second, now);
+    assert_eq!(pipeline.policy.hops(server), None);
+    pipeline.on_sniffed(synack(&third, 111).as_bytes(), false, now);
+    let _ = run(&pipeline, &third, now);
+    assert_eq!(pipeline.policy.hops(server), Some(17));
 }
 
 #[test]

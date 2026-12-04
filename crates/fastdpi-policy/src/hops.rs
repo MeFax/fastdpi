@@ -5,9 +5,28 @@
 //! then reaches the server. When that happens (the server answers a fake,
 //! see [`crate::Signal::ServerHello`]), the fake's TTL is an upper bound on
 //! the distance, and later estimates for that address stay below it.
+//!
+//! **Only confirmed SYN-ACKs count.** Anyone can send a SYN-ACK that
+//! claims to come from a server, with any TTL, and the estimate steers the
+//! TTL of every fake to that address: too high and TTL-only fakes reach
+//! the server and break its connections, too low and they stop short of
+//! the DPI. So a SYN-ACK is only remembered, per connection, until the
+//! client's first data segment on that connection confirms it: the client
+//! answers a SYN-ACK with `seq` = the SYN-ACK's `ack` and `ack` = its
+//! `seq + 1` only when the SYN-ACK acknowledged the client's own SYN. A
+//! forged one would have to guess both 32-bit numbers, and its connection
+//! never sees data (the client resets it). The data segment is diverted
+//! anyway and arrives before its hello is planned, so the check costs
+//! no extra packet and has no race. Rejected alternatives: also
+//! intercepting outbound SYNs (a kernel filter for every connection, and a
+//! sniffed SYN can lose the race with a nearby server's SYN-ACK), and
+//! keeping the minimum of several samples (one forged sample would still
+//! pin the estimate, only in the other direction).
 
+use fastdpi_packet::FlowKey;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 /// Most hops an observed TTL may imply and still be trusted, as GoodbyeDPI
 /// does: it reads 35..=63 as "64 minus the distance" and 99..=127 as "128
@@ -23,19 +42,68 @@ struct Entry {
     bound: Option<u8>,
 }
 
-/// Bounded map remote address → last observed SYN-ACK TTL and learned
-/// bound.
+/// A SYN-ACK waiting for the client's first data segment to confirm it.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    seq: u32,
+    ack: u32,
+    ttl: u8,
+    at: Instant,
+}
+
+/// Bounded map remote address → last confirmed SYN-ACK TTL and learned
+/// bound, and the SYN-ACKs still waiting for confirmation.
 #[derive(Debug, Default)]
 pub(crate) struct HopCache {
     entries: HashMap<IpAddr, Entry>,
+    pending: HashMap<FlowKey, Pending>,
 }
 
 /// Plenty for the servers one machine talks to; on overflow the map is
 /// simply cleared, which only costs a few `fallback-ttl` fakes (and the
 /// bounds learned so far, which are learned again the same way).
 const CAPACITY: usize = 16_384;
+/// Connections being opened at once. On overflow the expired entries go,
+/// then all of them: a flood of forged SYN-ACKs can only make some genuine
+/// ones go unconfirmed, which costs `fallback-ttl` fakes, never a wrong
+/// estimate.
+const PENDING_CAPACITY: usize = 4096;
+/// How long a SYN-ACK waits for the client's data. Clients send their
+/// hello right after the handshake; one that does not is not worth a
+/// sample.
+const PENDING_TTL: Duration = Duration::from_secs(10);
 
 impl HopCache {
+    /// A SYN-ACK for `flow` (`local` is the client) with sequence number
+    /// `seq`, acknowledging `ack`, seen with `ttl`. Remembered until
+    /// [`HopCache::confirm`].
+    pub(crate) fn synack(&mut self, flow: FlowKey, seq: u32, ack: u32, ttl: u8, now: Instant) {
+        if ttl == 0 {
+            return;
+        }
+        if self.pending.len() >= PENDING_CAPACITY && !self.pending.contains_key(&flow) {
+            self.pending.retain(|_, p| now.saturating_duration_since(p.at) < PENDING_TTL);
+            if self.pending.len() >= PENDING_CAPACITY {
+                self.pending.clear();
+            }
+        }
+        self.pending.insert(flow, Pending { seq, ack, ttl, at: now });
+    }
+
+    /// The client's first data segment of `flow`, with its `seq` and `ack`:
+    /// if it answers the remembered SYN-ACK, that SYN-ACK's TTL becomes the
+    /// estimate for the server. True when it did.
+    pub(crate) fn confirm(&mut self, flow: &FlowKey, seq: u32, ack: u32, now: Instant) -> bool {
+        let Some(pending) = self.pending.remove(flow) else { return false };
+        let answers = seq == pending.ack && ack == pending.seq.wrapping_add(1);
+        if !answers || now.saturating_duration_since(pending.at) >= PENDING_TTL {
+            return false;
+        }
+        self.record(flow.remote.ip(), pending.ttl);
+        true
+    }
+
+    /// Takes `ttl` as a genuine SYN-ACK TTL from `remote`.
     pub(crate) fn record(&mut self, remote: IpAddr, ttl: u8) {
         if ttl == 0 {
             return;
@@ -83,6 +151,7 @@ pub(crate) fn hops_from_ttl(observed: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     #[test]
     fn only_plausible_ttls_are_trusted() {
@@ -114,6 +183,56 @@ mod tests {
         assert_eq!(cache.hops(ip), Some(8));
         cache.record(ip, 200);
         assert_eq!(cache.hops(ip), None, "implausible TTL: unknown distance");
+    }
+
+    fn flow(remote: &str) -> FlowKey {
+        FlowKey { protocol: 6, local: "10.0.0.2:50000".parse().unwrap(), remote: remote.parse().unwrap() }
+    }
+
+    #[test]
+    fn only_synacks_the_client_answers_count() {
+        let mut cache = HopCache::default();
+        let now = Instant::now();
+        let real = flow("203.0.113.9:443");
+        let ip = real.remote.ip();
+        // Client ISN 1000, server ISN 7000: the client's hello has seq 1001
+        // and ack 7001.
+        cache.synack(real, 7000, 1001, 111, now);
+        assert_eq!(cache.hops(ip), None, "not before the client answers");
+        assert!(cache.confirm(&real, 1001, 7001, now));
+        assert_eq!(cache.hops(ip), Some(17));
+        assert!(!cache.confirm(&real, 1001, 7001, now), "one confirmation per SYN-ACK");
+
+        // A forged SYN-ACK cannot know the client's ISN or what the client
+        // will acknowledge: its TTL never becomes the estimate.
+        cache.synack(real, 123, 456, 63, now);
+        assert!(!cache.confirm(&real, 5001, 9001, now));
+        assert_eq!(cache.hops(ip), Some(17));
+        // Nor one that only got the client's ISN right.
+        cache.synack(real, 123, 5001, 63, now);
+        assert!(!cache.confirm(&real, 5001, 9001, now));
+        assert_eq!(cache.hops(ip), Some(17));
+        // Nor one the client answered too late, or on another connection.
+        let other = flow("203.0.113.9:8443");
+        cache.synack(real, 9000, 2001, 63, now);
+        assert!(!cache.confirm(&other, 2001, 9001, now));
+        assert!(!cache.confirm(&real, 2001, 9001, now + PENDING_TTL));
+        assert_eq!(cache.hops(ip), Some(17));
+        assert!(!cache.confirm(&real, 1, 1, now), "nothing pending");
+        cache.synack(real, 9000, 2001, 0, now);
+        assert!(!cache.confirm(&real, 2001, 9001, now), "TTL 0 is ignored");
+    }
+
+    #[test]
+    fn pending_synacks_are_bounded() {
+        let mut cache = HopCache::default();
+        let now = Instant::now();
+        for i in 0..(PENDING_CAPACITY as u32 * 3) {
+            let forged = FlowKey { remote: SocketAddr::from((i.to_be_bytes(), 443)), ..flow("1.2.3.4:443") };
+            cache.synack(forged, i, i, 64, now + Duration::from_millis(u64::from(i)));
+            assert!(cache.pending.len() <= PENDING_CAPACITY);
+        }
+        assert!(cache.entries.is_empty(), "nothing confirmed, nothing learned");
     }
 
     #[test]

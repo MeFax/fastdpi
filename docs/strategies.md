@@ -256,8 +256,12 @@ observed value, and, as in GoodbyeDPI, only distances up to 29 hops are
 trusted. Any other TTL (one that starts from 255, say) leaves the distance
 unknown. The engine holds each SYN-ACK from a TLS or HTTP port until it has
 read its TTL, so the client cannot send its hello before the distance is
-known; that costs one diverted packet per connection. While the distance is
-unknown, every automatic form uses `advanced.fallback-ttl` (default 5).
+known; that costs one diverted packet per connection. The TTL counts only
+once the client's hello answers that SYN-ACK (its sequence and
+acknowledgment numbers match it), which is checked right before the hello
+is planned: a SYN-ACK forged in the server's name, which would otherwise
+set the TTL of every fake to that server, is ignored. While the distance
+is unknown, every automatic form uses `advanced.fallback-ttl` (default 5).
 Setting `ttl=` implies `ttl` fooling; `fooling=ttl` without `ttl=` means
 `ttl=auto`.
 
