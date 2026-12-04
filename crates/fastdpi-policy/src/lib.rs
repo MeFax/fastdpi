@@ -73,7 +73,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -1481,9 +1481,6 @@ pub fn load_policy(profile: &Profile, paths: &Paths, options: PolicyOptions) -> 
     let learned = LearnedStore::load(&paths.learned_file(), &profile.name)?;
     Ok(Policy::new(compiled, learned, options))
 }
-
-#[doc(hidden)]
-pub fn _unused(_: &Path) {}
 
 #[cfg(test)]
 mod tests;

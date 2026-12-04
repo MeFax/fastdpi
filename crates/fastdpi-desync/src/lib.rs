@@ -81,9 +81,6 @@
 //! one (unknown hop count) gets `badseq` as a backup, and a server too close
 //! for any TTL (`auto`: fewer than 3 hops) gets no TTL-only fake at all.
 
-use fastdpi_packet::Packet;
-use fastdpi_proto::L7;
-
 pub mod plan;
 pub mod presets;
 pub mod strategy;
@@ -97,6 +94,3 @@ pub use strategy::{
     Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError,
     TlsMod, TtlSpec,
 };
-
-#[doc(hidden)]
-pub fn _assert_types(_: &Packet, _: &L7) {}
