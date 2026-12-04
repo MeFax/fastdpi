@@ -207,6 +207,11 @@ pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
         Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
         Err(e) => return Err(Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()),
     }
+    // A link in place of the directory is for `secure` to refuse, without
+    // listing what it points to.
+    if fastdpi_sys::fsacl::is_reparse_point(root).unwrap_or(false) {
+        return Ok(());
+    }
     let foreign = crate::datadir::foreign_entries(root)
         .map_err(|e| Failure::new(format!("cannot list the data directory {}: {e}", root.display())))?;
     if let Some(first) = foreign.first() {
