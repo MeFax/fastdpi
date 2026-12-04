@@ -541,3 +541,17 @@ fn fake_tls_modifications_reach_the_wire() {
     assert_ne!(name, "www.google.com");
     assert_stream_preserved(&parts, &packet, None, "tls mods");
 }
+
+#[test]
+fn ipfrag_after_split_fragments_the_segment_holding_the_position() {
+    let (packet, l7) = tls_case();
+    let (sni_at, _) = sni(&l7);
+    let parts = plan("split(1) ipfrag(sni)", &packet, &l7);
+    // head segment, then the tail segment as two fragments
+    assert_eq!(parts.len(), 3);
+    assert!(!parts[0].info().is_fragment);
+    assert!(parts[1].info().is_fragment && parts[2].info().is_fragment);
+    // The tail starts at payload offset 1, so the server name sits at
+    // sni_at - 1 inside it; behind the 20-byte TCP header, rounded down to 8.
+    assert_eq!(parts[1].len(), 20 + ((20 + sni_at - 1) & !7));
+}

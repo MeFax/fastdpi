@@ -125,6 +125,9 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         order.reverse();
     }
     let mut first_real = 0;
+    // (index in `out`, payload offset) of each real segment, in stream order
+    // once sorted.
+    let mut real_at: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
     for i in order {
         let (start, end, segment) = &segments[i];
         if let (Some(opts), Some(stream)) = (faked, &fake_stream)
@@ -135,6 +138,7 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         if i == 0 {
             first_real = out.len();
         }
+        real_at.push((out.len(), *start));
         out.push(segment.clone());
     }
 
@@ -145,10 +149,14 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
     if let Some(pos) = ipfrag
         && let Some(at) = resolve_pos(pos, &l7, payload.len())
     {
-        let target = &out[first_real];
+        // Fragment the real segment that holds the position (the first one
+        // when there is no segmentation), measured from that segment's start.
+        real_at.sort_by_key(|&(_, start)| start);
+        let (index, start) = real_at.iter().copied().rev().find(|&(_, start)| start <= at).unwrap_or((first_real, 0));
+        let target = &out[index];
         let transport_header = target.info().payload_offset - target.info().transport_offset;
-        if let Ok([a, b]) = target.ip_fragment(transport_header + at) {
-            out.splice(first_real..=first_real, [a, b]);
+        if let Ok([a, b]) = target.ip_fragment(transport_header + (at - start)) {
+            out.splice(index..=index, [a, b]);
         }
     }
 
