@@ -59,7 +59,7 @@ pub(crate) enum InitialStep {
     /// datagram); nothing to send now.
     Held,
     /// The group is complete: decide on `info` for all of `datagrams`.
-    Complete { datagrams: Vec<Held>, info: QuicInitialInfo },
+    Complete { datagrams: Vec<Held>, info: Box<QuicInitialInfo> },
     /// The group cannot complete: send these unchanged, in order.
     Release(Vec<Held>),
 }
@@ -130,7 +130,7 @@ impl Initials {
                 parsed.as_ref().is_some_and(|i| i.sni.is_some() || i.client_hello.as_ref().is_some_and(|h| h.complete));
             if let (true, Some(info)) = (complete, parsed) {
                 let group = tables.groups.remove(&key).expect("present above");
-                return InitialStep::Complete { datagrams: group.datagrams, info };
+                return InitialStep::Complete { datagrams: group.datagrams, info: Box::new(info) };
             }
             if group.datagrams.len() >= MAX_DATAGRAMS {
                 let group = tables.groups.remove(&key).expect("present above");

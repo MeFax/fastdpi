@@ -351,7 +351,7 @@ impl Pipeline {
             InitialStep::Follow(_) => Action::Reinject,
             InitialStep::Held => Action::Hold,
             InitialStep::Release(held) => Action::originals(held),
-            InitialStep::Complete { datagrams, info: group } => self.quic_group(flow, datagrams, group, now),
+            InitialStep::Complete { datagrams, info: group } => self.quic_group(flow, datagrams, *group, now),
         }
     }
 
