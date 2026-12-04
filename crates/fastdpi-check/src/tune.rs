@@ -89,7 +89,9 @@ pub fn tune(ctrl: &mut dyn BypassController, opts: &TuneOptions, progress: &mut 
     let timeout = opts.timeout;
     let protocol = opts.protocol;
     let mut probe = |ip: IpAddr, domain: &str| match protocol {
-        TuneProtocol::Tls => probe::probe_tls(SocketAddr::new(ip, 443), domain, timeout).outcome,
+        // The hello a browser sends, not rustls's small one: DPI behaviour
+        // often depends on the size and segmentation of the hello.
+        TuneProtocol::Tls => probe::probe_tls_browser(SocketAddr::new(ip, 443), domain, timeout).outcome,
         TuneProtocol::Http => probe::probe_http(SocketAddr::new(ip, 80), domain, timeout).outcome,
     };
     tune_with(ctrl, opts, progress, &mut resolve, &mut probe)

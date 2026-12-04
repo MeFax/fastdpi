@@ -116,6 +116,62 @@ fn tls_handshake(addr: SocketAddr, sni: &str, timeout: Duration, start: Instant)
     ProbeOutcome::Ok { latency_ms: ms(handshake_start.elapsed()), detail }
 }
 
+/// Size of Chrome's post-quantum ClientHello record, which spans two
+/// full-size TCP segments.
+pub const BROWSER_HELLO_LEN: usize = 2015;
+
+/// Sends a browser-sized ClientHello for `sni` over plain TCP and waits for
+/// the server's first handshake record. Unlike [`probe_tls`] it does not
+/// complete a handshake: it measures what a DPI does with the hello a
+/// browser would send (large, split across segments), which is what the
+/// tuner needs. A ServerHello (or HelloRetryRequest) is success.
+pub fn probe_tls_browser(addr: SocketAddr, sni: &str, timeout: Duration) -> ProbeResult {
+    let start = Instant::now();
+    let outcome = browser_hello(addr, sni, timeout, start);
+    ProbeResult { addr, outcome, elapsed_ms: ms(start.elapsed()) }
+}
+
+fn browser_hello(addr: SocketAddr, sni: &str, timeout: Duration, start: Instant) -> ProbeOutcome {
+    use fastdpi_proto::tls::{FakeClientHelloOptions, build_client_hello};
+    let hello = build_client_hello(&FakeClientHelloOptions {
+        sni: sni.to_string(),
+        seed: start.elapsed().as_nanos() as u64 ^ u64::from(addr.port()),
+        pad_to: Some(BROWSER_HELLO_LEN),
+    });
+    let mut stream = match connect(addr, timeout) {
+        Ok(stream) => stream,
+        Err(outcome) => return outcome,
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    let sent = Instant::now();
+    if let Err(e) = stream.write_all(&hello) {
+        return classify_io(&e);
+    }
+    let mut head = [0u8; 6];
+    let mut got = 0;
+    while got < head.len() {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return ProbeOutcome::Timeout;
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        match stream.read(&mut head[got..]) {
+            Ok(0) => return ProbeOutcome::Reset,
+            Ok(n) => got += n,
+            Err(e) => return classify_io(&e),
+        }
+    }
+    match head {
+        // Handshake record carrying ServerHello (type 2), which also covers
+        // a HelloRetryRequest.
+        [0x16, 0x03, _, _, _, 0x02] => {
+            ProbeOutcome::Ok { latency_ms: ms(sent.elapsed()), detail: "ServerHello to a browser-sized hello".into() }
+        }
+        [0x15, 0x03, _, _, _, level] => ProbeOutcome::Alert(format!("alert level {level}")),
+        _ => ProbeOutcome::Other(format!("unexpected answer {head:02x?}")),
+    }
+}
+
 /// How much of the response is read to look for block-page markers.
 const MAX_HTTP_READ: usize = 64 * 1024;
 

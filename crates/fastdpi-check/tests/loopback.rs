@@ -164,3 +164,47 @@ fn http_outcomes() {
     let garbage = http_server("SSH-2.0-OpenSSH\r\n");
     assert!(matches!(probe_http(garbage, "example.com", TIMEOUT).outcome, ProbeOutcome::Other(_)));
 }
+
+#[test]
+fn browser_sized_hello_probe() {
+    use fastdpi_check::probe::{BROWSER_HELLO_LEN, probe_tls_browser};
+    // Reads the whole hello (it arrives in pieces) and answers with the
+    // start of a ServerHello record.
+    let addr = serve(|mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut hello = Vec::new();
+        let mut buf = [0u8; 4096];
+        while hello.len() < BROWSER_HELLO_LEN {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => hello.extend_from_slice(&buf[..n]),
+            }
+        }
+        let info = fastdpi_proto::tls::parse_client_hello(&hello).unwrap();
+        assert!(info.complete);
+        assert_eq!(info.sni.unwrap().host, "discord.com");
+        assert_eq!(hello.len(), BROWSER_HELLO_LEN);
+        let _ = stream.write_all(&[0x16, 0x03, 0x03, 0x00, 0x4a, 0x02, 0x00, 0x00, 0x46]);
+        thread::sleep(Duration::from_millis(200));
+    });
+    assert!(probe_tls_browser(addr, "discord.com", TIMEOUT).outcome.is_ok());
+
+    let alert = serve(|mut stream| {
+        read_some(&mut stream);
+        let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+        thread::sleep(Duration::from_millis(200));
+    });
+    assert!(matches!(probe_tls_browser(alert, "discord.com", TIMEOUT).outcome, ProbeOutcome::Alert(_)));
+
+    let reset = serve(|stream| {
+        thread::sleep(Duration::from_millis(200));
+        drop(stream);
+    });
+    assert_eq!(probe_tls_browser(reset, "discord.com", TIMEOUT).outcome, ProbeOutcome::Reset);
+
+    let silent = serve(|mut stream| {
+        read_some(&mut stream);
+        thread::sleep(Duration::from_secs(2));
+    });
+    assert_eq!(probe_tls_browser(silent, "discord.com", Duration::from_millis(500)).outcome, ProbeOutcome::Timeout);
+}
