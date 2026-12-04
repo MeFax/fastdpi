@@ -81,7 +81,8 @@ impl EngineFiles {
     }
 
     /// Checks what `profile` makes the engine read or write: its plugins,
-    /// host and IP list files, the learned state and the driver folder.
+    /// host and IP list files (of `[targets]` and of every `[[rules]]`
+    /// entry), the learned state and the driver folder.
     pub fn check_profile(&self, profile: &Profile) -> anyhow::Result<()> {
         self.check_state()?;
         self.check_dir(&self.paths.driver_dir())?;
@@ -93,8 +94,10 @@ impl EngineFiles {
                 }
             }
         }
-        let lists = profile.targets.lists.iter().filter(|name| fastdpi_hostlist::builtin::get(name).is_none());
-        for name in lists.chain(&profile.targets.ip_lists) {
+        let host_lists = profile.targets.lists.iter().chain(profile.rules.iter().flat_map(|r| &r.lists));
+        let ip_lists = profile.targets.ip_lists.iter().chain(profile.rules.iter().flat_map(|r| &r.ip_lists));
+        let files = host_lists.filter(|name| fastdpi_hostlist::builtin::get(name).is_none()).chain(ip_lists);
+        for name in files {
             self.check_list(&self.paths.resolve_list(name))?;
         }
         Ok(())
@@ -246,6 +249,16 @@ mod tests {
                 2 => {
                     profile.targets.lists = vec!["mine".into()];
                     refused(files.check_profile(&profile));
+                    // The lists of [[rules]] are read the same way.
+                    let mut by_rule = profile.clone();
+                    by_rule.targets.lists.clear();
+                    by_rule.rules = vec![fastdpi_config::HostRule { lists: vec!["mine".into()], ..Default::default() }];
+                    refused(files.check_profile(&by_rule));
+                    by_rule.rules[0] = fastdpi_config::HostRule { ip_lists: vec!["mine".into()], ..Default::default() };
+                    refused(files.check_profile(&by_rule));
+                    // Built-in names are not files.
+                    by_rule.rules[0] = fastdpi_config::HostRule { lists: vec!["discord".into()], ..Default::default() };
+                    files.check_profile(&by_rule).unwrap();
                 }
                 4 => refused(files.logs_dir().map(drop)),
                 _ => refused(files.check_profile(&profile)),
