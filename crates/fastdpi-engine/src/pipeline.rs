@@ -141,7 +141,7 @@ struct Desynced {
     app: Option<Arc<str>>,
     /// The judged packet as the plan's real segments carry it, when the
     /// strategy's HTTP transforms changed it (see [`is_real`]).
-    real: Option<Packet>,
+    real: Option<Box<Packet>>,
 }
 
 pub(crate) struct Pipeline {
@@ -474,7 +474,7 @@ impl Pipeline {
                     }
                     Verdict::Replace(packets) => {
                         let real = match fastdpi_desync::real_packet(&strategy, &packet, l7) {
-                            Cow::Owned(real) => Some(real),
+                            Cow::Owned(real) => Some(Box::new(real)),
                             Cow::Borrowed(_) => None,
                         };
                         Judgement::Desync(packets, Desynced { strategy, level, host, app, real })
@@ -487,7 +487,7 @@ impl Pipeline {
     /// Counts a desync of `original` into `packets` and reports it.
     fn report_desync(&self, l7: &L7, d: &Desynced, packets: &[Packet], original: &Packet) {
         bump(&self.counters.desynced);
-        let real = d.real.as_ref().unwrap_or(original);
+        let real = d.real.as_deref().unwrap_or(original);
         let fakes = packets.iter().filter(|p| !is_real(p, real)).count();
         self.counters.fakes.fetch_add(fakes as u64, Ordering::Relaxed);
         if self.events.has_subscribers() {
