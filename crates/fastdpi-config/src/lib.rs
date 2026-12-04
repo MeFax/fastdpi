@@ -10,6 +10,11 @@
 //!
 //! Every struct uses `#[serde(default)]`, so a profile only needs the keys it
 //! changes, and `deny_unknown_fields` so typos are reported.
+//!
+//! `[[rules]]` give groups of hosts their own strategy chains (zapret's
+//! `--new` profiles): the first rule whose lists match a connection decides
+//! its strategies, every other host uses the profile-level `tls`, `http`
+//! and `quic` sections. See [`HostRule`].
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -86,6 +91,9 @@ pub struct Profile {
     pub tls: TcpRule,
     pub http: TcpRule,
     pub quic: QuicRule,
+    /// Host groups with their own strategies, checked in order before the
+    /// profile-level `tls`, `http` and `quic` sections.
+    pub rules: Vec<HostRule>,
     pub voice: VoiceRule,
     pub dns: DnsConfig,
     pub auto: AutoConfig,
@@ -122,6 +130,7 @@ impl Default for Profile {
                 ]),
             },
             quic: QuicRule::default(),
+            rules: Vec::new(),
             voice: VoiceRule::default(),
             dns: DnsConfig::default(),
             auto: AutoConfig::default(),
@@ -154,7 +163,8 @@ impl Profile {
     }
 
     /// Every strategy of the profile with its field path, in escalation order
-    /// per rule (`tls.strategy`, `tls.fallback[0]`, ...).
+    /// per rule (`tls.strategy`, `tls.fallback[0]`, ...), then those of the
+    /// host rules (`rules[1].tls.fallback[0]`, `rules[1].quic.strategy`).
     pub fn strategies(&self) -> Vec<(String, &StrategySpec)> {
         let mut out = Vec::new();
         for (rule, r) in [("tls", &self.tls), ("http", &self.http)] {
@@ -163,6 +173,16 @@ impl Profile {
         }
         out.push(("quic.strategy".into(), &self.quic.strategy));
         out.push(("voice.strategy".into(), &self.voice.strategy));
+        for (i, rule) in self.rules.iter().enumerate() {
+            for (proto, chain) in [("tls", &rule.tls), ("http", &rule.http)] {
+                if let Some(chain) = chain {
+                    out.extend(chain.specs().map(|(field, spec)| (format!("rules[{i}].{proto}.{field}"), spec)));
+                }
+            }
+            if let Some(strategy) = rule.quic.as_ref().and_then(|q| q.strategy.as_ref()) {
+                out.push((format!("rules[{i}].quic.strategy"), strategy));
+            }
+        }
         out
     }
 }
@@ -312,6 +332,94 @@ impl Default for QuicRule {
             strategy: "fake(repeat=6)".into(),
         }
     }
+}
+
+/// A group of hosts with its own strategies (zapret's `--new` profiles):
+///
+/// ```toml
+/// [[rules]]
+/// name = "discord"
+/// lists = ["discord"]
+/// tls.strategy = "fake(fooling=badseq) disorder(1, midsld)"
+/// tls.fallback = ["fakeddisorder(sni+1, fooling=badseq)"]
+/// quic.action = "block"
+/// ```
+///
+/// Rules are checked in order, first by host name (`lists`, `domains`),
+/// then, for connections whose name no rule matches or that have none, by
+/// destination address (`ips`, `ip-lists`). The first match wins; a host in
+/// the rule's `exclude` skips it. A host that matches a rule is targeted
+/// even when the profile-level `targets` do not list it, and the
+/// profile-level `targets.exclude` still wins over every rule.
+///
+/// What a rule leaves out comes from the profile level: a rule without
+/// `http` uses the profile's `http` chain for its hosts. Whether a protocol
+/// is handled at all (`enabled`) and on which `ports` stays profile-level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct HostRule {
+    /// Label in logs and in what auto mode learns (`discord.com#discord`).
+    /// Optional; an unnamed rule is known by its position (`rules[0]`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// Built-in list names or list files, as in `targets.lists`.
+    pub lists: Vec<String>,
+    /// Inline host patterns.
+    pub domains: Vec<String>,
+    /// Host patterns that skip this rule (later rules may still match).
+    pub exclude: Vec<String>,
+    /// Destination addresses ([`IpRange`] syntax), for connections whose
+    /// name no rule matches or that have none.
+    pub ips: Vec<String>,
+    /// Files of such addresses, as in `targets.ip-lists`.
+    pub ip_lists: Vec<String>,
+    /// TLS chain for these hosts; the profile-level one when unset.
+    pub tls: Option<StrategyChain>,
+    /// HTTP chain for these hosts; the profile-level one when unset.
+    pub http: Option<StrategyChain>,
+    /// QUIC handling for these hosts; the profile-level one when unset.
+    pub quic: Option<RuleQuic>,
+}
+
+impl HostRule {
+    /// How the rule is named in logs and learned state: `name`, or
+    /// `rules[<index>]` for an unnamed rule.
+    pub fn label(&self, index: usize) -> String {
+        if self.name.is_empty() { format!("rules[{index}]") } else { self.name.clone() }
+    }
+
+    /// True when the rule names no host or address at all.
+    pub fn is_empty(&self) -> bool {
+        self.lists.is_empty() && self.domains.is_empty() && self.ips.is_empty() && self.ip_lists.is_empty()
+    }
+}
+
+/// A primary strategy and its escalation chain, as in [`TcpRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct StrategyChain {
+    /// Primary strategy (escalation level 0); required.
+    pub strategy: StrategySpec,
+    /// Escalation chain used by auto mode when the primary fails.
+    pub fallback: Vec<StrategySpec>,
+}
+
+impl StrategyChain {
+    /// `("strategy", ..)`, `("fallback[0]", ..)`, ... in escalation order.
+    pub fn specs(&self) -> impl Iterator<Item = (String, &StrategySpec)> {
+        std::iter::once(("strategy".to_string(), &self.strategy))
+            .chain(self.fallback.iter().enumerate().map(|(i, s)| (format!("fallback[{i}]"), s)))
+    }
+}
+
+/// QUIC settings of a [`HostRule`]; unset keys come from the profile's
+/// `quic` section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RuleQuic {
+    pub action: Option<QuicAction>,
+    /// Used with action `desync`.
+    pub strategy: Option<StrategySpec>,
 }
 
 /// Voice/RTC UDP handling (Discord IP discovery, STUN).

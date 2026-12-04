@@ -56,6 +56,18 @@ ports = "443"
 action = "block"           # "pass", "block" (browsers fall back to TCP) or "desync"
 strategy = "fake(repeat=6)"
 
+# Host groups with strategies of their own (zapret's --new profiles). Rules
+# are checked in order and the first that matches a host decides; hosts no
+# rule matches use the [tls], [http] and [quic] sections above. A rule takes
+# lists, domains, exclude, ips and ip-lists, plus tls, http and quic
+# sections; whatever it leaves out comes from the profile level.
+# [[rules]]
+# name = "discord"           # shown in logs and `fastdpi learned`
+# lists = ["discord"]
+# tls.strategy = "fake(fooling=badseq) disorder(1, midsld)"
+# tls.fallback = ["fakeddisorder(sni+1, fooling=badseq)"]
+# quic.action = "block"
+
 [voice]
 enabled = false
 discord = true

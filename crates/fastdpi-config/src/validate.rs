@@ -51,6 +51,97 @@ fn check_executable(field: &str, name: &str, warnings: &mut Vec<String>) -> Resu
     Ok(())
 }
 
+/// Host and address selectors shared by `targets` and `[[rules]]`.
+fn check_selectors(
+    prefix: &str,
+    lists: &[String],
+    domains: &[String],
+    exclude: &[String],
+    ips: &[String],
+    ip_lists: &[String],
+) -> Result<(), ConfigError> {
+    for (field, patterns) in [("domains", domains), ("exclude", exclude)] {
+        for (i, pattern) in patterns.iter().enumerate() {
+            if pattern.trim().is_empty() || pattern.contains(char::is_whitespace) {
+                return Err(invalid(format!("{prefix}.{field}[{i}]"), format!("'{pattern}' is not a host pattern")));
+            }
+        }
+    }
+    for (field, names) in [("lists", lists), ("ip-lists", ip_lists)] {
+        for (i, name) in names.iter().enumerate() {
+            if name.trim().is_empty() {
+                return Err(invalid(format!("{prefix}.{field}[{i}]"), "empty list name"));
+            }
+        }
+    }
+    for (i, entry) in ips.iter().enumerate() {
+        entry.parse::<IpRange>().map_err(|e| invalid(format!("{prefix}.ips[{i}]"), e))?;
+    }
+    Ok(())
+}
+
+/// `[[rules]]`: names, selectors and chains. Strategies themselves are
+/// parsed with the rest in [`profile`].
+fn rules(p: &Profile, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
+    for (i, rule) in p.rules.iter().enumerate() {
+        let at = format!("rules[{i}]");
+        if !rule.name.is_empty() {
+            if !is_valid_name(&rule.name) {
+                return Err(invalid(
+                    format!("{at}.name"),
+                    format!("'{}' is not a valid rule name (use letters, digits, '-' and '_')", rule.name),
+                ));
+            }
+            if let Some(first) = p.rules[..i].iter().position(|r| r.name == rule.name) {
+                return Err(invalid(
+                    format!("{at}.name"),
+                    format!("'{}' is already used by rules[{first}]", rule.name),
+                ));
+            }
+        }
+        if rule.is_empty() {
+            return Err(invalid(at, "the rule matches nothing: give it lists, domains, ips or ip-lists"));
+        }
+        check_selectors(&at, &rule.lists, &rule.domains, &rule.exclude, &rule.ips, &rule.ip_lists)?;
+        for (proto, chain) in [("tls", &rule.tls), ("http", &rule.http)] {
+            if chain.as_ref().is_some_and(|c| c.strategy.as_str().trim().is_empty()) {
+                return Err(invalid(
+                    format!("{at}.{proto}.strategy"),
+                    "missing: a rule's chain needs a primary strategy (\"pass\" leaves these hosts alone)",
+                ));
+            }
+        }
+
+        let label = rule.label(i);
+        if rule.tls.is_none() && rule.http.is_none() && rule.quic.is_none() {
+            warnings.push(format!(
+                "{at} ({label}) sets no tls, http or quic strategies, so its hosts use the profile-level ones"
+            ));
+        }
+        for (proto, set, enabled) in
+            [("tls", rule.tls.is_some(), p.tls.enabled), ("http", rule.http.is_some(), p.http.enabled)]
+        {
+            if set && !enabled {
+                warnings.push(format!("{at}.{proto} has no effect while {proto}.enabled is false"));
+            }
+        }
+        if let Some(quic) = &rule.quic {
+            let action = quic.action.unwrap_or(p.quic.action);
+            if !p.quic.enabled {
+                warnings.push(format!("{at}.quic has no effect while quic.enabled is false"));
+            } else if action != QuicAction::Pass && p.quic.action == QuicAction::Pass {
+                warnings.push(format!(
+                    "{at}.quic.action has no effect while quic.action is \"pass\": QUIC is only intercepted                      when the profile-level action is \"block\" or \"desync\" (rules can then pass it)"
+                ));
+            }
+            if quic.strategy.is_some() && action != QuicAction::Desync {
+                warnings.push(format!("{at}.quic.strategy is only used with action \"desync\""));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     let mut warnings = Vec::new();
 
@@ -91,26 +182,9 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
         return Err(invalid("scope.apps", "scope mode 'apps' needs at least one application"));
     }
 
-    for (field, patterns) in [("targets.domains", &p.targets.domains), ("targets.exclude", &p.targets.exclude)] {
-        for (i, pattern) in patterns.iter().enumerate() {
-            if pattern.trim().is_empty() || pattern.contains(char::is_whitespace) {
-                return Err(invalid(format!("{field}[{i}]"), format!("'{pattern}' is not a host pattern")));
-            }
-        }
-    }
-    for (i, list) in p.targets.lists.iter().enumerate() {
-        if list.trim().is_empty() {
-            return Err(invalid(format!("targets.lists[{i}]"), "empty list name"));
-        }
-    }
-    for (i, entry) in p.targets.ips.iter().enumerate() {
-        entry.parse::<IpRange>().map_err(|e| invalid(format!("targets.ips[{i}]"), e))?;
-    }
-    for (i, list) in p.targets.ip_lists.iter().enumerate() {
-        if list.trim().is_empty() {
-            return Err(invalid(format!("targets.ip-lists[{i}]"), "empty list name"));
-        }
-    }
+    let t = &p.targets;
+    check_selectors("targets", &t.lists, &t.domains, &t.exclude, &t.ips, &t.ip_lists)?;
+    rules(p, &mut warnings)?;
 
     if p.dns.mode == DnsMode::Redirect {
         let upstream = p.dns.upstream;
@@ -173,13 +247,13 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
                 .into(),
         );
     }
-    let t = &p.targets;
     let has_targets = t.all
         || !t.lists.is_empty()
         || !t.domains.is_empty()
         || !t.ips.is_empty()
         || !t.ip_lists.is_empty()
-        || t.auto_hostlist;
+        || t.auto_hostlist
+        || !p.rules.is_empty();
     if !has_targets {
         warnings.push("no targets: no lists, domains, IPs or auto-hostlist, so nothing will be modified".into());
     }
@@ -192,7 +266,8 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     if p.quic.enabled && p.quic.action == QuicAction::Desync && p.quic.strategy.as_str().trim() == "drop" {
         warnings.push("quic.strategy 'drop' with action 'desync' is the same as action 'block'".into());
     }
-    if p.auto.enabled && p.tls.fallback.is_empty() && p.http.fallback.is_empty() {
+    let rule_fallbacks = p.rules.iter().flat_map(|r| [&r.tls, &r.http]).flatten().any(|c| !c.fallback.is_empty());
+    if p.auto.enabled && p.tls.fallback.is_empty() && p.http.fallback.is_empty() && !rule_fallbacks {
         warnings.push("auto mode is enabled but no rule has a fallback chain to escalate along".into());
     }
     if p.advanced.drop_passive_dpi && !p.tls.enabled && !p.http.enabled {

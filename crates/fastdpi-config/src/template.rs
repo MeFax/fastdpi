@@ -41,6 +41,14 @@ description = {description_q}
 # [quic]
 # action = "block"
 
+# Other strategies for some hosts: the first rule that matches a host wins,
+# the sections above handle the rest. Repeat [[rules]] for more groups.
+# [[rules]]
+# name = "discord"
+# lists = ["discord"]
+# tls.strategy = "fake(fooling=badseq) disorder(1, midsld)"
+# tls.fallback = ["fakeddisorder(sni+1, fooling=badseq)"]
+
 # Send plain DNS to a resolver on a non-standard port.
 # [dns]
 # mode = "redirect"
