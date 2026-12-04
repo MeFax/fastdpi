@@ -54,13 +54,14 @@ apply), auto mode and the automatic host list are on, and the anti-cheat
 pause is active.
 
 **Discord and Roblox rules.** The two services get their own TLS chains
-through [`[[rules]]`](profiles.md#rules). Both start with cuts inside the
-registered name (`midsld`, see [strategies.md](strategies.md)) and keep the
-GoodbyeDPI modes as fallbacks:
+through [`[[rules]]`](profiles.md#rules). Both start with a low-TTL fake,
+try a cut inside the registered name (`midsld`, see
+[strategies.md](strategies.md)) early and keep the GoodbyeDPI modes as
+fallbacks:
 
 ```text
-discord   fake(fooling=badseq) disorder(1, midsld)
-          → fake(ttl=auto) disorder(2) → fake(fooling=badseq|badsum) disorder(2)
+discord   fake(ttl=auto) disorder(2)
+          → fake(ttl=auto) disorder(1, midsld) → fake(fooling=badseq|badsum) disorder(2)
           → fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)
           → fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)
 
@@ -76,6 +77,26 @@ Auto mode keeps their levels per rule: in `fastdpi learned` they appear as
 `discord.com#discord`, `www.roblox.com#roblox` and so on, and a level
 learned under a rule is never applied to another chain. HTTP and QUIC for
 both come from the profile.
+
+## Field notes
+
+From tests on a Türk Telekom line in December 2026, with this profile:
+
+- The DPI box sits about 8 hops out, near the international exit. TTL
+  fakes have to live that long: fixed TTLs of 3 to 7 expired before it and
+  every connection was reset. `ttl=auto` (GoodbyeDPI's 1-4-10) worked for
+  Discord (13 hops) and Roblox (16 hops).
+- Fakes one hop short of the measured distance reached Roblox's servers,
+  whose route back is longer than the way there. The engine notices that
+  from the ServerHello and lowers that server's TTL instead of leaving the
+  strategy.
+- Fakes fooled only by a bad sequence number (`badseq`) did not fool the
+  DPI: those connections were reset. The chains therefore start with TTL
+  fakes.
+- Wattpad, served from CloudFront through Deutsche Telekom, loaded in one
+  test and was reset on nearly every strategy an hour later, with the
+  same packets. Run `fastdpi auto www.wattpad.com --base turkey` if it
+  fails for you.
 
 ## What to try
 
@@ -93,11 +114,9 @@ both come from the profile.
 4. **Tune.** If a site keeps failing at every level,
    `fastdpi auto SITE --base turkey` tries the curated candidates on your
    line and saves the fastest working one as the profile `auto`
-   (`fastdpi on -p auto`, or add `--apply`). The winner goes into the
-   profile-level `[tls]` chain, which the `discord` and `roblox` rules
-   shadow: when tuning one of those two, copy the winning strategy into the
-   rule with `fastdpi profile edit auto`, or remove the rule there
-   (`rules = []`).
+   (`fastdpi on -p auto`, or add `--apply`). The winner leads the chain the
+   site actually uses: the `discord` or `roblox` rule's for those services,
+   the profile-level `[tls]` chain otherwise; the output says which.
 5. **Make it yours.** `fastdpi profile new mine --from turkey` creates a
    profile that only holds your changes, for example:
 

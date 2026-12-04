@@ -225,7 +225,7 @@ options means `fake(ttl=auto, fooling=ttl, repeat=1, payload=auto)`.
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
-| `ttl` | `auto`, `autoscale`, `auto:<delta>:<min>:<max>`, `1`..`255` | `auto` when `fooling` has `ttl` | TTL (hop limit) of the fakes |
+| `ttl` | `auto`, `auto:<delta>:<min>:<max>`, `1`..`255` | `auto` when `fooling` has `ttl` | TTL (hop limit) of the fakes |
 | `fooling` | `ttl`, `badsum`, `badseq`, `md5sig`, `datanoack`, `ts`, joined with `\|` | `ttl` | how the server is made to reject the fake |
 | `repeat` | `1`..`20` | `1` | copies of each fake |
 | `payload` | `auto`, `random`, `zero`, `sni:<host>`, `hex:<bytes>` | `auto` | content of the fake |
@@ -236,8 +236,7 @@ options means `fake(ttl=auto, fooling=ttl, repeat=1, payload=auto)`.
 
 | Value | TTL of the fake |
 |---|---|
-| `auto` | the hop count minus 1, at most 20; no TTL is trusted for a server closer than 3 hops |
-| `autoscale` | GoodbyeDPI's `--auto-ttl 1-4-10`: the hop count minus a margin that grows with the distance (1 hop at 3 hops, 2 at 4 to 6, 3 at 7, 4 from 8 on), at most 10; no TTL is trusted for a server closer than 3 hops |
+| `auto` | GoodbyeDPI's `--auto-ttl 1-4-10`: the hop count minus a margin that grows with the distance (1 hop at 3 hops, 2 at 4 to 6, 3 at 7, 4 from 8 on), at most 10; no TTL is trusted for a server closer than 3 hops |
 | `auto:<delta>:<min>:<max>` | the hop count plus `delta` (-128..=127), clamped to `min..=max` (1..=255) |
 | `1`..`255` | this TTL, used as is |
 
@@ -254,10 +253,12 @@ Setting `ttl=` implies `ttl` fooling; `fooling=ttl` without `ttl=` means
 
 The distance is measured on the way back, and routes are often
 asymmetric: a fake can still reach a server whose way there is shorter.
-`autoscale` leaves a wider margin for that, but its fakes can also expire
-before they reach the DPI box (they did in a field test in Turkey). `auto`
-keeps the margin at one hop: when one of its fakes reaches the server
-anyway, the engine notices it and adjusts (see [Session IDs](#session-ids)).
+The margin of `auto` covers that. In a field test on a Turkish ISP, fakes
+one hop short of the measured distance (`auto:-1:3:20`, zapret's default)
+reached Roblox's servers, while `auto` reached neither them nor fell short
+of the DPI, which sat about 8 hops out: fixed TTLs of 3 to 7 expired before
+it. When a fake reaches the server anyway, the engine notices and adjusts
+(see [Session IDs](#session-ids)).
 
 **`payload`**. See [Fake payloads](#fake-payloads). `sni:<host>` keeps the
 automatic fake but names `<host>`; `hex:` takes up to 1400 bytes.
@@ -282,12 +283,16 @@ echoes the session ID of the hello it answers, so a ServerHello that
 echoes a fake's ID shows that the fake reached the server and was taken
 for the real hello. Then:
 
-- auto mode counts a failure, `fake reached the server` (with `(ttl N)`
-  when the TTL was all that should have stopped it);
+- the connection is reported as a failure, `fake reached the server`
+  (with `(ttl N)` when the TTL was all that should have stopped it);
 - if the TTL was all that should have stopped it (no `badseq`, `badsum`
   or other fooling the server rejects on any path), the engine lowers its
   hop estimate for that address below that TTL, so later automatic TTLs
-  to it are smaller;
+  to it are smaller. That is a measuring error, not a failing strategy, so
+  auto mode does not escalate the host for it. Below 3 hops no TTL is
+  trusted and the fakes carry `badseq`;
+- a fake with other fooling that still got through counts towards
+  escalation like any other failure;
 - `fastdpi status` counts it in the `fakes` row as `reached the server`.
 
 The check works only for fakes whose session ID the real hello does not
@@ -313,9 +318,8 @@ is certain to reject it:
 - A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
   not larger than the hop count. A packet with TTL `t` crosses `t - 1`
   routers, so it reaches a server `hops` routers away exactly when
-  `t > hops`. `ttl=auto` and `ttl=autoscale` trust no TTL for a server
-  closer than 3 hops, the other forms none for a server one hop away or
-  closer.
+  `t > hops`. `ttl=auto` trusts no TTL for a server closer than 3 hops,
+  the other forms none for a server one hop away or closer.
 - When the hop count is unknown, the TTL is a guess; when the server is too
   close or the TTL would reach it, no TTL is trusted. In both cases the
   fake gets `badseq` as a backup, unless another rejecting method
@@ -357,7 +361,7 @@ skipped.
 split(1)                                   cut after the first byte; no fakes at all
 disorder(1, midsld)                        three segments, sent last to first, one cut inside the site name
 fake(ttl=auto) disorder(2)                 low-TTL fake hello, then the real one split at byte 2, reversed
-fake(ttl=autoscale) disorder(2)            the same with GoodbyeDPI's TTL margin
+fake(ttl=auto:-1:3:20) disorder(2)         the same, one hop short of the server (zapret's autottl)
 fake(fooling=badseq|badsum) disorder(2)    fakes that every server rejects, regardless of the path
 fake(fooling=badseq, repeat=3) disorder(1, midsni)
                                            three fakes, then the real hello in three reversed pieces
@@ -384,8 +388,8 @@ Rough equivalents; the built-in profiles use the first group.
 
 | Elsewhere | fastdpi |
 |---|---|
-| GoodbyeDPI `-5` (auto-TTL fake, split, reverse) | `fake(ttl=auto) disorder(2)`; `ttl=autoscale` for GoodbyeDPI's own TTL margin |
-| GoodbyeDPI `--auto-ttl` (default `1-4-10`) | `ttl=autoscale` |
+| GoodbyeDPI `-5` (auto-TTL fake, split, reverse) | `fake(ttl=auto) disorder(2)` |
+| GoodbyeDPI `--auto-ttl` (default `1-4-10`) | `ttl=auto` |
 | GoodbyeDPI `-6` (wrong-seq fake) | `fake(fooling=badseq) disorder(2)` |
 | GoodbyeDPI `-7` (wrong-checksum fake) | `fake(fooling=badsum) disorder(2)` |
 | GoodbyeDPI `-9` (both) | `fake(fooling=badseq\|badsum) disorder(2)` |

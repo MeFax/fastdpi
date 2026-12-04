@@ -380,7 +380,9 @@ DPI lets the handshake through and freezes the connection after about
   path that names the block);
 - a ServerHello that answers one of the fakes instead of the real hello:
   the fake reached the server (`fake reached the server`, see
-  [strategies.md](strategies.md#session-ids));
+  [strategies.md](strategies.md#session-ids)). When only the TTL should
+  have stopped it, the server's hop estimate is lowered instead of
+  escalating;
 - with `success-bytes`: a connection that goes quiet for 15 seconds below
   it while still open (`stalled after N bytes`), or that is reset after the
   answer (`connection reset after N bytes`, with `reset-is-failure`).
@@ -472,7 +474,7 @@ Settings for a plugin that is not enabled produce a warning. See
 | `workers` | `2` | 1..=16 | packet worker threads |
 | `queue-length` | `8192` | 32..=16384 | WinDivert queue length (packets) |
 | `queue-time` | `2000` | 100..=16000 ms | WinDivert queue time |
-| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto`, `autoscale` and `auto:...` fakes while the hop count to a server is unknown (no SYN-ACK seen, or an implausible TTL); the guess gets `badseq` as a backup |
+| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto` and `auto:...` fakes while the hop count to a server is unknown (no SYN-ACK seen, or an implausible TTL); the guess gets `badseq` as a backup |
 | `max-flows` | `65536` | 256..=4194304 | tracked connections (oldest evicted first) |
 | `priority` | `0` | -30000..=30000 | WinDivert handle priority |
 | `drop-passive-dpi` | `false` | | drop TCP resets and HTTP 302 redirects that passive DPI injects (IPv4 ID 0..=15, GoodbyeDPI `-p`); legitimate packets with such an ID are dropped too |
