@@ -1,0 +1,347 @@
+# Strategy reference
+
+A strategy tells fastdpi how to send the first packet of a connection (a TLS
+ClientHello, a plain HTTP request, a QUIC Initial, a voice handshake) so
+that a DPI box cannot read the name in it while the real server still
+receives exactly the bytes the application sent. It is a short line of text:
+
+```text
+fake(fooling=badseq) disorder(1, midsld)
+```
+
+Strategies appear in profiles (`tls.strategy`, `tls.fallback`,
+`http.strategy`, `http.fallback`, `quic.strategy`, `voice.strategy` and the
+same keys inside `[[rules]]`, see [profiles.md](profiles.md)), in
+`fastdpi run --strategy "..."`, in the answers of [plugins](plugins.md), and
+in the candidate lists `fastdpi auto` tries.
+
+- [Syntax](#syntax)
+- [What happens to a packet](#what-happens-to-a-packet)
+- [Actions](#actions)
+- [Positions and markers](#positions-and-markers)
+- [Fake options](#fake-options)
+- [Fooling methods and when a fake is sent](#fooling-methods-and-when-a-fake-is-sent)
+- [Fake payloads](#fake-payloads)
+- [Per protocol](#per-protocol)
+- [Examples](#examples)
+- [Coming from GoodbyeDPI or zapret](#coming-from-goodbyedpi-or-zapret)
+- [Trying a strategy](#trying-a-strategy)
+
+## Syntax
+
+A strategy is a whitespace-separated list of actions. An action is a name,
+optionally followed by a parenthesised, comma-separated argument list.
+Arguments are positions (`2`, `sni+1`, `midsld`) or `key=value` options.
+Names, markers and option keys are case-insensitive.
+
+```text
+fake(ttl=auto) disorder(2)
+fake(fooling=badseq|badsum, repeat=2) split(1, midsni)
+fakedsplit(midsni, fooling=md5sig)
+hostcase hostmixcase split(host+1)
+drop
+```
+
+Structural rules, checked when a profile is loaded:
+
+| Rule | Error |
+|---|---|
+| At most one of `split`, `disorder`, `fakedsplit`, `fakeddisorder` | `only one of split, disorder, fakedsplit and fakeddisorder is allowed` |
+| Segmentation actions need at least one position | `'split' needs at least one position` |
+| `drop` and `pass` stand alone | `'drop' must be the only action` |
+| At most one `ipfrag`, with exactly one position | `only one ipfrag is allowed` |
+| At most one `seqovl`, only together with `split` | `seqovl needs a split action (...)` |
+| A fake needs a fooling method; `repeat` is 1..=20 | `fake needs at least one fooling method` |
+
+Errors point at a column (`invalid strategy at column 6: ...`) and, inside a
+profile, at the field (`rules[1].tls.fallback[0]: ...`). An empty strategy
+does nothing, like `pass`.
+
+fastdpi prints strategies in a canonical form: options that equal their
+default are left out and lists are sorted, so `fake(ttl=auto) disorder(2)`
+appears as `fake disorder(2)` in logs and `fastdpi learned`.
+
+## What happens to a packet
+
+For each first-flight packet a strategy applies to, the planner works in
+this order:
+
+1. `drop` drops the packet; `pass` (or an empty strategy) leaves it alone.
+2. HTTP only: `hostcase`, `hostmixcase` and `hostspace` edit the request,
+   in the order written. They never change its length.
+3. Every `fake` action sends its fake packets, in order, before any real
+   data.
+4. The real data goes out, cut by the segmentation action (TCP only), with a
+   fake segment in front of each real one for `fakedsplit` and
+   `fakeddisorder`, and with the `seqovl` decoy on the first segment.
+5. `ipfrag` splits the real segment that holds its position into two IP
+   fragments.
+6. If the result is the original packet, it is passed unchanged.
+
+Real packets keep their TTL, valid checksums and the original bytes: the TCP
+stream the server receives is never changed. Only fakes (which the server
+discards) and the `seqovl` decoy bytes (which lie before the server's
+receive window) carry anything else.
+
+Post-quantum ClientHellos from current browsers (about 2 KB) and some HTTP
+request heads span several TCP segments. fastdpi holds the first segment
+until the rest arrives, plans the strategy on the whole hello (positions
+count from its first byte) and then cuts the plan so that no real segment
+crosses a boundary of the original segments and nothing is longer than the
+largest original packet.
+
+## Actions
+
+| Action | Arguments | Effect |
+|---|---|---|
+| `split(p, ...)` | positions | TCP segments cut at the positions, sent in order |
+| `disorder(p, ...)` | positions | the same segments, sent last to first |
+| `fakedsplit(p, ..., opts)` | positions, fake options | each real segment preceded by a fake segment of the same size and sequence number |
+| `fakeddisorder(p, ..., opts)` | positions, fake options | as `fakedsplit`, real segments last to first |
+| `fake(opts)` | fake options only | fake packets sent before the real data |
+| `ipfrag(p)` | one position | IP fragmentation of the real segment that holds `p` |
+| `seqovl(n)` | byte count 1..=1000 | with `split`: the first segment starts `n` bytes early |
+| `hostcase` | none | HTTP: `Host:` becomes `host:` |
+| `hostmixcase` | none | HTTP: the Host value's letters alternate case (`eXaMpLe.CoM`) |
+| `hostspace` | none | HTTP: the space after `Host:` moves behind the value (`Host:a.com `) |
+| `drop` | none | the packet is dropped |
+| `pass` | none | nothing is done |
+
+**`split` and `disorder`** cut the payload at every position that resolves
+(see below). Several positions give several cuts, like zapret's
+`multisplit` and `multidisorder`. `disorder` sends the segments in reverse:
+many DPI boxes only look at the first segment they see, and the server's
+TCP stack puts the pieces back in order.
+
+**`fakedsplit` and `fakeddisorder`** shadow every real segment with a fooled
+fake segment carrying the same byte range of the fake payload (zero-padded
+when the fake is shorter). A DPI that reassembles the stream gets two
+versions of every byte. They take the same options as `fake`.
+
+**`fake`** sends `repeat` copies of a fooled fake packet. For TCP the fake
+carries the real packet's sequence number (unless `badseq` moves it), so
+for a DPI box it competes with the real data; for UDP it is a separate
+datagram with the same ports. Several `fake` actions are allowed and run in
+order.
+
+**`ipfrag(p)`** fragments the real segment that holds position `p` (the
+first one when there is no segmentation), measured from that segment's
+start. The fragment boundary counts the transport header and is rounded
+down to a multiple of 8 bytes; each fragment keeps at least 8 bytes, or the
+segment is sent whole. IPv4 and IPv6 are supported. Some networks drop IP
+fragments outright, so `ipfrag` strategies come last in the tuner.
+
+**`seqovl(n)`** (zapret's `split-seqovl`) makes the first segment of a
+`split` start `n` bytes before the real data. Those `n` bytes are the start
+of an automatic fake (a hello for `www.google.com`, or a request for it in
+plain HTTP) and lie before the server's receive window, so the server trims them while a DPI reading the segment sees the
+decoy first. It needs `split`: with `disorder` servers differ in which copy
+of overlapping out-of-order data they keep. A popular value is `681`.
+
+**HTTP edits** keep the request valid for real servers (header names are
+case-insensitive and optional whitespace may sit on either side of a value)
+but break naive DPI matching. They run only for plain HTTP, never for TLS.
+
+## Positions and markers
+
+A position is an absolute offset or a marker, optionally followed by `+N`
+or `-N`.
+
+| Position | TLS ClientHello | HTTP request |
+|---|---|---|
+| `N` | byte `N` of the payload | same |
+| `-N` | `N` bytes before the end | same |
+| `sni`, `host` | first byte of the server name | first byte of the Host value |
+| `midsni`, `midhost` | middle of the server name (`start + len/2`) | middle of the Host value |
+| `endsni`, `endhost` | byte after the server name | byte after the Host value (with `:port`) |
+| `sniext` | start of the server_name extension (its type field; zapret's `sniext` is the start of its data, 4 bytes later) | start of the `Host:` line |
+| `method` | not resolved | 0, the start of the request |
+| `sld` | start of the second-level domain in the server name | same, in the Host value |
+| `midsld` | middle of the second-level domain | same |
+| `endsld` | byte after the second-level domain | same |
+
+`host*` and `sni*` are aliases: for TLS they mean the server name, for HTTP
+the Host header value.
+
+**Second-level domain.** `sld`, `midsld` and `endsld` mark the label in
+front of the public suffix, the part that names the site:
+
+| Host | Second-level domain |
+|---|---|
+| `www.youtube.com` | `youtube` |
+| `gateway.discord.gg` | `discord` |
+| `api.example.com.tr` | `example` |
+| `www.bbc.co.uk` | `bbc` |
+| `com.tr` | `com` |
+| `localhost`, `192.0.2.1`, `[2001:db8::1]` | none: the marker is not resolved |
+
+The suffix is the last label, or the last two for a built-in set of common
+two-label suffixes (`com.tr`, `net.tr`, `org.tr`, `gov.tr`, `co.uk`,
+`org.uk`, `com.br`, `com.au`, `co.jp`, `co.kr`, `com.cn`, `co.in`, ...). It
+is a compact heuristic, not the full Public Suffix List. Splitting inside
+the second-level domain (`disorder(1, midsld)`) keeps any single segment
+from carrying the registered name whole, which defeats DPI that matches on
+it.
+
+**Resolution rules.** Positions are resolved against each packet:
+
+- A marker that does not apply (no server name, `method` in TLS, a QUIC or
+  voice packet) is ignored, as is a position outside the payload.
+- Cuts at 0 or at the end are dropped, duplicates merged, the rest sorted.
+  If no cut is left, the segmentation action sends the payload whole.
+- `+N` and `-N` move the marker: `sni+1` cuts after the first letter of
+  the name, `endsld-1` before the last letter of the second-level domain.
+- `tlsrec=` positions (below) are resolved against the fake, not the real
+  packet.
+
+## Fake options
+
+`fake`, `fakedsplit` and `fakeddisorder` take these options. `fake` with no
+options means `fake(ttl=auto, fooling=ttl, repeat=1, payload=auto)`.
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `ttl` | `auto`, `auto:<delta>:<min>:<max>`, `1`..`255` | `auto` when `fooling` has `ttl` | TTL (hop limit) of the fakes |
+| `fooling` | `ttl`, `badsum`, `badseq`, `md5sig`, `datanoack`, `ts`, joined with `\|` | `ttl` | how the server is made to reject the fake |
+| `repeat` | `1`..`20` | `1` | copies of each fake |
+| `payload` | `auto`, `random`, `zero`, `sni:<host>`, `hex:<bytes>` | `auto` | content of the fake |
+| `tlsmod` | `rnd`, `rndsni`, `dupsid`, `padencap`, joined with `\|` | none | changes to fake TLS hellos |
+| `tlsrec` | a position | none | split the fake TLS hello into two records there |
+
+**`ttl`**. `auto` is `auto:-1:3:20`: the measured hop count to the server
+minus one, clamped to 3..20. The hop count comes from the TTL of the
+server's SYN-ACK (the initial TTL being the smallest of 64, 128 and 255 that
+is not below it). When it is not known yet, `advanced.fallback-ttl`
+(default 5) is used. A fixed value is used as is. Setting `ttl=` implies
+`ttl` fooling; `fooling=ttl` without `ttl=` means `ttl=auto`.
+
+**`payload`**. See [Fake payloads](#fake-payloads). `sni:<host>` keeps the
+automatic fake but names `<host>`; `hex:` takes up to 1400 bytes.
+
+**`tlsmod`** (zapret's `--dpi-desync-fake-tls-mod`):
+
+| Mod | Effect on the fake hello |
+|---|---|
+| `rnd` | fresh random and session ID on every fake, so fakes differ between connections |
+| `rndsni` | the server name replaced by random letters of the same length and dot positions |
+| `dupsid` | the real hello's session ID copied into the fake, for DPI that ties the two together by it |
+| `padencap` | the padding extension lengthened to cover the real hello that follows at the same sequence number, so a reassembling DPI reads the real hello as padding (only when padding is the last extension) |
+
+**`tlsrec=<pos>`** splits the fake hello into two TLS records at `pos`
+(`tlsrec=sni`, `tlsrec=midsld`), resolved against the fake itself.
+
+## Fooling methods and when a fake is sent
+
+| Method | What it does to the fake | Why the server drops it | UDP |
+|---|---|---|---|
+| `ttl` | low TTL / hop limit | it expires on the way, after the DPI and before the server | yes |
+| `badsum` | broken TCP/UDP checksum | the server's stack discards bad checksums | yes |
+| `badseq` | sequence number 10000 behind, acknowledgment 66000 behind | it lies outside the receive window | ignored |
+| `md5sig` | adds a TCP MD5 signature option (RFC 2385) | the server has no key for it | ignored |
+| `datanoack` | clears the ACK flag | an established connection drops segments without ACK | ignored |
+| `ts` | TCP timestamp moved 600000 back | PAWS (RFC 7323) drops old timestamps; only when the connection uses timestamps, which Windows does not by default | ignored |
+
+**The safety rule.** A TCP fake that reaches the server and is accepted
+would corrupt the stream, so fastdpi sends a TCP fake only when the server
+is certain to reject it:
+
+- A `ttl` fake is *safe* when the hop count is known, the server is more
+  than one hop away and the fake's TTL is not larger than the hop count. A
+  packet with TTL `t` crosses `t - 1` routers, so it reaches a server `hops`
+  routers away exactly when `t > hops`.
+- When the hop count is unknown, the TTL is a guess; when the server is one
+  hop away or the TTL would reach it, no TTL is trusted. In both cases the
+  fake gets `badseq` as a backup, unless another rejecting method
+  (`badsum`, `md5sig`, `datanoack`, `ts`) already applies.
+- `badseq` is applied only to fakes shorter than 10000 bytes; `md5sig` only
+  when the TCP header has room for the option; `ts` only when the packet
+  carries a timestamp.
+- If no method applied and the TTL is not safe, the fake is not sent at all.
+
+UDP fakes are always sent: datagrams are independent, a QUIC fake has its
+own connection ID, and a fake that reaches the server is discarded there.
+`badsum` and `ttl` apply to UDP; the TCP-only methods are ignored.
+
+## Fake payloads
+
+| `payload=` | TLS | HTTP | QUIC | Other UDP |
+|---|---|---|---|---|
+| `auto` | the real hello with the server name swapped for `www.google.com`, so its fingerprint matches; a generated hello of the same length when the real one is incomplete | `GET /` for `www.google.com` | a decryptable Initial carrying a hello for `www.google.com`, same version and size, own connection ID | zeros |
+| `sni:<host>` | as `auto`, naming `<host>` | as `auto`, for `<host>` | as `auto`, naming `<host>` | zeros |
+| `random` | random bytes of the real payload's length | same | same | same |
+| `zero` | zero bytes of the real payload's length | same | same | same |
+| `hex:<bytes>` | exactly these bytes (at most 1400) | same | same | same |
+
+`tlsmod` and `tlsrec` apply to TLS fakes. A fake that cannot be built is
+skipped.
+
+## Per protocol
+
+| Where | Packet | What applies |
+|---|---|---|
+| `tls`, `rules[].tls` | TCP, first ClientHello of a connection | everything |
+| `http`, `rules[].http` | TCP, an HTTP request head | everything; `hostcase`, `hostmixcase`, `hostspace` only here |
+| `quic.strategy`, `rules[].quic.strategy` | UDP, QUIC Initial (`action = "desync"`) | `fake`, `ipfrag`, `drop`, `pass`; segmentation and `seqovl` are ignored |
+| `voice.strategy` | UDP, Discord IP discovery or STUN | as for QUIC; fakes carry zeros unless `payload=` says otherwise |
+
+## Examples
+
+```text
+split(1)                                   cut after the first byte; no fakes at all
+disorder(1, midsld)                        three segments, sent last to first, one cut inside the site name
+fake(ttl=auto) disorder(2)                 low-TTL fake hello, then the real one split at byte 2, reversed
+fake(fooling=badseq|badsum) disorder(2)    fakes that every server rejects, regardless of the path
+fake(fooling=badseq, repeat=3) disorder(1, midsni)
+                                           three fakes, then the real hello in three reversed pieces
+fakeddisorder(sni+1, fooling=badseq)       every real segment shadowed by a fake one
+fakedsplit(midsld, fooling=badseq)         the same, in order, cut inside the site name
+split(1) seqovl(681)                       first segment starts 681 bytes early with decoy bytes
+fake(fooling=badseq, tlsmod=rnd|dupsid) split(1)
+                                           a fresh fake per connection that shares the real session ID
+fake(fooling=badseq, tlsrec=sni) disorder(1)
+                                           the fake hello split into two TLS records at the name
+fake(repeat=3) split(1) ipfrag(sni)        fakes, a split, and the name cut by IP fragmentation
+hostcase split(host+1)                     HTTP: "host:" header and a cut after the first letter of the name
+hostmixcase hostspace fake disorder(2, midhost)
+                                           HTTP: every trick at once
+fake(repeat=6)                             QUIC: six decoy Initials before the real one
+drop                                       QUIC: block it, browsers fall back to TLS over TCP
+```
+
+## Coming from GoodbyeDPI or zapret
+
+Rough equivalents; the built-in profiles use the first group.
+
+| Elsewhere | fastdpi |
+|---|---|
+| GoodbyeDPI `-5` (auto-TTL fake, split, reverse) | `fake(ttl=auto) disorder(2)` |
+| GoodbyeDPI `-6` (wrong-seq fake) | `fake(fooling=badseq) disorder(2)` |
+| GoodbyeDPI `-7` (wrong-checksum fake) | `fake(fooling=badsum) disorder(2)` |
+| GoodbyeDPI `-9` (both) | `fake(fooling=badseq\|badsum) disorder(2)` |
+| GoodbyeDPI `-f 2` (HTTP fragment) | `split(2)` in `http` |
+| zapret `--dpi-desync=multisplit --dpi-desync-split-pos=1,midsld` | `split(1, midsld)` |
+| zapret `--dpi-desync=fake,multidisorder --dpi-desync-split-pos=1,midsld --dpi-desync-fooling=badseq` | `fake(fooling=badseq) disorder(1, midsld)` |
+| zapret `--dpi-desync=fakeddisorder --dpi-desync-split-pos=midsld` | `fakeddisorder(midsld)` |
+| zapret `--dpi-desync-split-seqovl=681` | `seqovl(681)` with `split` |
+| zapret `--dpi-desync-repeats=6` | `repeat=6` |
+| zapret `--dpi-desync-autottl` / `--dpi-desync-ttl=5` | `ttl=auto` / `ttl=5` |
+| zapret `--dpi-desync-fake-tls-mod=rnd,dupsid` | `tlsmod=rnd\|dupsid` |
+| zapret `--dpi-desync=ipfrag2` | `ipfrag(...)` |
+| zapret `--new` profiles | `[[rules]]` in a profile, see [profiles.md](profiles.md#rules) |
+
+fastdpi never sends a TCP fake it cannot prove the server will drop (see the
+safety rule above), so a TTL-only fake may go out with `badseq` added or be
+left out where zapret would send it as written.
+
+## Trying a strategy
+
+- `fastdpi profile validate NAME` parses every strategy of a profile and
+  names the field of the first error.
+- `fastdpi run --strategy "fake(fooling=badseq) disorder(1, midsld)"` runs
+  the engine in the foreground with this strategy forced on every in-scope
+  TLS and HTTP connection, regardless of targets and learning, and with QUIC
+  Initials dropped so browsers stay on TCP.
+- `fastdpi auto SITE` tries curated candidates (plain cuts first, then
+  path-independent fakes, then TTL fakes, faked splits and IP
+  fragmentation) and saves the fastest one that works as a profile, see
+  [troubleshooting.md](troubleshooting.md).

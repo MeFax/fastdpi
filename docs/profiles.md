@@ -1,0 +1,453 @@
+# Profile reference
+
+A profile is a TOML file that says which programs and sites fastdpi
+touches, which [strategies](strategies.md) it uses for them, and how it
+learns. The engine runs one profile at a time (`fastdpi on -p NAME`,
+`fastdpi use NAME`).
+
+- [Where profiles live](#where-profiles-live)
+- [Inheritance](#inheritance)
+- [Top-level keys](#top-level-keys)
+- [`[scope]`](#scope): which programs
+- [`[targets]`](#targets): which sites and addresses
+- [`[tls]` and `[http]`](#tls-and-http): TCP strategies
+- [`[quic]`](#quic): HTTP/3
+- [`[[rules]]`](#rules): other strategies for some hosts
+- [`[voice]`](#voice): Discord voice and STUN
+- [`[dns]`](#dns): DNS redirect
+- [`[auto]`](#auto): adaptive mode, learning and decay
+- [`[anticheat]`](#anticheat)
+- [`[plugins]`](#plugins)
+- [`[advanced]`](#advanced)
+- [Host lists and IP lists](#host-lists-and-ip-lists)
+- [Global settings: `config.toml`](#global-settings-configtoml)
+
+## Where profiles live
+
+| Path | Content |
+|---|---|
+| `%ProgramData%\fastdpi\` | the data directory (`--home DIR` or `FASTDPI_HOME` change it) |
+| `profiles\<name>.toml` | user profiles |
+| `lists\<name>.txt` | user host lists and IP lists |
+| `plugins\<name>.lua` | plugins |
+| `state\learned.json` | what auto mode learned, per profile |
+| `logs\` | log files |
+| `config.toml` | global settings |
+
+Built-in profiles are compiled into `fastdpi.exe` and read-only:
+
+| Profile | Purpose |
+|---|---|
+| `default` | all programs; Discord, YouTube, Twitter and Telegram lists plus automatic detection; GoodbyeDPI `-5` style TLS chain |
+| `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox`, GoodbyeDPI `-5`/`-9` first, own chains for Discord and Roblox ([turkey.md](turkey.md)) |
+| `discord` | only Discord and browsers, Discord list, voice enabled |
+| `browsers` | only common browsers, every site |
+| `minimal` | segmentation only, no fakes, QUIC untouched |
+| `aggressive` | every site, several fakes per connection, QUIC blocked |
+| `game-safe` | browsers and Discord only, strict anti-cheat pause |
+
+A user file named like a built-in profile replaces it. Manage profiles
+with:
+
+```text
+fastdpi profile list                   built-in and user profiles
+fastdpi profile show NAME              the resolved profile, with inheritance applied
+fastdpi profile new NAME --from BASE   a new profile that extends BASE, with common keys as comments
+fastdpi profile edit NAME              open it in an editor
+fastdpi profile validate NAME          check it; prints warnings
+fastdpi profile default NAME           the profile `on` and `run` use without -p
+fastdpi profile delete NAME
+```
+
+`fastdpi reload` makes a running engine read the profile again.
+
+## Inheritance
+
+A profile may start with `extends = "BASE"`. The base is loaded first (and
+its own base, up to 16 levels; cycles are an error), then the profile's
+TOML is merged on top:
+
+- tables merge key by key, recursively;
+- arrays and plain values replace the base's value as a whole.
+
+So a profile only needs the keys it changes:
+
+```toml
+extends = "turkey"
+description = "turkey, plus YouTube"
+
+[targets]
+lists = ["tr-blocked", "discord", "roblox", "youtube"]   # the whole array is replaced
+
+[tls]
+strategy = "fake(fooling=badseq) disorder(1, midsld)"   # fallback stays turkey's
+```
+
+`[[rules]]` is an array too: a profile that sets any rule replaces all of
+the base's rules, and `rules = []` removes them. A profile without
+`extends` gets the built-in defaults for every key it leaves out; those
+defaults are exactly the `default` profile. Unknown keys are errors, so a
+typo does not silently do nothing.
+
+## Top-level keys
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | file name | set from the file name when loaded |
+| `description` | `""` | shown by `profile list` |
+| `extends` | none | base profile |
+
+## `[scope]`
+
+Which programs are affected.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"global"` | `"global"`: every program; `"apps"`: only `apps` |
+| `apps` | `[]` | executable names (`chrome.exe`), case-insensitive; a trailing `*` matches a prefix (`Discord*`) |
+| `exclude-apps` | `[]` | never touched, in both modes |
+
+Names are file names, not paths. A name without an extension also matches
+`name.exe` (validation warns about it). With `mode = "apps"` a connection
+whose program cannot be identified is left alone. `apps` must not be empty
+in that mode.
+
+## `[targets]`
+
+Which destinations are affected.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `all` | `false` | every host name (`exclude` still applies) |
+| `lists` | `["discord", "youtube", "twitter", "telegram"]` | built-in list names, or list files in `lists\` (`.txt` added when there is no extension) or absolute paths |
+| `domains` | `[]` | inline host patterns, same syntax as list files |
+| `exclude` | `[]` | host patterns that are never touched; they win over everything, rules included |
+| `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20` |
+| `ip-lists` | `[]` | files of such addresses in `lists\`, one per line |
+| `auto-hostlist` | `true` | add hosts that look blocked automatically (see [`[auto]`](#auto)) |
+
+A connection is targeted when its host name (TLS server name, HTTP Host,
+QUIC server name) matches `lists` or `domains`, when `all` is set, when auto
+mode listed it, or when a [rule](#rules) matches it. The addresses in `ips`
+and `ip-lists` target connections that have no usable name (no server
+name, an Encrypted Client Hello outer name, a bare IP) or whose name
+matches nothing; an excluded name still passes.
+
+Built-in lists: `discord`, `youtube`, `twitter`, `telegram`, `roblox`,
+`wattpad`, `cloudflare-ech`, and the compositions `tr-blocked` (Turkey),
+`ru-blocked` (Russia) and `common`. `fastdpi list show` lists them,
+`fastdpi list cat NAME` prints one, and `fastdpi list match HOST` explains
+why a host is or is not targeted.
+
+## `[tls]` and `[http]`
+
+TLS (HTTPS over TCP) and plain HTTP have the same keys.
+
+| Key | `[tls]` default | `[http]` default | Meaning |
+|---|---|---|---|
+| `enabled` | `true` | `true` | handle this protocol at all |
+| `ports` | `"443"` | `"80"` | destination ports: `"443"`, `"80, 8080"`, `"50000-65535"` |
+| `strategy` | `"fake(ttl=auto) disorder(2)"` | `"split(host+1)"` | level 0 of the chain |
+| `fallback` | five strategies, below | three strategies, below | levels 1, 2, ... that auto mode climbs |
+
+The default TLS fallback chain:
+
+```toml
+fallback = [
+    "fake(fooling=badseq|badsum) disorder(2)",
+    "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+    "fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq|md5sig, repeat=6) fakedsplit(1, midsni, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
+]
+```
+
+and the HTTP one:
+
+```toml
+fallback = [
+    "hostcase split(host+1)",
+    "fake(fooling=badseq) disorder(host+1)",
+    "hostmixcase hostspace fake disorder(2, midhost)",
+]
+```
+
+An enabled protocol needs at least one port. Every strategy is checked on
+load; errors name the field (`tls.fallback[2]: invalid strategy at column
+...`).
+
+## `[quic]`
+
+QUIC (HTTP/3) runs over UDP; DPI reads the server name from its Initial
+packet.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | handle QUIC at all |
+| `ports` | `"443"` | destination ports |
+| `action` | `"block"` | `"pass"`: leave it; `"block"`: drop Initials to targeted hosts, so browsers fall back to TLS over TCP where the `tls` strategies apply; `"desync"`: apply `strategy` |
+| `strategy` | `"fake(repeat=6)"` | used with `action = "desync"` |
+
+Only targeted hosts are affected. With `targets.all` a QUIC Initial without
+a readable server name is targeted too.
+
+## `[[rules]]`
+
+Rules give groups of hosts their own strategies, like zapret's `--new`
+profiles. Each `[[rules]]` entry is one group:
+
+```toml
+[[rules]]
+name = "discord"
+lists = ["discord"]
+tls.strategy = "fake(fooling=badseq) disorder(1, midsld)"
+tls.fallback = [
+    "fake(ttl=auto) disorder(2)",
+    "fakeddisorder(1, midsld, fooling=badseq)",
+]
+quic.action = "block"
+
+[[rules]]
+name = "game"
+domains = ["game.example"]
+ips = ["198.51.100.0/24"]
+
+[rules.http]
+strategy = "hostcase split(midsld)"
+```
+
+Both table styles work: dotted keys (`tls.strategy = ...`) or a
+`[rules.tls]` table after the `[[rules]]` line it belongs to.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | none | label in logs and learned state; letters, digits, `-`, `_`; unique. An unnamed rule is called `rules[0]`, `rules[1]`, ... by position |
+| `lists` | `[]` | as `targets.lists` |
+| `domains` | `[]` | as `targets.domains` |
+| `exclude` | `[]` | hosts that skip this rule (a later rule or the profile level may still take them) |
+| `ips` | `[]` | as `targets.ips` |
+| `ip-lists` | `[]` | as `targets.ip-lists` |
+| `tls.strategy`, `tls.fallback` | profile's `[tls]` | the rule's TLS chain; `strategy` is required when `tls` is given |
+| `http.strategy`, `http.fallback` | profile's `[http]` | the rule's HTTP chain; `strategy` is required when `http` is given |
+| `quic.action` | profile's `quic.action` | `"pass"`, `"block"` or `"desync"` for these hosts |
+| `quic.strategy` | profile's `quic.strategy` | used with `action = "desync"` |
+
+**Matching.** For each connection:
+
+1. Hosts in `targets.exclude` are left alone, whatever the rules say.
+2. The rules are checked in order by host name (`lists`, `domains`); the
+   first rule that contains the name, and does not `exclude` it, wins.
+3. If no rule matched the name, or there is none, the rules are checked in
+   order by destination address (`ips`, `ip-lists`). A name in a rule's
+   `exclude` skips that rule here too.
+4. A connection that matches no rule uses the profile-level sections and
+   `[targets]` as before.
+
+A host that matches a rule is targeted, even when `[targets]` does not list
+it, and with `dns.only-targets` its DNS queries are redirected too. What a
+rule leaves out comes from the profile level: in the example above, Discord
+uses the profile's HTTP chain and `game.example` the profile's TLS chain.
+`enabled` and `ports` stay profile-level: a rule cannot turn a protocol on
+that the profile turns off.
+
+**Learning.** Auto mode's levels index into a chain, so hosts are learned
+per rule. A host on a rule appears in `fastdpi learned` as `host#rule`
+(`discord.com#discord`), a host on the profile-level chains under its plain
+name. A level learned under one rule is never applied to another chain: a
+host that an edit moves to another rule, or that a rule matches only by
+address on some connections, starts at level 0 on each chain it uses. The
+old entry fades out (see `forget-after`).
+`fastdpi learned --forget discord.com` against a running engine forgets the
+host under every rule.
+
+**Validation** names the exact field, for example
+`rules[1].tls.fallback[0]: invalid strategy at column 10: ...`. A rule must
+name at least one of `lists`, `domains`, `ips` or `ip-lists`. Warnings
+point out rules that cannot have an effect:
+
+- a rule without `tls`, `http` or `quic` (its hosts use the profile-level
+  strategies; listing them in `[targets]` does the same);
+- `tls` or `http` in a rule while that protocol is disabled;
+- a rule's `quic.action` other than `"pass"` while the profile-level
+  `quic.action` is `"pass"`: QUIC packets are only intercepted when the
+  profile-level action is `"block"` or `"desync"`. To block QUIC for a few
+  hosts only, set the profile-level action to `"block"` and give the rules
+  that should keep QUIC `quic.action = "pass"`;
+- `quic.strategy` without the `"desync"` action.
+
+`fastdpi auto` writes the strategy it finds into the profile-level `[tls]`
+or `[http]` chain of the profile it saves. Rules inherited from `--base`
+still come first for their hosts, so after tuning a host that a rule
+covers, copy the winner into that rule (`fastdpi profile edit NAME`).
+
+The built-in [`turkey`](turkey.md) profile uses two rules, `discord` and
+`roblox`.
+
+## `[voice]`
+
+Discord voice IP discovery and STUN (UDP), for voice chats that stay on
+"RTC connecting".
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | handle voice packets |
+| `discord` | `true` | Discord IP discovery packets (74 bytes) |
+| `stun` | `true` | STUN binding requests |
+| `ports` | `"19294-19344, 50000-65535"` | destination ports |
+| `strategy` | `"fake(repeat=6, ttl=auto)"` | applied to every matching packet |
+
+Voice packets carry no host name, so `[targets]` and rules do not apply;
+`scope` does.
+
+## `[dns]`
+
+Many ISPs answer DNS queries for blocked sites with a block page address,
+and intercept every query to port 53 whatever resolver it is sent to.
+Redirect sends plain DNS to a resolver on another port instead.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"off"` | `"redirect"` rewrites outgoing UDP/53 queries to `upstream` and the answers back |
+| `upstream` | `"77.88.8.8:1253"` | IPv4 resolver (address and port) |
+| `upstream-v6` | none | IPv6 resolver, e.g. `"[2a02:6b8::feed:ff]:1253"`; IPv6 queries pass untouched when unset |
+| `only-targets` | `true` | only queries for targeted (or auto-listed) hosts |
+
+`upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
+one. Programs that use DNS-over-HTTPS (browsers can) are not affected.
+
+## `[auto]`
+
+Auto mode watches how targeted connections end and climbs a host's chain
+(`[strategy, fallback...]`) when the current level keeps failing.
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `enabled` | `true` | | escalate along the fallback chain on failures |
+| `learn` | `true` | | persist learned levels in `state\learned.json` |
+| `fail-threshold` | `2` | 1..=100 | failures within `window` before a host moves up one level |
+| `window` | `120` | 1..=86400 s | how long failures are counted |
+| `reset-is-failure` | `true` | | a TCP reset before the server's answer is a failure |
+| `retransmit-is-failure` | `true` | | a retransmitted ClientHello or request is a failure |
+| `decay-after` | `86400` | 0 or 60..=31536000 s | quiet period after which a level drops by one |
+| `decay-successes` | `3` | 1..=1000 | successes needed during that period |
+| `hostlist-expire` | `2592000` | 0 or 60..=31536000 s | an auto-listed host leaves the list after this long without failures |
+| `forget-after` | `7776000` | 0 or 60..=31536000 s | entries neither reached nor failed for this long are deleted |
+
+**Success and failure.** A TLS ServerHello is a success, and so is an HTTP
+response that is not a block. Failures are: no answer within 5 seconds,
+a reset before the answer (`reset-is-failure`), a retransmitted first
+packet (`retransmit-is-failure`), HTTP 451, and a redirect that leaves the
+site for something that looks like a block page (an IP address, a known
+block page host, a host or path that names the block).
+
+**Escalation.** After `fail-threshold` failures within `window` a targeted
+host moves one level up its chain, until the last level. Successes reset
+the failure count. Each host has one level; under a [rule](#rules) it is
+the rule's level.
+
+**Automatic host list.** With `targets.auto-hostlist`, a host that is not
+targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
+Redirects alone never auto-list a host: at least one failure must be a
+timeout, reset, retransmission or HTTP 451.
+
+**Decay.** One bad evening should not pin a host to an aggressive strategy
+or the automatic list forever:
+
+- after `decay-after` seconds without a failure since the level last
+  changed, and `decay-successes` successes in that time, the level drops
+  by one; the level it came from is remembered as proven;
+- a failure below the proven level goes straight back to it, without
+  waiting for `fail-threshold`, and doubles the next quiet period (up to 16
+  times); a probe that holds for a full period clears the doubling;
+- an auto-listed host leaves the list after `hostlist-expire` without
+  failures, and for another such period one failure lists it again;
+- entries not seen for `forget-after`, or left with nothing to remember,
+  are deleted.
+
+`0` turns a rule off. `fastdpi learned` shows the learned levels,
+`fastdpi learned --forget HOST` or `--all` clears them, and
+`fastdpi logs --kind escalated,deescalated,auto-listed,unlisted` shows
+changes as they happen (see [troubleshooting.md](troubleshooting.md)).
+
+`learned.json` keeps one section per profile, since levels index into that
+profile's chains. Hosts learned under a rule use the key `host#rule`; files
+written before rules existed load unchanged.
+
+## `[anticheat]`
+
+Kernel anti-cheats may flag any driver that touches network packets. While
+a listed program runs, fastdpi stops intercepting.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"pause"` | `"pause"` or `"off"` |
+| `unload-driver` | `true` | also stop the WinDivert driver while paused |
+| `processes` | built-in list | executable names that trigger the pause; `*` suffix allowed |
+| `resume-delay` | `10` | seconds after the last listed program exits before resuming (0..=3600) |
+
+The built-in list covers Easy Anti-Cheat (`EasyAntiCheat.exe`,
+`EasyAntiCheat_EOS.exe`), BattlEye (`BEService.exe`, `BEService_x64.exe`),
+EA Javelin (`EAAntiCheat.GameService.exe`), Riot Vanguard protected games
+(`VALORANT-Win64-Shipping.exe`, `League of Legends.exe`), FACEIT
+(`FACEIT.exe`), nProtect GameGuard, XIGNCODE3 and Tencent ACE. Setting
+`processes` replaces the list; copy it from `fastdpi profile show default`
+to extend it.
+
+## `[plugins]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `[]` | plugin names (`plugins\<name>.lua`), loaded in this order |
+| `settings.<name>` | none | a table handed to the plugin's `on_load` |
+
+```toml
+[plugins]
+enabled = ["app-bypass"]
+
+[plugins.settings.app-bypass]
+apps = ["steam.exe"]
+```
+
+Settings for a plugin that is not enabled produce a warning. See
+[plugins.md](plugins.md) for the plugin API.
+
+## `[advanced]`
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `workers` | `2` | 1..=16 | packet worker threads |
+| `queue-length` | `8192` | 32..=16384 | WinDivert queue length (packets) |
+| `queue-time` | `2000` | 100..=16000 ms | WinDivert queue time |
+| `fallback-ttl` | `5` | 1..=255 | TTL of `ttl=auto` fakes while the hop count to a server is unknown |
+| `max-flows` | `65536` | 256..=4194304 | tracked connections (oldest evicted first) |
+| `priority` | `0` | -30000..=30000 | WinDivert handle priority |
+| `drop-passive-dpi` | `false` | | drop TCP resets and HTTP 302 redirects that passive DPI injects (IPv4 ID 0..=15, GoodbyeDPI `-p`); legitimate packets with such an ID are dropped too |
+
+## Host lists and IP lists
+
+List files are plain text, one entry per line. Empty lines and lines
+starting with `#` or `;` are ignored, as is anything after whitespace and
+`#`.
+
+| Pattern | Matches |
+|---|---|
+| `example.com` | `example.com` and every subdomain |
+| `.example.com` | the same |
+| `*.example.com` | subdomains only |
+| `=example.com` | exactly `example.com` |
+
+Names are compared lowercase, without a trailing dot, with international
+names in punycode. Invalid lines are skipped and counted.
+
+IP list files (`ip-lists`) hold one address, CIDR block or range per line,
+with the same comment rules. Files may be UTF-8 (with or without BOM) or
+UTF-16 with BOM.
+
+## Global settings: `config.toml`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `default-profile` | `"default"` | profile for `on` and `run` without `-p` (`fastdpi profile default NAME`) |
+| `hotkey` | none | global toggle hotkey such as `"ctrl+alt+f12"` (interactive engine only) |
+| `log-level` | `"info"` | log filter, e.g. `"info"` or `"fastdpi_engine=debug"` |
+| `log-to-file` | `true` | write rotating log files to `logs\` |
