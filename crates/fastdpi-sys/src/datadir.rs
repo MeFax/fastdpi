@@ -640,9 +640,28 @@ mod imp {
         })();
         if let Err(e) = result {
             let _ = fs::remove_file(&temp);
+            // A file the system has mapped, above all the loaded WinDivert
+            // driver image after an earlier run, cannot be replaced until it
+            // is released. Keeping it is safe: the open above denied writers
+            // and succeeded, so nobody holds it open for writing, and the
+            // driver files are hash-checked again before every load. The
+            // next start after the driver unloads replaces it as usual.
+            if in_use(&e) {
+                tracing::debug!(path = %path.display(), "kept in place: in use by the system ({e})");
+                return Ok(());
+            }
             return Err(with_path(path, "cannot replace", e));
         }
         Ok(())
+    }
+
+    /// Access denied, sharing violation or a user-mapped section: what
+    /// replacing a file that is loaded or mapped right now fails with.
+    fn in_use(e: &io::Error) -> bool {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_USER_MAPPED_FILE: i32 = 1224;
+        matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_USER_MAPPED_FILE))
     }
 
     // ------------------------------------------------------------------
@@ -1079,6 +1098,36 @@ mod imp {
             let err = DataRoot::open(&root, &[], true).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
             assert!(err.to_string().contains("not limited to administrators"), "{err}");
+        }
+
+        #[test]
+        fn files_the_system_keeps_open_are_kept_in_place() {
+            // After a run the kernel keeps the loaded WinDivert64.sys mapped,
+            // so the replace step fails for it. That must not stop the next
+            // start (found in a field test). A reader that does not share
+            // delete makes the rename fail the same way.
+            let home = TempDir::new("in-use");
+            let sys = home.0.join("WinDivert64.sys");
+            fs::write(&sys, b"driver image").unwrap();
+            let loaded = open_no_follow(&sys, GENERIC_READ | SYNCHRONIZE, FILE_SHARE_READ).unwrap();
+            refresh_file(&sys, Node::File { private: false }, &Principals::current_user())
+                .expect("a file in use is kept, not an error");
+            assert_eq!(fs::read(&sys).unwrap(), b"driver image");
+            let leftovers = fs::read_dir(&home.0).unwrap().count();
+            assert_eq!(leftovers, 1, "no temporary copy is left behind");
+            drop(loaded);
+            // Once released, it is replaced as usual.
+            refresh_file(&sys, Node::File { private: false }, &Principals::current_user()).unwrap();
+            assert_eq!(fs::read(&sys).unwrap(), b"driver image");
+        }
+
+        #[test]
+        fn in_use_errors() {
+            for code in [5, 32, 1224] {
+                assert!(in_use(&io::Error::from_raw_os_error(code)), "{code}");
+            }
+            assert!(!in_use(&io::Error::from_raw_os_error(2)));
+            assert!(!in_use(&io::Error::other("x")));
         }
 
         #[test]
