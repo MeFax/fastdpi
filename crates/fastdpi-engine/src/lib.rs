@@ -2,15 +2,21 @@
 //!
 //! # Threads
 //!
-//! * **workers** (`advanced.workers`, default 2) – `recv` on the *divert*
-//!   handle, classify with `fastdpi_proto::inspect`, resolve the sending
-//!   process (only when the profile needs it), ask the policy, let plugins
-//!   override, plan with `fastdpi_desync::apply`, and `send` the result. Every
-//!   packet is processed inside `catch_unwind`; on panic or any error the
-//!   original packet is re-injected unchanged, so the engine can never black
-//!   hole traffic. Outbound DNS queries / inbound DNS replies are handled by
-//!   the DNS redirector instead of the policy; inbound resets and redirects
+//! * **receiver** – `recv` on the *divert* handle; hands each packet to the
+//!   worker of its flow (a hash of the 5-tuple, the same for both
+//!   directions), so packets of one flow are processed and sent in the order
+//!   the kernel diverted them.
+//! * **workers** (`advanced.workers`, default 2) – classify with
+//!   `fastdpi_proto::inspect`, resolve the sending process (only when the
+//!   profile needs it), ask the policy, let plugins override, plan with
+//!   `fastdpi_desync::apply`, and `send` the result. Every packet is
+//!   processed inside `catch_unwind`; on panic or any error the original
+//!   packet is re-injected unchanged, so the engine can never black hole
+//!   traffic. Outbound DNS queries / inbound DNS replies are handled by the
+//!   DNS redirector instead of the policy; inbound resets and redirects
 //!   forged by passive DPI are dropped when `advanced.drop-passive-dpi` is on.
+//! * **hold timer** – re-injects held first flights (below) whose rest did
+//!   not arrive within 150 ms, unchanged and in order.
 //! * **sniffer** – `recv` on the *sniff* handle (SNIFF|RECV_ONLY): SYN-ACK
 //!   TTLs → `Policy::record_synack_ttl`, RST / ServerHello / HTTP response →
 //!   `Policy::on_signal`.
@@ -18,19 +24,35 @@
 //!   CONNECT/BIND/CLOSE events → `(protocol, local port) → pid` table. Misses
 //!   fall back to `fastdpi_sys::netstat`.
 //! * **maintenance** – every second: `Policy::tick`, periodic
-//!   `save_learned` (every 30 s when dirty), DNS map expiry.
+//!   `save_learned` (every 30 s when dirty), DNS map expiry, expiry of
+//!   finished flows.
 //! * **anti-cheat guard** – every 2 s (when `anticheat.mode = pause`):
 //!   process snapshot; while a listed process runs the engine is *paused*
 //!   (all WinDivert handles closed; with `unload-driver` the `WinDivert`
 //!   service is stopped so the kernel driver is unloaded). Resumes
 //!   `resume-delay` seconds after the last one exits.
 //!
+//! # First flights across packets
+//!
+//! A post-quantum ClientHello (Chrome, Edge, Firefox) spans two TCP segments
+//! and its server_name may be in the second. The kernel diverts every
+//! outbound segment to the TLS/HTTP ports, and the engine holds the first
+//! part of an incomplete first flight until the rest arrives (`reasm`). It
+//! decides once on the whole
+//! flight, plans on a combined packet and cuts the plan back so no real
+//! segment is larger than the client's own. Passes, timeouts and errors
+//! re-inject the held originals unchanged and in order; repeats of held
+//! bytes are not sent twice. Everything else is passed straight back after a
+//! hash lookup, and a flow is no longer looked at once its first flight is
+//! done (except for retransmissions of it and new HTTP requests).
+//!
 //! # Sending
 //!
 //! Every packet the engine emits has had its checksums computed in software
 //! (`fastdpi-packet`), so the address must be marked with
 //! `Address::set_checksums_valid()` before `send` – otherwise checksum
-//! offload would "repair" deliberately broken `badsum` fakes.
+//! offload would "repair" deliberately broken `badsum` fakes. If a built
+//! packet cannot be sent, the originals are sent after the rest.
 //!
 //! # Toggling
 //!
@@ -39,8 +61,8 @@
 //! re-opens them. `reload` swaps the compiled policy atomically and re-opens
 //! handles only when the generated filters changed. Closing loses nothing:
 //! the divert handle first stops receiving (new packets flow natively), the
-//! packets already queued are drained and sent, and only then is the handle
-//! closed.
+//! packets already queued are drained and sent, held packets are re-injected,
+//! and only then is the handle closed.
 
 use fastdpi_config::{Paths, Profile};
 use fastdpi_policy::LearnedEntry;
@@ -53,6 +75,7 @@ pub mod flows;
 mod guard;
 mod passive;
 mod pipeline;
+mod reasm;
 mod runtime;
 
 /// Engine errors.
@@ -140,6 +163,12 @@ pub struct Stats {
     pub voice: u64,
     pub errors: u64,
     pub panics: u64,
+    /// First flights (TLS/HTTP) put together from several segments before
+    /// deciding.
+    pub reassembled: u64,
+    /// Held first flights re-injected unchanged because the rest did not
+    /// arrive in time.
+    pub hold_timeouts: u64,
     /// Resets and redirects forged by passive DPI that were dropped.
     pub passive_dropped: u64,
     pub successes: u64,

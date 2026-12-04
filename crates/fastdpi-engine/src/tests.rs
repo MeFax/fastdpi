@@ -2,22 +2,54 @@ use crate::dns::DnsRedirector;
 use crate::events::EventBus;
 use crate::flows::OwnerTable;
 use crate::guard::{Guard, GuardAction};
-use crate::pipeline::{Action, Pipeline, is_real};
+use crate::pipeline::{Action, Held, Out, Pipeline, is_real};
+use crate::reasm::HOLD_TIMEOUT;
 use crate::{EngineEvent, EventKind};
-use arc_swap::ArcSwapOption;
 use fastdpi_config::{DnsMode, Paths, Profile, QuicAction};
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, LearnedStore, Policy, PolicyOptions};
 use fastdpi_proto::tls::FakeClientHelloOptions;
+use fastdpi_windivert::Address;
 use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+mod captures {
+    //! First flights recorded on Windows 11 (see the proto crate's
+    //! `tests/common`).
+    macro_rules! capture {
+        ($name:literal) => {
+            include_bytes!(concat!("../../fastdpi-proto/tests/data/captures/", $name))
+        };
+    }
+    /// Edge's post-quantum hello: 1829 bytes, server_name at byte 1467.
+    pub const TLS_EDGE_YOUTUBE: &[u8] = capture!("tls_edge_www_youtube_com.bin");
+    /// Chrome's: 2015 bytes, server_name at byte 133.
+    pub const TLS_CHROME_DISCORD: &[u8] = capture!("tls_chrome_discord_com.bin");
+    pub const QUIC_CHROME_GOOGLE_1: &[u8] = capture!("quic_chrome_www_google_com_1.bin");
+    pub const QUIC_CHROME_GOOGLE_2: &[u8] = capture!("quic_chrome_www_google_com_2.bin");
+}
+use captures::*;
+
+const CLIENT: &str = "10.0.0.2:50000";
+const SERVER: &str = "142.250.1.1:443";
+const MSS: usize = 1460;
 
 fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
+}
+
+fn outbound() -> Address {
+    let mut a = Address::default();
+    a.set_outbound(true);
+    a
+}
+
+fn inbound() -> Address {
+    Address::default()
 }
 
 fn profile() -> Profile {
@@ -39,16 +71,14 @@ fn pipeline_with(profile: Profile, plugin: Option<&str>) -> Pipeline {
     });
     let dns = (profile.dns.mode == DnsMode::Redirect)
         .then(|| Arc::new(DnsRedirector::new(profile.dns.upstream, profile.dns.upstream_v6, Duration::from_secs(10))));
-    Pipeline {
+    Pipeline::new(
         policy,
-        plugins: ArcSwapOption::new(plugins),
-        dns: ArcSwapOption::new(dns),
-        owners: OwnerTable::new(1024, Duration::from_secs(60)),
-        names: fastdpi_sys::process::NameCache::new(Duration::from_secs(1), 16),
-        track_pid: AtomicBool::new(false),
-        counters: Default::default(),
-        events: EventBus::default(),
-    }
+        plugins,
+        dns,
+        OwnerTable::new(1024, Duration::from_secs(60)),
+        fastdpi_sys::process::NameCache::new(Duration::from_secs(1), 16),
+        false,
+    )
 }
 
 fn hello(host: &str) -> Packet {
@@ -64,25 +94,139 @@ fn hello(host: &str) -> Packet {
         .build()
 }
 
+/// `payload` sent as TCP segments cut at `cuts`, starting at `seq`; only
+/// the last one has PSH, as Windows sends them.
+fn segments(payload: &[u8], cuts: &[usize], seq: u32, dst: &str) -> Vec<Packet> {
+    let mut edges = vec![0];
+    edges.extend_from_slice(cuts);
+    edges.push(payload.len());
+    edges
+        .windows(2)
+        .map(|w| {
+            let last = w[1] == payload.len();
+            let flags = if last { TcpFlags::ACK | TcpFlags::PSH } else { TcpFlags::ACK };
+            TcpPacketBuilder::new(addr(CLIENT), addr(dst))
+                .seq(seq.wrapping_add(w[0] as u32))
+                .ack(77)
+                .ttl(128)
+                .ip_id(0x4000 + w[0] as u16)
+                .flags(TcpFlags(flags))
+                .payload(&payload[w[0]..w[1]])
+                .build()
+        })
+        .collect()
+}
+
+/// The whole flight in one packet with the first segment's header, as the
+/// engine plans on it.
+fn combined(payload: &[u8], seq: u32, dst: &str) -> Packet {
+    TcpPacketBuilder::new(addr(CLIENT), addr(dst)).seq(seq).ack(77).ttl(128).payload(payload).build()
+}
+
+fn quic(payload: &[u8]) -> Packet {
+    UdpPacketBuilder::new(addr(CLIENT), addr(SERVER)).payload(payload).build()
+}
+
 fn dns_query(name: &str, id: u16) -> Packet {
     UdpPacketBuilder::new(addr("10.0.0.2:53000"), addr("192.168.1.1:53"))
         .payload(fastdpi_proto::dns::build_query(id, name, 1))
         .build()
 }
 
-fn sent(action: Action) -> Vec<Packet> {
+fn run(pipeline: &Pipeline, packet: &Packet, now: Instant) -> Action {
+    pipeline.process(packet.as_bytes(), outbound(), now)
+}
+
+/// Everything an action sends, in order; `current` is the packet that was
+/// processed.
+fn sends(action: Action, current: &Packet) -> Vec<Packet> {
     match action {
-        Action::Send(packets) => packets,
-        other => panic!("expected Send, got {other:?}"),
+        Action::Reinject => vec![current.clone()],
+        Action::Drop | Action::Hold => Vec::new(),
+        Action::Emit { out, .. } => out
+            .into_iter()
+            .map(|o| match o {
+                Out::Current => current.clone(),
+                Out::Original(held) => Packet::from_slice(&held.bytes).unwrap(),
+                Out::Built(p, _) => p,
+            })
+            .collect(),
     }
 }
+
+/// The packets of an action that only sends built packets.
+fn sent(action: Action) -> Vec<Packet> {
+    match action {
+        Action::Emit { out, .. } => out
+            .into_iter()
+            .map(|o| match o {
+                Out::Built(p, _) => p,
+                other => panic!("expected built packets, got {other:?}"),
+            })
+            .collect(),
+        other => panic!("expected Emit, got {other:?}"),
+    }
+}
+
+fn held_packets(held: Vec<Held>) -> Vec<Packet> {
+    held.into_iter().map(|h| Packet::from_slice(&h.bytes).unwrap()).collect()
+}
+
+/// Real stream data carried by `packets` (fakes left out), as `(stream
+/// offset, bytes)`; an IP fragment pair counts as the segment it splits.
+fn real_pieces(packets: &[Packet], reference: &Packet) -> Vec<(usize, Vec<u8>)> {
+    let start = reference.tcp().unwrap().seq;
+    let mut pieces = Vec::new();
+    let mut i = 0;
+    while i < packets.len() {
+        let p = &packets[i];
+        if p.info().is_fragment {
+            let second = &packets[i + 1];
+            assert!(second.info().is_fragment && second.tcp().is_none(), "fragments come in pairs");
+            let data = [p.payload(), second.payload()].concat();
+            pieces.push((p.tcp().unwrap().seq.wrapping_sub(start) as usize, data));
+            i += 2;
+            continue;
+        }
+        if is_real(p, reference) {
+            pieces.push((p.tcp().unwrap().seq.wrapping_sub(start) as usize, p.payload().to_vec()));
+        }
+        i += 1;
+    }
+    pieces
+}
+
+/// Puts the real pieces back together; each byte must come exactly once.
+fn stream_of(packets: &[Packet], reference: &Packet) -> Vec<u8> {
+    let pieces = real_pieces(packets, reference);
+    let len = pieces.iter().map(|(o, d)| o + d.len()).max().unwrap_or(0);
+    let mut stream = vec![0u8; len];
+    let mut seen = vec![false; len];
+    for (offset, data) in pieces {
+        for (i, b) in data.into_iter().enumerate() {
+            assert!(!seen[offset + i], "byte {} sent twice", offset + i);
+            seen[offset + i] = true;
+            stream[offset + i] = b;
+        }
+    }
+    assert!(seen.iter().all(|&s| s), "every byte is sent");
+    stream
+}
+
+fn events_of(rx: &crossbeam_channel::Receiver<EngineEvent>, kind: EventKind) -> Vec<EngineEvent> {
+    rx.try_iter().filter(|e| e.kind == kind).collect()
+}
+
+// ----------------------------------------------------------------------
+// Single-packet first flights (unchanged behaviour).
+// ----------------------------------------------------------------------
 
 #[test]
 fn targeted_tls_is_desynced_and_the_stream_survives() {
     let pipeline = pipeline_with(profile(), None);
     let events = pipeline.events.subscribe(16);
     let original = hello("discord.com");
-    let packets = sent(pipeline.process(original.as_bytes(), true, Instant::now()));
+    let packets = sent(run(&pipeline, &original, Instant::now()));
     assert_eq!(packets.len(), 3, "fake + two segments");
     assert!(!is_real(&packets[0], &original));
     let mut stream = Vec::new();
@@ -92,7 +236,7 @@ fn targeted_tls_is_desynced_and_the_stream_survives() {
     assert_eq!(stream, original.payload());
 
     let stats = pipeline.counters.snapshot();
-    assert_eq!((stats.diverted, stats.desynced, stats.fakes, stats.tls), (1, 1, 1, 1));
+    assert_eq!((stats.diverted, stats.desynced, stats.fakes, stats.tls, stats.reassembled), (1, 1, 1, 1, 0));
     let event: EngineEvent = events.try_recv().unwrap();
     assert_eq!(event.kind, EventKind::Desync);
     assert_eq!(event.host.as_deref(), Some("discord.com"));
@@ -103,9 +247,9 @@ fn targeted_tls_is_desynced_and_the_stream_survives() {
 #[test]
 fn untargeted_and_garbage_packets_are_reinjected() {
     let pipeline = pipeline_with(profile(), None);
-    assert!(matches!(pipeline.process(hello("example.org").as_bytes(), true, Instant::now()), Action::Reinject));
-    assert!(matches!(pipeline.process(&[0x45, 0, 0], true, Instant::now()), Action::Reinject));
-    assert!(matches!(pipeline.process(&[], true, Instant::now()), Action::Reinject));
+    assert!(matches!(run(&pipeline, &hello("example.org"), Instant::now()), Action::Reinject));
+    assert!(matches!(pipeline.process(&[0x45, 0, 0], outbound(), Instant::now()), Action::Reinject));
+    assert!(matches!(pipeline.process(&[], outbound(), Instant::now()), Action::Reinject));
     let stats = pipeline.counters.snapshot();
     assert_eq!((stats.diverted, stats.passed, stats.desynced), (3, 1, 0));
 }
@@ -115,23 +259,23 @@ fn dns_queries_are_redirected_and_replies_restored() {
     let pipeline = pipeline_with(profile(), None);
     let now = Instant::now();
     let query = dns_query("discord.com", 0x1234);
-    let redirected = sent(pipeline.process(query.as_bytes(), true, now));
+    let redirected = sent(run(&pipeline, &query, now));
     assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
     assert_eq!(redirected[0].src(), query.src());
     assert!(redirected[0].verify_checksums());
 
     // Not targeted and only-targets is on: untouched.
-    assert!(matches!(pipeline.process(dns_query("example.org", 7).as_bytes(), true, now), Action::Reinject));
+    assert!(matches!(run(&pipeline, &dns_query("example.org", 7), now), Action::Reinject));
 
     // The upstream's reply gets the original server as its source again.
     let mut answer = fastdpi_proto::dns::build_query(0x1234, "discord.com", 1);
     answer[2] |= 0x80;
     let reply = UdpPacketBuilder::new(addr("77.88.8.8:1253"), addr("10.0.0.2:53000")).payload(answer).build();
-    let restored = sent(pipeline.process(reply.as_bytes(), false, now));
+    let restored = sent(pipeline.process(reply.as_bytes(), inbound(), now));
     assert_eq!(restored[0].src(), addr("192.168.1.1:53"));
     assert!(restored[0].verify_checksums());
     // A second copy of the reply no longer matches anything.
-    assert!(matches!(pipeline.process(reply.as_bytes(), false, now), Action::Reinject));
+    assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
     assert_eq!(pipeline.counters.snapshot().dns_redirected, 1);
 }
 
@@ -159,8 +303,7 @@ fn quic_initials_to_targets_are_dropped() {
     p.targets.all = true;
     let pipeline = pipeline_with(p, None);
     let initial = fastdpi_proto::quic::build_fake_initial(1250, 1);
-    let packet = UdpPacketBuilder::new(addr("10.0.0.2:50000"), addr("142.250.1.1:443")).payload(initial).build();
-    assert!(matches!(pipeline.process(packet.as_bytes(), true, Instant::now()), Action::Drop));
+    assert!(matches!(run(&pipeline, &quic(&initial), Instant::now()), Action::Drop));
     assert_eq!(pipeline.counters.snapshot().quic, 1);
 }
 
@@ -179,13 +322,433 @@ fn plugins_can_override_decisions() {
     let pipeline = pipeline_with(profile(), Some(plugin));
     let events = pipeline.events.subscribe(16);
     let now = Instant::now();
-    let packets = sent(pipeline.process(hello("example.org").as_bytes(), true, now));
+    let packets = sent(run(&pipeline, &hello("example.org"), now));
     assert_eq!(packets.len(), 2);
     assert!(packets[0].tcp().unwrap().seq > packets[1].tcp().unwrap().seq, "disorder");
-    assert!(matches!(pipeline.process(hello("discord.com").as_bytes(), true, now), Action::Reinject));
-    assert!(matches!(pipeline.process(hello("bad.example").as_bytes(), true, now), Action::Reinject));
+    assert!(matches!(run(&pipeline, &hello("discord.com"), now), Action::Reinject));
+    assert!(matches!(run(&pipeline, &hello("bad.example"), now), Action::Reinject));
     let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
     assert!(kinds.contains(&EventKind::PluginError), "{kinds:?}");
+}
+
+// ----------------------------------------------------------------------
+// TCP first flights split across segments.
+// ----------------------------------------------------------------------
+
+/// Profile targeting YouTube with `strategy` for TLS.
+fn youtube(strategy: &str) -> Profile {
+    let mut p = Profile::default();
+    p.targets.lists = vec!["youtube".into()];
+    p.tls.strategy = strategy.into();
+    p
+}
+
+/// The real Edge hello cut where a 1460-byte MSS cuts it: the server_name
+/// (byte 1467) is only in the second segment. Every strategy must find it,
+/// desync the host and deliver the exact byte stream in pieces no larger
+/// than the client's own segments.
+#[test]
+fn edge_hello_split_across_two_segments_is_reassembled_and_desynced() {
+    let strategies = [
+        "fake(fooling=badseq) split(1)",
+        "fake(ttl=3) disorder(2, midsni)",
+        "fakedsplit(midsni, fooling=badseq)",
+        "fakeddisorder(sni+1, fooling=badsum)",
+        "fake(fooling=md5sig, repeat=2) split(sni)",
+        "fake(fooling=badsum|badseq) disorder(1)",
+        "ipfrag(midsni)",
+        "ipfrag(8)",
+    ];
+    for strategy in strategies {
+        let pipeline = pipeline_with(youtube(strategy), None);
+        let events = pipeline.events.subscribe(16);
+        let now = Instant::now();
+        let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+        assert!(fastdpi_proto::tls::parse_client_hello(segs[0].payload()).unwrap().sni.is_none());
+
+        assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold), "{strategy}: first segment held");
+        assert_eq!(pipeline.flights.held(), 1);
+        let action = run(&pipeline, &segs[1], now);
+        assert_eq!(pipeline.flights.held(), 0);
+        let packets = sends(action, &segs[1]);
+
+        let reference = combined(TLS_EDGE_YOUTUBE, 1000, SERVER);
+        assert_eq!(stream_of(&packets, &reference), TLS_EDGE_YOUTUBE, "{strategy}: byte stream");
+        let max_len = segs[0].len();
+        for p in &packets {
+            assert!(p.len() <= max_len, "{strategy}: {} bytes > {max_len}", p.len());
+        }
+        for (offset, data) in real_pieces(&packets, &reference) {
+            let end = offset + data.len();
+            assert!(!(offset < MSS && end > MSS), "{strategy}: real data {offset}..{end} crosses the segment edge");
+        }
+        assert!(packets.iter().any(|p| !is_real(p, &reference)) || strategy.starts_with("ipfrag"), "{strategy}");
+
+        let desync = events_of(&events, EventKind::Desync);
+        assert_eq!(desync.len(), 1, "{strategy}");
+        assert_eq!(desync[0].host.as_deref(), Some("www.youtube.com"), "{strategy}");
+        let stats = pipeline.counters.snapshot();
+        assert_eq!((stats.reassembled, stats.desynced, stats.tls), (1, 1, 1), "{strategy}");
+    }
+}
+
+#[test]
+fn split_hello_of_an_untargeted_host_goes_out_unchanged_in_order() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_CHROME_DISCORD, &[600, 1200, 1800], 5000, SERVER);
+    for seg in &segs[..3] {
+        assert!(matches!(run(&pipeline, seg, now), Action::Hold));
+    }
+    let out = sends(run(&pipeline, &segs[3], now), &segs[3]);
+    assert_eq!(out, segs, "the originals, unchanged and in order");
+    assert_eq!(pipeline.counters.snapshot().passed, 1);
+}
+
+#[test]
+fn repeats_of_held_bytes_are_not_sent_twice() {
+    let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[700, MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold), "retransmission while held");
+    assert!(matches!(run(&pipeline, &segs[1], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &segs[1], now), Action::Hold));
+    let packets = sends(run(&pipeline, &segs[2], now), &segs[2]);
+    let reference = combined(TLS_EDGE_YOUTUBE, 1000, SERVER);
+    // `stream_of` fails on any byte sent twice.
+    assert_eq!(stream_of(&packets, &reference), TLS_EDGE_YOUTUBE);
+    for (offset, data) in real_pieces(&packets, &reference) {
+        let end = offset + data.len();
+        assert!(![700, MSS].iter().any(|&b| offset < b && end > b), "{offset}..{end}");
+    }
+}
+
+#[test]
+fn a_gap_releases_the_held_segments_unchanged() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[700, MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    // The middle segment never came through the engine.
+    let out = sends(run(&pipeline, &segs[2], now), &segs[2]);
+    assert_eq!(out, vec![segs[0].clone(), segs[2].clone()]);
+    assert_eq!(pipeline.flights.held(), 0);
+    // It is not held again when it shows up late.
+    assert!(matches!(run(&pipeline, &segs[1], now), Action::Reinject));
+}
+
+#[test]
+fn held_segments_are_reinjected_in_order_on_timeout() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[600, 1200], 1000, SERVER);
+    assert_eq!(pipeline.next_deadline(), None);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &segs[1], now + Duration::from_millis(10)), Action::Hold));
+    assert_eq!(pipeline.next_deadline(), Some(now + HOLD_TIMEOUT), "the first segment sets the deadline");
+
+    let mut released = Vec::new();
+    assert_eq!(pipeline.expire(now + HOLD_TIMEOUT / 2, &mut |held| released.push(held)), 0);
+    assert_eq!(pipeline.expire(now + HOLD_TIMEOUT, &mut |held| released.push(held)), 1);
+    assert_eq!(released.len(), 1);
+    assert_eq!(held_packets(released.remove(0)), segs[..2], "unchanged, in order");
+    assert_eq!(pipeline.next_deadline(), None);
+    assert_eq!(pipeline.counters.snapshot().hold_timeouts, 1);
+    assert_eq!(pipeline.counters.snapshot().desynced, 0, "no decision on a partial hello");
+
+    // The rest of the flight, late: past the cutoff it just passes.
+    assert!(matches!(run(&pipeline, &segs[2], now + HOLD_TIMEOUT), Action::Reinject));
+}
+
+#[test]
+fn flush_releases_everything_held() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let edge = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let mut chrome = segments(TLS_CHROME_DISCORD, &[MSS], 1000, SERVER);
+    chrome[0].set_src(addr("10.0.0.2:50001")).unwrap();
+    assert!(matches!(run(&pipeline, &edge[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &chrome[0], now), Action::Hold));
+    let mut released = Vec::new();
+    assert_eq!(pipeline.flush(&mut |held| released.extend(held_packets(held))), 2);
+    released.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let mut expected = vec![edge[0].clone(), chrome[0].clone()];
+    expected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    assert_eq!(released, expected);
+    assert_eq!(pipeline.next_deadline(), None);
+}
+
+/// The usual RTO retransmission repeats only the first segment. The flight
+/// is completed from memory: the policy sees the retransmission (a failure
+/// in auto mode) and the whole hello is desynced again.
+#[test]
+fn retransmitted_first_segment_is_completed_from_memory() {
+    let pipeline = pipeline_with(youtube("fake(fooling=badseq) disorder(1, midsni)"), None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let _ = run(&pipeline, &segs[1], now);
+    assert_eq!(pipeline.policy.stats().failures, 0);
+
+    let later = now + Duration::from_secs(1);
+    let packets = sends(run(&pipeline, &segs[0], later), &segs[0]);
+    let reference = combined(TLS_EDGE_YOUTUBE, 1000, SERVER);
+    assert_eq!(stream_of(&packets, &reference), TLS_EDGE_YOUTUBE);
+    assert!(packets.iter().all(|p| p.len() <= segs[0].len()));
+    let desync = events_of(&events, EventKind::Desync);
+    assert_eq!(desync.len(), 2);
+    assert_eq!(desync[1].host.as_deref(), Some("www.youtube.com"));
+    assert_eq!(pipeline.policy.stats().failures, 1, "counted as a retransmission");
+    assert_eq!(pipeline.counters.snapshot().reassembled, 1);
+
+    // A retransmission of the second segment passes as it is.
+    assert!(matches!(run(&pipeline, &segs[1], later), Action::Reinject));
+}
+
+#[test]
+fn finished_flows_are_cut_off() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let _ = run(&pipeline, &segs[0], now);
+    let _ = run(&pipeline, &segs[1], now);
+    let tls = pipeline.counters.snapshot().tls;
+
+    // Later data that happens to look like a ClientHello (a TLS 1.2
+    // Finished record does, one time in 256) is not parsed or held.
+    let lookalike = segments(&TLS_CHROME_DISCORD[..900], &[], 1000 + 1829 + 50, SERVER);
+    assert!(matches!(run(&pipeline, &lookalike[0], now), Action::Reinject));
+    assert_eq!(pipeline.counters.snapshot().tls, tls);
+    assert_eq!(pipeline.flights.held(), 0);
+
+    // Far away in sequence space it is a new connection on the same ports.
+    let reused = segments(TLS_EDGE_YOUTUBE, &[MSS], 0x8000_0000, SERVER);
+    assert!(matches!(run(&pipeline, &reused[0], now), Action::Hold));
+}
+
+#[test]
+fn a_second_hello_right_after_the_first_is_a_new_flight() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let _ = run(&pipeline, &segs[0], now);
+    let _ = run(&pipeline, &segs[1], now);
+    // Answering a HelloRetryRequest: ChangeCipherSpec, then the new hello.
+    let ccs = segments(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], &[], 1000 + 1829, SERVER);
+    assert!(matches!(run(&pipeline, &ccs[0], now), Action::Reinject));
+    let retry = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000 + 1829 + 6, SERVER);
+    assert!(matches!(run(&pipeline, &retry[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &retry[1], now), Action::Emit { .. }));
+    assert_eq!(pipeline.counters.snapshot().reassembled, 2);
+}
+
+#[test]
+fn nothing_is_held_that_cannot_complete() {
+    let mut p = youtube("fake split(1)");
+    p.targets.lists.push("discord".into());
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+
+    // TCP Fast Open: the rest of the hello cannot follow the SYN.
+    let syn = TcpPacketBuilder::new(addr(CLIENT), addr(SERVER))
+        .flags(TcpFlags(TcpFlags::SYN))
+        .payload(&TLS_EDGE_YOUTUBE[..MSS])
+        .build();
+    assert!(matches!(run(&pipeline, &syn, now), Action::Reinject), "no name in it, so passed");
+    assert_eq!(pipeline.flights.held(), 0);
+    assert_eq!(pipeline.counters.snapshot().tls, 1, "decided on alone");
+
+    // A chunk of an upload that happens to start like a request.
+    let body = b"GET ready, set, go!\r\nthe rest of the file...".repeat(3);
+    let chunk = segments(&body, &[], 777, "162.159.135.232:80");
+    assert!(matches!(run(&pipeline, &chunk[0], now), Action::Reinject));
+    assert_eq!(pipeline.flights.held(), 0);
+    // While a real request with a long head is held until its Host line.
+    let head = b"POST /upload HTTP/1.1\r\nContent-Type: text/plain\r\n";
+    let request = segments(head, &[], 777, "162.159.135.232:80");
+    assert!(matches!(run(&pipeline, &request[0], now + Duration::from_secs(300)), Action::Hold));
+}
+
+#[test]
+fn http_request_head_split_before_the_host_is_reassembled() {
+    let mut p = Profile::default();
+    p.targets.lists = vec!["discord".into()];
+    p.http.strategy = "hostcase split(host+1)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let request = b"GET /some/long/path HTTP/1.1\r\nUser-Agent: test\r\nHost: discord.com\r\nAccept: */*\r\n\r\n";
+    let segs = segments(request, &[40], 9000, "162.159.135.232:80");
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let mut packets = sends(run(&pipeline, &segs[1], now), &segs[1]);
+    assert_eq!(packets.len(), 3, "split at host+1 and at the segment edge");
+    packets.sort_by_key(|p| p.tcp().unwrap().seq);
+    let stream: Vec<u8> = packets.iter().flat_map(|p| p.payload().to_vec()).collect();
+    let expected = String::from_utf8_lossy(request).replace("Host:", "host:");
+    assert_eq!(String::from_utf8(stream).unwrap(), expected, "hostcase applied, nothing else changed");
+    let edges: Vec<(u32, usize)> = packets.iter().map(|p| (p.tcp().unwrap().seq - 9000, p.payload().len())).collect();
+    assert_eq!(edges, vec![(0, 40), (40, 15), (55, request.len() - 55)]);
+    assert_eq!(events_of(&events, EventKind::Desync)[0].host.as_deref(), Some("discord.com"));
+
+    // The next request on the keep-alive connection is a new first flight.
+    let next_seq = 9000 + request.len() as u32;
+    let next = segments(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n", &[], next_seq, "162.159.135.232:80");
+    assert!(matches!(run(&pipeline, &next[0], now), Action::Emit { .. }));
+    assert_eq!(pipeline.counters.snapshot().http, 2);
+}
+
+// ----------------------------------------------------------------------
+// Passive DPI.
+// ----------------------------------------------------------------------
+
+fn passive_profile(on: bool) -> Profile {
+    let mut p = profile();
+    p.advanced.drop_passive_dpi = on;
+    p
+}
+
+/// This host, in the address family of `remote`.
+fn client_for(remote: &str) -> SocketAddr {
+    if addr(remote).is_ipv6() { addr("[2a02:6b8::2]:50000") } else { addr(CLIENT) }
+}
+
+fn reset_from(src: &str, ip_id: u16) -> Packet {
+    let flags = TcpFlags(TcpFlags::RST | TcpFlags::ACK);
+    TcpPacketBuilder::new(addr(src), client_for(src)).flags(flags).ip_id(ip_id).build()
+}
+
+fn redirect_from(src: &str, ip_id: u16) -> Packet {
+    let body = "HTTP/1.1 302 Found\r\nLocation: http://blocked.example/\r\nConnection: close\r\n\r\n";
+    TcpPacketBuilder::new(addr(src), client_for(src)).ip_id(ip_id).payload(body).build()
+}
+
+#[test]
+fn passive_dpi_resets_and_redirects_are_dropped_when_enabled() {
+    let on = pipeline_with(passive_profile(true), None);
+    let off = pipeline_with(passive_profile(false), None);
+    let now = Instant::now();
+    let drop = |p: &Pipeline, packet: &Packet| matches!(p.process(packet.as_bytes(), inbound(), now), Action::Drop);
+
+    assert!(drop(&on, &reset_from("1.2.3.4:443", 0)));
+    assert!(drop(&on, &reset_from("1.2.3.4:80", 0xF)));
+    assert!(!drop(&on, &reset_from("1.2.3.4:443", 0x10)), "a real stack's ID");
+    assert!(!drop(&on, &reset_from("1.2.3.4:8443", 1)), "not a TLS/HTTP port");
+    assert!(!drop(&on, &reset_from("192.168.1.10:443", 1)), "the LAN");
+    assert!(!drop(&on, &reset_from("[2a00:1450::1]:443", 1)), "resets only over IPv4");
+    assert!(!drop(&off, &reset_from("1.2.3.4:443", 0)), "off by default");
+
+    assert!(drop(&on, &redirect_from("1.2.3.4:80", 1)));
+    assert!(!drop(&on, &redirect_from("1.2.3.4:80", 0x1234)));
+    assert!(!drop(&on, &redirect_from("1.2.3.4:443", 1)), "redirects only from HTTP ports");
+    assert!(!drop(&off, &redirect_from("1.2.3.4:80", 1)));
+    let v6 = redirect_from("[2a00:1450::1]:80", 0);
+    assert!(drop(&on, &v6), "IPv6 with flow label 0");
+    let mut labelled = v6.into_bytes();
+    labelled[1] |= 0x01;
+    assert!(!matches!(on.process(&labelled, inbound(), now), Action::Drop), "IPv6 with a flow label");
+    let ok = TcpPacketBuilder::new(addr("1.2.3.4:80"), addr(CLIENT))
+        .ip_id(1)
+        .payload("HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n")
+        .build();
+    assert!(!drop(&on, &ok), "a relative redirect is the site's own");
+    assert_eq!(on.counters.snapshot().passive_dropped, 4);
+}
+
+#[test]
+fn forged_resets_are_no_feedback() {
+    let pipeline = pipeline_with(passive_profile(true), None);
+    let now = Instant::now();
+    let packet = hello("discord.com");
+    let _ = run(&pipeline, &packet, now);
+    let from_server = |ip_id: u16| {
+        TcpPacketBuilder::new(packet.dst(), packet.src()).flags(TcpFlags(TcpFlags::RST)).ip_id(ip_id).build()
+    };
+    pipeline.on_sniffed(from_server(3).as_bytes(), now);
+    assert_eq!(pipeline.policy.stats().failures, 0, "dropped, so not the server's answer");
+    pipeline.on_sniffed(from_server(0x5151).as_bytes(), now);
+    assert_eq!(pipeline.policy.stats().failures, 1);
+}
+
+// ----------------------------------------------------------------------
+// Cutting plans back to the original sizes.
+// ----------------------------------------------------------------------
+
+#[test]
+fn fit_cuts_real_data_at_segment_edges_and_fakes_to_size() {
+    let payload: Vec<u8> = (0..1829u32).map(|i| i as u8).collect();
+    let whole = combined(&payload, 1000, SERVER);
+    let max_len = 40 + MSS;
+    let bounds = [MSS, payload.len()];
+
+    let mut fake = whole.with_payload(&vec![0xAA; payload.len()]);
+    fake.set_ttl(3);
+    fake.add_tcp_md5_option().unwrap();
+    let mut badsum = whole.with_payload(&vec![0xBB; payload.len()]);
+    badsum.set_tcp_seq(1000u32.wrapping_sub(10_000));
+    badsum.corrupt_transport_checksum();
+    let real = whole.tcp_segment(1, payload.len()).unwrap();
+    let head = whole.tcp_segment(0, 1).unwrap();
+
+    let out = crate::reasm::fit(vec![fake, badsum, real, head], &whole, &bounds, max_len);
+    assert!(out.iter().all(|p| p.len() <= max_len));
+    let fakes: Vec<&Packet> = out.iter().filter(|p| !is_real(p, &whole)).collect();
+    assert!(fakes.iter().filter(|p| p.info().ttl == 3).all(|p| p.tcp().unwrap().header_len == 40));
+    assert!(fakes.iter().filter(|p| p.payload()[0] == 0xBB).all(|p| !p.verify_checksums()), "still badsum");
+    assert_eq!(fakes.iter().map(|p| p.payload().len()).sum::<usize>(), 2 * payload.len());
+    assert_eq!(stream_of(&out, &whole), payload);
+    // Real pieces stay in order: [1, 1460), [1460, 1829), then [0, 1).
+    let real: Vec<(usize, usize)> = real_pieces(&out, &whole).into_iter().map(|(o, d)| (o, o + d.len())).collect();
+    assert_eq!(real, vec![(1, MSS), (MSS, 1829), (0, 1)]);
+}
+
+#[test]
+fn fit_rebuilds_ip_fragments_that_cross_an_edge() {
+    let payload: Vec<u8> = (0..1829u32).map(|i| (i * 7) as u8).collect();
+    let whole = combined(&payload, 1000, SERVER);
+    let max_len = 40 + MSS;
+    let bounds = [MSS, payload.len()];
+    // ipfrag at payload byte 1480: the first fragment is 1520 bytes long.
+    let [a, b] = whole.ip_fragment(20 + 1480).unwrap();
+    assert!(a.len() > max_len);
+    let out = crate::reasm::fit(vec![a, b], &whole, &bounds, max_len);
+    assert!(out.iter().all(|p| p.len() <= max_len), "{:?}", out.iter().map(Packet::len).collect::<Vec<_>>());
+    assert_eq!(out.len(), 3, "first segment whole, second fragmented at the same byte");
+    assert!(!out[0].info().is_fragment);
+    assert!(out[1].info().is_fragment && out[2].info().is_fragment);
+    assert_eq!(stream_of(&out, &whole), payload);
+
+    // Fragments that already fit are left alone.
+    let [a, b] = whole.tcp_segment(0, 1000).unwrap().ip_fragment(20 + 400).unwrap();
+    let out = crate::reasm::fit(vec![a.clone(), b.clone()], &whole, &bounds, max_len);
+    assert_eq!(out, vec![a, b]);
+}
+
+// ----------------------------------------------------------------------
+// Runtime helpers and the rest.
+// ----------------------------------------------------------------------
+
+#[test]
+fn both_directions_of_a_flow_go_to_the_same_worker() {
+    let out = hello("discord.com");
+    let back = TcpPacketBuilder::new(out.dst(), out.src()).build();
+    for workers in [1, 2, 3, 8] {
+        let w = crate::runtime::worker_for(out.as_bytes(), true, workers);
+        assert!(w < workers);
+        assert_eq!(crate::runtime::worker_for(back.as_bytes(), false, workers), w);
+    }
+    assert_eq!(crate::runtime::worker_for(&[1, 2, 3], true, 4), 0);
+    let spread: std::collections::HashSet<usize> = (0..64u16)
+        .map(|port| {
+            let p = TcpPacketBuilder::new(addr("10.0.0.2:40000"), addr("1.1.1.1:443")).build();
+            let mut p = p;
+            p.set_src(SocketAddr::new(addr(CLIENT).ip(), 40000 + port)).unwrap();
+            crate::runtime::worker_for(p.as_bytes(), true, 4)
+        })
+        .collect();
+    assert_eq!(spread.len(), 4, "flows spread over the workers");
 }
 
 #[test]
@@ -193,7 +756,7 @@ fn sniffed_packets_feed_the_policy() {
     let pipeline = pipeline_with(profile(), None);
     let events = pipeline.events.subscribe(16);
     let now = Instant::now();
-    pipeline.process(hello("discord.com").as_bytes(), true, now);
+    let _ = run(&pipeline, &hello("discord.com"), now);
 
     let synack = TcpPacketBuilder::new(addr("162.159.135.232:443"), addr("10.0.0.2:50001"))
         .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
@@ -206,7 +769,7 @@ fn sniffed_packets_feed_the_policy() {
         .payload(vec![0x16, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c, 0x03, 0x03])
         .build();
     pipeline.on_sniffed(server_hello.as_bytes(), now);
-    let success: Vec<EngineEvent> = events.try_iter().filter(|e| e.kind == EventKind::Success).collect();
+    let success = events_of(&events, EventKind::Success);
     assert_eq!(success.len(), 1);
     assert_eq!(success[0].host.as_deref(), Some("discord.com"));
     assert_eq!(pipeline.policy.stats().successes, 1);
@@ -276,76 +839,6 @@ fn event_bus_is_lossy_and_drops_departed_subscribers() {
     assert!(!bus.has_subscribers());
 }
 
-fn passive_profile(on: bool) -> Profile {
-    let mut p = profile();
-    p.advanced.drop_passive_dpi = on;
-    p
-}
-
-const CLIENT: &str = "10.0.0.2:50000";
-
-/// This host, in the address family of `remote`.
-fn client_for(remote: &str) -> SocketAddr {
-    if addr(remote).is_ipv6() { addr("[2a02:6b8::2]:50000") } else { addr(CLIENT) }
-}
-
-fn reset_from(src: &str, ip_id: u16) -> Packet {
-    let flags = TcpFlags(TcpFlags::RST | TcpFlags::ACK);
-    TcpPacketBuilder::new(addr(src), client_for(src)).flags(flags).ip_id(ip_id).build()
-}
-
-fn redirect_from(src: &str, ip_id: u16) -> Packet {
-    let body = "HTTP/1.1 302 Found\r\nLocation: http://blocked.example/\r\nConnection: close\r\n\r\n";
-    TcpPacketBuilder::new(addr(src), client_for(src)).ip_id(ip_id).payload(body).build()
-}
-
-#[test]
-fn passive_dpi_resets_and_redirects_are_dropped_when_enabled() {
-    let on = pipeline_with(passive_profile(true), None);
-    let off = pipeline_with(passive_profile(false), None);
-    let now = Instant::now();
-    let drop = |p: &Pipeline, packet: &Packet| matches!(p.process(packet.as_bytes(), false, now), Action::Drop);
-
-    assert!(drop(&on, &reset_from("1.2.3.4:443", 0)));
-    assert!(drop(&on, &reset_from("1.2.3.4:80", 0xF)));
-    assert!(!drop(&on, &reset_from("1.2.3.4:443", 0x10)), "a real stack's ID");
-    assert!(!drop(&on, &reset_from("1.2.3.4:8443", 1)), "not a TLS/HTTP port");
-    assert!(!drop(&on, &reset_from("192.168.1.10:443", 1)), "the LAN");
-    assert!(!drop(&on, &reset_from("[2a00:1450::1]:443", 1)), "resets only over IPv4");
-    assert!(!drop(&off, &reset_from("1.2.3.4:443", 0)), "off by default");
-
-    assert!(drop(&on, &redirect_from("1.2.3.4:80", 1)));
-    assert!(!drop(&on, &redirect_from("1.2.3.4:80", 0x1234)));
-    assert!(!drop(&on, &redirect_from("1.2.3.4:443", 1)), "redirects only from HTTP ports");
-    assert!(!drop(&off, &redirect_from("1.2.3.4:80", 1)));
-    let v6 = redirect_from("[2a00:1450::1]:80", 0);
-    assert!(drop(&on, &v6), "IPv6 with flow label 0");
-    let mut labelled = v6.into_bytes();
-    labelled[1] |= 0x01;
-    assert!(!matches!(on.process(&labelled, false, now), Action::Drop), "IPv6 with a flow label");
-    let ok = TcpPacketBuilder::new(addr("1.2.3.4:80"), addr(CLIENT))
-        .ip_id(1)
-        .payload("HTTP/1.1 302 Found\r\nLocation: /next\r\n\r\n")
-        .build();
-    assert!(!drop(&on, &ok), "a relative redirect is the site's own");
-    assert_eq!(on.counters.snapshot().passive_dropped, 4);
-}
-
-#[test]
-fn forged_resets_are_no_feedback() {
-    let pipeline = pipeline_with(passive_profile(true), None);
-    let now = Instant::now();
-    let packet = hello("discord.com");
-    pipeline.process(packet.as_bytes(), true, now);
-    let from_server = |ip_id: u16| {
-        TcpPacketBuilder::new(packet.dst(), packet.src()).flags(TcpFlags(TcpFlags::RST)).ip_id(ip_id).build()
-    };
-    pipeline.on_sniffed(from_server(3).as_bytes(), now);
-    assert_eq!(pipeline.policy.stats().failures, 0, "dropped, so not the server's answer");
-    pipeline.on_sniffed(from_server(0x5151).as_bytes(), now);
-    assert_eq!(pipeline.policy.stats().failures, 1);
-}
-
 #[test]
 fn passive_dpi_option_needs_a_tcp_rule() {
     let mut p = Profile::default();
@@ -358,25 +851,67 @@ fn passive_dpi_option_needs_a_tcp_rule() {
 
 #[test]
 fn pipeline_never_panics_on_random_input() {
-    let pipeline = pipeline_with(profile(), None);
+    let mut p = profile();
+    p.targets.lists.push("youtube".into());
+    p.advanced.drop_passive_dpi = true;
+    let pipeline = pipeline_with(p, None);
     let mut rng = fastdpi_packet::SplitMix64::new(3);
-    let mut buf = [0u8; 600];
-    let base = hello("discord.com").into_bytes();
-    for i in 0..5000 {
-        let len = (rng.next_u64() % 600) as usize;
+    let mut buf = [0u8; 2100];
+    let bases = [
+        hello("discord.com").into_bytes(),
+        segments(TLS_EDGE_YOUTUBE, &[MSS], 7, SERVER)[0].as_bytes().to_vec(),
+        segments(TLS_EDGE_YOUTUBE, &[MSS], 7, SERVER)[1].as_bytes().to_vec(),
+        quic(QUIC_CHROME_GOOGLE_1).into_bytes(),
+        quic(QUIC_CHROME_GOOGLE_2).into_bytes(),
+    ];
+    let now = Instant::now();
+    for i in 0..5000u32 {
+        let len = (rng.next_u64() % buf.len() as u64) as usize;
         if i % 2 == 0 {
             rng.fill(&mut buf[..len]);
             buf[0] = 0x45;
         } else {
+            let base = &bases[(i as usize / 2) % bases.len()];
             let n = len.min(base.len());
             buf[..n].copy_from_slice(&base[..n]);
             let at = (rng.next_u64() as usize) % n.max(1);
             buf[at] ^= rng.next_u64() as u8;
         }
-        let _ = pipeline.process(&buf[..len], i % 3 != 0, Instant::now());
-        pipeline.on_sniffed(&buf[..len], Instant::now());
+        let direction = if i % 3 == 0 { inbound() } else { outbound() };
+        let t = now + Duration::from_millis(u64::from(i));
+        let _ = pipeline.process(&buf[..len], direction, t);
+        pipeline.on_sniffed(&buf[..len], t);
+        if i % 100 == 0 {
+            pipeline.expire(t, &mut |_| {});
+            pipeline.expire_done(t);
+        }
     }
+    pipeline.flush(&mut |_| {});
     assert_eq!(pipeline.counters.panics.load(Ordering::Relaxed), 0);
+}
+
+/// Every filter the engine can generate compiles with the real
+/// `WinDivertHelperCompileFilter` (no driver or elevation needed).
+#[cfg(windows)]
+#[test]
+#[ignore = "needs WinDivert.dll (set FASTDPI_WINDIVERT_DIR)"]
+fn generated_filters_compile() {
+    use fastdpi_windivert::{Layer, WinDivert};
+    let wd = WinDivert::load(Some(&Paths::detect().driver_dir())).expect("WinDivert.dll");
+    let paths = Paths::with_root(std::env::temp_dir().join("fastdpi-engine-tests-unused"));
+    let mut everything = profile();
+    everything.advanced.drop_passive_dpi = true;
+    everything.voice.enabled = true;
+    everything.dns.upstream_v6 = Some("[2a02:6b8::feed:ff]:1253".parse().unwrap());
+    let mut tls_only = everything.clone();
+    tls_only.http.enabled = false;
+    for p in [Profile::default(), everything, tls_only] {
+        let filters = CompiledProfile::compile(&p, &paths).unwrap().filters();
+        wd.check_filter(&filters.divert, Layer::Network).unwrap_or_else(|e| panic!("{e}: {}", filters.divert));
+        if let Some(sniff) = &filters.sniff {
+            wd.check_filter(sniff, Layer::Network).unwrap();
+        }
+    }
 }
 
 #[test]

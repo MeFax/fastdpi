@@ -2,14 +2,16 @@
 
 use crate::dns::DnsRedirector;
 use crate::guard::{Guard, GuardAction};
-use crate::pipeline::{Action, Pipeline};
+use crate::pipeline::{Action, Held, Out, Pipeline};
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
 use arc_swap::{ArcSwap, ArcSwapOption};
+use crossbeam_channel::{Receiver, Sender};
 use fastdpi_config::{DnsMode, Paths, Profile};
 use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, Policy, PolicyOptions};
 use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, ShutdownHow, WinDivert};
 use parking_lot::{Condvar, Mutex};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,17 +22,41 @@ const DNS_ENTRY_TTL: Duration = Duration::from_secs(10);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const GUARD_EVERY: Duration = Duration::from_secs(2);
 const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Diverted packets waiting for each worker.
+const JOB_QUEUE: usize = 1024;
 /// Longest a close waits for queued and in-flight packets to go out.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest the hold timer sleeps while nothing is held.
+const HOLD_IDLE: Duration = Duration::from_secs(1);
 
 /// The open WinDivert handles; replaced as a whole on toggle / reload.
 ///
-/// Every thread working with them holds a reference, so a close can tell
-/// when the last packet has been sent.
+/// Every diverted packet in flight holds a reference, so a close can tell
+/// when the last one has been sent.
 struct Handles {
     divert: Handle,
     sniff: Option<Handle>,
     socket: Option<Handle>,
+}
+
+/// One diverted packet on its way to a worker.
+struct Job {
+    handles: Arc<Handles>,
+    bytes: Vec<u8>,
+    addr: Address,
+}
+
+/// Picks the worker for a packet by its flow, so packets of one flow are
+/// processed (and sent) in the order the kernel diverted them: held first
+/// segments and their continuations depend on it. Both directions of a
+/// flow map to the same worker.
+pub(crate) fn worker_for(bytes: &[u8], outbound: bool, workers: usize) -> usize {
+    if workers <= 1 {
+        return 0;
+    }
+    let Ok(info) = fastdpi_packet::parse(bytes) else { return 0 };
+    let key = fastdpi_packet::FlowKey::from_info(&info, outbound);
+    (BuildHasherDefault::<DefaultHasher>::default().hash_one(key) % workers as u64) as usize
 }
 
 #[derive(Default)]
@@ -58,6 +84,9 @@ pub(crate) struct Inner {
     /// Wakes threads waiting for handles or for shutdown.
     wake_lock: Mutex<()>,
     wake: Condvar,
+    /// Wakes the hold timer when something new is held.
+    holds_lock: Mutex<()>,
+    holds_wake: Condvar,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -104,16 +133,14 @@ impl Inner {
         }
 
         let plugins = if opts.plugins { load_plugins(&profile, &opts.paths)? } else { None };
-        let pipeline = Arc::new(Pipeline {
+        let pipeline = Arc::new(Pipeline::new(
             policy,
-            plugins: ArcSwapOption::new(plugins),
-            dns: ArcSwapOption::new(dns_redirector(&profile)),
-            owners: crate::flows::OwnerTable::new(65_536, Duration::from_secs(600)),
-            names: fastdpi_sys::process::NameCache::new(Duration::from_secs(30), 4096),
-            track_pid: AtomicBool::new(tuner),
-            counters: Default::default(),
-            events: Default::default(),
-        });
+            plugins,
+            dns_redirector(&profile),
+            crate::flows::OwnerTable::new(65_536, Duration::from_secs(600)),
+            fastdpi_sys::process::NameCache::new(Duration::from_secs(30), 4096),
+            tuner,
+        ));
 
         let inner = Arc::new(Inner {
             windivert,
@@ -130,6 +157,8 @@ impl Inner {
             control: Mutex::new(Control { user_enabled: opts.enabled, ..Control::default() }),
             wake_lock: Mutex::new(()),
             wake: Condvar::new(),
+            holds_lock: Mutex::new(()),
+            holds_wake: Condvar::new(),
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
         });
@@ -144,21 +173,28 @@ impl Inner {
 
     fn spawn_threads(self: &Arc<Self>) {
         let mut threads = self.threads.lock();
-        let mut spawn = |name: String, body: fn(Arc<Inner>)| {
+        let mut spawn = |name: String, body: Box<dyn FnOnce(Arc<Inner>) + Send>| {
             let inner = self.clone();
             match std::thread::Builder::new().name(name.clone()).spawn(move || body(inner)) {
                 Ok(handle) => threads.push(handle),
                 Err(e) => tracing::error!("cannot start thread {name}: {e}"),
             }
         };
-        for i in 0..self.workers {
-            spawn(format!("fastdpi-worker-{i}"), Inner::worker_loop);
+        // One receiver hands packets to the workers by flow (see
+        // `worker_for`); a worker exits once the receiver is gone and its
+        // queue is empty.
+        let (queues, jobs): (Vec<Sender<Job>>, Vec<Receiver<Job>>) =
+            (0..self.workers).map(|_| crossbeam_channel::bounded(JOB_QUEUE)).unzip();
+        for (i, jobs) in jobs.into_iter().enumerate() {
+            spawn(format!("fastdpi-worker-{i}"), Box::new(move |inner| inner.worker_loop(&jobs)));
         }
-        spawn("fastdpi-sniffer".into(), Inner::sniffer_loop);
-        spawn("fastdpi-sockets".into(), Inner::socket_loop);
-        spawn("fastdpi-maintenance".into(), Inner::maintenance_loop);
+        spawn("fastdpi-receiver".into(), Box::new(move |inner| inner.receiver_loop(&queues)));
+        spawn("fastdpi-holds".into(), Box::new(Inner::hold_loop));
+        spawn("fastdpi-sniffer".into(), Box::new(Inner::sniffer_loop));
+        spawn("fastdpi-sockets".into(), Box::new(Inner::socket_loop));
+        spawn("fastdpi-maintenance".into(), Box::new(Inner::maintenance_loop));
         if !self.tuner {
-            spawn("fastdpi-guard".into(), Inner::guard_loop);
+            spawn("fastdpi-guard".into(), Box::new(Inner::guard_loop));
         }
     }
 
@@ -213,8 +249,11 @@ impl Inner {
     /// 2. the divert handle stops receiving: the kernel no longer queues
     ///    packets for it (they flow natively), but those already queued are
     ///    still delivered;
-    /// 3. the workers drain that queue and send every packet;
-    /// 4. the divert handle is closed.
+    /// 3. the receiver drains that queue and the workers process and send
+    ///    every packet, which each hold a reference to the handles; the
+    ///    hold timer may be sending too;
+    /// 4. whatever is still held for reassembly is re-injected unchanged;
+    /// 5. the divert handle is closed.
     ///
     /// Interception is off on return.
     fn close_handles(&self) {
@@ -237,6 +276,10 @@ impl Inner {
         }
         if Arc::strong_count(&handles) > 1 {
             tracing::warn!("closing the WinDivert handle while packets are still being processed");
+        }
+        let flushed = self.pipeline.flush(&mut |held| self.send_originals(&handles.divert, held));
+        if flushed > 0 {
+            tracing::debug!("re-injected {flushed} held first flights before closing");
         }
         if let Err(e) = handles.divert.close() {
             tracing::warn!("closing WinDivert handle: {e}");
@@ -362,6 +405,7 @@ impl Inner {
             }
             control.stopped = true;
             self.stop.store(true, Ordering::Release);
+            self.notify_holds();
             self.close_handles();
         }
         let me = std::thread::current().id();
@@ -402,15 +446,26 @@ impl Inner {
     // Threads.
     // ------------------------------------------------------------------
 
-    /// A handle is drained until `recv` reports it shut down, so a close
-    /// (or the engine stopping) loses none of the packets the kernel already
-    /// queued.
-    fn worker_loop(self: Arc<Self>) {
+    /// Receives on the divert handle and hands each packet to the worker
+    /// of its flow. A handle is drained until `recv` reports it shut down,
+    /// so a close (or the engine stopping) loses none of the packets the
+    /// kernel already queued. Exits on stop, which disconnects the workers.
+    fn receiver_loop(self: Arc<Self>, queues: &[Sender<Job>]) {
         let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
         while let Some(handles) = self.wait_for_handles() {
             loop {
                 match handles.divert.recv(&mut buf) {
-                    Ok((n, addr)) => self.handle_packet(&handles.divert, &buf[..n], addr),
+                    Ok((n, addr)) => {
+                        let bytes = buf[..n].to_vec();
+                        let worker = worker_for(&bytes, addr.outbound(), queues.len());
+                        let job = Job { handles: handles.clone(), bytes, addr };
+                        if let Err(crossbeam_channel::SendError(job)) = queues[worker].send(job) {
+                            // Only if that worker died: do its work here
+                            // rather than lose the packet.
+                            tracing::error!("packet worker {worker} is gone");
+                            self.handle_packet(&job.handles.divert, &job.bytes, job.addr);
+                        }
+                    }
                     Err(fastdpi_windivert::Error::Shutdown) => break,
                     Err(e) => self.io_error("recv", &e),
                 }
@@ -424,40 +479,56 @@ impl Inner {
         }
     }
 
+    fn worker_loop(self: Arc<Self>, jobs: &Receiver<Job>) {
+        for job in jobs {
+            self.handle_packet(&job.handles.divert, &job.bytes, job.addr);
+        }
+    }
+
     fn handle_packet(&self, handle: &Handle, bytes: &[u8], addr: Address) {
         let counters = &self.pipeline.counters;
-        let action = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.pipeline.process(bytes, addr.outbound(), Instant::now())
-        }))
-        .unwrap_or_else(|_| {
-            counters.panics.fetch_add(1, Ordering::Relaxed);
-            Action::Reinject
-        });
+        let action = std::panic::catch_unwind(AssertUnwindSafe(|| self.pipeline.process(bytes, addr, Instant::now())))
+            .unwrap_or_else(|_| {
+                counters.panics.fetch_add(1, Ordering::Relaxed);
+                Action::Reinject
+            });
         match action {
             Action::Reinject => self.send(handle, bytes, &addr),
             Action::Drop => {}
-            Action::Send(packets) => {
-                let mut out = addr;
-                // Checksums were computed (or broken on purpose) in software;
-                // offload must not touch them.
-                out.set_checksums_valid();
-                let mut sent = 0u64;
+            Action::Hold => self.notify_holds(),
+            Action::Emit { out, fallback } => {
+                let mut built = 0u64;
                 let mut failed = false;
-                for packet in &packets {
-                    match handle.send(packet.as_bytes(), &out) {
-                        Ok(_) => sent += 1,
-                        Err(e) => {
-                            failed = true;
-                            self.io_error("send", &e);
+                for item in out {
+                    match item {
+                        Out::Current => self.send(handle, bytes, &addr),
+                        Out::Original(held) => self.send(handle, &held.bytes, &held.addr),
+                        Out::Built(packet, mut out_addr) => {
+                            // Checksums were computed (or broken on purpose)
+                            // in software; offload must not touch them.
+                            out_addr.set_checksums_valid();
+                            match handle.send(packet.as_bytes(), &out_addr) {
+                                Ok(_) => built += 1,
+                                Err(e) => {
+                                    failed = true;
+                                    self.io_error("send", &e);
+                                }
+                            }
                         }
                     }
                 }
                 if failed {
                     // Never black-hole a connection because injection failed:
-                    // the original carries every byte; repeats are harmless.
-                    self.send(handle, bytes, &addr);
+                    // the originals carry every byte; repeats are harmless.
+                    for item in fallback {
+                        match item {
+                            Out::Current => self.send(handle, bytes, &addr),
+                            Out::Original(held) => self.send(handle, &held.bytes, &held.addr),
+                            Out::Built(..) => {}
+                        }
+                    }
                 }
-                counters.injected.fetch_add(sent, Ordering::Relaxed);
+                counters.injected.fetch_add(built, Ordering::Relaxed);
             }
         }
     }
@@ -466,6 +537,49 @@ impl Inner {
     fn send(&self, handle: &Handle, bytes: &[u8], addr: &Address) {
         if let Err(e) = handle.send(bytes, addr) {
             self.io_error("send", &e);
+        }
+    }
+
+    fn send_originals(&self, handle: &Handle, held: Vec<Held>) {
+        for packet in held {
+            self.send(handle, &packet.bytes, &packet.addr);
+        }
+    }
+
+    fn notify_holds(&self) {
+        let _guard = self.holds_lock.lock();
+        self.holds_wake.notify_one();
+    }
+
+    /// Re-injects held first flights whose rest did not arrive in time.
+    fn hold_loop(self: Arc<Self>) {
+        while !self.stop.load(Ordering::Acquire) {
+            // The deadline is read under the lock workers notify under, so
+            // a hold made after the read cannot be missed by the wait.
+            let mut guard = self.holds_lock.lock();
+            let now = Instant::now();
+            let sleep = match self.pipeline.next_deadline() {
+                Some(due) if due <= now => match self.handles.load_full() {
+                    Some(handles) => {
+                        drop(guard);
+                        let pipeline = &self.pipeline;
+                        let expired = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            pipeline.expire(now, &mut |held| self.send_originals(&handles.divert, held))
+                        }));
+                        if expired.is_err() {
+                            pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    // Being closed: the close re-injects everything held.
+                    None => Duration::from_millis(10),
+                },
+                Some(due) => due - now,
+                None => HOLD_IDLE,
+            };
+            if !self.stop.load(Ordering::Acquire) {
+                self.holds_wake.wait_for(&mut guard, sleep);
+            }
         }
     }
 
@@ -536,6 +650,7 @@ impl Inner {
                     dns.expire(now);
                 }
                 pipeline.owners.expire(now);
+                pipeline.expire_done(now);
             }));
             if tick.is_err() {
                 pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);

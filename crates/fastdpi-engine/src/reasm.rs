@@ -1,0 +1,631 @@
+//! Reassembly of first flights that span several TCP segments.
+//!
+//! A post-quantum ClientHello (Chrome, Edge, Firefox: 1.8–2 KB) does not fit
+//! one segment, and the server_name can sit in the second one; an HTTP
+//! request head can be cut the same way. The kernel diverts every outbound
+//! segment to the TLS/HTTP ports, and [`Flights::step`] tells the engine what
+//! to do with each:
+//!
+//! * a segment that starts a first flight (ClientHello or HTTP request)
+//!   which is whole → [`Step::Whole`]: decided on its own;
+//! * one that starts a first flight which is not → **held**; the flow's next
+//!   segments are held behind it until the hello is complete (for HTTP: the
+//!   Host header or the end of the head is in), [`HOLD_TIMEOUT`] passes or a
+//!   cap is hit;
+//! * anything else → [`Step::Pass`] after one hash lookup (the fast path).
+//!
+//! A complete flight is decided on as a whole and planned on a combined
+//! packet; [`fit`] then cuts the plan so that no real segment crosses an
+//! original segment boundary and nothing is longer than the largest original
+//! packet. On a pass, a timeout or an error the held originals go out
+//! unchanged and in order. Segments that repeat held bytes are swallowed,
+//! because the held copy goes out anyway: nothing is sent twice, nothing is
+//! lost.
+//!
+//! **Per-flow cutoff.** Once a flight is done the flow is marked, and later
+//! segments are passed without being parsed, even if they happen to look
+//! like a ClientHello (a TLS 1.2 Finished record does, one time in 256).
+//! Only a retransmission of the first segment, a second ClientHello right
+//! after the first (the answer to a TLS 1.3 HelloRetryRequest, possibly
+//! behind a 6-byte ChangeCipherSpec record), a new HTTP request on a
+//! keep-alive connection, or a hello far away in sequence space (the port
+//! was reused) start a new flight.
+//!
+//! **Retransmissions.** The bytes of a finished flight are kept for a while.
+//! When the client retransmits the first segment alone (the usual RTO
+//! retransmission) the flight is completed from memory, so the policy sees
+//! the retransmission of the same hello and the desync is applied to the
+//! whole hello again, as on the first attempt.
+
+use crate::pipeline::Held;
+use fastdpi_packet::{FlowKey, Packet};
+use fastdpi_windivert::Address;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::time::{Duration, Instant};
+
+/// How long the first segment of an incomplete flight is held. The rest of
+/// a hello is written by the same `send` and follows within microseconds;
+/// the timeout only bounds the damage when it does not (Nagle's algorithm
+/// on a socket without `TCP_NODELAY` waits for the first segment's ACK).
+pub(crate) const HOLD_TIMEOUT: Duration = Duration::from_millis(150);
+/// Largest flight held: one full TLS record (5 + 16384 bytes) and a margin.
+/// Longer ones are released unchanged.
+pub(crate) const MAX_FLIGHT: usize = 16 * 1024 + 1024;
+/// Most segments held for one flight.
+const MAX_SEGMENTS: usize = 32;
+/// Shards of the flow table (by flow hash), to keep worker contention low.
+const SHARDS: usize = 16;
+/// Most flights held at once per shard; a new one beyond that is decided on
+/// its first segment alone, as without reassembly.
+const MAX_HOLDS: usize = 256;
+/// Most finished flows remembered per shard (the cutoff marks).
+const MAX_DONE: usize = 4096;
+/// Bytes of finished flights kept per shard for retransmissions.
+const MEMORY_BUDGET: usize = 256 * 1024;
+/// A finished flow is forgotten after this long without a packet.
+const DONE_IDLE: Duration = Duration::from_secs(120);
+/// The bytes of a finished flight are dropped after this long. RTO
+/// retransmissions of a first flight happen within seconds.
+const MEMORY_TTL: Duration = Duration::from_secs(30);
+/// A hello this far past a finished flight belongs to a new connection on
+/// the same ports, not to the old one.
+const NEAR: usize = 1 << 20;
+/// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
+/// mode sends before its second ClientHello.
+const CHANGE_CIPHER_SPEC_LEN: usize = 6;
+
+/// What starts a first flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Tls,
+    Http,
+}
+
+/// One diverted segment, as handed to [`Flights::step`].
+#[derive(Clone, Copy)]
+pub(crate) struct Segment<'a> {
+    pub seq: u32,
+    /// The TCP payload.
+    pub payload: &'a [u8],
+    /// The whole packet as diverted.
+    pub bytes: &'a [u8],
+    pub addr: Address,
+}
+
+impl Segment<'_> {
+    fn held(&self) -> Held {
+        Held { bytes: self.bytes.to_vec(), addr: self.addr }
+    }
+}
+
+/// A complete first flight, ready to be decided on.
+#[derive(Debug)]
+pub(crate) struct Flight {
+    /// Sequence number of the flight's first byte.
+    pub start_seq: u32,
+    /// The flight's bytes.
+    pub stream: Vec<u8>,
+    /// Stream offsets where original segments end, ascending; the last one
+    /// is `stream.len()`.
+    pub bounds: Vec<usize>,
+    /// Length of the largest original IP packet.
+    pub max_len: usize,
+    /// The originals, in order, as they were diverted. For a retransmission
+    /// completed from memory, only the retransmitted segment.
+    pub originals: Vec<Held>,
+    /// Completed from memory for a retransmitted first segment.
+    pub retransmission: bool,
+}
+
+/// What [`Flights::step`] made of a segment.
+#[derive(Debug)]
+pub(crate) enum Step {
+    /// Not part of a first flight (or past the cutoff): send it unchanged.
+    Pass,
+    /// Starts a first flight that is whole in this segment.
+    Whole,
+    /// Held until the flight completes; nothing to send now.
+    Held,
+    /// Repeats bytes that are held; the held copy goes out with the flight.
+    Duplicate,
+    /// The flight is complete.
+    Complete(Flight),
+    /// The flight cannot complete (a gap, a cap, a malformed hello): send
+    /// these originals, in order and unchanged. The segment that triggered
+    /// it is the last one.
+    Release(Vec<Held>),
+}
+
+/// How far a flight's bytes get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Complete,
+    Incomplete,
+    Invalid,
+}
+
+fn progress(kind: Kind, stream: &[u8]) -> Progress {
+    match kind {
+        Kind::Tls => match fastdpi_proto::tls::parse_client_hello(stream) {
+            Ok(hello) if hello.complete => Progress::Complete,
+            Ok(_) | Err(fastdpi_proto::ProtoError::Truncated) => Progress::Incomplete,
+            Err(_) => Progress::Invalid,
+        },
+        // The Host value (complete once its line is) is all the policy and
+        // the planner use; the end of the head settles a request without one.
+        Kind::Http => match fastdpi_proto::http::parse_request(stream) {
+            Ok(request) if request.host.is_some() || request.headers_end.is_some() => Progress::Complete,
+            Ok(_) if names_http_version(stream) => Progress::Incomplete,
+            Ok(_) | Err(_) => Progress::Invalid,
+        },
+    }
+}
+
+/// Whether the request line, once it is complete, ends in an HTTP version:
+/// a chunk of an upload that happens to start with "GET " is not a request
+/// and must not be held.
+fn names_http_version(stream: &[u8]) -> bool {
+    let Some(lf) = stream.iter().position(|&b| b == b'\n') else { return true };
+    let line = &stream[..lf];
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.rsplit(|&b| b == b' ').next().is_some_and(|version| version.starts_with(b"HTTP/"))
+}
+
+/// A flight being collected.
+struct Hold {
+    kind: Kind,
+    start_seq: u32,
+    stream: Vec<u8>,
+    bounds: Vec<usize>,
+    segments: Vec<Held>,
+    max_len: usize,
+    deadline: Instant,
+}
+
+impl Hold {
+    fn release(self) -> Vec<Held> {
+        self.segments
+    }
+}
+
+/// A finished flow: the cutoff mark, and the flight's bytes for a while.
+struct Done {
+    kind: Kind,
+    start_seq: u32,
+    len: usize,
+    last_seen: Instant,
+    memory: Option<Memory>,
+}
+
+struct Memory {
+    stream: Vec<u8>,
+    bounds: Vec<usize>,
+    max_len: usize,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Shard {
+    holds: HashMap<FlowKey, Hold>,
+    done: HashMap<FlowKey, Done>,
+    /// Bytes in `done[..].memory`.
+    memory_bytes: usize,
+}
+
+/// The flow table. `Send + Sync`; every method takes one shard lock.
+pub(crate) struct Flights {
+    shards: Box<[Mutex<Shard>]>,
+}
+
+impl Default for Flights {
+    fn default() -> Self {
+        Self { shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect() }
+    }
+}
+
+impl Flights {
+    fn shard(&self, key: &FlowKey) -> &Mutex<Shard> {
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+        &self.shards[(hash % SHARDS as u64) as usize]
+    }
+
+    /// Classifies one outbound segment with payload of flow `key`. `start`
+    /// says whether the payload looks like the start of a first flight the
+    /// profile cares about (a ClientHello to a TLS port, a request to an
+    /// HTTP port).
+    pub(crate) fn step(&self, key: FlowKey, seg: Segment<'_>, start: Option<Kind>, now: Instant) -> Step {
+        let mut shard = self.shard(&key).lock();
+        if shard.holds.contains_key(&key) {
+            return shard.extend(key, seg, now);
+        }
+        let Some(kind) = start else {
+            if let Some(done) = shard.done.get_mut(&key) {
+                done.last_seen = now;
+            }
+            return Step::Pass;
+        };
+        if let Some(done) = shard.done.get_mut(&key) {
+            done.last_seen = now;
+            let off = seg.seq.wrapping_sub(done.start_seq) as usize;
+            if off == 0 {
+                if let Some(flight) = done.complete_from_memory(kind, seg) {
+                    return Step::Complete(flight);
+                }
+            } else {
+                // `off` wrapped around: the segment lies before the flight.
+                let behind = off > u32::MAX as usize / 2;
+                let next = match (done.kind, kind) {
+                    (Kind::Http, Kind::Http) => off >= done.len,
+                    (Kind::Tls, Kind::Tls) => off == done.len || off == done.len + CHANGE_CIPHER_SPEC_LEN,
+                    _ => false,
+                };
+                if !behind && !next && off <= done.len + NEAR {
+                    return Step::Pass;
+                }
+            }
+            shard.forget(&key);
+        }
+        shard.start(key, kind, seg, now)
+    }
+
+    /// The earliest deadline of a held flight.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.shards.iter().filter_map(|s| s.lock().holds.values().map(|h| h.deadline).min()).min()
+    }
+
+    /// Releases every flight held past its deadline: `emit` gets the
+    /// originals of each, in order, while the flow's shard is locked, so a
+    /// later segment of the flow cannot overtake them. Returns how many.
+    pub(crate) fn expire(&self, now: Instant, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
+        self.release_where(emit, |h| h.deadline <= now)
+    }
+
+    /// Releases every held flight (shutdown, see [`Flights::expire`]).
+    pub(crate) fn flush(&self, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
+        self.release_where(emit, |_| true)
+    }
+
+    fn release_where(&self, emit: &mut dyn FnMut(Vec<Held>), due: impl Fn(&Hold) -> bool) -> usize {
+        let mut released = 0;
+        for shard in self.shards.iter() {
+            let mut shard = shard.lock();
+            let keys: Vec<FlowKey> = shard.holds.iter().filter(|(_, h)| due(h)).map(|(k, _)| *k).collect();
+            for key in keys {
+                if let Some(hold) = shard.holds.remove(&key) {
+                    shard.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, hold.deadline);
+                    released += 1;
+                    emit(hold.release());
+                }
+            }
+        }
+        released
+    }
+
+    /// Drops finished flows and remembered bytes that are no longer useful.
+    pub(crate) fn expire_done(&self, now: Instant) {
+        for shard in self.shards.iter() {
+            let mut shard = shard.lock();
+            let mut freed = 0;
+            shard.done.retain(|_, done| {
+                let keep = now.saturating_duration_since(done.last_seen) < DONE_IDLE;
+                if let Some(memory) = &done.memory
+                    && (!keep || now.saturating_duration_since(memory.at) >= MEMORY_TTL)
+                {
+                    freed += memory.stream.len();
+                    done.memory = None;
+                }
+                keep
+            });
+            shard.memory_bytes -= freed;
+        }
+    }
+
+    /// Flights currently held (diagnostics and tests).
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().holds.len()).sum()
+    }
+}
+
+impl Done {
+    /// A retransmitted first segment, completed with the remembered rest of
+    /// the flight. None when there is nothing (matching) to complete it with.
+    fn complete_from_memory(&self, kind: Kind, seg: Segment<'_>) -> Option<Flight> {
+        let memory = self.memory.as_ref()?;
+        if kind != self.kind || seg.payload.len() >= memory.stream.len() || !memory.stream.starts_with(seg.payload) {
+            return None;
+        }
+        let mut bounds = vec![seg.payload.len()];
+        bounds.extend(memory.bounds.iter().copied().filter(|&b| b > seg.payload.len()));
+        Some(Flight {
+            start_seq: self.start_seq,
+            stream: memory.stream.clone(),
+            bounds,
+            max_len: memory.max_len.max(seg.bytes.len()),
+            originals: vec![seg.held()],
+            retransmission: true,
+        })
+    }
+}
+
+impl Shard {
+    /// A segment that starts a first flight on a flow with nothing held.
+    fn start(&mut self, key: FlowKey, kind: Kind, seg: Segment<'_>, now: Instant) -> Step {
+        match progress(kind, seg.payload) {
+            Progress::Complete => {
+                self.mark_done(key, kind, seg.seq, seg.payload.len(), None, now);
+                Step::Whole
+            }
+            // Not what it looked like; nothing to hold or decide.
+            Progress::Invalid => Step::Pass,
+            Progress::Incomplete if self.holds.len() >= MAX_HOLDS => {
+                self.mark_done(key, kind, seg.seq, seg.payload.len(), None, now);
+                Step::Whole
+            }
+            Progress::Incomplete => {
+                let hold = Hold {
+                    kind,
+                    start_seq: seg.seq,
+                    stream: seg.payload.to_vec(),
+                    bounds: vec![seg.payload.len()],
+                    segments: vec![seg.held()],
+                    max_len: seg.bytes.len(),
+                    deadline: now + HOLD_TIMEOUT,
+                };
+                self.holds.insert(key, hold);
+                Step::Held
+            }
+        }
+    }
+
+    /// A segment of a flow whose flight is being held.
+    fn extend(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
+        let Some(hold) = self.holds.get_mut(&key) else { return Step::Pass };
+        // Offsets relative to the flight start, in sequence space: a segment
+        // before the start has a negative offset.
+        let start = i64::from(seg.seq.wrapping_sub(hold.start_seq) as i32);
+        let end = start + seg.payload.len() as i64;
+        let held = hold.stream.len() as i64;
+        if end <= held {
+            // Bytes from before the flight (an earlier request on this
+            // connection being retransmitted) precede everything held.
+            return if start >= 0 { Step::Duplicate } else { Step::Pass };
+        }
+        if start > held || start < 0 {
+            // A gap (or data straddling the flight start): the bytes in
+            // between never came through here, so the flight cannot be put
+            // together. Send everything as it came.
+            return self.give_up(key, seg, now);
+        }
+        let new = &seg.payload[(held - start) as usize..];
+        if hold.stream.len() + new.len() > MAX_FLIGHT || hold.segments.len() >= MAX_SEGMENTS {
+            return self.give_up(key, seg, now);
+        }
+        hold.stream.extend_from_slice(new);
+        hold.bounds.push(hold.stream.len());
+        hold.segments.push(seg.held());
+        hold.max_len = hold.max_len.max(seg.bytes.len());
+        match progress(hold.kind, &hold.stream) {
+            Progress::Incomplete => Step::Held,
+            Progress::Invalid => {
+                let hold = self.holds.remove(&key).expect("held above");
+                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, now);
+                Step::Release(hold.release())
+            }
+            Progress::Complete => {
+                let hold = self.holds.remove(&key).expect("held above");
+                let memory =
+                    Memory { stream: hold.stream.clone(), bounds: hold.bounds.clone(), max_len: hold.max_len, at: now };
+                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), Some(memory), now);
+                Step::Complete(Flight {
+                    start_seq: hold.start_seq,
+                    stream: hold.stream,
+                    bounds: hold.bounds,
+                    max_len: hold.max_len,
+                    originals: hold.segments,
+                    retransmission: false,
+                })
+            }
+        }
+    }
+
+    fn give_up(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
+        let Some(hold) = self.holds.remove(&key) else { return Step::Pass };
+        self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, now);
+        let mut originals = hold.release();
+        originals.push(seg.held());
+        Step::Release(originals)
+    }
+
+    fn forget(&mut self, key: &FlowKey) {
+        if let Some(memory) = self.done.remove(key).and_then(|d| d.memory) {
+            self.memory_bytes -= memory.stream.len();
+        }
+    }
+
+    /// Marks `key` finished (the cutoff), keeping `memory` within budget.
+    fn mark_done(
+        &mut self,
+        key: FlowKey,
+        kind: Kind,
+        start_seq: u32,
+        len: usize,
+        memory: Option<Memory>,
+        now: Instant,
+    ) {
+        self.forget(&key);
+        if self.done.len() >= MAX_DONE {
+            self.evict_done(now);
+        }
+        if let Some(memory) = &memory {
+            self.memory_bytes += memory.stream.len();
+        }
+        self.done.insert(key, Done { kind, start_seq, len, last_seen: now, memory });
+        while self.memory_bytes > MEMORY_BUDGET {
+            // Oldest remembered flight first.
+            let oldest = self
+                .done
+                .iter()
+                .filter_map(|(k, d)| d.memory.as_ref().map(|m| (m.at, *k)))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, k)| k);
+            let Some(memory) = oldest.and_then(|k| self.done.get_mut(&k)).and_then(|d| d.memory.take()) else {
+                break;
+            };
+            self.memory_bytes -= memory.stream.len();
+        }
+    }
+
+    /// Makes room in a full `done` table: idle entries first, then the
+    /// eighth that was seen least recently.
+    fn evict_done(&mut self, now: Instant) {
+        let mut freed = 0;
+        self.done.retain(|_, d| {
+            let keep = now.saturating_duration_since(d.last_seen) < DONE_IDLE;
+            if !keep {
+                freed += d.memory.as_ref().map_or(0, |m| m.stream.len());
+            }
+            keep
+        });
+        self.memory_bytes -= freed;
+        if self.done.len() < MAX_DONE {
+            return;
+        }
+        let mut seen: Vec<(Instant, FlowKey)> = self.done.iter().map(|(k, d)| (d.last_seen, *k)).collect();
+        seen.sort_unstable_by_key(|(at, _)| *at);
+        for (_, key) in seen.into_iter().take(MAX_DONE / 8) {
+            self.forget(&key);
+        }
+    }
+}
+
+/// Cuts a plan made on `combined` (all of a flight's bytes in one packet)
+/// back to sizes the network took from the client:
+///
+/// * a packet carrying flight bytes (real data, and fakes that reuse the
+///   real sequence numbers) is cut at every original segment boundary it
+///   spans, so a real segment never carries more than the original did;
+/// * anything still longer than the largest original packet (`max_len`) is
+///   cut into pieces that fit (fakes with a different `seq`, or with a TCP
+///   option added);
+/// * the IP fragment pair of `ipfrag` is rebuilt the same way when either
+///   fragment is too long or the real data crosses a boundary, and the
+///   piece that contains the cut is fragmented again there.
+///
+/// Fooling survives the cut: TTL, flags and options are copied, sequence
+/// numbers advance with the offset, and a deliberately broken checksum is
+/// broken again on every piece.
+pub(crate) fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max_len: usize) -> Vec<Packet> {
+    let Some(start) = combined.tcp().map(|t| t.seq) else { return packets };
+    let stream_len = combined.payload().len();
+    let mut out = Vec::with_capacity(packets.len() + bounds.len());
+    let mut packets = packets.into_iter().peekable();
+    while let Some(packet) = packets.next() {
+        if packet.info().is_fragment
+            && packet.tcp().is_some()
+            && let Some(second) = packets.next_if(|p| p.info().is_fragment && p.tcp().is_none())
+        {
+            out.extend(fit_fragments(packet, second, combined, start, bounds, max_len));
+            continue;
+        }
+        out.extend(cut(packet, start, stream_len, bounds, max_len));
+    }
+    out
+}
+
+/// Pieces of one unfragmented TCP packet (see [`fit`]).
+fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len: usize) -> Vec<Packet> {
+    let Some(tcp) = packet.tcp().copied() else { return vec![packet] };
+    let len = packet.payload().len();
+    if packet.info().is_fragment || len == 0 {
+        return vec![packet];
+    }
+    let off = tcp.seq.wrapping_sub(start) as usize;
+    let mut at: Vec<usize> = Vec::new();
+    if off.checked_add(len).is_some_and(|end| end <= stream_len) {
+        at.extend(bounds.iter().filter(|&&b| b > off && b < off + len).map(|&b| b - off));
+    }
+    let room = max_len.saturating_sub(packet.len() - len);
+    if room > 0 {
+        let mut sized = Vec::with_capacity(at.len());
+        let mut from = 0;
+        for edge in at.iter().copied().chain([len]) {
+            let mut next = from + room;
+            while next < edge {
+                sized.push(next);
+                next += room;
+            }
+            if edge < len {
+                sized.push(edge);
+            }
+            from = edge;
+        }
+        at = sized;
+    }
+    if at.is_empty() {
+        return vec![packet];
+    }
+    let broken = !packet.verify_checksums();
+    let mut edges = Vec::with_capacity(at.len() + 2);
+    edges.push(0);
+    edges.extend(at);
+    edges.push(len);
+    let pieces: Result<Vec<Packet>, _> = edges.windows(2).map(|w| packet.tcp_segment(w[0], w[1])).collect();
+    match pieces {
+        Ok(mut pieces) => {
+            if broken {
+                pieces.iter_mut().for_each(Packet::corrupt_transport_checksum);
+            }
+            pieces
+        }
+        // Cannot happen for in-range edges of an unfragmented TCP packet.
+        Err(_) => vec![packet],
+    }
+}
+
+/// The `ipfrag` pair `first` + `second` (see [`fit`]).
+fn fit_fragments(
+    first: Packet,
+    second: Packet,
+    combined: &Packet,
+    start: u32,
+    bounds: &[usize],
+    max_len: usize,
+) -> Vec<Packet> {
+    let Some(tcp) = first.tcp().copied() else { return vec![first, second] };
+    let at = first.payload().len();
+    let total = at + second.payload().len();
+    let off = tcp.seq.wrapping_sub(start) as usize;
+    let crosses = bounds.iter().any(|&b| b > off && b < off.saturating_add(total));
+    if first.len() <= max_len && second.len() <= max_len && !crosses {
+        return vec![first, second];
+    }
+    // The fragments carry a real segment, possibly with an HTTP transform
+    // applied: rebuild it from their bytes.
+    let Ok(mut whole) = combined.tcp_segment(off, off + total) else { return vec![first, second] };
+    let payload = whole.payload_mut();
+    payload[..at].copy_from_slice(first.payload());
+    payload[at..].copy_from_slice(second.payload());
+    whole.recompute_checksums();
+
+    let stream_len = combined.payload().len();
+    let mut pieces = cut(whole, start, stream_len, bounds, max_len);
+    let split = off + at;
+    if let Some(i) = pieces.iter().position(|p| {
+        let from = p.tcp().map_or(0, |t| t.seq.wrapping_sub(start) as usize);
+        from < split && split < from + p.payload().len()
+    }) {
+        let piece = &pieces[i];
+        let from = piece.tcp().map_or(0, |t| t.seq.wrapping_sub(start) as usize);
+        let header = piece.info().payload_offset - piece.info().transport_offset;
+        if let Ok([a, b]) = piece.ip_fragment(header + split - from)
+            && a.len() <= max_len
+            && b.len() <= max_len
+        {
+            pieces.splice(i..=i, [a, b]);
+        }
+    }
+    pieces
+}

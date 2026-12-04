@@ -1,20 +1,47 @@
-//! Per-packet processing, independent of WinDivert so it can be tested with
-//! synthetic packets. The runtime feeds it bytes and sends what it returns.
+//! Per-packet processing, independent of WinDivert I/O so it can be tested
+//! with synthetic packets. The runtime feeds it diverted packets and sends
+//! what it returns; packets of an incomplete first flight are held in the
+//! reassembly table ([`crate::reasm`]) and come back out of a later call,
+//! of [`Pipeline::expire`] or of [`Pipeline::flush`].
+//!
+//! Every path ends in the original bytes being sent unchanged unless a
+//! decision says otherwise, so the engine never black-holes a connection.
 
 use crate::dns::DnsRedirector;
 use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
+use crate::reasm::{Flight, Flights, Kind, Segment, Step};
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
-use fastdpi_desync::{DesyncContext, Verdict};
-use fastdpi_packet::{PROTO_TCP, PROTO_UDP, Packet, PacketInfo};
+use fastdpi_desync::{DesyncContext, Strategy, Verdict};
+use fastdpi_packet::{FlowKey, PROTO_TCP, PROTO_UDP, Packet, PacketInfo, TcpFlags, TcpHeader, Transport};
 use fastdpi_plugin::{ConnectionEvent, PluginHost, ResultEvent};
-use fastdpi_policy::{Decision, Outcome, OutcomeKind, PacketMeta, PassReason, Policy, Signal};
+use fastdpi_policy::{Decision, Outcome as PolicyOutcome, OutcomeKind, PacketMeta, PassReason, Policy, Signal};
 use fastdpi_proto::{L7, Protocol};
+use fastdpi_windivert::Address;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+
+/// A diverted packet kept back, with the address to re-inject it with.
+#[derive(Debug, Clone)]
+pub(crate) struct Held {
+    pub bytes: Vec<u8>,
+    pub addr: Address,
+}
+
+/// One packet to send.
+#[derive(Debug)]
+pub(crate) enum Out {
+    /// The packet being processed, unchanged.
+    Current,
+    /// A held original, unchanged.
+    Original(Held),
+    /// A packet the engine built: its checksums are final (and broken on
+    /// purpose for `badsum` fakes), so offload must leave them alone.
+    Built(Packet, Address),
+}
 
 /// What to do with a diverted packet.
 #[derive(Debug)]
@@ -22,8 +49,28 @@ pub(crate) enum Action {
     /// Send the original bytes back unchanged.
     Reinject,
     Drop,
-    /// Send these packets instead, in order.
-    Send(Vec<Packet>),
+    /// Nothing to send now: the packet is held for reassembly, or repeats
+    /// held bytes that go out with the held copy.
+    Hold,
+    /// Send `out` in order. If a built packet cannot be sent, `fallback`
+    /// (the unchanged originals) is sent after it, so the data still gets
+    /// through; repeated bytes are harmless to TCP and QUIC.
+    Emit {
+        out: Vec<Out>,
+        fallback: Vec<Out>,
+    },
+}
+
+impl Action {
+    /// Built packets in place of the current one.
+    fn replace(packets: Vec<Packet>, addr: Address) -> Action {
+        Action::Emit { out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(), fallback: vec![Out::Current] }
+    }
+
+    /// Held originals, unchanged and in order.
+    fn originals(held: Vec<Held>) -> Action {
+        Action::Emit { out: held.into_iter().map(Out::Original).collect(), fallback: Vec::new() }
+    }
 }
 
 /// Monotonic counters behind [`Stats`].
@@ -42,6 +89,8 @@ pub(crate) struct Counters {
     pub voice: AtomicU64,
     pub errors: AtomicU64,
     pub panics: AtomicU64,
+    pub reassembled: AtomicU64,
+    pub hold_timeouts: AtomicU64,
     pub passive_dropped: AtomicU64,
 }
 
@@ -66,10 +115,27 @@ impl Counters {
             voice: get(&self.voice),
             errors: get(&self.errors),
             panics: get(&self.panics),
+            reassembled: get(&self.reassembled),
+            hold_timeouts: get(&self.hold_timeouts),
             passive_dropped: get(&self.passive_dropped),
             ..Stats::default()
         }
     }
+}
+
+/// Outcome of deciding and planning on one first flight.
+enum Judgement {
+    Pass,
+    Drop,
+    Desync(Vec<Packet>, Desynced),
+}
+
+/// What the Desync event reports.
+struct Desynced {
+    strategy: Arc<Strategy>,
+    level: usize,
+    host: Option<Arc<str>>,
+    app: Option<Arc<str>>,
 }
 
 pub(crate) struct Pipeline {
@@ -83,105 +149,60 @@ pub(crate) struct Pipeline {
     pub track_pid: AtomicBool,
     pub counters: Counters,
     pub events: EventBus,
+    pub flights: Flights,
 }
 
 impl Pipeline {
+    pub(crate) fn new(
+        policy: Arc<Policy>,
+        plugins: Option<Arc<Mutex<PluginHost>>>,
+        dns: Option<Arc<DnsRedirector>>,
+        owners: OwnerTable,
+        names: fastdpi_sys::process::NameCache,
+        track_pid: bool,
+    ) -> Pipeline {
+        Pipeline {
+            policy,
+            plugins: ArcSwapOption::new(plugins),
+            dns: ArcSwapOption::new(dns),
+            owners,
+            names,
+            track_pid: AtomicBool::new(track_pid),
+            counters: Counters::default(),
+            events: EventBus::default(),
+            flights: Flights::default(),
+        }
+    }
+
     /// Decides what happens to one diverted packet.
-    pub(crate) fn process(&self, bytes: &[u8], outbound: bool, now: Instant) -> Action {
+    pub(crate) fn process(&self, bytes: &[u8], addr: Address, now: Instant) -> Action {
         bump(&self.counters.diverted);
+        let Ok(info) = fastdpi_packet::parse(bytes) else { return Action::Reinject };
+        if !addr.outbound() {
+            return self.inbound(bytes, &info, addr, now);
+        }
+        match info.transport {
+            Transport::Tcp(tcp) if !info.is_fragment && info.payload_len > 0 => {
+                self.outbound_tcp(bytes, &info, &tcp, addr, now)
+            }
+            Transport::Udp { .. } if info.dst_port == 53 => self.dns_query(bytes, addr, now),
+            Transport::Udp { .. } if !info.is_fragment => self.outbound_udp(bytes, &info, addr, now),
+            _ => Action::Reinject,
+        }
+    }
+
+    /// Inbound: replies from the DNS upstream, and what passive DPI forged.
+    fn inbound(&self, bytes: &[u8], info: &PacketInfo, addr: Address, now: Instant) -> Action {
+        if info.is_tcp() {
+            if self.is_passive_dpi(bytes, info) {
+                bump(&self.counters.passive_dropped);
+                return Action::Drop;
+            }
+            return Action::Reinject;
+        }
         let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-        let info = *packet.info();
-
-        if !outbound {
-            // Inbound: what passive DPI forged, and replies from the DNS
-            // upstream.
-            if info.is_tcp() {
-                if self.is_passive_dpi(bytes, &info) {
-                    bump(&self.counters.passive_dropped);
-                    return Action::Drop;
-                }
-                return Action::Reinject;
-            }
-            let restored = self.dns.load().as_ref().and_then(|dns| dns.restore_reply(&packet, now));
-            return restored.map_or(Action::Reinject, |p| Action::Send(vec![p]));
-        }
-        if info.is_udp() && info.dst_port == 53 {
-            return self.dns_query(&packet, now);
-        }
-
-        let l7 = fastdpi_proto::inspect(info.protocol, info.dst_port, packet.payload());
-        match l7.protocol() {
-            Protocol::Tls => bump(&self.counters.tls),
-            Protocol::Http => bump(&self.counters.http),
-            Protocol::Quic => bump(&self.counters.quic),
-            Protocol::DiscordVoice | Protocol::Stun => bump(&self.counters.voice),
-            Protocol::Dns | Protocol::Unknown => {}
-        }
-
-        let profile = self.policy.profile();
-        let plugins = self.plugins.load_full().filter(|p| p.lock().wants_connections());
-        let (pid, app) = if profile.needs_process_info() || plugins.is_some() || self.track_pid.load(Ordering::Relaxed)
-        {
-            self.owner_of(&info, now)
-        } else {
-            (None, None)
-        };
-        let meta =
-            PacketMeta { flow: packet.flow(true), tcp_seq: info.tcp().map(|t| t.seq), pid, app: app.as_deref(), now };
-        let mut decision = self.policy.decide(&meta, &l7);
-        if let Some(plugins) = plugins
-            && !matches!(decision, Decision::Pass(PassReason::OutOfScope))
-        {
-            decision = self.consult_plugins(&plugins, decision, &l7, &info, pid, app.as_deref());
-        }
-
-        match decision {
-            Decision::Pass(_) => {
-                bump(&self.counters.passed);
-                Action::Reinject
-            }
-            Decision::Drop { host } => {
-                bump(&self.counters.dropped);
-                self.flow_event(EventKind::Drop, &l7, host.as_deref(), app.as_deref(), None, None, "dropped");
-                Action::Drop
-            }
-            Decision::Desync { strategy, level, host } => {
-                let ctx = DesyncContext {
-                    hops: self.policy.hops(info.dst),
-                    fallback_ttl: profile.profile.advanced.fallback_ttl,
-                    seed: fastdpi_packet::random_u64(),
-                };
-                match fastdpi_desync::apply(&strategy, &packet, &l7, &ctx) {
-                    Verdict::Pass => {
-                        bump(&self.counters.passed);
-                        Action::Reinject
-                    }
-                    Verdict::Drop => {
-                        bump(&self.counters.dropped);
-                        Action::Drop
-                    }
-                    Verdict::Replace(packets) => {
-                        bump(&self.counters.desynced);
-                        let fakes = packets.iter().filter(|p| !is_real(p, &packet)).count();
-                        self.counters.fakes.fetch_add(fakes as u64, Ordering::Relaxed);
-                        if self.events.has_subscribers() {
-                            let text = strategy.to_string();
-                            let detail = format!("{} packets, {fakes} fake", packets.len());
-                            self.flow_event(
-                                EventKind::Desync,
-                                &l7,
-                                host.as_deref(),
-                                app.as_deref(),
-                                Some(&text),
-                                Some(level),
-                                &detail,
-                            );
-                        }
-                        Action::Send(packets)
-                    }
-                }
-            }
-        }
+        let restored = self.dns.load().as_ref().and_then(|dns| dns.restore_reply(&packet, now));
+        restored.map_or(Action::Reinject, |p| Action::replace(vec![p], addr))
     }
 
     fn is_passive_dpi(&self, bytes: &[u8], info: &PacketInfo) -> bool {
@@ -189,24 +210,229 @@ impl Pipeline {
         profile.profile.advanced.drop_passive_dpi && crate::passive::is_injected(bytes, info, &profile.profile)
     }
 
-    fn dns_query(&self, packet: &Packet, now: Instant) -> Action {
+    /// The kind of first flight `payload` starts, if a rule wants it on
+    /// this port.
+    fn flight_kind(&self, payload: &[u8], dst_port: u16) -> Option<Kind> {
+        // Byte tests first: most segments are mid-stream data.
+        let kind = if fastdpi_proto::tls::is_client_hello(payload) {
+            Kind::Tls
+        } else if fastdpi_proto::http::is_http_request(payload) {
+            Kind::Http
+        } else {
+            return None;
+        };
+        let profile = self.policy.profile();
+        let rule = match kind {
+            Kind::Tls => &profile.profile.tls,
+            Kind::Http => &profile.profile.http,
+        };
+        (rule.enabled && rule.ports.contains(dst_port)).then_some(kind)
+    }
+
+    fn outbound_tcp(&self, bytes: &[u8], info: &PacketInfo, tcp: &TcpHeader, addr: Address, now: Instant) -> Action {
+        let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
+        let kind = self.flight_kind(payload, info.dst_port);
+        let decide_alone = || {
+            let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
+            let l7 = fastdpi_proto::inspect(PROTO_TCP, info.dst_port, payload);
+            self.single(&packet, &l7, addr, now)
+        };
+        if tcp.flags.syn() {
+            // Data on a SYN (TCP Fast Open): the rest cannot follow before
+            // the handshake completes, so holding it would only stall.
+            return if kind.is_some() { decide_alone() } else { Action::Reinject };
+        }
+        let key = FlowKey::from_info(info, true);
+        let segment = Segment { seq: tcp.seq, payload, bytes, addr };
+        match self.flights.step(key, segment, kind, now) {
+            Step::Pass => Action::Reinject,
+            Step::Held | Step::Duplicate => Action::Hold,
+            Step::Release(held) => Action::originals(held),
+            Step::Complete(flight) => self.flight(flight, now),
+            Step::Whole => decide_alone(),
+        }
+    }
+
+    /// Decides on a reassembled first flight and plans on one packet that
+    /// carries all of it, then cuts the plan back to the original sizes.
+    fn flight(&self, flight: Flight, now: Instant) -> Action {
+        let Some(lead) = flight.originals.first() else { return Action::Reinject };
+        let addr = lead.addr;
+        let Ok(lead) = Packet::from_slice(&lead.bytes) else { return Action::originals(flight.originals) };
+        let mut combined = lead.with_payload(&flight.stream);
+        if let Some(tcp) = combined.tcp().copied() {
+            // PSH (and a FIN) belong to the end of the flight, where the
+            // last original segment had them.
+            let tail = flight.originals.last().and_then(|h| fastdpi_packet::parse(&h.bytes).ok());
+            let tail_flags = tail.and_then(|i| i.tcp().map(|t| t.flags.0)).unwrap_or(0);
+            let flags = TcpFlags(tcp.flags.0 | (tail_flags & (TcpFlags::PSH | TcpFlags::FIN)));
+            if flags != tcp.flags {
+                combined.set_tcp_flags(flags);
+            }
+        }
+        if !flight.retransmission {
+            bump(&self.counters.reassembled);
+        }
+        let l7 = fastdpi_proto::inspect(PROTO_TCP, combined.info().dst_port, &flight.stream);
+        match self.judge(&combined, &l7, Some(flight.start_seq), now) {
+            Judgement::Pass => Action::originals(flight.originals),
+            Judgement::Drop => Action::Drop,
+            Judgement::Desync(packets, desynced) => {
+                let packets = crate::reasm::fit(packets, &combined, &flight.bounds, flight.max_len);
+                self.report_desync(&l7, &desynced, &packets, &combined);
+                Action::Emit {
+                    out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
+                    fallback: flight.originals.into_iter().map(Out::Original).collect(),
+                }
+            }
+        }
+    }
+
+    /// A first flight that fits one packet.
+    fn single(&self, packet: &Packet, l7: &L7, addr: Address, now: Instant) -> Action {
+        match self.judge(packet, l7, packet.tcp().map(|t| t.seq), now) {
+            Judgement::Pass => Action::Reinject,
+            Judgement::Drop => Action::Drop,
+            Judgement::Desync(packets, desynced) => {
+                self.report_desync(l7, &desynced, &packets, packet);
+                Action::replace(packets, addr)
+            }
+        }
+    }
+
+    fn outbound_udp(&self, bytes: &[u8], info: &PacketInfo, addr: Address, now: Instant) -> Action {
+        let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
+        let l7 = fastdpi_proto::inspect(PROTO_UDP, info.dst_port, payload);
+        if let L7::Quic(_) = &l7 {
+            bump(&self.counters.quic);
+        }
+        let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
+        self.single(&packet, &l7, addr, now)
+    }
+
+    /// Policy decision (with plugin override) and desync plan for one first
+    /// flight carried by `packet`.
+    fn judge(&self, packet: &Packet, l7: &L7, tcp_seq: Option<u32>, now: Instant) -> Judgement {
+        let info = packet.info();
+        match l7.protocol() {
+            Protocol::Tls => bump(&self.counters.tls),
+            Protocol::Http => bump(&self.counters.http),
+            Protocol::DiscordVoice | Protocol::Stun => bump(&self.counters.voice),
+            // QUIC is counted per datagram by the caller.
+            Protocol::Quic | Protocol::Dns | Protocol::Unknown => {}
+        }
+
+        let profile = self.policy.profile();
+        let plugins = self.plugins.load_full().filter(|p| p.lock().wants_connections());
+        let (pid, app) = if profile.needs_process_info() || plugins.is_some() || self.track_pid.load(Ordering::Relaxed)
+        {
+            self.owner_of(info, now)
+        } else {
+            (None, None)
+        };
+        let meta = PacketMeta { flow: packet.flow(true), tcp_seq, pid, app: app.as_deref(), now };
+        let mut decision = self.policy.decide(&meta, l7);
+        if let Some(plugins) = plugins
+            && !matches!(decision, Decision::Pass(PassReason::OutOfScope))
+        {
+            decision = self.consult_plugins(&plugins, decision, l7, info, pid, app.as_deref());
+        }
+
+        match decision {
+            Decision::Pass(_) => {
+                bump(&self.counters.passed);
+                Judgement::Pass
+            }
+            Decision::Drop { host } => {
+                bump(&self.counters.dropped);
+                self.flow_event(EventKind::Drop, l7, host.as_deref(), app.as_deref(), None, None, "dropped");
+                Judgement::Drop
+            }
+            Decision::Desync { strategy, level, host } => {
+                let ctx = DesyncContext {
+                    hops: self.policy.hops(info.dst),
+                    fallback_ttl: profile.profile.advanced.fallback_ttl,
+                    seed: fastdpi_packet::random_u64(),
+                };
+                match fastdpi_desync::apply(&strategy, packet, l7, &ctx) {
+                    Verdict::Pass => {
+                        bump(&self.counters.passed);
+                        Judgement::Pass
+                    }
+                    Verdict::Drop => {
+                        bump(&self.counters.dropped);
+                        Judgement::Drop
+                    }
+                    Verdict::Replace(packets) => Judgement::Desync(packets, Desynced { strategy, level, host, app }),
+                }
+            }
+        }
+    }
+
+    /// Counts a desync of `original` into `packets` and reports it.
+    fn report_desync(&self, l7: &L7, d: &Desynced, packets: &[Packet], original: &Packet) {
+        bump(&self.counters.desynced);
+        let fakes = packets.iter().filter(|p| !is_real(p, original)).count();
+        self.counters.fakes.fetch_add(fakes as u64, Ordering::Relaxed);
+        if self.events.has_subscribers() {
+            let text = d.strategy.to_string();
+            let detail = format!("{} packets, {fakes} fake", packets.len());
+            let (host, app) = (d.host.as_deref(), d.app.as_deref());
+            self.flow_event(EventKind::Desync, l7, host, app, Some(&text), Some(d.level), &detail);
+        }
+    }
+
+    fn dns_query(&self, bytes: &[u8], addr: Address, now: Instant) -> Action {
         let Some(dns) = self.dns.load_full() else { return Action::Reinject };
+        let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
         let Ok(question) = fastdpi_proto::dns::parse_query(packet.payload()) else { return Action::Reinject };
         if !self.policy.dns_should_redirect(&question.qname) {
             return Action::Reinject;
         }
-        match dns.redirect_query(packet, now) {
+        match dns.redirect_query(&packet, now) {
             Some(redirected) => {
                 bump(&self.counters.dns_redirected);
                 if self.events.has_subscribers() {
                     let detail = format!("query sent to {}", redirected.dst());
                     self.emit(EventKind::DnsRedirect, Some("dns"), Some(&question.qname), None, None, None, &detail);
                 }
-                Action::Send(vec![redirected])
+                Action::replace(vec![redirected], addr)
             }
             None => Action::Reinject,
         }
     }
+
+    // ------------------------------------------------------------------
+    // Held packets.
+    // ------------------------------------------------------------------
+
+    /// When the next held flight times out.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.flights.next_deadline()
+    }
+
+    /// Re-injects, unchanged and in order, whatever has been held longer
+    /// than its timeout. `emit` is called once per flight, while its flow
+    /// is locked, so later packets of the flow cannot overtake it.
+    pub(crate) fn expire(&self, now: Instant, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
+        let released = self.flights.expire(now, emit);
+        self.counters.hold_timeouts.fetch_add(released as u64, Ordering::Relaxed);
+        released
+    }
+
+    /// Re-injects everything held (the handle is about to close).
+    pub(crate) fn flush(&self, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
+        self.flights.flush(emit)
+    }
+
+    /// Forgets finished flows that went quiet (maintenance, ~1/s).
+    pub(crate) fn expire_done(&self, now: Instant) {
+        self.flights.expire_done(now);
+    }
+
+    // ------------------------------------------------------------------
+    // Process owners, plugins, feedback, events.
+    // ------------------------------------------------------------------
 
     /// PID and executable of the packet's sender: SOCKET-layer table first,
     /// the system connection table as a fallback.
@@ -312,7 +538,7 @@ impl Pipeline {
     }
 
     /// Publishes policy outcomes as events and to plugins.
-    pub(crate) fn report(&self, outcomes: Vec<Outcome>) {
+    pub(crate) fn report(&self, outcomes: Vec<PolicyOutcome>) {
         if outcomes.is_empty() {
             return;
         }
