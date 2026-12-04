@@ -34,13 +34,15 @@
 //! | `fakeddisorder(p, ..., <fake opts>)` | as above, real segments in reverse order |
 //! | `fake(<fake opts>)` | send fooled fake packet(s) before the real data |
 //! | `ipfrag(p)` | IP-level fragmentation of the (first) real packet at payload offset p |
+//! | `seqovl(n)` | with `split`: the first segment starts n bytes early, with decoy bytes the server discards |
 //! | `hostcase` / `hostmixcase` / `hostspace` | length-preserving HTTP Host tampering |
 //! | `drop` | drop the packet (e.g. block QUIC) |
 //! | `pass` | do nothing |
 //!
 //! Fake options: `ttl=auto | auto:<delta>:<min>:<max> | <n>`,
-//! `fooling=ttl|badsum|badseq|md5sig|datanoack` (combine with `|`),
-//! `repeat=<1..=20>`, `payload=auto|random|zero|sni:<host>|hex:<bytes>`.
+//! `fooling=ttl|badsum|badseq|md5sig|datanoack|ts` (combine with `|`),
+//! `repeat=<1..=20>`, `payload=auto|random|zero|sni:<host>|hex:<bytes>`,
+//! `tlsmod=rnd|rndsni|dupsid|padencap` and `tlsrec=<pos>` (fake TLS hellos).
 //! `fake` without options means `fake(ttl=auto, fooling=ttl)`.
 //!
 //! At most one segmentation action (`split`/`disorder`/`fakedsplit`/
@@ -52,7 +54,11 @@
 //! payload transforms → fakes (all `fake` actions, in order, before any real
 //! data) → segmentation (with interleaved fakes for `faked*`) → `ipfrag` on
 //! the first real packet. Real packets keep their original TTL; the TCP
-//! stream content and length are never changed.
+//! stream content and length are never changed (`seqovl` only adds bytes
+//! before the receive window, which the server discards).
+//!
+//! A TCP fake is sent only if the server is certain to reject it; see
+//! [`fake_ttl`] for when a TTL counts as safe.
 
 use fastdpi_packet::Packet;
 use fastdpi_proto::L7;
@@ -60,9 +66,12 @@ use fastdpi_proto::L7;
 pub mod plan;
 pub mod presets;
 pub mod strategy;
+mod tlsfake;
 
-pub use plan::{DesyncContext, Verdict, apply, effective_ttl, fake_payload, resolve_pos};
-pub use strategy::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, StrategyError, TtlSpec};
+pub use plan::{DesyncContext, FakeTtl, Verdict, apply, effective_ttl, fake_payload, fake_ttl, resolve_pos};
+pub use strategy::{
+    Action, FakeOpts, FakePayload, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError, TlsMod, TtlSpec,
+};
 
 #[doc(hidden)]
 pub fn _assert_types(_: &Packet, _: &L7) {}

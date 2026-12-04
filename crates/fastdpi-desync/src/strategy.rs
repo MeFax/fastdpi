@@ -118,14 +118,19 @@ pub enum Fooling {
     Md5Sig,
     /// Data segment without the ACK flag.
     DataNoAck,
+    /// TCP timestamp moved into the past, so the server drops the segment
+    /// under PAWS (RFC 7323 5.3). Applies only when the connection uses
+    /// timestamps (off by default on Windows).
+    Ts,
 }
 
 impl Fooling {
-    pub const ALL: [Fooling; 5] = [Fooling::Ttl, Fooling::BadSum, Fooling::BadSeq, Fooling::Md5Sig, Fooling::DataNoAck];
+    pub const ALL: [Fooling; 6] =
+        [Fooling::Ttl, Fooling::BadSum, Fooling::BadSeq, Fooling::Md5Sig, Fooling::DataNoAck, Fooling::Ts];
 
     /// True for methods that only exist in TCP (ignored for UDP fakes).
     pub fn tcp_only(&self) -> bool {
-        matches!(self, Fooling::BadSeq | Fooling::Md5Sig | Fooling::DataNoAck)
+        matches!(self, Fooling::BadSeq | Fooling::Md5Sig | Fooling::DataNoAck | Fooling::Ts)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -135,6 +140,7 @@ impl Fooling {
             Fooling::BadSeq => "badseq",
             Fooling::Md5Sig => "md5sig",
             Fooling::DataNoAck => "datanoack",
+            Fooling::Ts => "ts",
         }
     }
 }
@@ -277,6 +283,36 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// Changes applied to a fake TLS ClientHello (zapret's `--dpi-desync-fake-tls-mod`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TlsMod {
+    /// Fresh random and session id on every fake, so fakes are not identical
+    /// across connections.
+    Rnd,
+    /// Random server name of the same length.
+    RndSni,
+    /// Session id copied from the real hello (DPIs that track the session id
+    /// see the fake and the real hello as one).
+    DupSid,
+    /// The fake's padding extension is lengthened to cover the real hello
+    /// that follows at the same sequence number, so a DPI reassembling the
+    /// stream reads the real hello as padding.
+    PadEncap,
+}
+
+impl TlsMod {
+    pub const ALL: [TlsMod; 4] = [TlsMod::Rnd, TlsMod::RndSni, TlsMod::DupSid, TlsMod::PadEncap];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TlsMod::Rnd => "rnd",
+            TlsMod::RndSni => "rndsni",
+            TlsMod::DupSid => "dupsid",
+            TlsMod::PadEncap => "padencap",
+        }
+    }
+}
+
 /// Options shared by `fake`, `fakedsplit` and `fakeddisorder`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FakeOpts {
@@ -286,12 +322,24 @@ pub struct FakeOpts {
     /// How many copies of each fake to send (1..=20).
     pub repeat: u8,
     pub payload: FakePayload,
+    /// Modifications of fake TLS hellos (`tlsmod=rnd|dupsid`), sorted.
+    pub tls_mods: Vec<TlsMod>,
+    /// Split the fake TLS hello into two records at this position
+    /// (`tlsrec=sni`), resolved against the fake itself.
+    pub tls_record: Option<Pos>,
 }
 
 impl Default for FakeOpts {
     /// `ttl=auto, fooling=ttl, repeat=1, payload=auto`
     fn default() -> Self {
-        Self { ttl: Some(TtlSpec::AUTO), fooling: vec![Fooling::Ttl], repeat: 1, payload: FakePayload::Auto }
+        Self {
+            ttl: Some(TtlSpec::AUTO),
+            fooling: vec![Fooling::Ttl],
+            repeat: 1,
+            payload: FakePayload::Auto,
+            tls_mods: Vec::new(),
+            tls_record: None,
+        }
     }
 }
 
@@ -345,6 +393,13 @@ impl FakeOpts {
         if self.payload != FakePayload::Auto {
             items.push(format!("payload={}", self.payload));
         }
+        if !self.tls_mods.is_empty() {
+            let names: Vec<&str> = self.tls_mods.iter().map(TlsMod::as_str).collect();
+            items.push(format!("tlsmod={}", names.join("|")));
+        }
+        if let Some(pos) = self.tls_record {
+            items.push(format!("tlsrec={pos}"));
+        }
         items
     }
 }
@@ -357,6 +412,8 @@ struct FakeOptsBuilder {
     fooling: Option<Vec<Fooling>>,
     repeat: Option<u8>,
     payload: Option<FakePayload>,
+    tls_mods: Option<Vec<TlsMod>>,
+    tls_record: Option<Pos>,
 }
 
 impl FakeOptsBuilder {
@@ -367,10 +424,12 @@ impl FakeOptsBuilder {
             "fooling" => {
                 let mut list = Vec::new();
                 for name in value.split('|') {
-                    let fooling =
-                        Fooling::ALL.into_iter().find(|f| f.as_str().eq_ignore_ascii_case(name.trim())).ok_or_else(
-                            || format!("unknown fooling '{name}' (expected ttl, badsum, badseq, md5sig or datanoack)"),
-                        )?;
+                    let fooling = Fooling::ALL
+                        .into_iter()
+                        .find(|f| f.as_str().eq_ignore_ascii_case(name.trim()))
+                        .ok_or_else(|| {
+                            format!("unknown fooling '{name}' (expected ttl, badsum, badseq, md5sig, datanoack or ts)")
+                        })?;
                     list.push(fooling);
                 }
                 self.fooling = Some(list);
@@ -380,6 +439,20 @@ impl FakeOptsBuilder {
                 self.repeat = Some(n);
             }
             "payload" => self.payload = Some(value.parse()?),
+            "tlsmod" => {
+                let mut list = Vec::new();
+                for name in value.split('|') {
+                    let m = TlsMod::ALL
+                        .into_iter()
+                        .find(|m| m.as_str().eq_ignore_ascii_case(name.trim()))
+                        .ok_or_else(|| format!("unknown tlsmod '{name}' (expected rnd, rndsni, dupsid or padencap)"))?;
+                    list.push(m);
+                }
+                list.sort_by_key(|m| TlsMod::ALL.iter().position(|a| a == m));
+                list.dedup();
+                self.tls_mods = Some(list);
+            }
+            "tlsrec" => self.tls_record = Some(parse_pos(value)?),
             _ => return Ok(false),
         }
         Ok(true)
@@ -396,22 +469,41 @@ impl FakeOptsBuilder {
         fooling.sort_by_key(|f| Fooling::ALL.iter().position(|a| a == f));
         fooling.dedup();
         let ttl = if fooling.contains(&Fooling::Ttl) { Some(self.ttl.unwrap_or(TtlSpec::AUTO)) } else { None };
-        let opts =
-            FakeOpts { ttl, fooling, repeat: self.repeat.unwrap_or(1), payload: self.payload.unwrap_or_default() };
+        let opts = FakeOpts {
+            ttl,
+            fooling,
+            repeat: self.repeat.unwrap_or(1),
+            payload: self.payload.unwrap_or_default(),
+            tls_mods: self.tls_mods.unwrap_or_default(),
+            tls_record: self.tls_record,
+        };
         opts.validate()?;
         Ok(opts)
     }
 }
+
+/// Allowed `seqovl(N)` values.
+pub const SEQOVL_RANGE: std::ops::RangeInclusive<u16> = 1..=1000;
 
 /// One step of a strategy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
     Split(Vec<Pos>),
     Disorder(Vec<Pos>),
-    FakedSplit { at: Vec<Pos>, fake: FakeOpts },
-    FakedDisorder { at: Vec<Pos>, fake: FakeOpts },
+    FakedSplit {
+        at: Vec<Pos>,
+        fake: FakeOpts,
+    },
+    FakedDisorder {
+        at: Vec<Pos>,
+        fake: FakeOpts,
+    },
     Fake(FakeOpts),
     IpFrag(Pos),
+    /// zapret's split-seqovl: the first segment of a `split` starts N bytes
+    /// before the real data, with N decoy bytes the server discards because
+    /// they lie before its receive window.
+    SeqOvl(u16),
     HostCase,
     HostMixCase,
     HostRemoveSpace,
@@ -468,6 +560,7 @@ impl Action {
             Action::FakedDisorder { .. } => "fakeddisorder",
             Action::Fake(_) => "fake",
             Action::IpFrag(_) => "ipfrag",
+            Action::SeqOvl(_) => "seqovl",
             Action::HostCase => "hostcase",
             Action::HostMixCase => "hostmixcase",
             Action::HostRemoveSpace => "hostspace",
@@ -503,6 +596,20 @@ fn check_action(all: &[Action], index: usize, action: &Action) -> Result<(), Str
     }
     if matches!(action, Action::IpFrag(_)) && all[..index].iter().any(|a| matches!(a, Action::IpFrag(_))) {
         return err("only one ipfrag is allowed".into());
+    }
+    if let Action::SeqOvl(n) = action {
+        if all[..index].iter().any(|a| matches!(a, Action::SeqOvl(_))) {
+            return err("only one seqovl is allowed".into());
+        }
+        if !SEQOVL_RANGE.contains(n) {
+            return err(format!("seqovl must be between 1 and {}, got {n}", SEQOVL_RANGE.end()));
+        }
+        // Only an in-order first segment is guaranteed to have its overlap
+        // discarded: with disorder, servers differ in which copy of
+        // overlapping out-of-order data they keep.
+        if !all.iter().any(|a| matches!(a, Action::Split(_))) {
+            return err("seqovl needs a split action (disorder and faked splits are not supported)".into());
+        }
     }
     match action {
         Action::Fake(opts) | Action::FakedSplit { fake: opts, .. } | Action::FakedDisorder { fake: opts, .. } => {
@@ -562,6 +669,7 @@ impl fmt::Display for Action {
             }
             Action::Fake(opts) => opts.items(),
             Action::IpFrag(pos) => vec![pos.to_string()],
+            Action::SeqOvl(n) => vec![n.to_string()],
             _ => Vec::new(),
         };
         f.write_str(self.name())?;
@@ -618,6 +726,16 @@ fn first_char(text: &str) -> char {
 
 /// Turns a name and its raw arguments into an [`Action`].
 fn build_action(name: &str, at: usize, args: &[(usize, &str)]) -> Result<Action, StrategyError> {
+    // A byte count, not a position: handled before position parsing.
+    if name == "seqovl" {
+        return match args {
+            [(column, value)] => value
+                .parse::<u16>()
+                .map(Action::SeqOvl)
+                .map_err(|_| StrategyError::new(*column, format!("invalid seqovl '{value}': expected a byte count"))),
+            _ => Err(StrategyError::new(at, "'seqovl' needs exactly one byte count")),
+        };
+    }
     let mut positions = Vec::new();
     let mut fake = FakeOptsBuilder::default();
     for &(column, arg) in args {
@@ -669,7 +787,7 @@ fn build_action(name: &str, at: usize, args: &[(usize, &str)]) -> Result<Action,
             at,
             format!(
                 "unknown action '{name}' (expected split, disorder, fake, fakedsplit, fakeddisorder, ipfrag, \
-                 hostcase, hostmixcase, hostspace, drop or pass)"
+                 seqovl, hostcase, hostmixcase, hostspace, drop or pass)"
             ),
         )),
     }

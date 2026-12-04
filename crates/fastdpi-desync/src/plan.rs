@@ -1,6 +1,7 @@
 //! Turning a strategy + captured packet into packets to send.
 
 use crate::strategy::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, TtlSpec};
+use crate::tlsfake;
 use fastdpi_packet::{Packet, SplitMix64, TcpFlags};
 use fastdpi_proto::tls::FakeClientHelloOptions;
 use fastdpi_proto::{L7, http, quic, tls};
@@ -41,6 +42,9 @@ const DEFAULT_FAKE_HOST: &str = "www.google.com";
 /// `badseq` moves fakes this far behind the window (zapret's values, which
 /// every major DPI vendor has been tested against).
 const BADSEQ_SEQ_DELTA: u32 = 10_000;
+/// `ts` moves the TCP timestamp this far back (zapret's default), far past
+/// what PAWS tolerates.
+const TS_DELTA: u32 = 600_000;
 const BADSEQ_ACK_DELTA: u32 = 66_000;
 
 /// Plans the packets for `packet` (an outbound packet whose payload was
@@ -76,7 +80,10 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
     for (index, action) in strategy.actions.iter().enumerate() {
         if let Action::Fake(opts) = action {
             let bytes = fake_payload(opts, &l7, payload, action_seed(ctx.seed, index));
-            push_fakes(&mut out, real.with_payload(&bytes), opts, ctx);
+            // A fake that cannot be built (it would exceed 64 KiB) is skipped.
+            if let Ok(fake) = real.try_with_payload(&bytes) {
+                push_fakes(&mut out, fake, opts, ctx);
+            }
         }
     }
 
@@ -89,7 +96,19 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
         }
         _ => Vec::new(),
     };
-    let segments = segment(&real, &cuts);
+    let mut segments = segment(&real, &cuts);
+    let seqovl = strategy.actions.iter().find_map(|a| match a {
+        Action::SeqOvl(n) => Some(usize::from(*n)),
+        _ => None,
+    });
+    if let Some(n) = seqovl.filter(|_| tcp)
+        && let Some((_, _, first)) = segments.first_mut()
+    {
+        let decoy = fake_payload(&FakeOpts::default(), &l7, payload, action_seed(ctx.seed, usize::MAX));
+        if let Some(overlapped) = seq_overlap(first, n, &decoy) {
+            *first = overlapped;
+        }
+    }
     let reverse =
         matches!(segmentation, Some(Action::Disorder(_) | Action::FakedDisorder { .. })) && segments.len() > 1;
     let faked = match segmentation {
@@ -108,8 +127,10 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
     let mut first_real = 0;
     for i in order {
         let (start, end, segment) = &segments[i];
-        if let (Some(opts), Some(stream)) = (faked, &fake_stream) {
-            push_fakes(&mut out, segment.with_payload(&slice_padded(stream, *start, *end)), opts, ctx);
+        if let (Some(opts), Some(stream)) = (faked, &fake_stream)
+            && let Ok(fake) = segment.try_with_payload(&slice_padded(stream, *start, *end))
+        {
+            push_fakes(&mut out, fake, opts, ctx);
         }
         if i == 0 {
             first_real = out.len();
@@ -204,6 +225,21 @@ fn slice_padded(stream: &[u8], start: usize, end: usize) -> Vec<u8> {
     out
 }
 
+/// zapret's split-seqovl: `segment` starts `n` bytes earlier, the extra bytes
+/// taken from `decoy`. They lie before the server's receive window, so the
+/// server trims them (RFC 9293 3.10.7.4) while a DPI reading the segment
+/// sees the decoy first.
+fn seq_overlap(segment: &Packet, n: usize, decoy: &[u8]) -> Option<Packet> {
+    let tcp = segment.tcp()?;
+    let mut payload = vec![0u8; n];
+    let available = decoy.len().min(n);
+    payload[..available].copy_from_slice(&decoy[..available]);
+    payload.extend_from_slice(segment.payload());
+    let mut overlapped = segment.try_with_payload(&payload).ok()?;
+    overlapped.set_tcp_seq(tcp.seq.wrapping_sub(n as u32));
+    Some(overlapped)
+}
+
 /// Fools `fake` according to `opts` and appends `repeat` copies.
 fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) {
     if let Some(fooled) = fool(fake, opts, ctx) {
@@ -211,36 +247,69 @@ fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &Desync
     }
 }
 
-/// Applies every fooling method that fits the transport. Returns None for a
-/// TCP fake that ends up without any working method.
+/// Applies every fooling method that fits the transport.
+///
+/// A TCP fake is sent only when the server is certain to reject it: a TTL
+/// proven to expire before the server, or a method the server rejects on
+/// any path (badseq, datanoack, md5sig, ts, badsum). A TTL that is only a
+/// guess (unknown hop count) or that would reach the server gets badseq as
+/// a backup; if nothing works the fake is not sent, because the server
+/// would accept it as stream data.
 fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Packet> {
-    let mut fooled = false;
+    let mut ttl_safe = false;
+    let mut needs_backup = false;
     if opts.has(Fooling::Ttl) {
-        fake.set_ttl(effective_ttl(opts.ttl.unwrap_or(TtlSpec::AUTO), ctx.hops, ctx.fallback_ttl));
-        fooled = true;
+        match fake_ttl(opts.ttl.unwrap_or(TtlSpec::AUTO), ctx.hops, ctx.fallback_ttl) {
+            FakeTtl::Safe(ttl) => {
+                fake.set_ttl(ttl);
+                ttl_safe = true;
+            }
+            FakeTtl::Unverified(ttl) => {
+                fake.set_ttl(ttl);
+                needs_backup = true;
+            }
+            FakeTtl::Unsafe => needs_backup = true,
+        }
     }
-    if let Some(&tcp) = fake.tcp() {
-        if opts.has(Fooling::BadSeq) {
-            fake.set_tcp_seq(tcp.seq.wrapping_sub(BADSEQ_SEQ_DELTA));
-            fake.set_tcp_ack(tcp.ack.wrapping_sub(BADSEQ_ACK_DELTA));
-            fooled = true;
+    let Some(tcp) = fake.tcp().copied() else {
+        // Datagrams are independent: a fake that reaches the server is
+        // discarded there (QUIC decoys even use their own connection ID).
+        if opts.has(Fooling::BadSum) {
+            fake.corrupt_transport_checksum();
         }
-        if opts.has(Fooling::DataNoAck) {
-            // RFC 9293 3.10.7.4: a segment without ACK is dropped by an
-            // established connection, but DPI boxes still read its data.
-            fake.set_tcp_flags(tcp.flags.with(TcpFlags::ACK, false));
-            fooled = true;
-        }
-        if opts.has(Fooling::Md5Sig) && fake.add_tcp_md5_option().is_ok() {
-            fooled = true;
-        }
+        return Some(fake);
+    };
+    let mut rejected = false;
+    if opts.has(Fooling::DataNoAck) {
+        // RFC 9293 3.10.7.4: a segment without ACK is dropped by an
+        // established connection, but DPI boxes still read its data.
+        fake.set_tcp_flags(tcp.flags.with(TcpFlags::ACK, false));
+        rejected = true;
+    }
+    if opts.has(Fooling::Md5Sig) && fake.add_tcp_md5_option().is_ok() {
+        rejected = true;
+    }
+    if opts.has(Fooling::Ts)
+        && let Some(ts) = fake.tcp_timestamp()
+        && fake.set_tcp_timestamp(ts.wrapping_sub(TS_DELTA)).is_ok()
+    {
+        rejected = true;
+    }
+    // badseq puts the fake 10000 bytes behind the window; a longer fake
+    // would reach into it.
+    let badseq_fits = fake.payload().len() < BADSEQ_SEQ_DELTA as usize;
+    let backup = needs_backup && !rejected && !opts.has(Fooling::BadSum);
+    if badseq_fits && (opts.has(Fooling::BadSeq) || backup) {
+        fake.set_tcp_seq(tcp.seq.wrapping_sub(BADSEQ_SEQ_DELTA));
+        fake.set_tcp_ack(tcp.ack.wrapping_sub(BADSEQ_ACK_DELTA));
+        rejected = true;
     }
     // Last: every other mutation recomputes the checksum.
     if opts.has(Fooling::BadSum) {
         fake.corrupt_transport_checksum();
-        fooled = true;
+        rejected = true;
     }
-    (fooled || !fake.info().is_tcp()).then_some(fake)
+    (rejected || ttl_safe).then_some(fake)
 }
 
 /// Distinct, deterministic seed per action so two fakes in one strategy do
@@ -307,16 +376,50 @@ pub fn fake_payload(opts: &FakeOpts, l7: &L7, real_payload: &[u8], seed: u64) ->
         L7::Tls(hello) => {
             // Best fake: the real hello with only the name swapped, so its
             // fingerprint matches what the DPI saw on the real one.
-            if hello.complete
-                && let Ok(fake) = tls::replace_sni(real_payload, host)
-            {
-                return fake;
+            let mut fake = match tls::replace_sni(real_payload, host) {
+                Ok(fake) if hello.complete => fake,
+                _ => tls::build_client_hello(&FakeClientHelloOptions { sni: host.to_owned(), seed, pad_to: Some(len) }),
+            };
+            tlsfake::apply_mods(&mut fake, &opts.tls_mods, real_payload, seed);
+            match &opts.tls_record {
+                Some(pos) => tlsfake::split_record_at(fake, pos),
+                None => fake,
             }
-            tls::build_client_hello(&FakeClientHelloOptions { sni: host.to_owned(), seed, pad_to: Some(len) })
         }
         L7::Http(_) => http::build_request(host, "/"),
-        L7::Quic(_) => quic::build_fake_initial(len, seed),
+        // A decryptable Initial carrying a decoy hello: DPI boxes that
+        // decrypt Initials read the decoy name. It has its own connection
+        // ID, so a copy that reaches the server starts a separate, ignored
+        // handshake instead of disturbing the real one.
+        L7::Quic(info) => {
+            quic::build_initial(&quic::FakeInitialOptions { sni: host.to_owned(), version: info.version, seed, len })
+        }
         _ => vec![0; len],
+    }
+}
+
+/// How far a TTL-fooled fake would travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeTtl {
+    /// Expires before the server (`ttl <= hops`).
+    Safe(u8),
+    /// The hop count is unknown, so this TTL is only a guess.
+    Unverified(u8),
+    /// The server is so close that any TTL passing the DPI reaches it.
+    Unsafe,
+}
+
+/// TTL decision for a fake. A packet sent with TTL `t` crosses `t - 1`
+/// routers and is dropped by the next one, so it reaches a server `hops`
+/// routers away exactly when `t > hops`. Like GoodbyeDPI's auto-TTL, no TTL
+/// is trusted for a server one hop away or closer.
+pub fn fake_ttl(spec: TtlSpec, hops: Option<u8>, fallback: u8) -> FakeTtl {
+    match hops {
+        None => FakeTtl::Unverified(effective_ttl(spec, None, fallback)),
+        Some(hops) => {
+            let ttl = effective_ttl(spec, Some(hops), fallback);
+            if hops <= 1 || ttl > hops { FakeTtl::Unsafe } else { FakeTtl::Safe(ttl) }
+        }
     }
 }
 

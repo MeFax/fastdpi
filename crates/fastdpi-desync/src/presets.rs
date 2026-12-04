@@ -11,7 +11,7 @@ use crate::Strategy;
 /// TLS (HTTPS over TCP) candidates. Should include, among others, plain
 /// splits/disorders at 1, 2, sni+1, midsni; ttl-fooled fakes with fixed TTLs
 /// 3..8 and auto; badsum / badseq / md5sig / datanoack fakes; faked splits;
-/// and ipfrag variants. 25-40 entries.
+/// and ipfrag variants. 25-45 entries.
 pub fn tls_candidates() -> Vec<Strategy> {
     parse_all(&[
         // Segmentation only: no fakes, works against stateless DPI.
@@ -25,6 +25,10 @@ pub fn tls_candidates() -> Vec<Strategy> {
         "disorder(sni+1)",
         "disorder(midsni)",
         "disorder(1, midsni)",
+        // Sequence overlap: decoy bytes before the window, discarded by the
+        // server (zapret's split-seqovl; 681 is a common choice there).
+        "split(1) seqovl(1)",
+        "split(1) seqovl(681)",
         // Fakes the server rejects regardless of the path.
         "fake(fooling=badseq) split(1)",
         "fake(fooling=badseq) disorder(1)",
@@ -33,6 +37,10 @@ pub fn tls_candidates() -> Vec<Strategy> {
         "fake(fooling=datanoack) disorder(1)",
         "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
         "fake(fooling=badseq|md5sig, payload=sni:www.google.com) disorder(sni+1)",
+        "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1)",
+        "fake(fooling=badseq, tlsrec=sni) disorder(1)",
+        "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) disorder(1)",
+        "fake(fooling=badseq, tlsmod=rndsni) split(1) seqovl(681)",
         // Fakes that must expire between the DPI box and the server.
         "fake disorder(1)",
         "fake split(midsni)",
@@ -43,6 +51,7 @@ pub fn tls_candidates() -> Vec<Strategy> {
         "fake(ttl=7) disorder(1)",
         "fake(ttl=8) disorder(1)",
         "fake(fooling=ttl|badsum, repeat=2) disorder(midsni)",
+        "fake(fooling=badsum, tlsmod=padencap, repeat=2) disorder(midsni)",
         // Every real segment shadowed by a fake one.
         "fakedsplit(1, fooling=badseq)",
         "fakedsplit(midsni, fooling=md5sig)",
@@ -65,6 +74,7 @@ pub fn http_candidates() -> Vec<Strategy> {
         "hostmixcase",
         "split(host+1)",
         "split(method+2)",
+        "split(host+1) seqovl(20)",
         "hostcase split(host+1)",
         "hostcase hostspace split(midhost)",
         "disorder(host+1)",
@@ -89,6 +99,7 @@ pub fn quic_candidates() -> Vec<Strategy> {
         "fake(ttl=4, repeat=6)",
         "fake(fooling=ttl|badsum, repeat=6)",
         "fake(payload=random, repeat=4)",
+        "fake(payload=sni:www.microsoft.com, repeat=4)",
         "ipfrag(8)",
         "fake(repeat=4) ipfrag(8)",
         // Blocking QUIC makes browsers fall back to TLS over TCP, where the

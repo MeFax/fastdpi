@@ -1,6 +1,6 @@
 use fastdpi_desync::{
-    DesyncContext, FakeOpts, FakePayload, Marker, Pos, Strategy, TtlSpec, Verdict, apply, effective_ttl, fake_payload,
-    presets, resolve_pos,
+    DesyncContext, FakeOpts, FakePayload, FakeTtl, Marker, Pos, Strategy, TtlSpec, Verdict, apply, effective_ttl,
+    fake_payload, fake_ttl, presets, resolve_pos,
 };
 use fastdpi_packet::{Packet, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
@@ -60,6 +60,45 @@ fn is_real(p: &Packet, original: &Packet) -> bool {
         && t.header_len == o.header_len
         && offset < original.payload().len()
         && p.payload() == &original.payload()[offset..offset + p.payload().len()]
+}
+
+/// What the server makes of `p`: the stream bytes it accepts and their
+/// offset in the original payload, or None when it drops the packet. A
+/// packet reaches the server when its TTL exceeds the hop count (with an
+/// unknown hop count: when it kept the original TTL); bytes before the
+/// stream start are trimmed as TCP does.
+fn server_view(p: &Packet, original: &Packet, hops: Option<u8>) -> Option<(usize, Vec<u8>)> {
+    let (t, o) = (p.tcp()?, original.tcp()?);
+    let reaches = match hops {
+        Some(h) => p.info().ttl > h,
+        None => p.info().ttl == original.info().ttl,
+    };
+    if !reaches || !p.verify_checksums() || !t.flags.ack() || t.header_len != o.header_len {
+        return None;
+    }
+    let rel = i64::from(t.seq.wrapping_sub(o.seq) as i32);
+    let payload = p.payload();
+    if rel + payload.len() as i64 <= 0 {
+        return None; // entirely before the window (badseq)
+    }
+    let skip = usize::try_from(-rel).unwrap_or(0);
+    Some((usize::try_from(rel).unwrap_or(0), payload[skip..].to_vec()))
+}
+
+/// Asserts the server would rebuild exactly the original payload from
+/// `parts`, and accept nothing else.
+fn assert_stream_preserved(parts: &[Packet], original: &Packet, hops: Option<u8>, what: &str) {
+    let real = original.payload();
+    let mut stream = vec![None; real.len()];
+    for p in parts {
+        if let Some((offset, bytes)) = server_view(p, original, hops) {
+            assert_eq!(real.get(offset..offset + bytes.len()), Some(&bytes[..]), "{what}: server accepts wrong data");
+            for (i, b) in bytes.into_iter().enumerate() {
+                stream[offset + i] = Some(b);
+            }
+        }
+    }
+    assert!(stream.iter().all(Option::is_some), "{what}: stream incomplete");
 }
 
 #[test]
@@ -216,7 +255,7 @@ fn ipfrag_fragments_the_first_real_packet() {
 #[test]
 fn every_tls_preset_preserves_the_stream() {
     let (packet, l7) = tls_case();
-    for hops in [None, Some(1), Some(30)] {
+    for hops in [None, Some(1), Some(2), Some(5), Some(12), Some(30)] {
         for strategy in presets::tls_candidates() {
             let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 7 };
             let parts = match apply(&strategy, &packet, &l7, &ctx) {
@@ -226,13 +265,8 @@ fn every_tls_preset_preserves_the_stream() {
             if strategy.actions.iter().any(|a| matches!(a, fastdpi_desync::Action::IpFrag(_))) {
                 continue; // fragments are covered by fastdpi-packet's reassembly tests
             }
-            let mut real: Vec<&Packet> = parts.iter().filter(|p| is_real(p, &packet)).collect();
-            real.sort_by_key(|p| p.tcp().unwrap().seq);
-            let stream: Vec<u8> = real.iter().flat_map(|p| p.payload().to_vec()).collect();
-            assert_eq!(stream, packet.payload(), "{strategy}");
-            for fake in parts.iter().filter(|p| !is_real(p, &packet)) {
-                assert!(fake.info().ttl >= 1);
-            }
+            assert_stream_preserved(&parts, &packet, hops, &format!("{strategy} (hops {hops:?})"));
+            assert!(parts.iter().all(|p| p.info().ttl >= 1));
         }
     }
 }
@@ -375,4 +409,135 @@ fn every_preset_plans_without_panicking() {
             }
         }
     }
+}
+
+fn plan_with(strategy: &str, packet: &Packet, l7: &L7, hops: Option<u8>) -> Vec<Packet> {
+    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99 };
+    match apply(&strategy.parse().unwrap(), packet, l7, &ctx) {
+        Verdict::Replace(packets) => packets,
+        other => panic!("{strategy}: expected Replace, got {other:?}"),
+    }
+}
+
+#[test]
+fn ttl_decisions() {
+    let auto = TtlSpec::AUTO;
+    assert_eq!(fake_ttl(auto, Some(12), 5), FakeTtl::Safe(11));
+    assert_eq!(fake_ttl(auto, Some(3), 5), FakeTtl::Safe(3), "ttl 3 dies at the third router");
+    assert_eq!(fake_ttl(auto, Some(2), 5), FakeTtl::Unsafe, "the minimum of 3 would reach the server");
+    assert_eq!(fake_ttl(auto, Some(1), 5), FakeTtl::Unsafe);
+    assert_eq!(fake_ttl(auto, Some(0), 5), FakeTtl::Unsafe);
+    assert_eq!(fake_ttl(auto, None, 5), FakeTtl::Unverified(5));
+    assert_eq!(fake_ttl(TtlSpec::Fixed(8), Some(6), 5), FakeTtl::Unsafe);
+    assert_eq!(fake_ttl(TtlSpec::Fixed(4), Some(6), 5), FakeTtl::Safe(4));
+    assert_eq!(fake_ttl(TtlSpec::Fixed(4), None, 5), FakeTtl::Unverified(4));
+}
+
+#[test]
+fn ttl_fakes_that_could_reach_the_server_get_badseq() {
+    let (packet, l7) = tls_case();
+    // Known, far server: the TTL alone fools it.
+    let fake = &plan_with("fake disorder(1)", &packet, &l7, Some(12))[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (11, SEQ));
+    // Server two hops away: no TTL can be trusted, the fake keeps the real
+    // TTL and is moved out of the window instead.
+    let fake = &plan_with("fake disorder(1)", &packet, &l7, Some(2))[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (TTL, SEQ - 10_000));
+    // Unknown distance: the guessed TTL gets badseq as a backup.
+    let fake = &plan_with("fake disorder(1)", &packet, &l7, None)[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (5, SEQ - 10_000));
+    // An explicit server-rejected method makes the backup unnecessary.
+    let fake = &plan_with("fake(fooling=ttl|badsum) disorder(1)", &packet, &l7, Some(2))[0];
+    assert_eq!(fake.tcp().unwrap().seq, SEQ);
+    assert!(!fake.verify_checksums());
+}
+
+#[test]
+fn badseq_is_not_trusted_for_huge_fakes() {
+    let payload = vec![b'x'; 12_000];
+    let packet = tcp(&payload);
+    let parts = plan_with(
+        &format!("fake(fooling=badseq, payload=hex:{}) split(1)", "00".repeat(20)),
+        &packet,
+        &L7::Unknown,
+        None,
+    );
+    assert_eq!(parts.len(), 3, "a small fake still works");
+    let parts = plan_with("fake(fooling=badseq, payload=zero) split(1)", &packet, &L7::Unknown, None);
+    assert_eq!(parts.len(), 2, "a 12000-byte badseq fake would overlap the window, so it is not sent");
+}
+
+#[test]
+fn ts_fooling_moves_the_timestamp_back() {
+    let hello = client_hello();
+    let l7 = L7::Tls(tls::parse_client_hello(&hello).unwrap());
+    let with_ts = TcpPacketBuilder::new(addr("10.0.0.2:50000"), addr("203.0.113.9:443"))
+        .seq(SEQ)
+        .ttl(TTL)
+        .options(vec![1, 1, 8, 10, 0, 0x10, 0, 0, 0, 0, 0, 1])
+        .payload(hello)
+        .build();
+    let parts = plan_with("fake(fooling=ts) split(1)", &with_ts, &l7, Some(12));
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].tcp_timestamp(), Some(0x0010_0000u32.wrapping_sub(600_000)));
+    assert!(parts[0].verify_checksums());
+    // Without timestamps on the connection the fake cannot be fooled.
+    let (packet, l7) = tls_case();
+    assert_eq!(plan_with("fake(fooling=ts) split(1)", &packet, &l7, Some(12)).len(), 2);
+}
+
+#[test]
+fn seqovl_prepends_decoy_bytes_before_the_window() {
+    let (packet, l7) = tls_case();
+    let parts = plan_with("split(1) seqovl(10)", &packet, &l7, Some(12));
+    assert_eq!(parts.len(), 2);
+    let first = &parts[0];
+    assert_eq!(first.tcp().unwrap().seq, SEQ - 10);
+    assert_eq!(first.payload().len(), 11);
+    assert_eq!(&first.payload()[..2], &[0x16, 0x03], "the overlap starts like a decoy TLS record");
+    assert_eq!(first.payload()[10], packet.payload()[0]);
+    assert_stream_preserved(&parts, &packet, Some(12), "seqovl");
+    // Combined with fakes, still intact.
+    let parts = plan_with("fake(fooling=badseq) split(sni+1) seqovl(336)", &packet, &l7, None);
+    assert_stream_preserved(&parts, &packet, None, "seqovl + fake");
+}
+
+#[test]
+fn seqovl_on_a_maximum_size_packet_is_skipped_not_a_panic() {
+    let packet = tcp(&vec![b'x'; 65_535 - 40]);
+    // The first segment keeps all but the last byte: no room for 1000 more.
+    let parts = plan_with("split(-1) seqovl(1000)", &packet, &L7::Unknown, None);
+    assert_eq!(parts[0].tcp().unwrap().seq, SEQ, "no room for the overlap");
+    assert_stream_preserved(&parts, &packet, None, "max size");
+}
+
+#[test]
+fn quic_fakes_are_decryptable_decoys() {
+    let initial = quic::build_fake_initial(1250, 3);
+    let packet = UdpPacketBuilder::new(addr("10.0.0.2:50000"), addr("203.0.113.9:443"))
+        .ttl(TTL)
+        .payload(initial.clone())
+        .build();
+    let l7 = fastdpi_proto::inspect(17, 443, &initial);
+    let parts = plan_with("fake(repeat=2)", &packet, &l7, Some(12));
+    let decoy = quic::parse_initial(parts[0].payload()).unwrap();
+    assert_eq!(decoy.sni.as_deref(), Some("www.google.com"));
+    assert_eq!(parts[0].payload().len(), initial.len());
+    assert_ne!(decoy.dcid, quic::parse_initial(&initial).map(|i| i.dcid).unwrap_or_default(), "own connection ID");
+    let parts = plan_with("fake(payload=sni:decoy.example)", &packet, &l7, Some(12));
+    assert_eq!(quic::parse_initial(parts[0].payload()).unwrap().sni.as_deref(), Some("decoy.example"));
+}
+
+#[test]
+fn fake_tls_modifications_reach_the_wire() {
+    let (packet, l7) = tls_case();
+    let parts = plan_with("fake(fooling=badseq, tlsmod=rndsni, tlsrec=sni) split(1)", &packet, &l7, None);
+    let fake = parts[0].payload();
+    let first_record = 5 + usize::from(u16::from_be_bytes([fake[3], fake[4]]));
+    assert_eq!(fake[first_record], 0x16, "split into two records");
+    let reassembled = tls::parse_client_hello(fake).unwrap();
+    let name = reassembled.sni.unwrap().host;
+    assert_eq!(name.len(), "www.google.com".len());
+    assert_ne!(name, "www.google.com");
+    assert_stream_preserved(&parts, &packet, None, "tls mods");
 }

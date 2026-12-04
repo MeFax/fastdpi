@@ -107,6 +107,13 @@ fn canonical_printing() {
         ("fake(ttl=auto:2:1:9)", "fake(ttl=auto:2:1:9)"),
         ("ipfrag(sni-3)", "ipfrag(sni-3)"),
         ("SPLIT(SNI+1)", "split(sni+1)"),
+        ("split(1) seqovl(336)", "split(1) seqovl(336)"),
+        ("fake(fooling=ts|badseq)", "fake(fooling=badseq|ts)"),
+        (
+            "fake(fooling=badseq, tlsmod=dupsid|rnd|rnd, tlsrec=sni)",
+            "fake(fooling=badseq, tlsmod=rnd|dupsid, tlsrec=sni)",
+        ),
+        ("fakeddisorder(1, tlsmod=padencap)", "fakeddisorder(1, tlsmod=padencap)"),
         ("", ""),
     ];
     for (input, expected) in cases {
@@ -131,7 +138,7 @@ fn printing_is_idempotent_for_presets() {
 #[test]
 fn preset_sizes_and_coverage() {
     let tls = presets::tls_candidates();
-    assert!((25..=40).contains(&tls.len()), "{} TLS candidates", tls.len());
+    assert!((25..=45).contains(&tls.len()), "{} TLS candidates", tls.len());
     let text: Vec<String> = tls.iter().map(ToString::to_string).collect();
     for needle in ["split(1)", "split(2)", "split(sni+1)", "split(midsni)", "disorder(1)", "ipfrag", "fakedsplit"] {
         assert!(text.iter().any(|t| t.contains(needle)), "missing {needle}");
@@ -195,6 +202,14 @@ fn argument_errors_point_at_the_argument() {
     assert!(error("fake(payload=sni:bad host)").1.contains("host name"));
     assert!(error(&format!("fake(payload=hex:{})", "00".repeat(1401))).1.contains("longer"));
     assert!(error("fake(payload=gzip)").1.contains("invalid fake payload"));
+    assert!(error("seqovl(10)").1.contains("needs a split"));
+    assert!(error("disorder(1) seqovl(10)").1.contains("needs a split"));
+    assert!(error("split(1) seqovl(0)").1.contains("between 1 and 1000"));
+    assert!(error("split(1) seqovl(5000)").1.contains("between 1 and 1000"));
+    assert!(error("split(1) seqovl(x)").1.contains("byte count"));
+    assert!(error("split(1) seqovl(1) seqovl(2)").1.contains("only one seqovl"));
+    assert!(error("fake(tlsmod=shiny)").1.contains("unknown tlsmod"));
+    assert!(error("fake(tlsrec=nowhere)").1.contains("unknown position"));
     assert!(error("(1)").1.contains("expected an action"));
     // Column in the message is 1-based for humans.
     let e = "split(1) frobnicate".parse::<Strategy>().unwrap_err();
