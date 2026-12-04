@@ -465,7 +465,9 @@ If a game still complains:
 - The data directory is read-only for standard users on purpose: edit
   profiles and plugins elevated. In the default data directory `state` and
   `logs` are not even readable without elevation. `--home` /
-  `FASTDPI_HOME` is passed to the elevated window explicitly.
+  `FASTDPI_HOME` is passed to the elevated window explicitly, and the
+  elevated engine trusts that folder as it is (see
+  [Links in the data directory](#links-in-the-data-directory)).
 - `fastdpi runs with administrator rights from a folder other accounts can
   change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
 
@@ -480,7 +482,8 @@ If a game still complains:
 | `fastdpi is already running in the background` (`run`, `service install`) | `fastdpi stop` first, or watch it with `fastdpi logs` |
 | `another fastdpi engine is already running` | Control it with `status` / `stop` |
 | `the running engine (fastdpi X) speaks protocol vN, this CLI speaks vM` | `fastdpi stop`, then `fastdpi on` (or restart the service) |
-| `the fastdpi engine is busy and did not accept the connection` | Try again in a moment |
+| `the fastdpi engine is busy and did not accept the connection`, or `lost the connection to the fastdpi engine` right after connecting | Try again in a moment. If it keeps happening to a standard account, another program is holding the main pipe's 32 connections; an elevated terminal, and the account that started the engine, use their own pipe and still get through (`fastdpi stop`) |
+| `the engine refused the connection: this account already has too many connections to the engine` | This account already holds 4 connections to the main pipe (other `fastdpi` windows, `status` loops, scripts): close some. Elevated terminals and the account that started the engine are not limited this way |
 | `the engine failed: ...` | WinDivert could not be opened: see the codes above, run `fastdpi doctor` |
 
 ### Links in the data directory
@@ -501,14 +504,38 @@ reparse point inside it.
   removed the same way. Everything gets Administrators as owner: other
   users may read the folder, but not `state` and `logs`. Each file is
   rewritten as a new file, so a program that opened it earlier no longer
-  reaches it. An already secure directory is left as it is.
+  reaches it. An already secure directory is left as it is. The folder is
+  the `ProgramData` Windows defines; `ProgramData` or `SystemDrive` set
+  in the environment do not move it.
+- **A directory another account could change is rebuilt**, because a
+  program keeps the access it opened a folder with after its permissions
+  change. That is the case when another account owns anything in it (it
+  created the folder before the first elevated start, say), when a folder
+  in it lets other accounts change it, or when an entry cannot even be
+  checked. A new folder next to it, `.fastdpi.fastdpi-new-<pid>-<n>`,
+  that only administrators can open, gets new folders and copies of the
+  files (links and second names of hard-linked files are left out, as
+  above); the old folder is renamed to `.fastdpi.fastdpi-old-<pid>-<n>`,
+  the new one takes its name and the old one is deleted: `rebuilt the
+  data directory X from new folders and files: another account owned part
+  of it or could change it, and handles opened there before no longer
+  reach it`. Windows does not rename a folder while anything in it is
+  open, so that is also how fastdpi knows no such handle is left.
 - **That fails and nothing starts** when the data directory itself, or a
   folder above it, is a link; when an entry is another kind of reparse
   point, such as a cloud-storage placeholder (`... is a reparse point (a
   placeholder or link of some kind) whose contents fastdpi cannot vouch
   for; replace it with a plain file or folder`); or when another program
   keeps a file open (`... is in use by another program (close
-  it, or restart Windows, and try again)`).
+  it, or restart Windows, and try again)`). A directory to rebuild fails
+  while a program has anything in it open: `X must be rebuilt because
+  another account owns part of it or could change it, but it, or
+  something in it, is in use by another program (close it, or restart
+  Windows, and try again)`. When that program is the WinDivert driver
+  loaded from its `driver` folder, the message says so: `fastdpi driver
+  unload` (or a restart) frees it. If the new folder cannot take the
+  name, the old one is put back: `cannot put the rebuilt data directory
+  in place of X: ...`; nothing is lost, and the next start tries again.
 - **Then every file is checked** before the engine gets it: `config.toml`,
   the profiles folder and every profile in it, the plugins and list files
   the profile names, the `state` folder and `learned.json`, and the `logs`
@@ -519,9 +546,17 @@ reparse point inside it.
   service, so is a file that other accounts can change. Switching profiles
   and `reload` go through the same checks. A linked `logs` folder only
   costs the log file: the engine starts without one.
-- **A `--home` directory** keeps the permissions you gave it (elevated
-  commands warn when other accounts can change it), but links are refused
-  there too.
+- **A `--home` directory** (or `FASTDPI_HOME`) keeps the permissions you
+  gave it and is neither locked down nor rebuilt: links are refused there
+  too, but an elevated `on`, `run` or `auto` loads its profiles and
+  plugins with administrator rights even when other accounts can change
+  them, with only a warning (`the data directory X can be changed by
+  other accounts ...`). `FASTDPI_HOME` set in your user environment
+  reaches the programs you elevate as well. The service only runs from a
+  `--home` directory that administrators alone can change, and whose
+  `state` and `logs` only they can read; create it from an elevated
+  terminal, so no other account ever had it open, since fastdpi does not
+  rebuild it.
 - Profile commands that read or write a user profile, `plugin new` and
   saving `config.toml` refuse links as well, for every user.
 

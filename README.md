@@ -91,21 +91,44 @@ rights, so keep it where only administrators can change it:
   registers it to run as SYSTEM. `fastdpi service uninstall` removes the
   service and the copy.
 - Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
-  which elevated commands restrict to administrators. Other users can read
+  which elevated commands restrict to administrators. It is the
+  `ProgramData` folder Windows defines: a `ProgramData` or `SystemDrive`
+  variable in your environment does not move it. Other users can read
   it, except `state` (learned hosts) and `logs`, which name the sites people
   visit and are readable by administrators only. Junctions and symbolic
   links in it are removed or refused, never followed (see
   [troubleshooting](docs/troubleshooting.md#links-in-the-data-directory)).
-  The engine loads `WinDivert.dll` and `WinDivert64.sys` only
+- Any user can create that folder before fastdpi first runs elevated, and
+  a program that opened it then keeps its access after the permissions
+  change. So when another account owns something in it, or could change
+  one of its folders, the elevated start rebuilds it: new folders and
+  files with the same contents take its place, and the old ones are
+  deleted, so a handle opened earlier only reaches the deleted copy.
+  Windows does not let a folder be replaced while a program has something
+  in it open, so the start then fails until that program closes or
+  Windows restarts.
+- The engine loads `WinDivert.dll` and `WinDivert64.sys` only
   if they match the pinned SHA-256 hashes and sit in a folder non-administrators
   cannot change; copies next to the executable in a user folder are ignored.
+- `--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
+  you choose, and elevated `on`, `run` and `auto` then load its profiles and
+  Lua plugins with administrator rights without locking it down: links are
+  refused there, but other accounts' write access only gets a warning.
+  `FASTDPI_HOME` in your user environment reaches the programs you elevate,
+  too. Only point them at a folder that nothing you do not trust can
+  change. `fastdpi service install` refuses a `--home` folder unless only
+  administrators can change it and read its `state` and `logs`; create it
+  from an elevated terminal, so that no other account ever had it open.
 - Every user signed in to the PC can see `status`. Seeing which hosts the
   engine handles (`logs`, and `learned` while it runs) and changing it
   (`on`, `off`, `toggle`, `use`, `reload`, `stop`, `learned --forget`,
   `driver unload`) takes an elevated terminal or the account that started
   it. Only SYSTEM and elevated administrators can create the control pipe,
   `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
-  checks who serves it before it believes an answer.
+  checks who serves it before it believes an answer. Those authorized
+  clients use a second pipe, `...\fastdpi-authorized`, which Windows opens
+  for nobody else, so other users cannot lock them out by opening many
+  connections; on the main pipe each account may hold 4 at once.
 
 ## Commands
 

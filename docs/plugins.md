@@ -586,8 +586,10 @@ discord.com failed with fake(ttl=auto) disorder(2) (connection reset by peer) fr
   [troubleshooting](troubleshooting.md#links-in-the-data-directory)).
 - **`--home` and `FASTDPI_HOME`.** A data directory chosen this way keeps the
   permissions you gave it, but links are refused there too. Elevated commands
-  warn when other accounts can change it, and `fastdpi service install` refuses to
-  install while that is true.
+  load its plugins with administrator rights and only warn when other accounts
+  can change them, so whoever can write there can run code as an administrator;
+  `fastdpi service install` refuses to install while that is true.
+  `FASTDPI_HOME` in your user environment reaches the programs you elevate.
 - **Logs name hosts.** Plugin log lines go to the engine log file under
   `<data dir>\logs`. In the default data directory only administrators can read
   it; in a `--home` directory, whoever its permissions allow. Log no more than you
