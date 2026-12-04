@@ -548,7 +548,7 @@ pub mod tests {
         fn forget(&self, host: Option<&str>) -> usize {
             let mut learned = lock(&self.learned);
             let before = learned.len();
-            learned.retain(|e| host.is_some_and(|h| h != e.host));
+            learned.retain(|e| host.is_some_and(|h| !fastdpi_policy::rules::forgets(h, &e.host)));
             before - learned.len()
         }
         fn subscribe(&self) -> Receiver<EngineEvent> {

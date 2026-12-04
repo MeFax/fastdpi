@@ -288,9 +288,15 @@ pub enum ListCommand {
 
 #[derive(Debug, Args)]
 pub struct LearnedArgs {
-    /// Forget a host (or everything with --all)
+    /// Forget a host, under every rule (or everything with --all); HOST#RULE
+    /// forgets only what was learned under that rule
     #[arg(long, value_name = "HOST")]
     pub forget: Option<String>,
+    /// With --forget: only the host's entry under this [[rules]] entry
+    /// (its name, or rules[N] for an unnamed rule)
+    #[arg(long, value_name = "RULE", requires = "forget")]
+    pub rule: Option<String>,
+    /// Forget everything learned for the profile
     #[arg(long, conflicts_with = "forget")]
     pub all: bool,
     /// Profile namespace (default: active / default profile)

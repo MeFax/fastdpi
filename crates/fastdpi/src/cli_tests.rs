@@ -218,6 +218,9 @@ fn learned_command() {
     let Command::Learned(args) = command(&["learned", "--all"]) else { panic!() };
     assert!(args.all);
     assert_eq!(parse_err(&["learned", "--forget", "a.com", "--all"]), ErrorKind::ArgumentConflict);
+    let Command::Learned(args) = command(&["learned", "--forget", "a.com", "--rule", "discord"]) else { panic!() };
+    assert_eq!(args.rule.as_deref(), Some("discord"));
+    assert_eq!(parse_err(&["learned", "--rule", "discord"]), ErrorKind::MissingRequiredArgument);
 }
 
 #[test]

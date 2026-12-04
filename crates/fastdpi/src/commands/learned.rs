@@ -6,14 +6,47 @@ use crate::ctx::Ctx;
 use crate::error::Failure;
 use crate::ipc::{Request, Response};
 use crate::ui::{self, Tone};
+use fastdpi_policy::rules::{KEY_SEPARATOR, host_of, rule_of};
 use fastdpi_policy::{LearnedEntry, LearnedStore};
+
+/// What `--forget HOST [--rule RULE]` names: the host (with its entries
+/// under every rule), or `host#rule`, one rule's entry. The host part may
+/// be a URL; `HOST#RULE` spells the rule as `--rule` does.
+pub fn forget_target(input: &str, rule: Option<&str>) -> anyhow::Result<String> {
+    let (host_input, key_rule) = match input.split_once(KEY_SEPARATOR) {
+        Some((host, rule)) => (host, Some(rule.trim())),
+        None => (input, None),
+    };
+    let rule = match (key_rule, rule.map(str::trim)) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(Failure::usage(format!("'{input}' names rule '{a}', but --rule says '{b}'")).into());
+        }
+        (a, b) => a.or(b),
+    };
+    if rule.is_some_and(|r| r.is_empty() || r.contains(char::is_whitespace) || r.contains(KEY_SEPARATOR)) {
+        return Err(Failure::usage(format!("'{}' is not a rule name", rule.unwrap_or_default()))
+            .hint("use the rule's name, or rules[N] for an unnamed rule, as `fastdpi learned` shows it")
+            .into());
+    }
+    let host = fastdpi_hostlist::normalize_host_input(host_input)
+        .ok_or_else(|| Failure::usage(format!("'{host_input}' is not a host name")))?;
+    Ok(match rule {
+        Some(rule) => format!("{host}{KEY_SEPARATOR}{rule}"),
+        None => host,
+    })
+}
+
+/// `discord.com`, or `discord.com under rule discord`.
+fn describe_target(target: &str) -> String {
+    match rule_of(target) {
+        Some(rule) => format!("{} under rule {rule}", host_of(target)),
+        None => target.to_string(),
+    }
+}
 
 pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     let forget_host = match &args.forget {
-        Some(input) => Some(
-            fastdpi_hostlist::normalize_host_input(input)
-                .ok_or_else(|| Failure::usage(format!("'{input}' is not a host name")))?,
-        ),
+        Some(input) => Some(forget_target(input, args.rule.as_deref())?),
         None => None,
     };
     let forgetting = forget_host.is_some() || args.all;
@@ -73,14 +106,14 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     })?;
     if forgetting {
         let removed = match &forget_host {
-            Some(host) => usize::from(store.remove(host)),
+            Some(target) => store.forget(target),
             None => store.clear(),
         };
         if removed > 0 {
             store.save()?;
         }
-        if let (Some(host), 0) = (&forget_host, removed) {
-            ui::note(format!("nothing learned about {host} in profile {profile}"));
+        if let (Some(target), 0) = (&forget_host, removed) {
+            ui::note(format!("nothing learned about {} in profile {profile}", describe_target(target)));
         } else {
             let what = if removed == 1 { "entry" } else { "entries" };
             ui::success(format!("forgot {removed} learned {what} of profile {profile}"));
@@ -90,9 +123,22 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     print_entries(ctx, &profile, &store.entries(), false)
 }
 
+/// An entry for `--json`: `host` is the plain host name, `rule` the
+/// `[[rules]]` entry it was learned under (null for the profile-level
+/// chains) and `key` the learning key (`host#rule`), as `--forget` takes it.
+fn entry_json(entry: &LearnedEntry) -> serde_json::Value {
+    let mut value = serde_json::to_value(entry).unwrap_or_default();
+    if let Some(map) = value.as_object_mut() {
+        map.insert("host".into(), host_of(&entry.host).into());
+        map.insert("rule".into(), rule_of(&entry.host).into());
+        map.insert("key".into(), entry.host.clone().into());
+    }
+    value
+}
+
 fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool) -> anyhow::Result<u8> {
     if ctx.json() {
-        ui::print_json(entries)?;
+        ui::print_json(&entries.iter().map(entry_json).collect::<Vec<_>>())?;
         return Ok(0);
     }
     let source = if live { "running engine" } else { "state file" };
@@ -100,11 +146,23 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
         ui::note(format!("nothing learned yet for profile {profile} ({source})"));
         return Ok(0);
     }
-    let mut table =
-        ui::table(["Host", "Level", "Auto-listed", "Successes", "Failures", "Last success", "Last failure"]);
+    // The rule column only when some level indexes a rule's chain.
+    let rules = entries.iter().any(|e| rule_of(&e.host).is_some());
+    let mut header = vec!["Host"];
+    if rules {
+        header.push("Rule");
+    }
+    header.extend(["Level", "Auto-listed", "Successes", "Failures", "Last success", "Last failure"]);
+    let mut table = ui::table(header);
     for e in entries {
-        table.add_row(vec![
-            ui::cell(&e.host, Tone::Plain),
+        let mut row = vec![ui::cell(host_of(&e.host), Tone::Plain)];
+        if rules {
+            row.push(match rule_of(&e.host) {
+                Some(rule) => ui::cell(rule, Tone::Info),
+                None => ui::cell("-", Tone::Dim),
+            });
+        }
+        row.extend([
             ui::cell(e.level, if e.level > 0 { Tone::Warn } else { Tone::Plain }),
             ui::cell(if e.auto_listed { "yes" } else { "no" }, if e.auto_listed { Tone::Info } else { Tone::Dim }),
             ui::cell(e.successes, Tone::Ok),
@@ -112,11 +170,18 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
             ui::cell(ui::ago(e.last_success), Tone::Plain),
             ui::cell(ui::ago(e.last_failure), Tone::Plain),
         ]);
+        table.add_row(row);
     }
     println!("{table}");
-    ui::tip(format!(
+    let mut tip = format!(
         "profile {profile} ({source}) · level = position in the strategy chain · forget with `fastdpi learned --forget HOST`"
-    ));
+    );
+    if rules {
+        tip.push_str(
+            " (every rule) or `--forget HOST --rule RULE`; a rule's level indexes its own chain, `-` the profile's",
+        );
+    }
+    ui::tip(tip);
     Ok(0)
 }
 
@@ -127,7 +192,76 @@ mod tests {
     use crate::server::{Backend, ControlServer};
 
     fn args(forget: Option<&str>, all: bool, profile: Option<&str>) -> LearnedArgs {
-        LearnedArgs { forget: forget.map(str::to_string), all, profile: profile.map(str::to_string) }
+        LearnedArgs { forget: forget.map(str::to_string), rule: None, all, profile: profile.map(str::to_string) }
+    }
+
+    fn entry(key: &str) -> LearnedEntry {
+        LearnedEntry {
+            host: key.into(),
+            level: 1,
+            auto_listed: false,
+            successes: 1,
+            failures: 0,
+            last_success: Some(1),
+            last_failure: None,
+            updated: 1,
+        }
+    }
+
+    #[test]
+    fn forget_targets() {
+        assert_eq!(forget_target("https://Discord.com/app", None).unwrap(), "discord.com");
+        assert_eq!(forget_target("discord.com", Some("discord")).unwrap(), "discord.com#discord");
+        assert_eq!(forget_target("Discord.com#rules[1]", None).unwrap(), "discord.com#rules[1]");
+        assert_eq!(forget_target("discord.com#discord", Some("discord")).unwrap(), "discord.com#discord");
+        for (input, rule) in [
+            ("discord.com#discord", Some("roblox")),
+            ("discord.com#", None),
+            ("discord.com", Some("two words")),
+            ("not a host", None),
+        ] {
+            let err = forget_target(input, rule).unwrap_err();
+            assert_eq!(crate::error::report(&err).code, crate::error::EXIT_USAGE, "{input} {rule:?}");
+        }
+    }
+
+    #[test]
+    fn json_entries_split_the_key() {
+        let value = entry_json(&entry("discord.com#discord"));
+        assert_eq!(value["host"], "discord.com");
+        assert_eq!(value["rule"], "discord");
+        assert_eq!(value["key"], "discord.com#discord");
+        assert_eq!(value["level"], 1);
+        let value = entry_json(&entry("a.example"));
+        assert_eq!(
+            (&value["host"], &value["rule"], &value["key"]),
+            (&"a.example".into(), &serde_json::Value::Null, &"a.example".into())
+        );
+    }
+
+    #[test]
+    fn forgetting_offline_covers_rule_entries() {
+        let home = temp_home("learned-rules");
+        let ctx = test_ctx(&home, &unique_pipe());
+        let path = ctx.paths.learned_file();
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        for key in ["a.example", "a.example#discord", "a.example#rules[1]", "b.example#discord"] {
+            store.upsert(entry(key));
+        }
+        store.save().unwrap();
+        let keys = || -> Vec<String> {
+            LearnedStore::load(&path, "default").unwrap().entries().into_iter().map(|e| e.host).collect()
+        };
+
+        assert_eq!(learned(&ctx, args(None, false, None)).unwrap(), 0);
+        let one_rule = LearnedArgs { rule: Some("rules[1]".into()), ..args(Some("a.example"), false, None) };
+        assert_eq!(learned(&ctx, one_rule).unwrap(), 0);
+        assert_eq!(keys(), ["a.example", "a.example#discord", "b.example#discord"]);
+        assert_eq!(learned(&ctx, args(Some("A.example"), false, None)).unwrap(), 0);
+        assert_eq!(keys(), ["b.example#discord"]);
+        assert_eq!(learned(&ctx, args(Some("b.example#discord"), false, None)).unwrap(), 0);
+        assert!(keys().is_empty());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
