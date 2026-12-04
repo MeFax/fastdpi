@@ -1,0 +1,489 @@
+# Troubleshooting
+
+Symptom, cause, fix. Commands that change the running engine need an
+elevated terminal or the account that started it (see
+[Elevation and UAC](#elevation-and-uac)).
+
+## First steps
+
+1. `fastdpi doctor`: elevation, driver, data directory, config, default
+   profile, engine and other DPI tools. Fix every failure first.
+2. `fastdpi check SITE`: how the site is blocked. No admin rights needed.
+3. `fastdpi status`: is the engine on, and are the counters moving?
+4. `fastdpi logs`: live events while you open the site in a browser.
+5. `fastdpi list match HOST`: is the host targeted by the profile?
+6. `fastdpi learned`: which strategy level auto mode uses for the host.
+
+## Diagnosing a site: `fastdpi check`
+
+`check` runs as a normal user and never starts the engine. Per domain it:
+
+1. **Resolves three ways in parallel**: the system resolver; DNS-over-HTTPS
+   addressed by IP (`https://1.1.1.1/dns-query`, then `https://8.8.8.8/resolve`);
+   and plain DNS to `--alt-dns` (default `77.88.8.8:1253`). Probes go to a
+   trusted address (DoH first, then the alternative resolver, the system
+   resolver last), IPv4 first; private and bogon addresses (`0.0.0.0`,
+   `127.x`, `10.x`, `100.64/10`, ...) are never probed.
+2. **Decides whether DNS is poisoned**: the system resolver answers NXDOMAIN,
+   nothing, or only bogons while a trusted resolver has a real IPv4 address.
+   A system answer that merely differs (common with CDNs) counts only when
+   TLS to the system address fails and TLS to the trusted address works.
+3. **Probes TLS** on port 443: a full handshake with SNI = the domain, real
+   certificate checks and ALPN `h2`/`http/1.1`.
+4. **Probes HTTP** on port 80 with `--http`: HTTP 451, a 3xx redirect to
+   another domain, or known block-page text (Turkish BTK, Roskomnadzor,
+   Iran, generic "has been blocked" wording) is a block page.
+
+| Label | JSON `blocking` | What the probes saw | What to do |
+|---|---|---|---|
+| `reachable` | `none` | Handshake worked, DNS is clean | Nothing blocked from here; see [below](#when-check-and-the-browser-disagree) |
+| `DNS poisoning` | `dns` | System DNS is tampered with; the real address works | A profile with `[dns] mode = "redirect"` (for example `turkey`) |
+| `DPI: TLS reset` | `sni-reset` | Reset or closed (RST or FIN) after the ClientHello | `fastdpi auto DOMAIN` |
+| `DPI: TLS blackhole` | `sni-blackhole` | TCP connected, no TLS answer before the timeout | `fastdpi auto DOMAIN`; strategies with fakes usually help |
+| `IP block` | `ip` | TCP connect refused, failed or timed out | fastdpi cannot help: a VPN or proxy is needed (or the site is down) |
+| `HTTP block page` | `http-block-page` | TLS worked, plain HTTP got a block page | Enable the `http` rule (`hostcase`, `hostspace`, `split(host+1)`); `fastdpi auto --protocol http` |
+| `unknown` | `unknown` | No usable address, a TLS alert, a certificate error, another error | Check the connection; retry with a longer `--timeout` |
+
+A TLS failure wins over the HTTP result. When DNS is poisoned as well, a
+second advice line says to enable DNS redirect too; when DoH says the name
+does not exist, `check` asks you to check the spelling. A certificate error
+means something answered in the server's place (a possible man-in-the-middle
+or block page). `IP block` also covers a plain outage.
+
+```text
+✗ discord.com  DPI: TLS reset
+    DNS   system 162.159.137.232 · DoH 162.159.137.232, 162.159.135.232 +4 · alt ...
+    TLS   connection reset (162.159.137.232:443, 31 ms)
+    → DPI resets TLS connections that name discord.com. fastdpi can bypass this: ...
+```
+
+The DNS line shows up to two addresses per resolver (`+N` more),
+`NXDOMAIN`, `failed (...)` or `skipped`, and `poisoned` per step 2.
+`TLS not probed (no usable address)` means no resolver produced a public
+address. Several domains end with `N of M domains look blocked` (`unknown`
+counts). `check` exits 0 whatever the verdicts; use `--json` in scripts.
+
+| Flag | Meaning |
+|---|---|
+| `DOMAINS...` | Domains or URLs (`https://discord.com/app` becomes `discord.com`) |
+| `-l, --list NAME` | Also every host of a built-in list, a list in `<data dir>\lists`, or a file (`*.x` and `=x` become `x`) |
+| `--timeout SECS` | Per-step timeout, default 5 |
+| `--http` | Also probe plain HTTP on port 80 |
+| `--alt-dns IP:PORT` | Alternative resolver, default `77.88.8.8:1253`; a bare IP means port 53; `off` disables it |
+
+### When check and the browser disagree
+
+- **The engine is on.** `check` does not turn it off, so with a global scope
+  its connections to targeted hosts are desynced like any program's, and its
+  system DNS lookup may be redirected: that verifies a bypass. Run
+  `fastdpi off` first to see the raw blocking.
+- **Hello size.** `check` sends rustls's small ClientHello; browsers send
+  post-quantum hellos of about 2 KB over two TCP segments, which some DPI
+  boxes treat differently. `fastdpi auto` probes with a browser-sized hello
+  (2015 bytes), so trust its baseline for browsers.
+- **Redirects with `--http`.** Any redirect to a different domain (compared
+  by the last two labels) is reported as a block page, so a short-link
+  domain that sends plain HTTP elsewhere shows `HTTP block page`. Read the
+  `redirect to ...` target before acting on it.
+
+## Checking the setup: `fastdpi doctor`
+
+One line per check, a hint below problems. `doctor` exits 1 when any check
+fails, prints the engine log path if the file exists, and supports `--json`.
+
+| Check | Warning or failure | Fix |
+|---|---|---|
+| `elevation` | Warning: not elevated | Fine for `check` and `status`; `on`, `run` and `auto` ask for rights |
+| `install location` | Warning: other accounts can change the running `fastdpi.exe` | Move it to `%ProgramFiles%\fastdpi`, or `fastdpi service install` |
+| `windivert` | Warning: the engine will not load the files in a folder (reason given) | `fastdpi driver install` from an elevated terminal |
+| `windivert` | Failure: driver files not found | `fastdpi driver install`, or just `fastdpi on` |
+| `driver service` | Warning: state unknown (Windows error shown) | `not installed yet` is normal before the first start |
+| `fastdpi service` | Failure: the service runs a binary other accounts can change | `fastdpi service uninstall`, then `service install` (elevated) |
+| `data directory` | Warning: missing, or read-only for this user | Normal: `on`, `run` and `driver install` create it; only administrators change it |
+| `data directory` | Failure: not writable while elevated | Check the folder's permissions |
+| `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
+| `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
+| `engine` | Warning: not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on` |
+| `conflicts` | Warning: `also running: goodbyedpi.exe (pid N)` | Stop the other tool: two tools rewriting the same packets break each other |
+
+`conflicts` matches `goodbyedpi.exe`, `winws.exe` (zapret) and any process
+whose name starts with `zapret` or `spoofdpi`. A different WinDivert version
+loaded by another tool also shows up as WinDivert code 654 (see below). The
+`engine` line is ok whenever the engine answers, even if its detail ends in
+`failed`; `fastdpi status` shows the error then.
+
+## Finding a strategy: `fastdpi auto`
+
+`auto` validates its arguments, then (from a terminal that is not elevated)
+continues in a new elevated window. It installs the driver if needed, turns
+a running background engine off for the duration and back on afterwards,
+and starts a private engine that touches only the tuner's own connections,
+without plugins, the anti-cheat guard, or saved learning.
+
+1. Each domain is resolved once (DoH, then `77.88.8.8:1253`, then the
+   system resolver); domains that do not resolve are skipped.
+2. **Baseline** (`Without bypass:`): domains that already work are left
+   out; if all work, nothing is tuned.
+3. **Candidates**, from the least invasive (plain splits and disorders)
+   through fakes the server rejects, TTL-limited fakes and faked splits to
+   IP fragmentation. Each blocked domain is probed `--attempts` times and a
+   candidate passes only if every probe succeeds. TLS probes send a
+   browser-sized ClientHello and count a ServerHello as success; HTTP
+   probes use the block-page rules of `check`.
+4. By default the run stops at the first passing candidate, and drops a
+   candidate at its first failed probe. The best is the passing candidate
+   with the lowest average latency; up to three runners-up are kept.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `DOMAINS...` | `discord.com youtube.com` | Domains that must become reachable |
+| `--protocol tls\|http` | `tls` | Tune HTTPS or plain HTTP |
+| `--full` | off | Run every probe of every candidate |
+| `--attempts N` | 2 | Probes per domain per candidate (all must pass) |
+| `--timeout SECS` | 4 | Per-probe timeout |
+| `--save-as NAME` | `auto` | Profile to save; built-in names are refused |
+| `--base NAME` | `default` | Profile the result is based on |
+| `--dry-run` | off | Report only, save nothing |
+| `--apply` | off | Switch the running engine to the saved profile |
+
+**Output.** One line per candidate, `[ 3/N] strategy`, a mark per probe and
+`k/n`: passed probes out of blocked domains times attempts (most lines stop
+after one mark because of the early drop). A table of `Passed` and
+`Avg latency` follows, then `best strategy: ...` and, with `--full`,
+`also working: ...`. Ctrl+C stops without saving (exit 130).
+
+**What it saves.** `<data dir>\profiles\<save-as>.toml`: a complete copy of
+the base (no `extends`, so later changes to the base do not reach it),
+described as `Auto-tuned for ... (base: ...)`. The winner becomes the
+`[tls]` (or `[http]`) strategy; the fallback chain holds the runners-up,
+then the base's own chain, without duplicates. Use it with
+`fastdpi on -p auto` or `fastdpi use auto`.
+
+The result goes to the profile-level chain only. If the base has `[[rules]]`
+(`turkey` does, for Discord and Roblox), hosts a rule matches keep that
+rule's chain: `fastdpi auto discord.com --base turkey` does not change what
+discord.com uses. Copy the winner into the rule's `tls.strategy` in your
+own profile, or tune with a base without rules.
+
+**When nothing works** (`no candidate unblocked every domain`, exit 1):
+
+- `fastdpi check DOMAIN`: no strategy fixes an `IP block`.
+- Tune one domain at a time: a candidate must unblock every domain at once,
+  and services often need different strategies. Give each its own
+  `[[rules]]` entry ([profiles.md](profiles.md)).
+- `--full` shows which candidates came close (`k/n` above zero).
+- Raise `--timeout` on slow or lossy links.
+- Stop other DPI tools and VPNs: `auto` measures the path traffic takes now.
+- `the engine could not apply the candidate strategies` means the tuner's
+  own engine failed, not the strategies: run `fastdpi doctor`.
+
+## Engine state, events and logs
+
+`fastdpi status` shows the state (`on`, `off`, `paused (reason)`,
+`failed: error`, `stopped`), profile, uptime and PID, then:
+
+- `traffic`: packets diverted to the engine; first flights `desynced`,
+  `passed` unchanged or `dropped` on purpose (QUIC blocking, plugins);
+  `fakes` sent.
+- `protocols`: first flights per protocol (QUIC per datagram), DNS queries
+  redirected.
+- `auto`: successes, failures, escalations, learned hosts, tracked flows;
+  then errors (when non-zero), plugins and the WinDivert DLL in use.
+
+`status --json` adds `reassembled`, `hold_timeouts`, `passive_dropped`,
+`deescalations` and `unlisted`. If `desynced` stays at 0 while you load a
+blocked site, see [A site is not targeted](#a-site-is-not-targeted).
+
+`fastdpi logs` streams live events; `--kind a,b` filters, `--json` prints
+JSON lines. The stream is lossy: a slow terminal misses events rather than
+slowing traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
+
+| Kind | Meaning |
+|---|---|
+| `desync` | A first flight was rewritten: `N packets, K fake` |
+| `drop` | A packet was dropped on purpose (QUIC block, a plugin) |
+| `dns-redirect` | `query sent to IP:PORT` (the upstream) |
+| `success` | The server answered: `handshake completed` |
+| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect |
+| `escalated` | The host moved up its chain: `level 0 -> 1` |
+| `auto-listed` | A host outside the target lists failed and is now targeted |
+| `deescalated` | `level 2 -> 1 after a quiet period` |
+| `unlisted` | An auto-listed host `left the automatic host list` |
+| `enabled`, `disabled` | Interception on or off (`on`, `off`, `toggle`, hotkey) |
+| `paused`, `resumed` | Anti-cheat pause (`anti-cheat: X is running`) and its end |
+| `reloaded` | The profile was re-read or switched |
+| `plugin-error` | A plugin returned an invalid strategy; the policy's decision is kept |
+| `error` | The engine could not open its WinDivert handles |
+
+`success`, `failure`, `escalated` and `auto-listed` name the plain host;
+`deescalated` and `unlisted` name the learning key (`host#rule` under a rule).
+
+**Foreground mode.** `fastdpi run [-p NAME | --profile-file FILE]` prints
+every event and start-up errors in the terminal; it refuses to start while a
+background engine runs. `--no-plugins` rules plugins out, `--compact` hides
+`success` events. `--strategy DSL` forces one strategy on every diverted TLS
+and HTTP first flight in scope, whatever the target lists, exclusions and
+rules say, and drops diverted QUIC. Ctrl+C prints a counter summary.
+
+**Log file.** The background engine, the service and an elevated `run`
+write `<data dir>\logs\fastdpi.log` (default `C:\ProgramData\fastdpi\logs`),
+rotated at 5 MiB into `.1` to `.3`. In `config.toml`, `log-to-file = false`
+turns it off and `log-level` sets the filter (default `info`; a tracing
+filter such as `fastdpi_engine=debug` works). `-v` sets debug and `-vv`
+trace for console and file; `fastdpi on -v` passes it to the daemon.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success (`check` exits 0 whatever its verdicts) |
+| 1 | Error; `doctor` found a failure; `auto` found no working candidate |
+| 2 | Usage error: bad flags, a name that is not a domain, an unknown event kind |
+| 3 | A control command found no running engine |
+| 130 | `auto` interrupted with Ctrl+C |
+
+## Auto mode and learned state
+
+A host's **level** is its position in `[strategy, fallback...]`; 0 is the
+primary strategy. A failure is a reset before the ServerHello
+(`auto.reset-is-failure`), a retransmitted ClientHello
+(`auto.retransmit-is-failure`), no answer within 5 seconds, or for plain
+HTTP a 451 or block-page redirect. A success resets the failure count.
+
+- **Escalated**: `auto.fail-threshold` (2) failures within `auto.window`
+  (120 s) move the host one level up, up to the end of the chain.
+- **Auto-listed**: with `targets.auto-hostlist`, a host that is not targeted
+  but fails the same way becomes targeted at level 0. Redirects alone never
+  list a host.
+- **Decay**: after `auto.decay-after` (a day) without failures and with
+  `auto.decay-successes` (3) successes, the level drops by one. A failure at
+  the lower level returns at once (logged as `escalated`) and doubles the
+  next wait, up to 16 times. Auto-listed hosts are `unlisted` after
+  `auto.hostlist-expire` (30 days) without failures; one failure in the
+  following period lists them again. Entries unseen for `auto.forget-after`
+  (90 days) are deleted without an event.
+
+A host stuck at the last level fails with the whole chain: run
+`fastdpi auto HOST`, or add strategies to the chain.
+
+`fastdpi learned [-p PROFILE]` shows Host, Level, Auto-listed, Successes,
+Failures, Last success and Last failure: from the running engine if it uses
+that profile, else from `<data dir>\state\learned.json` (kept per profile;
+with `auto.learn` on, saved every 30 seconds and at shutdown). An unreadable
+state file is renamed to `learned.json.corrupt` and learning starts fresh.
+
+**Rules.** A host matched by a `[[rules]]` entry is learned as `host#rule`,
+for example `discord.com#discord` (`cdn.example#rules[2]` for an unnamed
+rule). Its levels index the rule's chain, and a level learned under one
+rule is never applied to another chain. A host that a profile edit moves
+to another rule starts at level 0 there; the old entry fades out through
+`auto.forget-after`.
+
+**Forgetting.** `learned --forget HOST` or `--all` (elevated, or the account
+that started the engine):
+
+- With the engine running that profile, `--forget HOST` removes the plain
+  entry and every `HOST#rule` entry.
+- With no engine running, it removes only the plain entry; use `--all`, or
+  forget while the engine runs, to drop `HOST#rule` entries.
+- For a profile other than the running one it is refused: stop the engine
+  or `fastdpi use` that profile first.
+
+## The WinDivert driver and antivirus
+
+The engine runs elevated, so it loads `WinDivert.dll` and `WinDivert64.sys`
+2.2.2 only when both match pinned SHA-256 hashes and no account other than
+SYSTEM, Administrators and TrustedInstaller can change them or any folder
+above them. It searches `FASTDPI_WINDIVERT_DIR`, the folder of
+`fastdpi.exe`, its `driver` subfolder, then `<data dir>\driver`.
+`fastdpi driver status` lists each folder and, for refused files, why:
+`not limited to administrators: ...`,
+`... is not the pinned WinDivert 2.2.2 release`, `cannot be checked: ...`.
+
+| Pinned file | SHA-256 |
+|---|---|
+| `WinDivert-2.2.2-A.zip` | `63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15` |
+| `x64/WinDivert.dll` | `c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2` |
+| `x64/WinDivert64.sys` | `8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2` |
+
+**Defender or an antivirus flagged the files.** Any program can use
+WinDivert to modify traffic, so security products call it "potentially
+unwanted". fastdpi keeps the download in memory, never as a zip on disk. If
+the files are quarantined, restore and allow them, then run
+`fastdpi driver status`; or download
+`https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip`
+yourself and run `fastdpi driver install --from-zip FILE` (its hash is
+verified). Downloads honour `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
+
+| Command | What it does |
+|---|---|
+| `driver status` | Searched folders, the one in use, the kernel service state (any user) |
+| `driver install [--from-zip ZIP]` | Download or extract, and verify, into `<data dir>\driver` (elevated) |
+| `driver unload` | Stop the kernel driver; a running engine is turned off first (elevated) |
+| `driver remove` | Delete the files; refused while the engine runs (elevated) |
+
+If the engine cannot open WinDivert, the error reads
+`WinDivertOpen failed (code N): hint`:
+
+| Code | Cause |
+|---|---|
+| 2, 3 | `WinDivert64.sys` is not next to `WinDivert.dll`: `fastdpi driver install` |
+| 5 | Administrator rights are missing |
+| 577 | Windows rejected the driver signature (Secure Boot policy, test signing, or no SHA-2 code signing support) |
+| 654 | A previous WinDivert instance is still unloading, or another version is loaded: retry, stop other tools, or reboot |
+| 1058, 1060 | The WinDivert driver service is disabled, or not installed |
+| 1072 | The service is marked for deletion: close programs that use WinDivert, or reboot |
+| 1275 | Windows blocked the driver: the vulnerable driver blocklist, an anti-cheat, or security software |
+| 1753 | The Base Filtering Engine (BFE) service is not running |
+
+`driver unload` fails with `cannot stop the WinDivert driver` while another
+program (GoodbyeDPI, zapret, ...) holds the driver.
+
+## Anti-cheat and games
+
+With `[anticheat] mode = "pause"` (the default) the engine checks running
+processes every 2 seconds. When one matches `processes` (case-insensitive;
+a trailing `*` matches a prefix) it closes its handles, so traffic flows
+untouched, stops the WinDivert driver when `unload-driver` is true (the
+default), and reports `paused` (`anti-cheat: X is running`). It resumes
+`resume-delay` seconds (default 10) after the last match exits; reopening
+the handles loads the driver again.
+
+The default `processes`: `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`,
+`BEService.exe`, `BEService_x64.exe`, `EAAntiCheat.GameService.exe`,
+`VALORANT-Win64-Shipping.exe`, `League of Legends.exe`, `FACEIT.exe`,
+`GameMon.des`, `GameMon64.des`, `xxd-0.xem`, `SGuard64.exe`. Only processes
+that run while a protected game runs belong there: Vanguard's `vgc.exe` may
+run all the time, so it is left out. The `game-safe` profile limits the
+scope to browsers and `Discord*`, turns voice off and waits 30 seconds
+before resuming.
+
+If a game still complains:
+
+- Look at `fastdpi status` while it runs. Not `paused`? Add its anti-cheat
+  executable to `processes` in your own profile. Arrays replace inherited
+  ones, so start from the list in `fastdpi profile show default`, then
+  `fastdpi reload`.
+- The pause starts only after a listed process appears. If the anti-cheat
+  objects earlier, run `fastdpi off --unload` before the game and
+  `fastdpi on` after it.
+- Use `game-safe`, or `scope.mode = "apps"`, so the game's own traffic is
+  never touched.
+- `fastdpi auto` does not watch for games: do not tune while one runs.
+
+## Common problems
+
+### Elevation and UAC
+
+- `on` starts the engine through UAC in a hidden window; `run` and `auto`
+  continue in a new elevated window that waits for Enter at the end and
+  passes back its exit code (`the elevated window exited with code N`).
+  Declining UAC gives `the elevation prompt was declined`.
+- `driver install|unload|remove` and `service install` need an elevated
+  terminal: `administrator privileges are required to ...`.
+- `permission denied: only an elevated (administrator) process or the
+  account that started the engine can change it`: `on`, `off`, `toggle`,
+  `use`, `reload`, `stop`, `learned --forget` or `driver unload` came from
+  another account. `status` and `logs` work for everyone.
+- The data directory is read-only for standard users on purpose: edit
+  profiles and plugins elevated. `--home` / `FASTDPI_HOME` is passed to the
+  elevated window explicitly.
+- `fastdpi runs with administrator rights from a folder other accounts can
+  change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
+
+### Control commands fail
+
+| Message | Fix |
+|---|---|
+| `fastdpi is not running` (exit 3) | `fastdpi on` |
+| `the engine failed to start: ...`, `the engine exited while starting`, `the engine did not answer within 20s` | Read `<data dir>\logs`, or start with `fastdpi run` to see errors directly |
+| `fastdpi is already running in the background` (`run`, `service install`) | `fastdpi stop` first, or watch it with `fastdpi logs` |
+| `another fastdpi engine is already running` | Control it with `status` / `stop` |
+| `the running engine (fastdpi X) speaks protocol vN, this CLI speaks vM` | `fastdpi stop`, then `fastdpi on` (or restart the service) |
+| `the fastdpi engine is busy and did not accept the connection` | Try again in a moment |
+| `the engine failed: ...` | WinDivert could not be opened: see the codes above, run `fastdpi doctor` |
+
+### A profile or list does not load
+
+Validation errors name the field: `tls.fallback[1]: ...`,
+`rules[1].tls.fallback[0]: ...`, `rules[0].ips[2]: ...`,
+`dns.upstream: must be an IPv4 address; use upstream-v6 for IPv6`,
+`rules[2]: the rule matches nothing: give it lists, domains, ips or ip-lists`.
+Unknown keys are rejected, so a typo shows as `invalid TOML in ...`.
+Built-in profiles are read-only: `fastdpi profile new my-turkey --from turkey`.
+Check with `fastdpi profile validate NAME|FILE`, apply with `fastdpi reload`.
+An invalid `config.toml` fails the commands that read it, with the hint
+`fix or delete <path> to use the defaults`.
+
+User lists live in `<data dir>\lists`; profiles name them by file name
+(`.txt` added when there is no extension) or absolute path. `profile
+validate` and `doctor` do not open list files, so a missing one first shows
+when the engine starts: `host list 'NAME': failed to read host list ...`
+(or `IP list 'NAME': ...`). `fastdpi list show` marks unreadable files
+`error: ...`; `fastdpi list match HOST` marks unreadable `targets.lists`
+entries with `!`.
+
+### A site is not targeted
+
+`fastdpi list match HOST [-p PROFILE]` shows which of `targets.lists` and
+`targets.domains` match, `targets.all`, the auto-listed state and the
+`exclude` match (which always wins), then `targeted: yes|no`. It does not
+look at `[[rules]]` or `targets.ips`: a host that only a rule matches is
+targeted although `list match` says `no`. Other reasons for no `desync`:
+the app is out of scope (`scope.mode = "apps"`), the port is not in
+`tls.ports` / `http.ports`, or `tls.enabled = false` (rules cannot enable a
+disabled protocol).
+
+### DNS redirect does not work
+
+- It needs `[dns] mode = "redirect"`. With `only-targets = true` (default)
+  only targeted names are redirected; `turkey` redirects every query,
+  because hijacked answers never reach a DPI that auto mode could detect.
+- Only plain DNS to UDP port 53 is rewritten: encrypted DNS (DoH or DoT in
+  Windows or the browser) never passes through it.
+- Queries to an IPv6 DNS server pass untouched unless `dns.upstream-v6` is
+  set (`turkey` sets `[2a02:6b8::feed:ff]:1253`).
+- Windows may have cached answers from before the engine started:
+  `ipconfig /flushdns`. `fastdpi logs --kind dns-redirect` shows each query.
+
+### QUIC and HTTP/3
+
+TLS strategies do not apply to QUIC (UDP 443). The default
+`quic.action = "block"` drops QUIC Initials to targeted hosts (`drop`
+events), so browsers fall back to TCP, where the TLS strategy applies.
+`minimal` leaves QUIC untouched (`action = "pass"`), so a site whose QUIC is
+blocked gets no help there. A rule's `quic.action` has no effect while the
+profile-level action is `"pass"`.
+
+### IPv6, VPNs and proxies
+
+`check` and `auto` probe an IPv4 address whenever their resolver returns
+one, and `check` counts only IPv4 answers when it looks for poisoning.
+`this machine has no route to ...` (`unknown`) means no route to that
+address, typically IPv6 on an IPv4-only connection: not a block.
+`check` and `auto` measure the path traffic takes at that moment, so turn
+a VPN off to diagnose or tune your ISP. Against an `IP block` a VPN or proxy
+is the only fix.
+
+### Encrypted Client Hello (ECH)
+
+With ECH the readable server name of every ECH-enabled Cloudflare site is
+`cloudflare-ech.com`, so lists naming the real site never match. Censors
+that block ECH match on that name: add the built-in list `cloudflare-ech`
+to `targets.lists` (`ru-blocked` includes it), or use `targets.ips`.
+
+### Post-quantum ClientHellos spanning packets
+
+Chrome, Edge and Firefox send 1.8 to 2 KB ClientHellos over two TCP
+segments, the server name possibly in the second; QUIC Initials span
+datagrams the same way. The engine holds the first packet up to 150 ms
+until the whole hello is in, then decides once. If the rest is late, the
+held packets go out unchanged and that connection gets no bypass
+(`hold_timeouts` in `fastdpi status --json`). Connections whose name cannot
+be read can still be targeted by address with `targets.ips`.
+
+## More help
+
+- [strategies.md](strategies.md): the strategy language and each action.
+- [profiles.md](profiles.md): every profile key, `[[rules]]`, `[auto]`,
+  `[anticheat]` and `config.toml`.
+- [plugins.md](plugins.md): Lua plugins.
+- [turkey.md](turkey.md): the `turkey` profile and Turkish ISPs.
