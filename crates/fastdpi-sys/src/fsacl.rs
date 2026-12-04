@@ -30,16 +30,39 @@ pub fn secure_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// True when the current user can create files in `dir` (probe by creating
-/// and deleting a temp file).
+/// a new file with a random name, deleted when it is closed).
+///
+/// `doctor` runs this elevated, possibly on a folder others can change: the
+/// probe never follows a link (a name that is taken fails `CREATE_NEW`,
+/// and the name itself is not followed), never truncates anything, and is
+/// deleted through its own handle, not by path.
 pub fn can_write(dir: &Path) -> bool {
-    let probe = dir.join(format!(".fastdpi-write-probe-{}", std::process::id()));
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        options
+            .access_mode(GENERIC_WRITE | DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE);
     }
+    for _ in 0..4 {
+        let probe = dir.join(crate::datadir::temp_name(std::ffi::OsStr::new("fastdpi-write-probe")));
+        match options.open(&probe) {
+            Ok(_) => {
+                #[cfg(not(windows))]
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A way for an account other than SYSTEM, Administrators or TrustedInstaller
@@ -795,6 +818,20 @@ mod tests {
     #[test]
     fn temp_dir_is_writable() {
         assert!(can_write(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn write_probes_leave_nothing_behind_and_touch_nothing() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-fsacl-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep.txt"), b"keep me").unwrap();
+        assert!(can_write(&dir));
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["keep.txt"]);
+        assert_eq!(std::fs::read(dir.join("keep.txt")).unwrap(), b"keep me");
+        assert!(!can_write(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

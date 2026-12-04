@@ -290,8 +290,7 @@ fn outside(root: &Path, path: &Path) -> io::Error {
 /// `.<name>.<16 random hex digits>.tmp`: a name for the new file that
 /// replaces `name`, which nobody can guess ahead (the random keys of
 /// [`std::collections::hash_map::RandomState`] come from the system).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn temp_name(name: &OsStr) -> std::ffi::OsString {
+pub(crate) fn temp_name(name: &OsStr) -> std::ffi::OsString {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
