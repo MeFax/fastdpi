@@ -7,20 +7,23 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE, LUID,
+    LocalFree, TRUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, LookupAccountSidW,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION,
-    TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+    ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
+    LUID_AND_ATTRIBUTES, LookupAccountSidW, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SE_PRIVILEGE_ENABLED, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::core::PCWSTR;
 
 /// NUL-terminated UTF-16 copy of `s`, for `PCWSTR` parameters.
 pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -269,6 +272,11 @@ impl SecurityDescriptor {
         Ok(Self(descriptor))
     }
 
+    /// The descriptor itself. Valid only while `self` is alive.
+    pub(crate) fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
     /// `SECURITY_ATTRIBUTES` pointing at this descriptor (not inheritable).
     /// Valid only while `self` is alive.
     pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
@@ -300,6 +308,73 @@ impl SecurityDescriptor {
             return Err(io::Error::last_os_error());
         }
         Ok(if present == 0 { ptr::null() } else { dacl })
+    }
+}
+
+/// Privileges enabled on this process's token for a while; their previous
+/// state comes back on drop.
+pub(crate) struct EnabledPrivileges {
+    token: OwnedHandle,
+    previous: Vec<TOKEN_PRIVILEGES>,
+}
+
+/// Enables those of `names` (`SE_BACKUP_NAME`, …) that this process's
+/// token holds; the others are skipped silently, so a caller without them
+/// simply works with its ordinary access.
+pub(crate) fn enable_privileges(names: &[PCWSTR]) -> io::Result<EnabledPrivileges> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: pseudo-handle of this process; `token` receives a new handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle that
+    // only we hold.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut previous = Vec::new();
+    for &name in names {
+        let mut luid = LUID { LowPart: 0, HighPart: 0 };
+        // SAFETY: `name` is a NUL-terminated privilege name constant.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name, &mut luid) } == 0 {
+            continue;
+        }
+        let enable = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        let mut before = TOKEN_PRIVILEGES {
+            PrivilegeCount: 0,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: LUID { LowPart: 0, HighPart: 0 }, Attributes: 0 }],
+        };
+        let mut len = 0u32;
+        // SAFETY: valid token handle; `enable` and `before` are single-entry
+        // TOKEN_PRIVILEGES of the size passed.
+        let ok = unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                FALSE,
+                &enable,
+                size_of::<TOKEN_PRIVILEGES>() as u32,
+                &mut before,
+                &mut len,
+            )
+        };
+        // Success with ERROR_NOT_ALL_ASSIGNED: the token does not hold it.
+        if ok != 0 && last_error() != ERROR_NOT_ALL_ASSIGNED && before.PrivilegeCount > 0 {
+            previous.push(before);
+        }
+    }
+    Ok(EnabledPrivileges { token, previous })
+}
+
+impl Drop for EnabledPrivileges {
+    fn drop(&mut self) {
+        for before in self.previous.iter().rev() {
+            // SAFETY: valid token handle; `before` is the state returned when
+            // the privilege was enabled. No previous state is requested.
+            unsafe {
+                AdjustTokenPrivileges(self.token.as_raw_handle(), FALSE, before, 0, ptr::null_mut(), ptr::null_mut())
+            };
+        }
     }
 }
 

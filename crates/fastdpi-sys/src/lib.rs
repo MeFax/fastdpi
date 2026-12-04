@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod console;
+pub mod datadir;
 pub mod fsacl;
 pub mod hotkey;
 pub mod install;

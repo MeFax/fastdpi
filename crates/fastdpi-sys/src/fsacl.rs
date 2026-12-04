@@ -1,17 +1,14 @@
-//! Access control for fastdpi's data directory, and the check that decides
-//! whether a file is safe to run or load from an elevated process.
+//! Access control for the folders elevated code uses, and the check that
+//! decides whether a file is safe to run or load from an elevated process.
 //!
-//! The daemon runs elevated and executes Lua plugins and reads profiles from
-//! `%ProgramData%\fastdpi`. Standard users must not be able to plant files
-//! there, so the root gets a protected DACL: SYSTEM and Administrators full
-//! control, Users read & execute, inherited by children
-//! (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`).
-//!
-//! Ownership moves to Administrators as well, and explicit ACEs below the
-//! root are reset. `%ProgramData%` lets any user create subdirectories, so a
-//! standard user could have created the directory (or files in it) before
-//! installation; as owner they would keep the implicit right to rewrite its
-//! DACL.
+//! [`secure_dir`] gives a folder that only administrators can create
+//! entries in (`%ProgramFiles%\fastdpi`) a protected DACL: SYSTEM and
+//! Administrators full control, Users read & execute, inherited by children
+//! (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)`), with
+//! ownership moved to Administrators and explicit ACEs below reset. The data
+//! directory, which any user may have created first, needs more than that
+//! (links, hard links, handles opened in the meantime): see
+//! [`crate::datadir`].
 //!
 //! [`writable_by_non_admins`] is the matching check for code that an
 //! elevated process is about to load or register: it reads the owner and
@@ -23,7 +20,10 @@ use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 
-/// Applies the protected DACL to `dir` (must exist). Requires elevation;
+/// Applies the protected DACL to `dir` (must exist) and resets everything
+/// below. Only for folders nobody else can have created entries in (the
+/// reset does not descend into links, which stay in place): the data
+/// directory goes through [`crate::datadir::secure`]. Requires elevation;
 /// no-op returning Ok on non-Windows.
 pub fn secure_dir(dir: &Path) -> io::Result<()> {
     imp::secure_dir(dir)
@@ -88,6 +88,40 @@ pub fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
     imp::writable_by_non_admins(path)
 }
 
+/// True when `path` itself, not what it may lead to, is a reparse point:
+/// a junction, symbolic link or mount point, or another kind such as a cloud
+/// placeholder whose contents a program supplies on access. Off Windows: a
+/// symbolic link. `NotFound` when nothing is there.
+pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    Ok(meta.file_type().is_symlink())
+}
+
+/// The first directory above `path` (absolute) that is a junction, symbolic
+/// link or mount point, if any: whoever controls it decides where `path`
+/// really is.
+pub fn link_above(path: &Path) -> io::Result<Option<PathBuf>> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.parent().is_none() {
+            break; // The volume root (or `/`).
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(ancestor.to_path_buf())),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
 /// `path` with links resolved ([`std::fs::canonicalize`]), without the
 /// `\\?\` prefix when the plain form means the same thing (a drive path
 /// shorter than `MAX_PATH`, without device names or trailing dots and
@@ -134,6 +168,9 @@ fn is_device_name(name: &str) -> bool {
 const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
 #[cfg(windows)]
+pub(crate) use imp::{Role, Rules, Security, evaluate_with};
+
+#[cfg(windows)]
 mod imp {
     use super::{Exposure, SDDL, simplify};
     use crate::win::{SecurityDescriptor, account_name, os_error, sid_string, wide};
@@ -141,17 +178,19 @@ mod imp {
     use std::io;
     use std::path::Path;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, LocalFree};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, ProgressInvokeNever, SE_FILE_OBJECT, TREE_SEC_INFO_RESET, TreeSetNamedSecurityInfoW,
+        GetNamedSecurityInfoW, GetSecurityInfo, ProgressInvokeNever, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
+        TreeSetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
+        INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_WRITE_DATA, WRITE_DAC,
-        WRITE_OWNER,
+        DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_READ_DATA,
+        FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
     };
 
     pub(super) fn secure_dir(dir: &Path) -> io::Result<()> {
@@ -206,7 +245,7 @@ mod imp {
 
     /// What the object is to the path being checked.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum Role {
+    pub(crate) enum Role {
         /// The file itself.
         File,
         /// The directory the file is in (or the directory being checked).
@@ -217,19 +256,38 @@ mod imp {
         Root,
     }
 
+    /// Rights that let their holder read a file (or list a directory).
+    const READ: u32 = FILE_READ_DATA | GENERIC_READ;
+
     impl Role {
-        /// Rights that would let their holder change or replace the path.
-        fn dangerous(self) -> u32 {
+        /// Rights that would let their holder change or replace the path,
+        /// or, for a `private` one, read it.
+        fn dangerous(self, private: bool) -> u32 {
             const PERMISSIONS: u32 = WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
-            match self {
+            let change = match self {
                 Role::File => PERMISSIONS | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | DELETE,
                 Role::Dir => {
                     PERMISSIONS | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE | FILE_DELETE_CHILD | DELETE
                 }
                 Role::Ancestor => PERMISSIONS | FILE_DELETE_CHILD | DELETE,
                 Role::Root => PERMISSIONS | FILE_DELETE_CHILD,
-            }
+            };
+            if private && matches!(self, Role::File | Role::Dir) { change | READ } else { change }
         }
+    }
+
+    /// How [`evaluate_with`] judges a descriptor beyond its [`Role`].
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(crate) struct Rules<'a> {
+        /// Reading is an exposure too (learned state and logs name the hosts
+        /// users connect to).
+        pub(crate) private: bool,
+        /// Also judge the inheritable entries of a directory by what they
+        /// would grant on files and folders created in it later.
+        pub(crate) inheritable: bool,
+        /// One more account trusted like the administrators (tests running
+        /// without elevation).
+        pub(crate) also_trusted: Option<&'a str>,
     }
 
     fn describe(mask: u32, role: Role) -> &'static str {
@@ -241,8 +299,12 @@ mod imp {
             "can create files or folders in"
         } else if role != Role::File && mask & FILE_DELETE_CHILD != 0 {
             "can delete or rename what is in"
-        } else {
+        } else if mask & (DELETE | FILE_DELETE_CHILD) != 0 {
             "can delete or rename"
+        } else if mask & READ != 0 {
+            "can read"
+        } else {
+            "can create or change files in"
         }
     }
 
@@ -261,18 +323,45 @@ mod imp {
         dacl: *const ACL,
         role: Role,
     ) -> io::Result<Option<(String, Option<String>, &'static str)>> {
+        evaluate_with(owner, dacl, role, Rules::default())
+    }
+
+    /// [`evaluate`] under `rules`.
+    pub(crate) fn evaluate_with(
+        owner: PSID,
+        dacl: *const ACL,
+        role: Role,
+        rules: Rules<'_>,
+    ) -> io::Result<Option<(String, Option<String>, &'static str)>> {
+        let trusted = |sid: &str| is_trusted(sid) || rules.also_trusted.is_some_and(|t| t.eq_ignore_ascii_case(sid));
         if owner.is_null() {
             return Err(io::Error::other("the security descriptor names no owner"));
         }
         let owner_sid = sid_string(owner)?;
-        if !is_trusted(&owner_sid) {
+        if !trusted(&owner_sid) {
             return Ok(Some((owner_sid, account_name(owner), "owns")));
         }
         if dacl.is_null() {
             // No DACL at all: everyone has full access.
             return Ok(Some(("S-1-1-0".into(), Some("Everyone".into()), "has unrestricted access to")));
         }
-        let dangerous = role.dangerous();
+        let own = role.dangerous(rules.private);
+        // What an entry passed on to new files / folders would let them do.
+        let (files, folders) = if rules.inheritable {
+            (Role::File.dangerous(rules.private), Role::Dir.dangerous(rules.private))
+        } else {
+            (0, 0)
+        };
+        let dangerous_for = |flags: u32| {
+            let mut mask = if flags & INHERIT_ONLY_ACE == 0 { own } else { 0 };
+            if flags & OBJECT_INHERIT_ACE != 0 {
+                mask |= files;
+            }
+            if flags & CONTAINER_INHERIT_ACE != 0 {
+                mask |= folders;
+            }
+            mask
+        };
         // SAFETY: `dacl` is a valid ACL (from a security descriptor the
         // caller keeps alive).
         let count = unsafe { (*dacl).AceCount };
@@ -285,7 +374,8 @@ mod imp {
             }
             // SAFETY: every ACE starts with an ACE_HEADER.
             let header = unsafe { ptr::read_unaligned(ace.cast::<ACE_HEADER>()) };
-            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            let dangerous = dangerous_for(u32::from(header.AceFlags));
+            if dangerous == 0 {
                 continue;
             }
             match header.AceType {
@@ -301,10 +391,10 @@ mod imp {
                         continue;
                     }
                     let sid_text = sid_string(sid)?;
-                    if is_trusted(&sid_text) || is_placeholder(&sid_text) {
+                    if trusted(&sid_text) || is_placeholder(&sid_text) {
                         continue;
                     }
-                    return Ok(Some((sid_text, account_name(sid), describe(mask, role))));
+                    return Ok(Some((sid_text, account_name(sid), describe(mask & dangerous, role))));
                 }
                 ACCESS_ALLOWED_COMPOUND | ACCESS_ALLOWED_OBJECT | ACCESS_ALLOWED_CALLBACK_OBJECT => {
                     // Not used on files, and the SID's position varies with
@@ -315,7 +405,7 @@ mod imp {
                         return Ok(Some((
                             "unknown".into(),
                             Some("an object-specific entry".into()),
-                            describe(mask, role),
+                            describe(mask & dangerous, role),
                         )));
                     }
                 }
@@ -327,13 +417,38 @@ mod imp {
     }
 
     /// Owner and DACL of a file or directory, freed on drop.
-    struct NamedSecurity {
+    pub(crate) struct Security {
         descriptor: PSECURITY_DESCRIPTOR,
-        owner: PSID,
-        dacl: *mut ACL,
+        pub(crate) owner: PSID,
+        pub(crate) dacl: *mut ACL,
     }
 
-    impl NamedSecurity {
+    impl Security {
+        /// Those of the object behind `handle`, opened with READ_CONTROL.
+        pub(crate) fn of_handle(handle: HANDLE) -> io::Result<Self> {
+            let mut owner: PSID = ptr::null_mut();
+            let mut dacl: *mut ACL = ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: valid handle and out-pointers; on success `descriptor`
+            // is a LocalAlloc'd buffer that `owner` and `dacl` point into.
+            let status = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    &mut owner,
+                    ptr::null_mut(),
+                    &mut dacl,
+                    ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            if status != ERROR_SUCCESS {
+                return Err(os_error(status));
+            }
+            Ok(Self { descriptor, owner, dacl })
+        }
+
         fn read(path: &Path) -> io::Result<Self> {
             let name = wide(path);
             let mut owner: PSID = ptr::null_mut();
@@ -365,7 +480,7 @@ mod imp {
         }
     }
 
-    impl Drop for NamedSecurity {
+    impl Drop for Security {
         fn drop(&mut self) {
             // SAFETY: allocated by GetNamedSecurityInfoW, freed exactly once;
             // `owner` and `dacl` are not used afterwards.
@@ -380,7 +495,7 @@ mod imp {
         while let Some(object) = current {
             let parent = object.parent();
             let effective = if role == Role::Ancestor && parent.is_none() { Role::Root } else { role };
-            let security = NamedSecurity::read(object)?;
+            let security = Security::read(object)?;
             if let Some((sid, account, what)) = evaluate(security.owner, security.dacl, effective)? {
                 return Ok(Some(Exposure { path: simplify(object), sid, account, what }));
             }
@@ -503,6 +618,57 @@ mod imp {
             }
         }
 
+        /// `(sid, what)` that `sddl` exposes an object in `role` to, under
+        /// `rules`.
+        fn exposure_with(sddl: &str, role: Role, rules: Rules<'_>) -> Option<(String, &'static str)> {
+            let descriptor = SecurityDescriptor::from_sddl(sddl).unwrap();
+            evaluate_with(descriptor.owner().unwrap(), descriptor.dacl().unwrap(), role, rules)
+                .unwrap()
+                .map(|(sid, _, what)| (sid, what))
+        }
+
+        #[test]
+        fn private_objects_may_not_be_read_by_others() {
+            let private = Rules { private: true, ..Rules::default() };
+            let public = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+            assert_eq!(exposure_with(public, Role::File, Rules::default()), None);
+            assert_eq!(exposure_with(public, Role::File, private), Some(("S-1-5-32-545".into(), "can read")));
+            assert_eq!(exposure_with(public, Role::Dir, private), Some(("S-1-5-32-545".into(), "can read")));
+            assert_eq!(exposure_with("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)", Role::File, private), None);
+            // Reading further up the tree reveals nothing.
+            assert_eq!(exposure_with(public, Role::Ancestor, private), None);
+        }
+
+        #[test]
+        fn inheritable_entries_count_for_what_is_created_later() {
+            let inheritable = Rules { inheritable: true, ..Rules::default() };
+            // Users may not touch the folder, but files created in it later
+            // would be theirs to change.
+            let later = "O:BAD:P(A;OICI;FA;;;SY)(A;OIIO;FW;;;BU)";
+            assert_eq!(exposure_with(later, Role::Dir, Rules::default()), None);
+            assert_eq!(
+                exposure_with(later, Role::Dir, inheritable),
+                Some(("S-1-5-32-545".into(), "can create files or folders in"))
+            );
+            // Read access passed on to files only matters in private folders.
+            let readable = "O:BAD:P(A;OICI;FA;;;SY)(A;OICIIO;GR;;;BU)";
+            assert_eq!(exposure_with(readable, Role::Dir, inheritable), None);
+            let both = Rules { private: true, inheritable: true, also_trusted: None };
+            assert_eq!(exposure_with(readable, Role::Dir, both), Some(("S-1-5-32-545".into(), "can read")));
+            // CREATOR OWNER becomes whoever creates the file: only
+            // administrators can, in a protected folder.
+            assert_eq!(exposure_with("O:BAD:P(A;OICIIO;GA;;;CO)", Role::Dir, both), None);
+        }
+
+        #[test]
+        fn an_extra_trusted_account_is_trusted_like_administrators() {
+            let user = "S-1-5-21-1-2-3-1001";
+            let sddl = format!("O:{user}D:P(A;;FA;;;{user})");
+            assert_eq!(exposure_with(&sddl, Role::File, Rules::default()), Some((user.into(), "owns")));
+            let rules = Rules { also_trusted: Some(user), ..Rules::default() };
+            assert_eq!(exposure_with(&sddl, Role::File, rules), None);
+        }
+
         #[test]
         fn conditional_and_object_entries_count() {
             let callback = "O:BAD:(XA;;FA;;;BU;(Member_of {SID(BA)}))";
@@ -557,6 +723,37 @@ mod tests {
     #[test]
     fn temp_dir_is_writable() {
         assert!(can_write(&std::env::temp_dir()));
+    }
+
+    #[test]
+    fn plain_paths_are_not_reparse_points() {
+        let temp = std::env::temp_dir();
+        assert!(!is_reparse_point(&temp).unwrap());
+        assert_eq!(is_reparse_point(&temp.join("fastdpi-no-such-entry")).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(link_above(&temp.join("fastdpi-no-such-entry").join("x")).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_reparse_points_and_links() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-fsacl-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target").join("inner")).unwrap();
+        let link = dir.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(dir.join("target"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(is_reparse_point(&link).unwrap());
+        assert!(!is_reparse_point(&dir.join("target")).unwrap());
+        assert_eq!(link_above(&link.join("inner").join("file")).unwrap(), Some(link.clone()));
+        assert_eq!(link_above(&dir.join("target").join("inner")).unwrap(), None);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
