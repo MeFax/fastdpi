@@ -33,6 +33,34 @@ fn return_shapes() {
 }
 
 #[test]
+fn try_on_connection_reports_the_first_error() {
+    let mut host = host();
+    load(&mut host, "return { name = 'broken', on_connection = function(ev) error('boom') end }");
+    load(&mut host, "return { name = 'later', on_connection = function(ev) return 'drop' end }");
+    let err = host.try_on_connection(&event(Some("example.com"))).unwrap_err();
+    assert!(err.starts_with("broken: ") && err.contains("boom"), "{err}");
+    // A wrong return shape is an error too.
+    let mut host = host_with("return 'bogus'");
+    assert!(host.try_on_connection(&event(Some("example.com"))).is_err());
+    // Errors seen this way do not count towards disabling the plugin.
+    for _ in 0..10 {
+        assert!(host.try_on_connection(&event(Some("example.com"))).is_err());
+    }
+    assert!(host.plugins()[0].active);
+
+    let mut host = host_with("return 'pass'");
+    assert_eq!(host.try_on_connection(&event(Some("example.com"))), Ok(Decision::Pass));
+    let mut host = host_with("return nil");
+    assert_eq!(host.try_on_connection(&event(Some("example.com"))), Ok(Decision::Default));
+}
+
+fn host_with(on_connection: &str) -> PluginHost {
+    let mut host = host();
+    load(&mut host, &format!("return {{ name = 'p', on_connection = function(ev) {on_connection} end }}"));
+    host
+}
+
+#[test]
 fn malformed_returns_yield_default_and_count_as_failures() {
     for body in [
         "return 'bogus'",

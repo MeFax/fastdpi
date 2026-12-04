@@ -406,22 +406,50 @@ impl PluginHost {
     pub fn on_connection(&mut self, ev: &ConnectionEvent<'_>) -> Decision {
         let mut remote_ip = None;
         for index in 0..self.plugins.len() {
-            let Some(hook) = &self.plugins[index].on_connection else { continue };
             let remote_ip = remote_ip.get_or_insert_with(|| ev.remote_ip.to_string());
-            let outcome = self
-                .invoke(|| hook.call::<Value>(connection_table(&self.sandbox.lua, ev, remote_ip)?))
-                .and_then(decision_from);
-            match outcome {
-                Ok(decision) => {
+            match self.call_connection(index, ev, remote_ip) {
+                None => {}
+                Some(Ok(decision)) => {
                     self.plugins[index].failures = 0;
                     if decision != Decision::Default {
                         return decision;
                     }
                 }
-                Err(message) => self.record_failure(index, Hook::Connection, &message),
+                Some(Err(message)) => self.record_failure(index, Hook::Connection, &message),
             }
         }
         Decision::Default
+    }
+
+    /// Like [`PluginHost::on_connection`], but a failing hook ends the call:
+    /// its error comes back, prefixed with the plugin's name, instead of
+    /// being logged and counted towards disabling the plugin. For checking
+    /// plugins (`fastdpi plugin test`), where an error must not pass as the
+    /// default decision.
+    pub fn try_on_connection(&mut self, ev: &ConnectionEvent<'_>) -> Result<Decision, String> {
+        let remote_ip = ev.remote_ip.to_string();
+        for index in 0..self.plugins.len() {
+            match self.call_connection(index, ev, &remote_ip) {
+                None | Some(Ok(Decision::Default)) => {}
+                Some(Ok(decision)) => return Ok(decision),
+                Some(Err(message)) => return Err(format!("{}: {message}", self.plugins[index].info.name)),
+            }
+        }
+        Ok(Decision::Default)
+    }
+
+    /// Runs one plugin's `on_connection`; None when it has none.
+    fn call_connection(
+        &self,
+        index: usize,
+        ev: &ConnectionEvent<'_>,
+        remote_ip: &str,
+    ) -> Option<Result<Decision, String>> {
+        let hook = self.plugins[index].on_connection.as_ref()?;
+        Some(
+            self.invoke(|| hook.call::<Value>(connection_table(&self.sandbox.lua, ev, remote_ip)?))
+                .and_then(decision_from),
+        )
     }
 
     /// Calls `on_result` of each active plugin.
