@@ -480,11 +480,24 @@ pub struct Advanced {
     pub max_flows: usize,
     /// WinDivert handle priority.
     pub priority: i16,
+    /// GoodbyeDPI `-p`: drop the TCP resets and HTTP 302 redirects that a
+    /// passive DPI box injects (recognised by the IP ID 0..=15 it stamps on
+    /// them), so the real server's answer gets through. Legitimate resets
+    /// that happen to carry such an ID are dropped too, so it is opt-in.
+    pub drop_passive_dpi: bool,
 }
 
 impl Default for Advanced {
     fn default() -> Self {
-        Self { workers: 2, queue_length: 8192, queue_time: 2000, fallback_ttl: 5, max_flows: 65536, priority: 0 }
+        Self {
+            workers: 2,
+            queue_length: 8192,
+            queue_time: 2000,
+            fallback_ttl: 5,
+            max_flows: 65536,
+            priority: 0,
+            drop_passive_dpi: false,
+        }
     }
 }
 

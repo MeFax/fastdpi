@@ -102,3 +102,4 @@ queue-time = 2000
 fallback-ttl = 5
 max-flows = 65536
 priority = 0
+drop-passive-dpi = false   # GoodbyeDPI -p: drop resets/redirects injected by passive DPI

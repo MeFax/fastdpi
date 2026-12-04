@@ -195,6 +195,9 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     if p.auto.enabled && p.tls.fallback.is_empty() && p.http.fallback.is_empty() {
         warnings.push("auto mode is enabled but no rule has a fallback chain to escalate along".into());
     }
+    if p.advanced.drop_passive_dpi && !p.tls.enabled && !p.http.enabled {
+        warnings.push("advanced.drop-passive-dpi has no effect while both tls and http are disabled".into());
+    }
     if p.anticheat.mode == crate::AntiCheatMode::Pause && p.anticheat.processes.is_empty() {
         warnings.push("anti-cheat pause is on but the process list is empty".into());
     }
