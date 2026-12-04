@@ -364,9 +364,26 @@ pub struct AutoConfig {
     pub reset_is_failure: bool,
     /// A retransmitted ClientHello counts as a failure.
     pub retransmit_is_failure: bool,
+    /// Seconds a host must go without failures, while collecting at least
+    /// `decay-successes` successes, before its learned level drops by one
+    /// (0 = levels never drop). A failure at the lower level returns to the
+    /// previous one at once, and doubles the next wait (up to 16 times).
+    pub decay_after: u64,
+    /// Successes needed during `decay-after` before a level drops.
+    pub decay_successes: u32,
+    /// Seconds without failures after which an auto-listed host leaves the
+    /// automatic list (0 = never). Until another such period has passed, a
+    /// single failure lists it again.
+    pub hostlist_expire: u64,
+    /// Seconds after which a learned host that was neither reached nor
+    /// failed is forgotten (0 = never).
+    pub forget_after: u64,
 }
 
 impl Default for AutoConfig {
+    /// Levels decay after a day of successes without failures, auto-listed
+    /// hosts expire after 30 days without failures, entries unseen for 90
+    /// days are forgotten.
     fn default() -> Self {
         Self {
             enabled: true,
@@ -375,6 +392,10 @@ impl Default for AutoConfig {
             window: 120,
             reset_is_failure: true,
             retransmit_is_failure: true,
+            decay_after: 86_400,
+            decay_successes: 3,
+            hostlist_expire: 2_592_000,
+            forget_after: 7_776_000,
         }
     }
 }

@@ -275,6 +275,19 @@ fn validation_rules() {
     assert_eq!(field(check(&|p| p.advanced.queue_length = 10)), "advanced.queue-length");
     assert_eq!(field(check(&|p| p.advanced.fallback_ttl = 0)), "advanced.fallback-ttl");
     assert_eq!(field(check(&|p| p.auto.fail_threshold = 0)), "auto.fail-threshold");
+    assert_eq!(field(check(&|p| p.auto.decay_after = 10)), "auto.decay-after");
+    assert_eq!(field(check(&|p| p.auto.hostlist_expire = 40_000_000)), "auto.hostlist-expire");
+    assert_eq!(field(check(&|p| p.auto.forget_after = 59)), "auto.forget-after");
+    assert_eq!(field(check(&|p| p.auto.decay_successes = 0)), "auto.decay-successes");
+    assert!(
+        check(&|p| {
+            p.auto.decay_after = 0;
+            p.auto.hostlist_expire = 0;
+            p.auto.forget_after = 0;
+        })
+        .is_ok(),
+        "0 turns the learning periods off"
+    );
     assert_eq!(field(check(&|p| p.plugins.enabled = vec!["bad name".into()])), "plugins.enabled[0]");
     assert_eq!(field(check(&|p| p.targets.domains = vec!["a b".into()])), "targets.domains[0]");
     assert_eq!(

@@ -17,6 +17,9 @@ const MAX_FLOWS: RangeInclusive<usize> = 256..=4_194_304;
 const AUTO_WINDOW_S: RangeInclusive<u64> = 1..=86_400;
 const FAIL_THRESHOLD: RangeInclusive<u32> = 1..=100;
 const RESUME_DELAY_S: RangeInclusive<u64> = 0..=3600;
+/// Learning periods: from a minute to a year, or 0 to turn the rule off.
+const LEARNING_PERIOD_S: RangeInclusive<u64> = 60..=31_536_000;
+const DECAY_SUCCESSES: RangeInclusive<u32> = 1..=1000;
 
 fn in_range<T: PartialOrd + std::fmt::Display>(
     field: &str,
@@ -121,6 +124,18 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
 
     in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;
     in_range("auto.window", p.auto.window, AUTO_WINDOW_S)?;
+    for (field, seconds) in [
+        ("auto.decay-after", p.auto.decay_after),
+        ("auto.hostlist-expire", p.auto.hostlist_expire),
+        ("auto.forget-after", p.auto.forget_after),
+    ] {
+        if seconds != 0 {
+            in_range(field, seconds, LEARNING_PERIOD_S).map_err(|_| {
+                invalid(field, format!("{seconds} is out of range (0 to turn it off, or 60..=31536000 seconds)"))
+            })?;
+        }
+    }
+    in_range("auto.decay-successes", p.auto.decay_successes, DECAY_SUCCESSES)?;
     in_range("anticheat.resume-delay", p.anticheat.resume_delay, RESUME_DELAY_S)?;
     in_range("advanced.workers", p.advanced.workers, WORKERS)?;
     in_range("advanced.queue-length", p.advanced.queue_length, QUEUE_LENGTH)?;

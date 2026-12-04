@@ -68,6 +68,17 @@ fail-threshold = 2
 window = 120
 reset-is-failure = true
 retransmit-is-failure = true
+# Learning fades, so one bad evening does not pin a host to an aggressive
+# strategy or to the automatic list forever. Seconds; 0 turns a rule off.
+decay-after = 86400        # a day of successes without failures lowers a
+                           # host's level by one; a failure at the lower
+                           # level goes straight back (and waits longer
+                           # before the next try, up to 16 times as long)
+decay-successes = 3        # successes needed within that day
+hostlist-expire = 2592000  # 30 days without failures unlists an auto-listed
+                           # host; within the next 30 days one failure
+                           # lists it again
+forget-after = 7776000     # hosts unseen for 90 days are forgotten
 
 [anticheat]
 mode = "pause"
