@@ -126,7 +126,7 @@ From tests on a Türk Telekom line in December 2026, with this profile:
    `fastdpi learned --all` from an elevated terminal.
 4. **Tune.** If a site keeps failing at every level,
    `fastdpi auto SITE --base turkey` tries the curated candidates on your
-   line and saves the fastest working one as the profile `auto`
+   line and saves the first one that works as the profile `auto`
    (`fastdpi on -p auto`, or add `--apply`). The winner leads the chain the
    site actually uses: the `discord` or `roblox` rule's for those services,
    the profile-level `[tls]` chain otherwise; the output says which.

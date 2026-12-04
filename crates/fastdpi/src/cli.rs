@@ -8,7 +8,7 @@ const ABOUT: &str = "Fast, profile-driven, pluggable DPI circumvention for Windo
 const AFTER_HELP: &str = "\
 Quick start:
   fastdpi check discord.com          diagnose how a site is blocked (no admin needed)
-  fastdpi auto discord.com           find the best strategy for your ISP and save it
+  fastdpi auto discord.com           find a strategy that works for your ISP and save it
   fastdpi on                         start the background engine (default profile)
   fastdpi off                        turn bypass off instantly
   fastdpi run -p turkey              run in the foreground with a live event log
@@ -88,7 +88,11 @@ pub enum Command {
 
     /// Diagnose blocking of domains (DNS, TLS, HTTP); no admin required
     Check(CheckArgs),
-    /// Auto-tune: find the strategy that unblocks the given domains on this network
+    /// Auto-tune: find a strategy that unblocks the given domains on this network
+    ///
+    /// Candidates are tried from the least invasive on, and the first that
+    /// unblocks every domain is saved; with --full every candidate is tried
+    /// and the fastest that works is saved, with up to three runners-up.
     Auto(AutoArgs),
 
     /// Manage profiles
@@ -197,7 +201,7 @@ pub struct AutoArgs {
     /// Protocol to tune
     #[arg(long, value_enum, default_value_t = TuneProto::Tls)]
     pub protocol: TuneProto,
-    /// Try every candidate instead of stopping at the first that works
+    /// Try every candidate and save the fastest that works, not the first
     #[arg(long)]
     pub full: bool,
     /// Probes per domain per candidate

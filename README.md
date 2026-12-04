@@ -20,7 +20,8 @@ them).
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
   silent drops, IP blocks and HTTP block pages apart, without admin rights.
 - **Tune automatically:** `fastdpi auto` tries curated strategies against
-  your own network and saves the fastest one that works as a profile.
+  your own network and saves the first one that works (the least
+  invasive; with `--full`, the fastest) as a profile.
 - **Adapts while running:** when a strategy stops working for a site, auto
   mode climbs the profile's fallback chain and remembers the result.
 - **Game safe:** interception pauses (and the driver can unload) while a
@@ -44,7 +45,7 @@ them).
 
 ```text
 fastdpi check discord.com      diagnose how a site is blocked (no admin needed)
-fastdpi auto discord.com       find the best strategy for your network and save it as profile "auto"
+fastdpi auto discord.com       find a strategy that works on your network and save it as profile "auto"
 fastdpi on -p auto             start the background engine
 fastdpi off                    turn bypass off instantly (fastdpi on turns it back on)
 fastdpi run -p turkey          run in the foreground with a live event log

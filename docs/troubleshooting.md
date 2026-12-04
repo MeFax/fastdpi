@@ -137,15 +137,18 @@ without plugins, the anti-cheat guard, or saved learning.
    candidate passes only if every probe succeeds. TLS probes send a
    browser-sized ClientHello and count a ServerHello as success; HTTP
    probes use the block-page rules of `check`.
-4. By default the run stops at the first passing candidate, and drops a
-   candidate at its first failed probe. The best is the passing candidate
-   with the lowest average latency; up to three runners-up are kept.
+4. By default the run stops at the first passing candidate and saves it:
+   the least invasive strategy that works, not necessarily the fastest. A
+   candidate is dropped at its first failed probe. With `--full` every
+   probe of every candidate runs, the winner is the passing candidate with
+   the lowest average latency (the earlier one on a tie), and up to three
+   runners-up that also passed are kept.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `DOMAINS...` | `discord.com youtube.com` | Domains that must become reachable |
 | `--protocol tls\|http` | `tls` | Tune HTTPS or plain HTTP |
-| `--full` | off | Run every probe of every candidate |
+| `--full` | off | Run every probe of every candidate and save the fastest that passes |
 | `--attempts N` | 2 | Probes per domain per candidate (all must pass) |
 | `--timeout SECS` | 4 | Per-probe timeout |
 | `--save-as NAME` | `auto` | Profile to save; built-in names are refused |
@@ -162,8 +165,8 @@ after one mark because of the early drop). A table of `Passed` and
 **What it saves.** `<data dir>\profiles\<save-as>.toml`: a complete copy of
 the base (no `extends`, so later changes to the base do not reach it),
 described as `Auto-tuned for ... (base: ...)`. The winner leads the chain
-the tuned domains use, followed by the runners-up and then that chain's
-old strategies, without duplicates. Use it with `fastdpi on -p auto` or
+the tuned domains use, followed by the runners-up (with `--full`) and then
+that chain's old strategies, without duplicates. Use it with `fastdpi on -p auto` or
 `fastdpi use auto`.
 
 Which chain that is follows the base's `[[rules]]`, as the engine picks

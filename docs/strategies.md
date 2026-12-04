@@ -460,5 +460,6 @@ left out where zapret would send it as written.
   Initials dropped so browsers stay on TCP.
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
   path-independent fakes, then TTL fakes, faked splits and IP
-  fragmentation) and saves the fastest one that works as a profile, see
+  fragmentation) and saves the first one that works as a profile (with
+  `--full` it tries them all and saves the fastest), see
   [troubleshooting.md](troubleshooting.md).
