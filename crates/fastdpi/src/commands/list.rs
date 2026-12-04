@@ -23,7 +23,8 @@ pub fn dispatch(ctx: &Ctx, command: ListCommand) -> anyhow::Result<u8> {
 }
 
 /// Loads a built-in list or a list file: a name in the lists folder (as
-/// profiles reference them), else a path.
+/// profiles reference them), else a path. Lines that hold no valid pattern
+/// are skipped, as the engine skips them, with a warning that quotes them.
 pub fn load_list(paths: &Paths, name: &str) -> anyhow::Result<HostList> {
     let mut list = HostList::new();
     if builtin::get(name).is_some() {
@@ -33,7 +34,9 @@ pub fn load_list(paths: &Paths, name: &str) -> anyhow::Result<HostList> {
     let path = locate_file(paths, name).ok_or_else(|| {
         Failure::new(format!("host list '{name}' not found")).hint("see the available lists with `fastdpi list show`")
     })?;
-    list.load_file(&path)?;
+    if let Some(summary) = list.load_file(&path)?.rejected_summary() {
+        ui::warning(format!("host list '{name}': {summary}"));
+    }
     Ok(list)
 }
 
@@ -64,6 +67,11 @@ struct ListInfo {
     source: &'static str,
     description: String,
     patterns: usize,
+    /// Lines that hold no valid pattern; the engine skips them.
+    rejected: usize,
+    /// The first few of them, as `line N: what is wrong`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rejected_lines: Vec<String>,
     path: Option<PathBuf>,
 }
 
@@ -77,17 +85,31 @@ fn show(ctx: &Ctx) -> anyhow::Result<u8> {
             source: "built-in",
             description: list.description.to_string(),
             patterns: hosts.len(),
+            rejected: 0,
+            rejected_lines: Vec::new(),
             path: None,
         });
     }
     for path in user_lists(&ctx.paths) {
         let mut hosts = HostList::new();
-        let (patterns, description) = match hosts.load_file(&path) {
-            Ok(_) => (hosts.len(), String::new()),
-            Err(e) => (0, format!("error: {e}")),
-        };
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        lists.push(ListInfo { name, source: "user", description, patterns, path: Some(path) });
+        let (description, stats) = match hosts.load_file(&path) {
+            Ok(stats) if stats.rejected > 0 => {
+                let lines = if stats.rejected == 1 { "line" } else { "lines" };
+                (format!("{} invalid {lines} skipped; `fastdpi list cat {name}` shows them", stats.rejected), stats)
+            }
+            Ok(stats) => (String::new(), stats),
+            Err(e) => (format!("error: {e}"), Default::default()),
+        };
+        lists.push(ListInfo {
+            name,
+            source: "user",
+            description,
+            patterns: hosts.len(),
+            rejected: stats.rejected,
+            rejected_lines: stats.rejected_lines.iter().map(ToString::to_string).collect(),
+            path: Some(path),
+        });
     }
     if ctx.json() {
         ui::print_json(&lists)?;
@@ -96,7 +118,13 @@ fn show(ctx: &Ctx) -> anyhow::Result<u8> {
     let mut table = ui::table(["List", "Source", "Patterns", "Description"]);
     for list in &lists {
         let source_tone = if list.source == "user" { Tone::Info } else { Tone::Dim };
-        let description_tone = if list.description.starts_with("error:") { Tone::Bad } else { Tone::Plain };
+        let description_tone = if list.description.starts_with("error:") {
+            Tone::Bad
+        } else if list.rejected > 0 {
+            Tone::Warn
+        } else {
+            Tone::Plain
+        };
         table.add_row(vec![
             ui::cell(&list.name, Tone::Plain),
             ui::cell(list.source, source_tone),
