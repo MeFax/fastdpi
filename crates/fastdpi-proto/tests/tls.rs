@@ -3,8 +3,8 @@ mod common;
 use common::*;
 use fastdpi_proto::ProtoError;
 use fastdpi_proto::tls::{
-    ClientHelloInfo, FakeClientHelloOptions, SniInfo, build_client_hello, is_client_hello, is_server_hello,
-    parse_client_hello, parse_client_hello_handshake, replace_sni, split_record,
+    ClientHelloInfo, FakeClientHelloOptions, SessionId, SniInfo, build_client_hello, is_client_hello, is_server_hello,
+    parse_client_hello, parse_client_hello_handshake, parse_server_hello, replace_sni, split_record,
 };
 
 struct Expected {
@@ -351,4 +351,60 @@ fn non_ascii_sni_is_ignored() {
     let info = parse_client_hello(&payload).unwrap();
     assert!(info.complete);
     assert_eq!(info.sni, None);
+}
+
+#[test]
+fn real_server_hellos_echo_the_session_id_of_the_hello_they_answer() {
+    let rfc = parse_server_hello(RFC8448_SERVER_HELLO).unwrap();
+    assert_eq!(Some(rfc.session_id), parse_client_hello(RFC8448_CLIENT_HELLO).unwrap().session_id);
+    assert_eq!(rfc.selected_version, Some(0x0304));
+
+    let server = rustls_server();
+    for hello in TLS_HELLOS {
+        let sent = parse_client_hello(hello).unwrap().session_id.expect("session id");
+        let answer = rustls_answer(&server, hello).unwrap();
+        assert!(is_server_hello(&answer));
+        let info = parse_server_hello(&answer).unwrap();
+        assert_eq!(info.session_id, sent, "TLS 1.3 echoes legacy_session_id");
+        assert_eq!((info.legacy_version, info.selected_version), (0x0303, Some(0x0304)));
+        assert!(info.cipher_suite.is_some() && !info.hello_retry_request);
+    }
+}
+
+#[test]
+fn a_fake_that_reaches_the_server_is_answered_with_its_own_session_id() {
+    // The fake planners build: the real hello with another name and a
+    // fresh session id (see fastdpi-desync). A server that gets it answers
+    // it, and the echo gives it away.
+    let server = rustls_server();
+    for hello in [TLS_CHROME_DISCORD, TLS_SCHANNEL_GOOGLE, TLS_OPENSSL_IANA] {
+        let real = parse_client_hello(hello).unwrap().session_id.unwrap();
+        let mut fake = replace_sni(hello, "www.google.com").unwrap();
+        let fresh: Vec<u8> = real.as_bytes().iter().map(|b| b ^ 0x5a).collect();
+        fake[44..76].copy_from_slice(&fresh);
+        let echo = parse_server_hello(&rustls_answer(&server, &fake).unwrap()).unwrap().session_id;
+        assert_eq!(echo, SessionId::new(&fresh).unwrap());
+        assert_ne!(echo, real);
+    }
+}
+
+#[test]
+fn tls12_server_hello_parses() {
+    let config = {
+        let base = rustls_server();
+        let mut config = (*base).clone();
+        config.session_storage = std::sync::Arc::new(rustls::server::NoServerSessionStorage {});
+        config
+    };
+    // A TLS 1.2-only client: no supported_versions, so rustls answers in
+    // TLS 1.2 and does not echo the session id.
+    let mut hello = build_client_hello(&FakeClientHelloOptions { sni: "a.example".into(), seed: 3, pad_to: None });
+    let versions = hello.windows(4).position(|w| w == [0x00, 0x2b, 0x00, 0x05]).expect("supported_versions");
+    // Rename the extension to an unknown type so the server ignores it.
+    hello[versions] = 0xfa;
+    let answer = rustls_answer(&std::sync::Arc::new(config), &hello).unwrap();
+    let server = parse_server_hello(&answer).unwrap();
+    assert_eq!(server.legacy_version, 0x0303);
+    assert_eq!(server.selected_version, None);
+    assert!(server.session_id.is_empty(), "no session storage, no id");
 }

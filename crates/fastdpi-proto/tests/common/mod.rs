@@ -14,6 +14,8 @@
 #![allow(dead_code)]
 
 pub const RFC8448_CLIENT_HELLO: &[u8] = include_bytes!("../data/rfc/rfc8448_client_hello_record.bin");
+/// The ServerHello record that answers it (RFC 8448 §3).
+pub const RFC8448_SERVER_HELLO: &[u8] = include_bytes!("../data/rfc/rfc8448_server_hello_record.bin");
 pub const RFC9001_INITIAL: &[u8] = include_bytes!("../data/rfc/rfc9001_a2_client_initial_protected.bin");
 pub const RFC9001_CRYPTO_FRAME: &[u8] = include_bytes!("../data/rfc/rfc9001_a2_client_initial_crypto_frame.bin");
 pub const RFC9369_INITIAL: &[u8] = include_bytes!("../data/rfc/rfc9369_a2_client_initial_protected.bin");
@@ -113,6 +115,54 @@ pub fn rustls_view(wire: &[u8]) -> Result<(Option<String>, Vec<Vec<u8>>), String
         Ok(None) => Err("incomplete ClientHello".into()),
         Err((e, _)) => Err(e.to_string()),
     }
+}
+
+/// A TLS 1.3 / 1.2 server built on rustls that accepts any server name.
+/// Its certificate is a placeholder: only the server's first flight is
+/// used, which a client would check the certificate after.
+pub fn rustls_server() -> std::sync::Arc<rustls::ServerConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::sign::CertifiedKey;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct AnyName(Arc<CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for AnyName {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 =
+        ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()));
+    let signer = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    let certified = CertifiedKey::new(vec![CertificateDer::from(vec![0x30, 0x00])], signer);
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(AnyName(Arc::new(certified))));
+    Arc::new(config)
+}
+
+/// What a real TLS server (rustls) sends back for the ClientHello records
+/// in `wire`: its first flight, ServerHello record first.
+pub fn rustls_answer(config: &std::sync::Arc<rustls::ServerConfig>, wire: &[u8]) -> Result<Vec<u8>, String> {
+    let mut conn = rustls::ServerConnection::new(config.clone()).map_err(|e| e.to_string())?;
+    let mut reader = wire;
+    while !reader.is_empty() {
+        if conn.read_tls(&mut reader).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+    }
+    conn.process_new_packets().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
 }
 
 /// Wraps a bare handshake message in a single TLS record.

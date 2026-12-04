@@ -24,6 +24,9 @@ fn scale() -> usize {
 fn exercise(input: &[u8], rng: &mut Rng) {
     tls::is_client_hello(input);
     tls::is_server_hello(input);
+    if let Ok(info) = tls::parse_server_hello(input) {
+        assert!(info.session_id.len() <= tls::SessionId::MAX_LEN);
+    }
     if let Ok(info) = tls::parse_client_hello(input)
         && let Some(sni) = &info.sni
     {
@@ -120,6 +123,7 @@ fn corpus() -> Vec<Vec<u8>> {
     let mut corpus: Vec<Vec<u8>> = TLS_HELLOS.iter().chain(QUIC_INITIALS.iter()).map(|v| v.to_vec()).collect();
     corpus.extend([HTTP_IANA, STUN, DISCORD_IP_DISCOVERY, QUIC_SHORT_HEADER].map(<[u8]>::to_vec));
     corpus.push(dns_response());
+    corpus.push(RFC8448_SERVER_HELLO.to_vec());
     corpus.push(dns::build_query(1, "www.example.com", dns::TYPE_A));
     corpus.push(tls::build_client_hello(&tls::FakeClientHelloOptions::default()));
     corpus.push(tls::split_record(TLS_OPENSSL_IANA, 150).unwrap());
@@ -152,9 +156,10 @@ fn mutated_vectors() {
 
 #[test]
 fn random_bytes_with_protocol_prefixes() {
-    let prefixes: [&[u8]; 9] = [
+    let prefixes: [&[u8]; 10] = [
         b"",
         &[0x16, 0x03, 0x01],
+        &[0x16, 0x03, 0x03, 0x00, 0x7a, 0x02, 0x00, 0x00, 0x76, 0x03, 0x03],
         &[0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03],
         &[0xC3, 0x00, 0x00, 0x00, 0x01, 0x08],
         &[0xD3, 0x6b, 0x33, 0x43, 0xcf, 0x08],

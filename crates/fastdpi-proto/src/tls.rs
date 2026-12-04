@@ -73,7 +73,79 @@ pub struct ClientHelloInfo {
     pub alpn: Vec<String>,
     /// encrypted_client_hello (0xfe0d) extension seen.
     pub has_ech: bool,
+    /// legacy_session_id; None when it lies beyond the available bytes.
+    pub session_id: Option<SessionId>,
 }
+
+/// A TLS `legacy_session_id`: 0 to 32 bytes (RFC 8446 §4.1.2), kept inline
+/// so it can be copied and compared without allocating.
+///
+/// A TLS 1.3 server echoes the client's value in its ServerHello, so it
+/// tells which of several ClientHellos the server answered.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SessionId {
+    len: u8,
+    bytes: [u8; SessionId::MAX_LEN],
+}
+
+impl SessionId {
+    /// Longest session id the protocol allows.
+    pub const MAX_LEN: usize = 32;
+
+    /// None when `bytes` is longer than [`SessionId::MAX_LEN`].
+    pub fn new(bytes: &[u8]) -> Option<SessionId> {
+        let mut id = SessionId { len: u8::try_from(bytes.len()).ok()?, bytes: [0; Self::MAX_LEN] };
+        id.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(id)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.get(..usize::from(self.len)).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionId(")?;
+        self.as_bytes().iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        f.write_str(")")
+    }
+}
+
+/// Parsed view of a ServerHello carried in a TLS record.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerHelloInfo {
+    /// Record layer version (e.g. 0x0303).
+    pub record_version: u16,
+    /// `legacy_version` of the message (0x0303 for TLS 1.2 and 1.3).
+    pub legacy_version: u16,
+    /// `legacy_session_id_echo`. A TLS 1.3 server always echoes the
+    /// session id of the ClientHello it answers; a TLS 1.2 server echoes it
+    /// only when it resumes that session, and otherwise sends its own (or
+    /// none).
+    pub session_id: SessionId,
+    /// Chosen cipher suite, when captured.
+    pub cipher_suite: Option<u16>,
+    /// Version picked through supported_versions (0x0304 = TLS 1.3), when
+    /// that extension is present and captured.
+    pub selected_version: Option<u16>,
+    /// The special random of a HelloRetryRequest (RFC 8446 §4.1.3).
+    pub hello_retry_request: bool,
+}
+
+/// `random` of a HelloRetryRequest: SHA-256 of "HelloRetryRequest".
+const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
+    0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
 
 /// Cheap header test: record type 0x16, version major 3, handshake type 1.
 /// Requires at least 6 bytes.
@@ -84,6 +156,66 @@ pub fn is_client_hello(payload: &[u8]) -> bool {
 /// Cheap header test for a ServerHello record (type 0x16, version 3.x, hs 2).
 pub fn is_server_hello(payload: &[u8]) -> bool {
     matches!(payload, [CONTENT_TYPE_HANDSHAKE, 3, _, _, _, HANDSHAKE_SERVER_HELLO, ..])
+}
+
+/// Parses a ServerHello that starts at offset 0 of `payload` (TLS record
+/// header first), as the server's first segment carries it.
+///
+/// Only the first record is read: in TLS 1.3 the encrypted rest of the
+/// server's flight follows in further records of the same segment. The
+/// session id must be captured ([`ProtoError::Truncated`] otherwise); the
+/// fields after it are filled in as far as the bytes go.
+pub fn parse_server_hello(payload: &[u8]) -> Result<ServerHelloInfo, ProtoError> {
+    if !is_server_hello(payload) {
+        let consistent =
+            payload.first().is_none_or(|&b| b == CONTENT_TYPE_HANDSHAKE) && payload.get(1).is_none_or(|&b| b == 3);
+        return Err(if payload.len() < 6 && consistent {
+            ProtoError::Truncated
+        } else {
+            ProtoError::NotMatching("TLS ServerHello")
+        });
+    }
+    let record_version = get_u16(payload, 1).ok_or(ProtoError::Truncated)?;
+    let record_len = usize::from(get_u16(payload, 3).ok_or(ProtoError::Truncated)?);
+    if record_len == 0 {
+        return Err(ProtoError::Malformed("TLS record"));
+    }
+    let record_end = RECORD_HEADER_LEN.saturating_add(record_len).min(payload.len());
+    let msg = payload.get(RECORD_HEADER_LEN..record_end).unwrap_or_default();
+    let body_len = get_u24(msg, 1).ok_or(ProtoError::Truncated)?;
+    let mut r = Reader::new(msg, HANDSHAKE_HEADER_LEN, HANDSHAKE_HEADER_LEN + body_len);
+    let legacy_version = r.u16("ServerHello")?.ok_or(ProtoError::Truncated)?;
+    let random = r.array::<32>("ServerHello")?.ok_or(ProtoError::Truncated)?;
+    let session_id_len = r.u8("ServerHello session id")?.ok_or(ProtoError::Truncated)?;
+    if usize::from(session_id_len) > SessionId::MAX_LEN {
+        return Err(ProtoError::Malformed("ServerHello session id"));
+    }
+    let session_id = r.take(usize::from(session_id_len), "ServerHello session id")?.ok_or(ProtoError::Truncated)?;
+    let mut info = ServerHelloInfo {
+        record_version,
+        legacy_version,
+        session_id: SessionId::new(session_id).ok_or(ProtoError::Malformed("ServerHello session id"))?,
+        hello_retry_request: random == HELLO_RETRY_REQUEST_RANDOM,
+        ..ServerHelloInfo::default()
+    };
+    info.cipher_suite = r.u16("ServerHello cipher suite")?;
+    if info.cipher_suite.is_none() || r.u8("ServerHello compression method")?.is_none() || r.at_limit() {
+        return Ok(info);
+    }
+    let Some(block_len) = r.u16("ServerHello extensions")? else {
+        return Ok(info);
+    };
+    let mut exts = r.sub(usize::from(block_len), "ServerHello extensions")?;
+    while !exts.at_limit() {
+        let (Some(ext_type), Some(ext_len)) = (exts.u16("TLS extension")?, exts.u16("TLS extension")?) else {
+            break;
+        };
+        let mut data = exts.sub(usize::from(ext_len), "TLS extension")?;
+        if ext_type == EXT_SUPPORTED_VERSIONS && ext_len == 2 && info.selected_version.is_none() {
+            info.selected_version = data.u16("supported_versions")?;
+        }
+    }
+    Ok(info)
 }
 
 /// Parses a ClientHello that starts at offset 0 of `payload` (TLS record
@@ -382,9 +514,10 @@ fn parse_message(msg: &[u8]) -> Result<Parsed, ProtoError> {
     if session_id_len > 32 {
         return Err(ProtoError::Malformed("ClientHello session id"));
     }
-    if r.take(usize::from(session_id_len), "ClientHello session id")?.is_none() {
+    let Some(session_id) = r.take(usize::from(session_id_len), "ClientHello session id")? else {
         return Ok(p);
-    }
+    };
+    p.info.session_id = SessionId::new(session_id);
     let Some(suites_len) = r.u16("ClientHello cipher suites")? else {
         return Ok(p);
     };
@@ -712,6 +845,81 @@ mod tests {
         assert_eq!(&payload[65..71], b"server");
         assert!(info.alpn.is_empty());
         assert!(!info.has_ech);
+    }
+
+    /// RFC 8448 §3 ServerHello record answering [`RFC8448_HELLO`].
+    const RFC8448_SERVER_HELLO: &str = "160303005a020000560303a6af06a4121860dc5e6e60249cd34c95930c8ac5cb1434dac155772ed3e2692800130100002e00330024001d0020c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f002b00020304";
+
+    #[test]
+    fn client_hello_session_id() {
+        let info = parse_client_hello(&hex(RFC8448_HELLO)).unwrap();
+        assert_eq!(info.session_id, Some(SessionId::default()), "RFC 8448's client sends none");
+        let hello = build_client_hello(&FakeClientHelloOptions::default());
+        let info = parse_client_hello(&hello).unwrap();
+        assert_eq!(info.session_id.map(|s| s.as_bytes().to_vec()), Some(hello[44..76].to_vec()));
+        // Cut inside the session id: not known yet.
+        assert_eq!(parse_client_hello(&hello[..60]).unwrap().session_id, None);
+        assert!(parse_client_hello(&hello[..76]).unwrap().session_id.is_some());
+    }
+
+    #[test]
+    fn session_id_value() {
+        assert_eq!(SessionId::new(&[0; 33]), None);
+        let id = SessionId::new(&[1, 2, 3]).unwrap();
+        assert_eq!((id.as_bytes(), id.len(), id.is_empty()), (&[1u8, 2, 3][..], 3, false));
+        assert_ne!(id, SessionId::new(&[1, 2, 3, 0]).unwrap(), "the length counts");
+        assert!(SessionId::default().is_empty());
+        assert_eq!(format!("{id:?}"), "SessionId(010203)");
+    }
+
+    #[test]
+    fn rfc8448_server_hello() {
+        let payload = hex(RFC8448_SERVER_HELLO);
+        let info = parse_server_hello(&payload).unwrap();
+        assert_eq!(info.record_version, 0x0303);
+        assert_eq!(info.legacy_version, 0x0303);
+        assert!(info.session_id.is_empty());
+        assert_eq!(info.cipher_suite, Some(0x1301));
+        assert_eq!(info.selected_version, Some(0x0304));
+        assert!(!info.hello_retry_request);
+        // The encrypted rest of the flight follows in the same segment.
+        let mut flight = payload.clone();
+        flight.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01, 0x17, 0x03, 0x03, 0x00, 0x02, 0xaa, 0xbb]);
+        assert_eq!(parse_server_hello(&flight).unwrap(), info);
+    }
+
+    #[test]
+    fn server_hello_truncation_and_errors() {
+        // Answer with a 32-byte session id echoed.
+        let mut payload = hex(RFC8448_SERVER_HELLO);
+        payload.splice(43..44, std::iter::once(32).chain(7..39));
+        payload[4] += 32;
+        payload[8] += 32;
+        let info = parse_server_hello(&payload).unwrap();
+        assert_eq!(info.session_id.as_bytes(), (7..39).collect::<Vec<u8>>());
+        assert_eq!(info.selected_version, Some(0x0304));
+        for cut in 0..payload.len() {
+            match parse_server_hello(&payload[..cut]) {
+                Ok(partial) => {
+                    assert!(cut >= 76, "cut {cut}: session id complete");
+                    assert_eq!(partial.session_id, info.session_id);
+                }
+                Err(e) => assert!(cut < 76 && e == ProtoError::Truncated, "cut {cut}: {e}"),
+            }
+        }
+        let mut hrr = payload.clone();
+        hrr[11..43].copy_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        assert!(parse_server_hello(&hrr).unwrap().hello_retry_request);
+        let mut bad = payload.clone();
+        bad[43] = 33;
+        assert_eq!(parse_server_hello(&bad), Err(ProtoError::Malformed("ServerHello session id")));
+        assert_eq!(parse_server_hello(&hex(RFC8448_HELLO)), Err(ProtoError::NotMatching("TLS ServerHello")));
+        assert_eq!(parse_server_hello(&[0x16, 3, 3, 0, 0, 2]), Err(ProtoError::Malformed("TLS record")));
+        assert_eq!(parse_server_hello(&[0x16, 3]), Err(ProtoError::Truncated));
+        // Extensions longer than the message: malformed, not a panic.
+        let mut long = hex(RFC8448_SERVER_HELLO);
+        long[48] = 0xff;
+        assert!(matches!(parse_server_hello(&long), Err(ProtoError::Malformed(_))));
     }
 
     #[test]
