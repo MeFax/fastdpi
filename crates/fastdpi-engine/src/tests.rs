@@ -1258,6 +1258,30 @@ fn fit_rebuilds_ip_fragments_that_cross_an_edge() {
     assert_eq!(out, vec![a, b]);
 }
 
+#[test]
+fn fit_cuts_a_seqovl_segment_at_segment_edges() {
+    // A request whose first segment ended before the Host header, planned
+    // with the tuner's `split(host+1) seqovl(20)`: the first real segment
+    // starts 20 decoy bytes early, and must still end where the client's
+    // first segment did (found by the engine_flights fuzz target).
+    let payload = b"GET / HTTP/1.1\r\nHost: blocked.example.org\r\nAccept: */*\r\n\r\n";
+    let host = payload.windows(6).position(|w| w == b"Host: ").unwrap() + 6;
+    let whole = combined(payload, 1000, "93.184.216.34:80");
+    let bounds = [10, payload.len()];
+    let strategy: fastdpi_desync::Strategy = "split(host+1) seqovl(20)".parse().unwrap();
+    let l7 = fastdpi_proto::inspect(6, 80, payload);
+    let ctx = fastdpi_desync::DesyncContext { hops: None, fallback_ttl: 5, seed: 1, position: None };
+    let fastdpi_desync::Verdict::Replace(plan) = fastdpi_desync::apply(&strategy, &whole, &l7, &ctx) else {
+        panic!("the strategy applies")
+    };
+    let out = crate::reasm::fit(plan, &whole, &bounds, 40 + MSS);
+    let real: Vec<(usize, usize)> = real_pieces(&out, &whole).into_iter().map(|(o, d)| (o, o + d.len())).collect();
+    assert_eq!(real, vec![(0, 10), (10, host + 1), (host + 1, payload.len())]);
+    assert_eq!(out[0].tcp().unwrap().seq, 1000 - 20, "the decoy stays in front of the first piece");
+    assert_eq!(out[0].payload().len(), 20 + 10);
+    assert_eq!(stream_of(&out, &whole), payload);
+}
+
 // ----------------------------------------------------------------------
 // Runtime helpers and the rest.
 // ----------------------------------------------------------------------

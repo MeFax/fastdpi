@@ -623,9 +623,10 @@ impl Shard {
 /// Cuts a plan made on `combined` (all of a flight's bytes in one packet)
 /// back to sizes the network took from the client:
 ///
-/// * a packet carrying flight bytes (real data, and fakes that reuse the
-///   real sequence numbers) is cut at every original segment boundary it
-///   spans, so a real segment never carries more than the original did;
+/// * a packet carrying flight bytes (real data, a `seqovl` segment that
+///   starts early with its decoy, and fakes that reuse the real sequence
+///   numbers) is cut at every original segment boundary it spans, so a
+///   real segment never carries more than the original did;
 /// * anything still longer than the largest original packet (`max_len`) is
 ///   cut into pieces that fit (fakes with a different `seq`, or with a TCP
 ///   option added);
@@ -684,10 +685,13 @@ fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len:
     if packet.info().is_fragment || len == 0 {
         return vec![packet];
     }
-    let off = tcp.seq.wrapping_sub(start) as usize;
+    // Where the packet starts in the flight: negative for a `seqovl`
+    // segment, whose decoy comes before the flight's first byte.
+    let off = i64::from(tcp.seq.wrapping_sub(start) as i32);
+    let end = off + len as i64;
     let mut at: Vec<usize> = Vec::new();
-    if off.checked_add(len).is_some_and(|end| end <= stream_len) {
-        at.extend(bounds.iter().filter(|&&b| b > off && b < off + len).map(|&b| b - off));
+    if end <= stream_len as i64 {
+        at.extend(bounds.iter().map(|&b| b as i64).filter(|&b| b > off && b < end).map(|b| (b - off) as usize));
     }
     let room = max_len.saturating_sub(packet.len() - len);
     if room > 0 {
