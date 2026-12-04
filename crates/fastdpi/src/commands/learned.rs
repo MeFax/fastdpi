@@ -7,7 +7,7 @@ use crate::error::Failure;
 use crate::ipc::{Request, Response};
 use crate::ui::{self, Tone};
 use fastdpi_policy::rules::{KEY_SEPARATOR, host_of, rule_of};
-use fastdpi_policy::{LearnedEntry, LearnedStore};
+use fastdpi_policy::{LearnedEntry, LearnedStore, LearnedStrategy, RuleKind};
 
 /// What `--forget HOST [--rule RULE]` names: the host (with its entries
 /// under every rule), or `host#rule`, one rule's entry. The host part may
@@ -126,6 +126,8 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
 /// An entry for `--json`: `host` is the plain host name, `rule` the
 /// `[[rules]]` entry it was learned under (null for the profile-level
 /// chains) and `key` the learning key (`host#rule`), as `--forget` takes it.
+/// `strategy` is `{ "chain": "tls" | "http", "text": ... }`, the strategy
+/// the level stands for, or null for entries from before fastdpi kept it.
 fn entry_json(entry: &LearnedEntry) -> serde_json::Value {
     let mut value = serde_json::to_value(entry).unwrap_or_default();
     if let Some(map) = value.as_object_mut() {
@@ -134,6 +136,15 @@ fn entry_json(entry: &LearnedEntry) -> serde_json::Value {
         map.insert("key".into(), entry.host.clone().into());
     }
     value
+}
+
+/// The strategy column: the strategy, marked when it is in an HTTP chain.
+fn strategy_cell(strategy: Option<&LearnedStrategy>) -> comfy_table::Cell {
+    match strategy {
+        Some(s) if s.chain == RuleKind::Http => ui::cell(format!("{} (http)", s.text), Tone::Plain),
+        Some(s) => ui::cell(&s.text, Tone::Plain),
+        None => ui::cell("-", Tone::Dim),
+    }
 }
 
 fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool) -> anyhow::Result<u8> {
@@ -152,7 +163,7 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
     if rules {
         header.push("Rule");
     }
-    header.extend(["Level", "Auto-listed", "Successes", "Failures", "Last success", "Last failure"]);
+    header.extend(["Level", "Strategy", "Auto-listed", "Successes", "Failures", "Last success", "Last failure"]);
     let mut table = ui::table(header);
     for e in entries {
         let mut row = vec![ui::cell(host_of(&e.host), Tone::Plain)];
@@ -164,6 +175,7 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
         }
         row.extend([
             ui::cell(e.level, if e.level > 0 { Tone::Warn } else { Tone::Plain }),
+            strategy_cell(e.strategy.as_ref()),
             ui::cell(if e.auto_listed { "yes" } else { "no" }, if e.auto_listed { Tone::Info } else { Tone::Dim }),
             ui::cell(e.successes, Tone::Ok),
             ui::cell(e.failures, if e.failures > 0 { Tone::Bad } else { Tone::Plain }),
@@ -174,7 +186,7 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
     }
     println!("{table}");
     let mut tip = format!(
-        "profile {profile} ({source}) · level = position in the strategy chain · forget with `fastdpi learned --forget HOST`"
+        "profile {profile} ({source}) · level = position in the strategy chain, which follows its strategy when          the chain changes · forget with `fastdpi learned --forget HOST`"
     );
     if rules {
         tip.push_str(
@@ -238,6 +250,22 @@ mod tests {
             (&value["host"], &value["rule"], &value["key"]),
             (&"a.example".into(), &serde_json::Value::Null, &"a.example".into())
         );
+        assert_eq!(value["strategy"], serde_json::Value::Null);
+        let pinned = LearnedEntry {
+            strategy: Some(LearnedStrategy { chain: RuleKind::Http, text: "split(2)".into() }),
+            ..entry("a.example")
+        };
+        let value = entry_json(&pinned);
+        assert_eq!((&value["strategy"]["chain"], &value["strategy"]["text"]), (&"http".into(), &"split(2)".into()));
+    }
+
+    #[test]
+    fn strategy_cells() {
+        let tls = LearnedStrategy { chain: RuleKind::Tls, text: "fake(ttl=auto) disorder(2)".into() };
+        let http = LearnedStrategy { chain: RuleKind::Http, text: "split(2)".into() };
+        assert_eq!(strategy_cell(Some(&tls)).content(), "fake(ttl=auto) disorder(2)");
+        assert_eq!(strategy_cell(Some(&http)).content(), "split(2) (http)");
+        assert_eq!(strategy_cell(None).content(), "-");
     }
 
     #[test]
@@ -281,7 +309,7 @@ mod tests {
                 last_success: Some(1),
                 last_failure: None,
                 updated: 1,
-                strategy: None,
+                strategy: Some(LearnedStrategy { chain: RuleKind::Tls, text: "split(1)".into() }),
             });
         }
         store.save().unwrap();
