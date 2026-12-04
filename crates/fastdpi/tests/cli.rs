@@ -340,7 +340,7 @@ fn host_lists() {
     .unwrap();
     let report = home.run(&["list", "match", "www.example.org", "-p", "custom", "--json"]).ok().json();
     assert_eq!(report["targeted"], true);
-    assert_eq!(report["matches"][0]["rule"], "example.org");
+    assert_eq!(report["matches"][0]["pattern"], "example.org");
     let report = home.run(&["list", "match", "inline.test", "-p", "custom", "--json"]).ok().json();
     assert_eq!(report["targeted"], true);
     assert_eq!(report["matches"][1]["source"], "domains");
