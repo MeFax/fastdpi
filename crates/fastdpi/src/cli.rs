@@ -14,9 +14,10 @@ Quick start:
   fastdpi run -p turkey              run in the foreground with a live event log
 
 Who controls the running engine:
-  status and logs work for every user signed in to this PC. Changing the engine
-  (on, off, toggle, use, reload, stop, learned --forget, driver unload) needs an
-  elevated terminal or the account that started it (with `on` or `service install`).";
+  status works for every user signed in to this PC. What names the hosts being
+  visited (logs, learned) and changing the engine (on, off, toggle, use, reload,
+  stop, learned --forget, driver unload) need an elevated terminal or the account
+  that started it (with `on` or `service install`).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -152,13 +153,15 @@ pub struct RunArgs {
     /// Profile file path instead of a name
     #[arg(long, conflicts_with = "profile", value_name = "FILE")]
     pub profile_file: Option<PathBuf>,
-    /// Override the TLS strategy for this run
+    /// Apply this one strategy to every TLS and HTTP first flight in scope,
+    /// whatever the targets, exclusions, rules and auto mode say, and drop
+    /// QUIC (browsers fall back to TCP)
     #[arg(long, value_name = "DSL")]
     pub strategy: Option<String>,
     /// Do not load plugins
     #[arg(long)]
     pub no_plugins: bool,
-    /// Do not show passed/observed traffic, only actions
+    /// Do not print success events
     #[arg(long)]
     pub compact: bool,
 }
