@@ -204,7 +204,9 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
   server answered the fake instead of the real hello, see
   [strategies.md](strategies.md#session-ids)).
 - `protocols`: first flights per protocol (QUIC per datagram), DNS queries
-  redirected.
+  redirected, and those the redirect left to the system's resolver
+  (`dns skipped`: local names, reverse lookups of private addresses,
+  `dns.exclude-*`; see [profiles.md](profiles.md#dns)).
 - `reassembly`, once it happens: first flights put together from several
   packets, and those whose rest `timed out` and went out unchanged.
 - `auto`: successes, failures, `stalls` (desynced TLS connections that went
@@ -623,6 +625,24 @@ disabled protocol).
   The log file says when IPv6 redirection pauses.
 - Windows may have cached answers from before the engine started:
   `ipconfig /flushdns`. `fastdpi logs --kind dns-redirect` shows each query.
+- Local names, reverse lookups of private addresses, queries to
+  `dns.exclude-servers` and queries sent through a VPN or tunnel adapter
+  are never redirected; `fastdpi status` counts them as `dns skipped`.
+- Answers over 1232 bytes come back truncated and Windows asks again over
+  TCP, which is not redirected: such answers come from the system's
+  resolver. A, AAAA and HTTPS answers for web sites are far smaller.
+
+### Local or VPN names stop resolving
+
+With `only-targets = false` (`turkey`) every other query goes to the
+public upstream, which cannot know names that only a company, VPN or LAN
+resolver serves. Names under `.local`, `.lan`, `.internal`, `.home.arpa`
+and the other suffixes in [profiles.md](profiles.md#dns), single-label
+names and queries through a tunnel adapter (WireGuard, Tailscale,
+OpenVPN) are already left alone. For the rest, add the resolver's address
+or block to `[dns] exclude-servers`, or the domain to `exclude-suffixes`,
+in your own profile. Keep `exclude-tunnels = true` unless the tunnel's
+resolver is the one that hijacks answers.
 
 ### QUIC and HTTP/3
 

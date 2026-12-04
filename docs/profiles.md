@@ -337,9 +337,67 @@ Redirect sends plain DNS to a resolver on another port instead.
 | `upstream` | `"77.88.8.8:1253"` | IPv4 resolver (address and port) |
 | `upstream-v6` | none | IPv6 resolver, e.g. `"[2a02:6b8::feed:ff]:1253"`; IPv6 queries pass untouched when unset or unreachable |
 | `only-targets` | `true` | only queries for targeted (or auto-listed) hosts |
+| `exclude-suffixes` | `[]` | more name suffixes left to the system's resolver, e.g. `["corp.example.com"]` (the name and every name under it) |
+| `exclude-servers` | `[]` | resolvers whose queries are never redirected: addresses, CIDR blocks or ranges as in `targets.ips`, e.g. `["10.8.0.1", "fd00::/8"]` |
+| `exclude-tunnels` | `true` | leave queries sent through a VPN or tunnel adapter alone |
 
 `upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
 one. Programs that use DNS-over-HTTPS (browsers can) are not affected.
+
+**What is not redirected.** The public upstream can only answer names of
+the public DNS, so these queries always go to the server the system
+asked, even with `only-targets = false`:
+
+- anything but a standard query of class IN, and signed queries (TSIG,
+  SIG(0)): a dynamic update registering this PC with Active Directory, for
+  example, is meant for that one server;
+- single-label names (`nas`, `wpad`) and names under these suffixes, none
+  of which is delegated in the public DNS:
+
+  | Suffixes | Why |
+  |---|---|
+  | `localhost`, `test`, `invalid`, `example` | RFC 6761; only the `example` TLD, `example.com`/`.net`/`.org` are real names |
+  | `local` | Multicast DNS (RFC 6762), and the domain of many Active Directory networks |
+  | `home.arpa`, `service.arpa` | home networks, answered by the router (RFC 8375, RFC 9665) |
+  | `internal` | reserved by ICANN for private use (2024), never delegated |
+  | `lan`, `home`, `corp`, `intranet`, `private` | private names in wide use (RFC 6762 Appendix G); ICANN will not delegate `home` and `corp` |
+  | `localdomain` | default domain of many routers and Linux systems |
+  | `onion`, `alt` | names outside the DNS (RFC 7686, RFC 9476) |
+  | `ipv4only.arpa`, `resolver.arpa` | NAT64 and resolver discovery, which must ask the network's own resolver (RFC 8880, RFC 9462) |
+
+- reverse lookups (`in-addr.arpa`, `ip6.arpa`) of addresses whose reverse
+  zones every resolver answers itself (RFC 6303, RFC 7793): `10/8`,
+  `172.16/12`, `192.168/16`, `100.64/10` (CGNAT), `127/8`, `169.254/16`,
+  `0/8`, the documentation ranges, `::1`, `fc00::/7`, `fe80::/10` and
+  `2001:db8::/32`. A lookup of `192.168.1.20` asks the router for the
+  device's name;
+- names under `exclude-suffixes` and queries to `exclude-servers`;
+- with `exclude-tunnels`, queries Windows routes into a tunnel adapter.
+  Those are for the tunnel's resolver (Tailscale's MagicDNS, a company
+  VPN's internal names), not the ISP's; behind a full-tunnel VPN the
+  redirect has nothing to do anyway. Tunnel adapters are those of type
+  `IF_TYPE_PROP_VIRTUAL` (WireGuard, Tailscale and other Wintun clients,
+  OpenVPN's TAP-Windows6 and DCO adapters) and `IF_TYPE_TUNNEL` (IP-HTTPS,
+  Teredo, 6to4). Windows' own VPN client uses PPP links, as does PPPoE
+  dial-up, which is the line to the ISP itself, so PPP links are not
+  counted: add such a VPN's resolver to `exclude-servers`, as for VPNs
+  whose adapter looks like an Ethernet card (Cisco, Fortinet,
+  GlobalProtect).
+
+Queries to private addresses are redirected: a home router at
+`192.168.1.1` or `fe80::1` forwards them to the ISP's resolver, which is
+the one that hijacks answers. A LAN resolver that answers names of its own
+(a company DNS server, Pi-hole with local records) belongs in
+`exclude-servers`. `fastdpi status` counts the queries left alone as
+`dns skipped`.
+
+**Answer size.** A redirected query asks for answers of at most 1232
+bytes (the DNS Flag Day 2020 value: it fits one packet on any path), so
+answers are not fragmented. A larger one comes back truncated and the
+client asks again over TCP; TCP/53 is not redirected, so that question
+goes to the server the system asked. Should the upstream fragment an
+answer anyway, the engine gives the client an empty truncated answer in
+its place, with the same effect.
 
 IPv6 queries go to `upstream-v6` only while it is reachable. When the
 engine starts or the `[dns]` settings change, and every 30 seconds after,

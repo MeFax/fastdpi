@@ -28,7 +28,11 @@ than one:
 DNS comes first: with a hijacked answer the browser connects to the block
 page server, never to the real one, so no strategy can help and auto mode
 never sees a DPI failure to react to. That is why the `turkey` profile
-redirects every DNS query, not only those for listed sites.
+redirects every DNS query, not only those for listed sites. Queries the
+public resolver cannot answer stay with your router or VPN: local names
+(`.local`, `.lan`, `.home.arpa`, single labels such as `nas`), reverse
+lookups of private addresses, and queries sent through a VPN adapter (see
+[profiles.md](profiles.md#dns)).
 
 `fastdpi check SITE` tells these cases apart: it compares the system DNS
 answer with DNS-over-HTTPS, then tries TLS and HTTP to the real address
@@ -45,7 +49,7 @@ changes:
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
 | `[tls]` | `fake(fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, `-9`, `-6`, `-7` and stronger fakes | the MD5-signed fake got through every time in the field tests (see below); then the modes Turkish users of GoodbyeDPI rely on |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
-| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false` | see above |
+| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups and queries through a VPN adapter are left alone | see above |
 | `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
 
 Inherited from `default`: every program is in scope, QUIC to targeted
@@ -148,6 +152,11 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   such as the Discord and Roblox apps.
 - If `77.88.8.8:1253` stops answering, set `[dns] upstream` to another
   resolver that answers plain DNS on a non-standard port.
+- If names of your workplace or a VPN stop resolving while fastdpi runs,
+  add its DNS server to `[dns] exclude-servers` (or the domain to
+  `exclude-suffixes`) in your own profile. Your home router's address does
+  not belong there: it passes queries on to the ISP's resolver, which is
+  the one that hijacks them.
 - ISPs, and mobile and fixed lines of the same operator, filter
   differently. A chain that works on one line may need a few escalations
   on another; auto mode keeps what it learns per profile.
