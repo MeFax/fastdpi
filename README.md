@@ -16,8 +16,20 @@ connections it targets: everything else stays in the kernel fast path.
   mode climbs the profile's fallback chain and remembers the result.
 - **Game safe:** interception pauses (and the driver can unload) while a
   kernel anti-cheat protected game runs; scopes limit fastdpi to chosen apps.
+- **Per-service strategies:** `[[rules]]` give groups of hosts their own
+  strategy chains, learned separately, like zapret's `--new` profiles.
 - **Scriptable:** sandboxed Lua plugins can override decisions per
   connection.
+
+## Documentation
+
+| Guide | Contents |
+|---|---|
+| [Strategies](docs/strategies.md) | the strategy language: every action and option, positions and markers (`sni`, `midsld`, ...), fooling methods and when a fake is safe to send, examples |
+| [Profiles](docs/profiles.md) | every profile key with its default, inheritance, `[[rules]]`, IP sets, DNS redirect, auto mode and decay |
+| [Plugins](docs/plugins.md) | the Lua plugin API, the sandbox and its limits, the example plugins |
+| [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
+| [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
 
 ## Quick start
 
@@ -38,9 +50,10 @@ verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 
 The built-in `turkey` profile is tuned for Turkish ISPs, which combine DNS
 hijacking with SNI-based DPI: it sends plain DNS to a resolver on a
-non-standard port (`77.88.8.8:1253`) and starts with the TLS strategies of
-GoodbyeDPI's `-5` and `-9` modes. `fastdpi on -p turkey` is a good first try;
-`fastdpi auto` finds what works best on your connection.
+non-standard port (`77.88.8.8:1253`), starts with the TLS strategies of
+GoodbyeDPI's `-5` and `-9` modes and gives Discord and Roblox chains of
+their own. `fastdpi on -p turkey` is a good first try; see
+[docs/turkey.md](docs/turkey.md).
 
 ### Windows Defender
 
@@ -50,6 +63,7 @@ network traffic. This happens to every WinDivert-based tool. fastdpi only
 installs the official, signed release and checks its hashes; if the files
 are quarantined, restore them and allow them in Defender, or install from a
 zip you downloaded yourself with `fastdpi driver install --from-zip FILE`.
+More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Installing
 
@@ -106,42 +120,36 @@ running (control commands).
 
 Built-in profiles: `default`, `turkey`, `discord`, `browsers`, `minimal`,
 `aggressive`, `game-safe`. User profiles live in `%ProgramData%\fastdpi\profiles`
-and only need the keys they change (`extends = "default"`).
+and only need the keys they change:
+
+```toml
+extends = "default"
+
+[targets]
+lists = ["discord", "youtube"]
+
+[tls]
+strategy = "fake(fooling=badseq) disorder(1, midsld)"
+
+[[rules]]                          # other strategies for some hosts
+name = "telegram"
+lists = ["telegram"]
+tls.strategy = "split(1) seqovl(681)"
+```
 
 A strategy is a small language, for example:
 
 ```text
 fake(ttl=auto) disorder(2)                       low-TTL fake hello, then the real one split at byte 2, out of order
-fake(fooling=badseq|badsum) disorder(2)          fakes the server rejects (bad sequence number / checksum)
+fake(fooling=badseq) disorder(1, midsld)         fakes the server rejects, real hello cut inside the site name
 fakeddisorder(sni+1, fooling=badseq)             every real segment shadowed by a fake one
 split(1) seqovl(681)                             first segment starts 681 bytes early with decoy bytes the server discards
-fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) fake hello with a fresh random and the real session id
 hostcase split(host+1)                           plain HTTP: "host:" header and a split inside the host name
 ```
 
-Positions can be absolute (`2`, `-5`) or markers (`sni`, `midsni`,
-`endsni`, `host`, `method`, with `+N`/`-N`). Fooling methods: `ttl`,
-`badsum`, `badseq`, `md5sig`, `datanoack`, `ts`. Fake TLS hellos accept
-`tlsmod=rnd|rndsni|dupsid|padencap` and `tlsrec=<pos>` (split into two
-records); QUIC fakes are decryptable Initials with a decoy server name.
-
-A TCP fake is only sent when the server is certain to reject it: a
-`ttl` fake must provably expire before the server (based on the hop count
-of the server's SYN-ACK), otherwise it gets `badseq` as a backup or is
-not sent at all. The real byte stream is never changed.
-
-Browsers' post-quantum ClientHellos (about 2 KB) and QUIC Initials span
-several packets; fastdpi holds the first packet for a moment, reads the
-server name from the whole hello, and only then decides.
-
-Useful profile keys beyond the strategies:
-
-| Key | Meaning |
-|---|---|
-| `targets.ips`, `targets.ip-lists` | target by destination address (CIDR, ranges, list files), for connections without a usable name |
-| `auto.decay-after`, `auto.decay-successes` | lower a host's level again after a quiet period with successes |
-| `auto.hostlist-expire`, `auto.forget-after` | expire automatically listed hosts and stale learned entries |
-| `advanced.drop-passive-dpi` | drop resets and redirects forged by passive DPI (GoodbyeDPI `-p`); off by default |
+A TCP fake is only sent when the server is certain to reject it, and the
+real byte stream is never changed. The [strategy reference](docs/strategies.md)
+and the [profile reference](docs/profiles.md) cover everything else.
 
 ## Building
 
