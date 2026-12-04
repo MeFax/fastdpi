@@ -16,12 +16,26 @@
 //!
 //! Queries only a LAN, company or VPN resolver can answer are not
 //! redirected at all: see [`scope`].
+//!
+//! **Answer size.** A redirected query that advertises a larger EDNS(0)
+//! UDP payload size asks for at most [`EDNS_UDP_SIZE`] bytes (the DNS Flag
+//! Day 2020 value), which fits one packet on any path, so answers are not
+//! fragmented. A larger answer comes back truncated (TC) and the client
+//! asks again over TCP, which is not diverted: it goes to the server the
+//! system asked. Should a fragmented answer arrive anyway, only its first
+//! fragment is diverted (the kernel filter matches the UDP source port,
+//! which only the first fragment carries), so the source of the others
+//! could not be rewritten and the client could never put the answer back
+//! together. The first fragment is replaced with an empty truncated answer
+//! from the original server instead, which sends the client to TCP at once;
+//! the other fragments go on unchanged and are discarded by the client's
+//! stack when reassembly times out.
 
 pub mod scope;
 
 pub use scope::{Scope, Skip};
 
-use fastdpi_packet::Packet;
+use fastdpi_packet::{Packet, UdpPacketBuilder};
 use fastdpi_proto::dns::DnsQuestion;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -36,10 +50,24 @@ const MAX_PENDING: usize = 8192;
 /// upstream is given up on for [`V6_PAUSE`].
 const V6_STRIKES: u32 = 3;
 const V6_PAUSE: Duration = Duration::from_secs(600);
+/// The largest UDP payload a redirected query asks for: answers of up to
+/// 1232 bytes fit an IPv6 minimum-MTU packet (1280 bytes with the headers),
+/// so they are never fragmented (DNS Flag Day 2020).
+pub const EDNS_UDP_SIZE: u16 = 1232;
 
-/// A query on its way to the upstream: `(client address, txid)` → (the
-/// server the client asked, when the query left).
-type Pending = HashMap<(SocketAddr, u16), (SocketAddr, Instant)>;
+/// Queries on their way to the upstream, by `(client address, txid)`.
+type Pending = HashMap<(SocketAddr, u16), Sent>;
+
+/// A query on its way to the upstream.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    /// The server the client asked.
+    server: SocketAddr,
+    /// When the query left.
+    at: Instant,
+    /// The query had an OPT record (EDNS).
+    edns: bool,
+}
 
 /// What became of an outbound query.
 #[derive(Debug)]
@@ -173,13 +201,17 @@ impl DnsRedirector {
             return None;
         }
         let mut redirected = packet.clone();
+        // The checksums are fixed by set_dst below. A query whose records do
+        // not parse goes as it is.
+        let edns = fastdpi_proto::dns::clamp_udp_payload_size(redirected.payload_mut(), EDNS_UDP_SIZE)
+            .is_ok_and(|size| size.is_some());
         redirected.set_dst(upstream).ok()?;
         let mut pending = self.pending.lock();
         let key = (packet.src(), id);
         if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
             self.make_room(&mut pending, now);
         }
-        pending.insert(key, (packet.dst(), now));
+        pending.insert(key, Sent { server: packet.dst(), at: now, edns });
         Some(redirected)
     }
 
@@ -190,15 +222,25 @@ impl DnsRedirector {
             return None;
         }
         let id = txid(packet.payload())?;
-        let (original, at) = self.pending.lock().remove(&(packet.dst(), id))?;
-        if now.saturating_duration_since(at) > self.ttl {
+        let sent = self.pending.lock().remove(&(packet.dst(), id))?;
+        if now.saturating_duration_since(sent.at) > self.ttl {
             return None;
         }
-        if original.is_ipv6() {
+        if sent.server.is_ipv6() {
             self.v6_unanswered.store(0, Ordering::Relaxed);
         }
+        if packet.info().is_fragment {
+            // The first fragment of an answer too large for one packet (see
+            // the module docs): send the client to TCP instead.
+            let edns = sent.edns.then_some(EDNS_UDP_SIZE);
+            let answer = fastdpi_proto::dns::truncated_response(packet.payload(), edns).ok()?;
+            tracing::debug!(server = %sent.server, "fragmented DNS answer: the client is told to ask over TCP");
+            return Some(
+                UdpPacketBuilder::new(sent.server, packet.dst()).ttl(packet.info().ttl).payload(answer).build(),
+            );
+        }
         let mut restored = packet.clone();
-        restored.set_src(original).ok()?;
+        restored.set_src(sent.server).ok()?;
         Some(restored)
     }
 
@@ -212,9 +254,9 @@ impl DnsRedirector {
     pub fn expire(&self, now: Instant) {
         self.scope.expire(now);
         let mut lost_v6 = 0;
-        self.pending.lock().retain(|_, (original, at)| {
-            let keep = now.saturating_duration_since(*at) <= self.ttl;
-            lost_v6 += u32::from(!keep && original.is_ipv6());
+        self.pending.lock().retain(|_, sent| {
+            let keep = now.saturating_duration_since(sent.at) <= self.ttl;
+            lost_v6 += u32::from(!keep && sent.server.is_ipv6());
             keep
         });
         if lost_v6 == 0 {
@@ -235,14 +277,14 @@ impl DnsRedirector {
     /// Drops the oldest eighth of a full table (after the expired entries),
     /// so a flood costs the oldest queries, not every query in flight.
     fn make_room(&self, pending: &mut Pending, now: Instant) {
-        pending.retain(|_, (_, at)| now.saturating_duration_since(*at) <= self.ttl);
+        pending.retain(|_, sent| now.saturating_duration_since(sent.at) <= self.ttl);
         if pending.len() < MAX_PENDING {
             return;
         }
-        let mut sent: Vec<Instant> = pending.values().map(|&(_, at)| at).collect();
+        let mut sent: Vec<Instant> = pending.values().map(|s| s.at).collect();
         let cut = (sent.len() / 8).max(1);
         let (_, &mut threshold, _) = sent.select_nth_unstable(cut - 1);
-        pending.retain(|_, (_, at)| *at > threshold);
+        pending.retain(|_, s| s.at > threshold);
     }
 
     /// Queries waiting for a reply (diagnostics).
@@ -254,7 +296,6 @@ impl DnsRedirector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastdpi_packet::UdpPacketBuilder;
 
     fn query(client: &str, server: &str, id: u16) -> Packet {
         UdpPacketBuilder::new(client.parse().unwrap(), server.parse().unwrap())
@@ -396,6 +437,33 @@ mod tests {
         UdpPacketBuilder::new(client.parse().unwrap(), server.parse().unwrap()).payload(payload).build()
     }
 
+    fn advertised(packet: &Packet) -> Option<u16> {
+        fastdpi_proto::dns::extensions(packet.payload()).unwrap().udp_size.map(|(size, _)| size)
+    }
+
+    #[test]
+    fn redirected_queries_ask_for_answers_that_fit_one_packet() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        for (client, server) in [("10.0.0.2:5000", "192.168.1.1:53"), ("[2001:db8::2]:5000", "[fe80::1]:53")] {
+            let query = edns_query(client, server, 1, "discord.com", Some(4096));
+            let redirected = dns.redirect_query(&query, now).unwrap();
+            assert_eq!(advertised(&redirected), Some(EDNS_UDP_SIZE), "{server}");
+            assert!(redirected.verify_checksums(), "{server}");
+            assert_eq!(redirected.payload().len(), query.payload().len());
+            assert_eq!(redirected.payload()[..12], query.payload()[..12], "only the OPT class changes");
+        }
+        // Smaller sizes and queries without EDNS keep every byte.
+        for (id, size) in [(2, Some(EDNS_UDP_SIZE)), (3, Some(512)), (4, None)] {
+            let query = edns_query("10.0.0.2:5000", "192.168.1.1:53", id, "discord.com", size);
+            let redirected = dns.redirect_query(&query, now).unwrap();
+            assert_eq!(redirected.payload(), query.payload(), "{size:?}");
+            assert_eq!(advertised(&redirected), size);
+            assert!(redirected.verify_checksums());
+        }
+    }
+
     #[test]
     fn the_scope_leaves_local_and_fragmented_queries_alone() {
         let dns = redirector();
@@ -426,5 +494,42 @@ mod tests {
         // IPv6 without a usable upstream is not the scope's business.
         let v6 = edns_query("[2001:db8::2]:5000", "[fe80::1]:53", 4, "nas.lan", None);
         assert!(matches!(ask(&v6), Query::Untouched));
+    }
+
+    #[test]
+    fn a_fragmented_answer_sends_the_client_to_tcp() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        let cases = [
+            ("10.0.0.2:5000", "192.168.1.1:53", "77.88.8.8:1253", Some(4096)),
+            ("10.0.0.2:5001", "192.168.1.1:53", "77.88.8.8:1253", None),
+            ("[2001:db8::2]:5000", "[fe80::1]:53", "[2a02:6b8::feed:ff]:1253", Some(1232)),
+        ];
+        for (i, (client, server, upstream, edns)) in cases.into_iter().enumerate() {
+            let id = 0x100 + i as u16;
+            dns.redirect_query(&edns_query(client, server, id, "big.example.com", edns), now).unwrap();
+            // An answer of about 3000 bytes, cut in two at the IP layer.
+            let mut answer = fastdpi_proto::dns::build_query(id, "big.example.com", 1);
+            answer[2] |= 0x80;
+            answer[7] = 40;
+            answer.resize(3000, 0x5A);
+            let whole =
+                UdpPacketBuilder::new(upstream.parse().unwrap(), client.parse().unwrap()).ttl(57).payload(answer);
+            let [first, _rest] = whole.build().ip_fragment(1400).unwrap();
+            let tc = dns.restore_reply(&first, now).unwrap();
+            assert!(!tc.info().is_fragment && tc.verify_checksums(), "{server}");
+            assert_eq!((tc.src(), tc.dst()), (server.parse().unwrap(), client.parse().unwrap()));
+            assert_eq!(tc.info().ttl, 57);
+            assert_eq!(fastdpi_proto::dns::parse_header(tc.payload()), Some((id, true, 0)));
+            assert_eq!(tc.payload()[2] & 0x02, 0x02, "TC");
+            let answered = edns.map(|_| EDNS_UDP_SIZE);
+            assert_eq!(advertised(&tc), answered, "an OPT record when the query had one");
+            assert_eq!(dns.pending(), 0);
+        }
+        // A whole answer is still given back as it is.
+        dns.redirect_query(&query("10.0.0.2:5003", "192.168.1.1:53", 9), now).unwrap();
+        let back = dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:5003", 9), now).unwrap();
+        assert_eq!(back.payload()[2] & 0x02, 0, "not truncated");
     }
 }

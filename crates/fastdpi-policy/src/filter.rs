@@ -20,7 +20,8 @@
 //!   or (outbound and udp and <quic ports> and udp.PayloadLength >= 1200
 //!      and udp.Payload[0] >= 0xC0)                -- quic.action or a rule's != pass
 //!   or (outbound and udp and udp.DstPort == 53)                     -- dns redirect
-//!   or (inbound and udp and udp.SrcPort == <up port> and ip.SrcAddr == <up ip>)   -- dns replies
+//!   or (inbound and udp and udp.SrcPort == <up port> and ip.SrcAddr == <up ip>)
+//!                                         -- dns replies (first fragment only)
 //!   or (inbound and udp and udp.SrcPort == <up6 port> and ipv6.SrcAddr == <up6 ip>)
 //!   or (outbound and udp and <voice ports> and udp.PayloadLength == 74
 //!      and udp.Payload[0] == 0x00 and udp.Payload[1] == 0x01
@@ -250,6 +251,13 @@ fn either(a: Option<&PortSet>, b: Option<&PortSet>, field: &str) -> Option<Strin
 
 /// Replies from the DNS upstream come back to the diverted query's socket
 /// and must have their source rewritten to port 53.
+///
+/// Of a fragmented reply only the first fragment carries the UDP header,
+/// so only it matches; the engine answers it with an empty truncated
+/// reply (the client asks again over TCP) and the other fragments go on
+/// unchanged, to be dropped when the client's reassembly times out.
+/// Redirected queries ask for at most 1232 bytes, so the upstream does not
+/// fragment its replies in the first place. TCP/53 is not diverted at all.
 fn dns_reply(upstream: SocketAddr) -> String {
     let field = if upstream.is_ipv4() { "ip.SrcAddr" } else { "ipv6.SrcAddr" };
     format!("(inbound and udp and udp.SrcPort == {} and {field} == {})", upstream.port(), upstream.ip())
