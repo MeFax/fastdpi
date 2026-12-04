@@ -11,7 +11,9 @@
 //!    is the destination address in `targets.ips` / `targets.ip-lists`
 //!    ([`ipset`])? Exclusions by name always win.
 //! 3. **Escalation level** – auto mode keeps a per-host level into the rule's
-//!    chain `[strategy, fallback...]`, learned from feedback.
+//!    chain `[strategy, fallback...]`, learned from feedback. Hosts that a
+//!    `[[rules]]` entry matches use that rule's chains and are learned per
+//!    rule ([`rules`]).
 //!
 //! Feedback arrives through [`Policy::on_signal`] (ServerHello = success; RST
 //! before ServerHello or retransmitted ClientHello = failure; for plain
@@ -57,6 +59,7 @@ mod hops;
 pub mod ipset;
 pub mod learned;
 pub mod psl;
+pub mod rules;
 
 pub use decay::{DecayEvent, DecayRules, DecayState};
 pub use filter::KernelFilters;
@@ -100,6 +103,8 @@ pub struct CompiledProfile {
     /// QUIC strategy (only meaningful when action = desync).
     pub quic_strategy: Arc<Strategy>,
     pub voice_strategy: Arc<Strategy>,
+    /// `[[rules]]`, checked before the profile-level chains.
+    pub rules: rules::CompiledRules,
     scope: apps::AppScope,
 }
 
@@ -126,6 +131,7 @@ impl CompiledProfile {
             http: compile_rule("http", &profile.http)?,
             quic_strategy: parse_strategy("quic.strategy", &profile.quic.strategy)?,
             voice_strategy: parse_strategy("voice.strategy", &profile.voice.strategy)?,
+            rules: rules::CompiledRules::compile(&profile.rules, paths)?,
             scope: apps::AppScope::new(&profile.scope),
             profile: profile.clone(),
         })
@@ -519,7 +525,11 @@ impl Policy {
         let verdict: Result<(), (String, Evidence)> = match (&signal, state.rule) {
             (Signal::ServerHello, RuleKind::Tls) => Ok(()),
             (Signal::HttpResponse { status, location }, RuleKind::Http) => {
-                match blockpage::classify_response(*status, location.as_deref(), state.host.as_deref()) {
+                match blockpage::classify_response(
+                    *status,
+                    location.as_deref(),
+                    state.host.as_deref().map(rules::host_of),
+                ) {
                     Some(blocked) if blocked.redirect => Err((blocked.reason, Evidence::Redirect)),
                     Some(blocked) => Err((blocked.reason, Evidence::Strong)),
                     None => Ok(()),
@@ -642,7 +652,9 @@ impl Policy {
             return true;
         }
         let name = qname.trim_end_matches('.').to_ascii_lowercase();
-        profile.hosts.matches(&name) || (!profile.hosts.exclude.matches(&name) && self.is_auto_listed(&name))
+        profile.hosts.matches(&name)
+            || profile.rule_targets_name(&name)
+            || (!profile.hosts.exclude.matches(&name) && self.is_auto_listed(&name))
     }
 
     pub fn learned(&self) -> Vec<LearnedEntry> {
@@ -660,8 +672,16 @@ impl Policy {
         match host {
             Some(host) => {
                 let host = host.trim_end_matches('.').to_ascii_lowercase();
-                learning.windows.remove(&host);
-                usize::from(learning.store.remove(&host))
+                // The plain entry and the host's entries under every rule.
+                let keys: Vec<String> = learning
+                    .store
+                    .entries()
+                    .into_iter()
+                    .map(|e| e.host)
+                    .filter(|k| rules::host_of(k) == host)
+                    .collect();
+                learning.windows.retain(|k, _| rules::host_of(k) != host);
+                keys.iter().map(|k| usize::from(learning.store.remove(k))).sum()
             }
             None => {
                 learning.windows.clear();
@@ -730,11 +750,13 @@ impl Policy {
         if !rule.enabled || rule.chain.is_empty() || !rule.ports.contains(meta.flow.remote.port()) {
             return Decision::Pass(PassReason::RuleDisabled);
         }
+        let (matched, chain) = profile.select(kind, host.as_deref(), meta.flow.remote.ip());
         let Some(host) = host else {
-            // Without a name there is nothing to learn; only `targets.all`
-            // and the IP sets reach such connections.
-            return if profile.hosts.all || profile.ips.contains(meta.flow.remote.ip()) {
-                strategy_decision(rule.chain[0].clone(), 0, None)
+            // Without a name there is nothing to learn; only `targets.all`,
+            // the IP sets and rules matching the address reach such
+            // connections.
+            return if matched.is_some() || profile.hosts.all || profile.ips.contains(meta.flow.remote.ip()) {
+                strategy_decision(chain[0].clone(), 0, None)
             } else {
                 Decision::Pass(PassReason::NoHost)
             };
@@ -743,8 +765,10 @@ impl Policy {
             return Decision::Pass(PassReason::Excluded);
         }
         let p = &profile.profile;
-        let listed =
-            profile.hosts.all || profile.hosts.include.matches(&host) || profile.ips.contains(meta.flow.remote.ip());
+        let listed = matched.is_some()
+            || profile.hosts.all
+            || profile.hosts.include.matches(&host)
+            || profile.ips.contains(meta.flow.remote.ip());
         if !listed && !p.targets.auto_hostlist && !self.is_auto_listed(&host) {
             return Decision::Pass(PassReason::NotTargeted);
         }
@@ -777,18 +801,20 @@ impl Policy {
             }
         }
 
-        let entry = learning.store.get(&host);
+        // Levels are learned per chain: under a rule, the key is `host#rule`.
+        let key: Arc<str> = Arc::from(rules::learning_key(&host, matched));
+        let entry = learning.store.get(&key);
         let targeted = listed || entry.is_some_and(|e| e.auto_listed);
         let (strategy, level) = if targeted {
             let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 };
-            let level = learned.min(rule.chain.len() - 1);
-            (Some(rule.chain[level].clone()), Some(level))
+            let level = learned.min(chain.len() - 1);
+            (Some(chain[level].clone()), Some(level))
         } else {
             (None, None)
         };
         drop(learning);
 
-        self.track(&mut flows, meta, kind, l7.protocol(), &host, strategy.clone(), level);
+        self.track(&mut flows, meta, kind, l7.protocol(), &key, strategy.clone(), level);
         match (strategy, level) {
             (Some(strategy), Some(level)) => strategy_decision(strategy, level, Some(host)),
             _ => Decision::Pass(PassReason::Observing),
@@ -842,10 +868,13 @@ impl Policy {
             return Decision::Drop { host };
         }
         let quic = &profile.profile.quic;
-        if !quic.enabled || quic.action == QuicAction::Pass || !quic.ports.contains(meta.flow.remote.port()) {
+        let rule = profile.rules.find(host.as_deref(), meta.flow.remote.ip());
+        let (action, strategy) = profile.quic_for(rule);
+        if !quic.enabled || action == QuicAction::Pass || !quic.ports.contains(meta.flow.remote.port()) {
             return Decision::Pass(PassReason::RuleDisabled);
         }
-        let by_ip = || profile.ips.contains(meta.flow.remote.ip());
+        // A rule matching the name or the address targets the connection.
+        let by_ip = || rule.is_some() || profile.ips.contains(meta.flow.remote.ip());
         let targeted = match &host {
             Some(h) if profile.hosts.exclude.matches(h) => return Decision::Pass(PassReason::Excluded),
             Some(h) => profile.hosts.all || profile.hosts.include.matches(h) || by_ip() || self.is_auto_listed(h),
@@ -854,9 +883,9 @@ impl Policy {
         if !targeted {
             return Decision::Pass(if host.is_some() { PassReason::NotTargeted } else { PassReason::NoHost });
         }
-        match quic.action {
+        match action {
             QuicAction::Block => Decision::Drop { host },
-            _ => strategy_decision(profile.quic_strategy.clone(), 0, host),
+            _ => strategy_decision(strategy, 0, host),
         }
     }
 
@@ -877,11 +906,11 @@ impl Policy {
     // Learning.
     // ------------------------------------------------------------------
 
-    /// `host` is the flow's host name, or the remote address for flows
-    /// without one.
+    /// `host` is the flow's host name (or its learning key, see [`rules`]),
+    /// or the remote address for flows without one.
     fn outcome(state: &FlowState, host: String, kind: OutcomeKind) -> Outcome {
         Outcome {
-            host,
+            host: rules::host_of(&host).to_string(),
             app: state.app.clone(),
             strategy: state.strategy.as_ref().map(|s| s.to_string()),
             level: state.level,
@@ -946,7 +975,7 @@ impl Policy {
             return outcomes;
         }
 
-        let chain_len = profile.rule(state.rule).chain.len().max(1);
+        let chain_len = profile.chain_len(state.rule, host).max(1);
         let entry = learning.store.get(host).cloned();
         let mut decay = learning.store.decay(host).copied().unwrap_or_default();
         let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
