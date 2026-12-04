@@ -1020,3 +1020,23 @@ fn decay_events_are_published() {
         [(EventKind::Deescalated, Some("discord.com".into())), (EventKind::Unlisted, Some("old.example".into()))]
     );
 }
+
+#[test]
+fn offload_placeholder_checksums_are_fixed_before_sending() {
+    // With checksum offload Windows hands over outbound packets whose TCP
+    // checksum the NIC has not filled in yet. Everything the engine sends is
+    // marked "checksums valid", so the real packet must be repaired first.
+    let mut p = profile();
+    p.tls.strategy = "fake(fooling=badseq)".into();
+    let pipeline = pipeline_with(p, None);
+    let original = hello("discord.com");
+    let mut bytes = original.as_bytes().to_vec();
+    bytes[20 + 16] = 0;
+    bytes[20 + 17] = 0;
+    let offloaded = Packet::from_slice(&bytes).unwrap();
+    assert!(!offloaded.verify_checksums());
+    let packets = sent(run(&pipeline, &offloaded, Instant::now()));
+    assert_eq!(packets.len(), 2, "fake + the real packet");
+    assert_eq!(packets[1].payload(), original.payload());
+    assert!(packets[1].verify_checksums(), "the real packet leaves with a valid checksum");
+}

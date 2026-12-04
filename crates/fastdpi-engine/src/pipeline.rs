@@ -428,7 +428,14 @@ impl Pipeline {
                     fallback_ttl: profile.profile.advanced.fallback_ttl,
                     seed: fastdpi_packet::random_u64(),
                 };
-                match fastdpi_desync::apply(&strategy, packet, l7, &ctx) {
+                // With checksum offload, a captured outbound packet carries a
+                // placeholder checksum that the NIC fills in later. Everything
+                // the planner emits is sent marked "checksums valid", so start
+                // from a packet whose checksums really are; badsum fakes are
+                // broken on purpose afterwards.
+                let mut packet = packet.clone();
+                packet.recompute_checksums();
+                match fastdpi_desync::apply(&strategy, &packet, l7, &ctx) {
                     Verdict::Pass => {
                         bump(&self.counters.passed);
                         Judgement::Pass
