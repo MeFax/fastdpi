@@ -80,7 +80,6 @@ use mlua::{ChunkMode, Function, Lua, Table, Value};
 
 mod args;
 mod budget;
-mod hostname;
 mod pattern;
 mod sandbox;
 

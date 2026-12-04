@@ -14,3 +14,5 @@ tracing.workspace = true
 serde_json.workspace = true
 mlua.workspace = true
 memchr = "2"
+# Host patterns for `fastdpi.match_host`, so it agrees with host lists.
+fastdpi-hostlist.workspace = true

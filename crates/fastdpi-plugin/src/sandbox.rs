@@ -9,8 +9,8 @@ use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLi
 
 use crate::args::{bad_argument, describe, located, runtime, truncate, type_name};
 use crate::budget::{Budget, HOOK_STEP, LogPermit};
-use crate::hostname::{self, PatternKind};
 use crate::{PluginLimits, pattern};
+use fastdpi_hostlist::{HostPattern, MAX_HOST_INPUT_LEN};
 
 /// `tracing` target of everything plugins and the host log.
 pub(crate) const LOG_TARGET: &str = "fastdpi::plugin";
@@ -294,7 +294,7 @@ fn match_host((host, pattern): (Value, Value)) -> mlua::Result<bool> {
         Value::String(s) => s.to_string_lossy(),
         other => return Err(bad_argument(2, "match_host", &format!("string expected, got {}", type_name(other)))),
     };
-    let Some((kind, domain)) = hostname::parse_pattern(&pattern) else {
+    let Ok(pattern) = HostPattern::parse(&pattern) else {
         return Err(runtime(format!("invalid host pattern '{}'", truncate(&pattern, 100))));
     };
     let host = match &host {
@@ -302,26 +302,13 @@ fn match_host((host, pattern): (Value, Value)) -> mlua::Result<bool> {
         Value::String(s) => s,
         other => return Err(bad_argument(1, "match_host", &format!("string expected, got {}", type_name(other)))),
     };
-    // No name this long canonicalizes (four bytes per character at most,
-    // and a trailing dot); refusing it here spares checking megabytes.
-    if host.as_bytes().len() > 4 * hostname::MAX_NAME_LEN + 1 {
+    // No name this long canonicalizes; refusing it here spares checking
+    // megabytes.
+    if host.as_bytes().len() > MAX_HOST_INPUT_LEN {
         return Ok(false);
     }
     let Ok(host) = host.to_str() else { return Ok(false) };
-    let Some(name) = hostname::canonicalize(&host) else { return Ok(false) };
-    Ok(host_matches(name.as_bytes(), kind, domain.as_bytes()))
-}
-
-/// Whether a canonical host matches one canonical pattern; the same rules
-/// `HostList` applies through its suffix lookups.
-fn host_matches(host: &[u8], kind: PatternKind, domain: &[u8]) -> bool {
-    let subdomain =
-        host.len() > domain.len() && host.ends_with(domain) && host.get(host.len() - domain.len() - 1) == Some(&b'.');
-    match kind {
-        PatternKind::Exact => host == domain,
-        PatternKind::Domain => host == domain || subdomain,
-        PatternKind::Subdomains => subdomain,
-    }
+    Ok(pattern.matches(&host))
 }
 
 /// Milliseconds since the Unix epoch.
@@ -367,49 +354,6 @@ pub(crate) fn json_to_lua(lua: &Lua, value: &serde_json::Value) -> mlua::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn matches(host: &str, pattern: &str) -> bool {
-        let (kind, domain) = hostname::parse_pattern(pattern).expect("valid pattern");
-        hostname::canonicalize(host).is_some_and(|name| host_matches(name.as_bytes(), kind, domain.as_bytes()))
-    }
-
-    #[test]
-    fn host_matching_follows_hostlist_semantics() {
-        let cases = [
-            ("example.com", "example.com", true),
-            ("www.example.com", "example.com", true),
-            ("www.example.com", ".example.com", true),
-            ("badexample.com", "example.com", false),
-            ("example.com", "*.example.com", false),
-            ("a.b.example.com", "*.example.com", true),
-            ("example.com", "=example.com", true),
-            ("www.example.com", "=example.com", false),
-            ("WWW.Example.COM.", "example.com", true),
-            ("shop.bücher.de", "xn--bcher-kva.de", true),
-            ("xn--bcher-kva.de", "=BÜCHER.de", true),
-            ("www..example.com", "example.com", false),
-            ("example.com", "com", true),
-        ];
-        for (host, pattern, expected) in cases {
-            assert_eq!(matches(host, pattern), expected, "{host} vs {pattern}");
-        }
-    }
-
-    #[test]
-    fn hostname_module_is_in_sync_with_hostlist() {
-        // The two crates share this file without depending on each other.
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let theirs = manifest.join("../fastdpi-hostlist/src/hostname.rs");
-        let Ok(theirs) = std::fs::read_to_string(&theirs) else {
-            eprintln!("skipping: {} not found (crate built outside the workspace)", theirs.display());
-            return;
-        };
-        let ours = std::fs::read_to_string(manifest.join("src/hostname.rs")).expect("own copy");
-        assert!(
-            theirs.replace("\r\n", "\n") == ours.replace("\r\n", "\n"),
-            "src/hostname.rs differs from fastdpi-hostlist/src/hostname.rs; copy the changed file over"
-        );
-    }
 
     #[test]
     fn sanitize_escapes_control_characters() {

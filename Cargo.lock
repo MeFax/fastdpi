@@ -488,6 +488,7 @@ dependencies = [
 name = "fastdpi-plugin"
 version = "0.1.0"
 dependencies = [
+ "fastdpi-hostlist",
  "memchr",
  "mlua",
  "serde_json",
