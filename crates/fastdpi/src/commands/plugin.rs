@@ -319,20 +319,28 @@ fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
         level: 0,
         payload_len: 517,
     };
-    let decision = if info.has_on_connection { Some(host.on_connection(&sample)) } else { None };
+    // A hook that fails gets the default decision in the engine, so the
+    // error is asked for explicitly rather than read from that default.
+    let (decision, hook_error) = match info.has_on_connection.then(|| host.try_on_connection(&sample)) {
+        None => (None, None),
+        Some(Ok(decision)) => (Some(decision), None),
+        Some(Err(error)) => (None, Some(error)),
+    };
     let active = host.plugins().first().is_some_and(|p| p.active);
-    let decision_text = match &decision {
-        None => "no on_connection hook".to_string(),
-        Some(Decision::Default) => "default (keep fastdpi's decision)".to_string(),
-        Some(Decision::Pass) => "pass (leave the connection alone)".to_string(),
-        Some(Decision::Drop) => "drop".to_string(),
-        Some(Decision::Strategy(s)) => format!("strategy {s}"),
+    let decision_text = match (&decision, &hook_error) {
+        (_, Some(_)) => "error (fastdpi keeps its own decision)".to_string(),
+        (None, None) => "no on_connection hook".to_string(),
+        (Some(Decision::Default), _) => "default (keep fastdpi's decision)".to_string(),
+        (Some(Decision::Pass), _) => "pass (leave the connection alone)".to_string(),
+        (Some(Decision::Drop), _) => "drop".to_string(),
+        (Some(Decision::Strategy(s)), _) => format!("strategy {s}"),
     };
     // A strategy returned by a plugin must parse, or the engine ignores it.
     let strategy_error = match &decision {
         Some(Decision::Strategy(s)) => s.parse::<fastdpi_desync::Strategy>().err().map(|e| e.to_string()),
         _ => None,
     };
+    let passed = active && hook_error.is_none() && strategy_error.is_none();
 
     if ctx.json() {
         ui::print_json(&serde_json::json!({
@@ -343,10 +351,11 @@ fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
             "hooks": hooks(&info),
             "sample": { "protocol": "tls", "host": "discord.com", "app": "Discord.exe", "strategy": strategy },
             "decision": decision_text,
+            "error": hook_error,
             "strategy_error": strategy_error,
             "active": active,
         }))?;
-        return Ok(if active && strategy_error.is_none() { 0 } else { crate::error::EXIT_ERROR });
+        return Ok(if passed { 0 } else { crate::error::EXIT_ERROR });
     }
     let p = ui::out();
     ui::success(format!("plugin {} {} loaded", p.bold(&info.name), info.version));
@@ -365,6 +374,12 @@ fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     println!();
     println!("Sample TLS connection to {} from Discord.exe:", p.bold("discord.com"));
     row("decision", &decision_text);
+    if let Some(error) = &hook_error {
+        println!("{} on_connection failed: {error}", p.mark(Tone::Bad));
+        return Err(Failure::new("the plugin's on_connection hook failed")
+            .hint(format!("fix {}", ctx.paths.plugin_file(name).display()))
+            .into());
+    }
     if let Some(error) = &strategy_error {
         println!("{} the returned strategy does not parse: {error}", p.mark(Tone::Bad));
         return Err(Failure::new("the plugin returned an invalid strategy").into());

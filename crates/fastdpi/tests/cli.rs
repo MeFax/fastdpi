@@ -257,10 +257,16 @@ fn plugin_lifecycle() {
     )
     .unwrap();
     std::fs::write(home.path("plugins/broken.lua"), "return 42").unwrap();
+    // Loads fine, fails on every connection.
+    std::fs::write(
+        home.path("plugins/crashy.lua"),
+        "return { name = \"crashy\", on_connection = function(ev) error(\"oops\") end }",
+    )
+    .unwrap();
 
     let list = home.run(&["plugin", "list", "--json"]).ok().json();
     let rows = list.as_array().unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     let boost = rows.iter().find(|r| r["name"] == "boost").unwrap();
     assert_eq!(boost["version"], "0.2.0");
     assert!(rows.iter().find(|r| r["name"] == "broken").unwrap()["error"].is_string());
@@ -276,6 +282,10 @@ fn plugin_lifecycle() {
     assert_eq!(tested["decision"], "strategy split(1)");
     home.run(&["plugin", "test", "broken"]).code(1);
     home.run(&["plugin", "test", "missing"]).code(1);
+    let run = home.run(&["plugin", "test", "crashy"]).code(1);
+    assert!(run.stdout.contains("on_connection failed") && run.stdout.contains("oops"), "{run:#?}");
+    let tested = home.run(&["plugin", "test", "crashy", "--json"]).code(1).json();
+    assert!(tested["error"].as_str().unwrap().contains("oops"), "{tested}");
 
     // enable / disable edit the user profile and keep `extends`
     home.run(&["profile", "new", "mine", "--from", "turkey"]).ok();
