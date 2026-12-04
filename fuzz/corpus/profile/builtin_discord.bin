@@ -1,0 +1,15 @@
+# Built-in profile "discord": only Discord and browsers, voice included.
+
+name = "discord"
+description = "Discord app and browsers only, including voice"
+extends = "default"
+
+[scope]
+mode = "apps"
+apps = ["Discord*", "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"]
+
+[targets]
+lists = ["discord"]
+
+[voice]
+enabled = true

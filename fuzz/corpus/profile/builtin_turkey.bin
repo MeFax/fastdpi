@@ -1,0 +1,77 @@
+# Built-in profile "turkey": tuned for Turkish ISPs (Turk Telekom,
+# Superonline, Vodafone, TurkNet, ...). They combine DNS hijacking with
+# SNI-based DPI, so DNS is sent to a resolver on a non-standard port. The TLS
+# chains start with what worked in field tests on a Turk Telekom line
+# (December 2026): fakes carrying a TCP MD5 signature option, which the DPI
+# reads and servers drop, and low-TTL fakes (GoodbyeDPI -5). Fakes fooled
+# only by a bad sequence number were ignored by the DPI there. Discord and
+# Roblox have chains of their own (see [[rules]] below).
+
+name = "turkey"
+description = "Turkish ISPs: DNS redirect, MD5-signed and low-TTL fakes, GoodbyeDPI-style fallbacks"
+extends = "default"
+
+[targets]
+lists = ["tr-blocked", "discord", "roblox"]
+
+[tls]
+strategy = "fake(fooling=md5sig) split(1)"
+fallback = [
+    "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq) disorder(2)",                # goodbyedpi -6
+    "fake(fooling=badsum) disorder(2)",                # goodbyedpi -7
+    "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+    "fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) disorder(1)",
+    "fake(fooling=badseq, tlsmod=rndsni) split(1) seqovl(681)",
+]
+
+[http]
+strategy = "split(2)"                                  # goodbyedpi -f 2
+fallback = [
+    "hostcase hostspace split(2)",
+    "fake(fooling=badseq|badsum) disorder(2)",
+]
+
+[dns]
+mode = "redirect"
+upstream = "77.88.8.8:1253"
+upstream-v6 = "[2a02:6b8::feed:ff]:1253"
+# Hijacked DNS answers point at the ISP's block page, so the connection never
+# reaches a DPI that auto mode could detect: redirect every query.
+only-targets = false
+
+# Discord and Roblox get chains of their own, checked before the profile-level
+# [tls] above. In the field tests Discord worked at once with a low-TTL fake
+# and Roblox, whose content servers the TTL fake did not get through to,
+# with an MD5-signed one; each tries the other next, then zapret-style cuts
+# inside the registered name (midsld) and the GoodbyeDPI modes. Auto mode keeps their levels per
+# rule, shown as "discord.com#discord" in `fastdpi learned`, so a level never
+# indexes the wrong chain. HTTP and QUIC come from the profile.
+# Both lists stay in [targets] too: removing these rules in a profile that
+# extends this one (`rules = []`) leaves the services on the [tls] chain.
+
+[[rules]]
+name = "discord"
+lists = ["discord"]
+tls.strategy = "fake(ttl=auto) disorder(2)"           # goodbyedpi -5
+tls.fallback = [
+    "fake(fooling=md5sig) split(1)",
+    "fake(ttl=auto) disorder(1, midsld)",
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)",
+]
+
+[[rules]]
+name = "roblox"
+lists = ["roblox"]
+tls.strategy = "fake(fooling=md5sig) split(1)"
+tls.fallback = [
+    "fake(ttl=auto) disorder(1, midsld)",
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, repeat=3) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
+]

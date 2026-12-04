@@ -1,0 +1,2 @@
+name = "fuzz"
+extends = "fuzz"

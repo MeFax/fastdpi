@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# cargo-fuzz targets: a workspace of their own, built with nightly.
+exclude = ["fuzz"]
 default-members = ["crates/fastdpi"]
 
 [workspace.package]

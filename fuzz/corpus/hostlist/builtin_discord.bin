@@ -1,0 +1,16 @@
+# Discord: web app, API, gateway, CDN and media proxy, voice servers,
+# invites, gifts and server templates. Subdomains match automatically.
+discord.com
+discordapp.com
+discordapp.net
+discord.gg
+discord.media
+discord.co
+discord.dev
+discord.gift
+discord.new
+discordstatus.com
+discordsays.com
+dis.gd
+# Attachment uploads go straight to this Google Cloud Storage bucket.
+discord-attachments-uploads-prd.storage.googleapis.com

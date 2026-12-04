@@ -1,0 +1,17 @@
+# Telegram: web clients, links, Telegraph, video messages, desktop
+# downloads, media CDNs and Telegram-run sites. Subdomains match
+# automatically. The apps also connect to Telegram data centers by IP,
+# which host lists cannot cover.
+telegram.org
+t.me
+telegram.me
+telegram.dog
+telegra.ph
+graph.org
+telesco.pe
+tdesktop.com
+cdn-telegram.org
+telegram-cdn.org
+fragment.com
+contest.com
+comments.app

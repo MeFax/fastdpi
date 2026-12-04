@@ -1,0 +1,13 @@
+﻿# comments, kinds and spellings
+example.com
+.example.org  # leading dot
+*.cdn.example.net
+=exact.example.
+BÜCHER.de
+xn--bcher-kva.ch
+; also a comment
+bad host
+a..b
+_srv._tcp.example
+https://user@Example.com:443/path?q#f
+[2001:db8::1]:443

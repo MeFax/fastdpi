@@ -1,0 +1,25 @@
+# Built-in profile "aggressive": every host, several fakes per connection
+# and QUIC blocked. Use when lighter profiles fail; expect a little more
+# latency on the first packet of each connection.
+
+name = "aggressive"
+description = "Every site, multiple fakes with disorder, QUIC blocked"
+extends = "default"
+
+[targets]
+all = true
+
+[tls]
+strategy = "fake(fooling=badseq|badsum, repeat=3) disorder(1, midsni)"
+fallback = [
+    "fake(repeat=6) fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq|md5sig, repeat=6) disorder(1, sni+1, midsni) ipfrag(sni)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap, repeat=3) split(1) seqovl(681)",
+]
+
+[http]
+strategy = "hostcase hostspace fake(fooling=badseq, repeat=3) disorder(host+1)"
+fallback = ["hostmixcase fake(repeat=6) fakeddisorder(host+1, fooling=badseq)"]
+
+[quic]
+action = "block"

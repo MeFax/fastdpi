@@ -1,0 +1,1 @@
+fake(ttl=auto:-1:3:20, fooling=ttl|badseq, repeat=3) split(sld, endsld)

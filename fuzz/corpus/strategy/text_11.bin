@@ -1,0 +1,1 @@
+hostcase hostmixcase hostspace split(host+1, midhost, endhost-1, method+2)

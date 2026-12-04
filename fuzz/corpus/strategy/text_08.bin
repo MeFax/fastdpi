@@ -1,0 +1,1 @@
+fake(fooling=badseq, payload=sni:www.google.com, tlsmod=rnd|rndsni|dupsid|padencap, tlsrec=sni+2) split(1)
