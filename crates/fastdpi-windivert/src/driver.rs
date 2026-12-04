@@ -15,6 +15,12 @@
 //! them may be changeable by non-administrators. The checked files stay open
 //! without write or delete sharing for as long as the DLL is loaded, so what
 //! was verified is what the loader and the kernel get.
+//!
+//! Neither the folder nor the files may be junctions, symbolic links or other
+//! reparse points: whoever made the link could point it elsewhere. The same
+//! goes for the folder the files are installed into or removed from, so an
+//! elevated `driver install` never writes, and `driver remove` never
+//! deletes, through a link planted in the data directory.
 
 use crate::Error;
 use sha2::{Digest, Sha256};
@@ -96,6 +102,9 @@ pub enum Rejection {
     Mismatch { file: &'static str },
     /// The files or their permissions could not be read.
     Unreadable(String),
+    /// The folder or a file is a junction, symbolic link or other reparse
+    /// point.
+    Link(PathBuf),
 }
 
 impl fmt::Display for Rejection {
@@ -105,6 +114,7 @@ impl fmt::Display for Rejection {
             Rejection::Exposed(how) => write!(f, "not limited to administrators: {how}"),
             Rejection::Mismatch { file } => write!(f, "{file} is not the pinned WinDivert {WINDIVERT_VERSION} release"),
             Rejection::Unreadable(why) => write!(f, "cannot be checked: {why}"),
+            Rejection::Link(path) => write!(f, "{} is a link or other reparse point", path.display()),
         }
     }
 }
@@ -127,6 +137,13 @@ pub(crate) fn pin(dir: &Path, trust: Trust) -> Result<Pinned, Rejection> {
 fn pin_against(dir: &Path, trust: Trust, expected: &[(&'static str, &str)]) -> Result<Pinned, Rejection> {
     if !files_present(dir) {
         return Err(Rejection::Missing);
+    }
+    for path in [dir.to_path_buf()].into_iter().chain(expected.iter().map(|(name, _)| dir.join(name))) {
+        match fastdpi_sys::fsacl::is_reparse_point(&path) {
+            Ok(false) => {}
+            Ok(true) => return Err(Rejection::Link(path)),
+            Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
+        }
     }
     let dir = fastdpi_sys::fsacl::canonical(dir).map_err(|e| Rejection::Unreadable(e.to_string()))?;
     let mut files = Vec::with_capacity(expected.len());
@@ -228,6 +245,7 @@ pub fn verify_files(dir: &Path) -> Result<(), DriverError> {
 
 /// Removes the driver files from `dir` (the service must be stopped).
 pub fn remove_files(dir: &Path) -> Result<(), DriverError> {
+    refuse_link(dir)?;
     for name in [DLL_NAME, SYS_NAME] {
         let path = dir.join(name);
         match fs::remove_file(&path) {
@@ -292,8 +310,23 @@ fn extract(zip: &[u8], dir: &Path) -> Result<(), DriverError> {
         zip::ZipArchive::new(io::Cursor::new(zip)).map_err(|err| DriverError::Archive(err.to_string()))?;
     let dll = read_x64_entry(&mut archive, DLL_NAME)?;
     let sys = read_x64_entry(&mut archive, SYS_NAME)?;
+    refuse_link(dir)?;
     fs::create_dir_all(dir).map_err(|source| DriverError::Io { path: dir.to_path_buf(), source })?;
     write_files(dir, &[(DLL_NAME, &dll), (SYS_NAME, &sys)])
+}
+
+/// Fails when `dir` exists and is a junction, symbolic link or other
+/// reparse point: files are never written or deleted through one.
+fn refuse_link(dir: &Path) -> Result<(), DriverError> {
+    let io = |source| DriverError::Io { path: dir.to_path_buf(), source };
+    match fastdpi_sys::fsacl::is_reparse_point(dir) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(io(io::Error::other(
+            "the folder is a junction, symbolic link or other reparse point; fastdpi does not follow it",
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// Reads `<anything>/x64/<name>` (releases nest everything under
@@ -552,6 +585,38 @@ mod tests {
             other => panic!("expected an exposure, got {:?}", other.err()),
         }
         assert!(pin_standard(&dir.0, Trust::Verified).is_ok());
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn links_are_neither_loaded_from_nor_written_through() {
+        let dir = TempDir::new();
+        let real = dir.0.join("real");
+        extract(&standard_release(), &real).unwrap();
+        let link = dir.0.join("driver");
+        junction(&link, &real);
+        // Genuine files behind a link are still refused.
+        assert_eq!(pin_standard(&link, Trust::Verified).err(), Some(Rejection::Link(link.clone())));
+        assert!(Rejection::Link(link.clone()).to_string().contains("link"));
+        // Nothing is installed into, or removed from, what the link points to.
+        fs::remove_file(real.join(SYS_NAME)).unwrap();
+        assert!(matches!(extract(&standard_release(), &link), Err(DriverError::Io { .. })));
+        assert!(!real.join(SYS_NAME).exists());
+        assert!(matches!(remove_files(&link), Err(DriverError::Io { .. })));
+        assert!(real.join(DLL_NAME).exists());
+        let _ = fs::remove_dir(&link);
     }
 
     #[test]
