@@ -6,9 +6,10 @@
 //! the server through a stop channel, so whoever started the engine also
 //! shuts it down.
 //!
-//! Requests that change the engine pass an [`AccessPolicy`] first, and every
-//! connection is bounded in time (see the limits in [`crate::ipc`]): a
-//! client cannot hold a thread by staying silent or by not reading.
+//! Requests that change the engine or reveal per-host detail pass an
+//! [`AccessPolicy`] first (see "Who may do what" in [`crate::ipc`]), and
+//! every connection is bounded in time (see the limits there): a client
+//! cannot hold a thread by staying silent or by not reading.
 
 use crate::ipc::{self, PROTOCOL_VERSION, Request, Response};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -106,12 +107,12 @@ pub fn handle(backend: &dyn Backend, request: &Request) -> Response {
     }
 }
 
-/// Who may change the engine through the pipe (see [`crate::ipc`]): every
-/// client may read; state changes need an elevated client or one running as
-/// a controller account.
+/// Which clients are authorized (see [`crate::ipc`]): every client may read
+/// the aggregate status; state changes and per-host detail need an elevated
+/// client or one running as a controller account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccessPolicy {
-    /// SIDs of the accounts allowed to change the engine without elevation.
+    /// SIDs of the accounts authorized without elevation.
     controllers: Vec<String>,
 }
 
@@ -124,7 +125,7 @@ impl AccessPolicy {
         match fastdpi_sys::admin::current_user_sid() {
             Ok(sid) => controllers.push(sid),
             Err(e) => tracing::warn!(
-                "control pipe: cannot read this process's account ({e}); only elevated clients may change the engine"
+                "control pipe: cannot read this process's account ({e}); only elevated clients are authorized"
             ),
         }
         match extra {
@@ -145,9 +146,9 @@ impl AccessPolicy {
         AccessPolicy { controllers }
     }
 
-    /// True when `peer` may send requests that change the engine. An
+    /// True when `peer` may change the engine and see per-host detail. An
     /// unidentified client may not.
-    pub fn may_change(&self, peer: Option<&PeerToken>) -> bool {
+    pub fn authorizes(&self, peer: Option<&PeerToken>) -> bool {
         peer.is_some_and(|peer| {
             peer.elevated || self.controllers.iter().any(|sid| sid.eq_ignore_ascii_case(&peer.user_sid))
         })
@@ -388,10 +389,11 @@ impl Connection {
                     send(&mut writer, &Response::Error { message: "expected a hello first".into() })?;
                     return Ok(());
                 }
-                ref request if request.changes_state() && !options.policy.may_change(peer.as_ref()) => {
+                ref request if request.refusal().is_some() && !options.policy.authorizes(peer.as_ref()) => {
+                    let denied = request.refusal().unwrap_or(ipc::DENIED);
                     let who = peer.as_ref().map_or("an unidentified client", |p| p.user_sid.as_str());
                     tracing::info!("control pipe: refused {request:?} from {who} (pid {:?})", writer.peer_pid());
-                    send(&mut writer, &Response::Error { message: ipc::DENIED.into() })?;
+                    send(&mut writer, &Response::Error { message: denied.into() })?;
                 }
                 Request::Subscribe if !self.shared.backend.ready() => {
                     send(&mut writer, &Response::Error { message: STARTING.into() })?;
@@ -712,21 +714,21 @@ pub mod tests {
     #[test]
     fn policy_admits_elevated_clients_and_controllers_only() {
         let policy = AccessPolicy::with_controllers(vec!["S-1-5-21-1-2-3-1001".into()]);
-        assert!(policy.may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
-        assert!(policy.may_change(Some(&peer("s-1-5-21-1-2-3-1001", false))), "SIDs compare case-insensitively");
-        assert!(policy.may_change(Some(&peer("S-1-5-21-9-9-9-2002", true))));
-        assert!(!policy.may_change(Some(&peer("S-1-5-21-9-9-9-2002", false))));
-        assert!(!policy.may_change(None), "unidentified clients only read");
-        assert!(!AccessPolicy::default().may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+        assert!(policy.authorizes(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+        assert!(policy.authorizes(Some(&peer("s-1-5-21-1-2-3-1001", false))), "SIDs compare case-insensitively");
+        assert!(policy.authorizes(Some(&peer("S-1-5-21-9-9-9-2002", true))));
+        assert!(!policy.authorizes(Some(&peer("S-1-5-21-9-9-9-2002", false))));
+        assert!(!policy.authorizes(None), "unidentified clients only read");
+        assert!(!AccessPolicy::default().authorizes(Some(&peer("S-1-5-21-1-2-3-1001", false))));
     }
 
     #[test]
     fn this_process_controls_itself_and_extra_sids_are_validated() {
         let own = fastdpi_sys::admin::current_user_sid();
         let policy = AccessPolicy::for_this_process(Some("S-1-5-21-1-2-3-1001"));
-        assert!(policy.may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+        assert!(policy.authorizes(Some(&peer("S-1-5-21-1-2-3-1001", false))));
         if let Ok(own) = &own {
-            assert!(policy.may_change(Some(&peer(own, false))));
+            assert!(policy.authorizes(Some(&peer(own, false))));
         }
         // Malformed or group SIDs never match a client's user SID anyway,
         // but junk is not even recorded.
@@ -744,18 +746,18 @@ pub mod tests {
         }
     }
 
-    /// A server whose policy trusts nobody but elevated clients.
-    fn locked_server(fake: Arc<FakeBackend>, options: impl FnOnce(&mut ServerOptions)) -> (String, ControlServer) {
+    /// A server that authorizes this process's account, with adjusted limits.
+    fn limited_server(fake: Arc<FakeBackend>, options: impl FnOnce(&mut ServerOptions)) -> (String, ControlServer) {
         let pipe = unique_pipe();
         let (stop_tx, _stop_rx) = crossbeam_channel::bounded(4);
-        let mut opts = ServerOptions::new(AccessPolicy::with_controllers(vec!["S-1-5-21-0-0-0-1".into()]));
+        let mut opts = ServerOptions::new(AccessPolicy::for_this_process(None));
         options(&mut opts);
         let server = ControlServer::bind_with(&pipe, fake, stop_tx, opts).unwrap();
         (pipe, server)
     }
 
     #[test]
-    fn other_accounts_may_read_but_not_change_the_engine() {
+    fn other_accounts_see_only_the_aggregate_status() {
         let fake = FakeBackend::new();
         let (stop_tx, stop_rx) = crossbeam_channel::bounded(4);
         let pipe = unique_pipe();
@@ -764,9 +766,21 @@ pub mod tests {
         let elevated = fastdpi_sys::admin::is_elevated();
 
         let mut client = Client::connect(&pipe).unwrap().unwrap();
-        assert_eq!(client.status().unwrap().state, EngineState::Running);
-        let Response::Learned { entries } = client.request(&Request::Learned).unwrap() else { panic!() };
-        assert_eq!(entries.len(), 2);
+        let status = client.status().unwrap();
+        assert_eq!(status.state, EngineState::Running);
+        assert_eq!(status.stats.diverted, 5, "counters are for everyone");
+        let learned = client.request(&Request::Learned).unwrap();
+        if elevated {
+            assert!(matches!(learned, Response::Learned { entries } if entries.len() == 2));
+        } else {
+            // Which hosts the engine has seen is other users' browsing.
+            assert_eq!(learned, Response::Error { message: ipc::DENIED_DETAILS.into() });
+            let err = Client::connect(&pipe).unwrap().unwrap().subscribe().err().expect("an event stream");
+            let report = crate::error::report(&err);
+            assert!(report.message.starts_with("permission denied"), "{}", report.message);
+            assert!(report.hint.unwrap().contains("elevated"));
+            assert_eq!(fake.subscriber_count(), 0, "no stream was opened");
+        }
         for request in [
             Request::Toggle,
             Request::Disable { unload: true },
@@ -801,7 +815,7 @@ pub mod tests {
     #[test]
     fn silent_and_dribbling_clients_are_disconnected() {
         use std::io::Read;
-        let (pipe, _server) = locked_server(FakeBackend::new(), |o| {
+        let (pipe, _server) = limited_server(FakeBackend::new(), |o| {
             o.hello_timeout = Duration::from_millis(300);
             o.idle_timeout = Duration::from_millis(300);
         });
@@ -856,7 +870,7 @@ pub mod tests {
     #[test]
     fn subscribers_that_stop_reading_are_dropped() {
         let fake = FakeBackend::new();
-        let (pipe, _server) = locked_server(fake.clone(), |o| o.write_timeout = Duration::from_millis(200));
+        let (pipe, _server) = limited_server(fake.clone(), |o| o.write_timeout = Duration::from_millis(200));
 
         // Subscribes, then never reads: the pipe buffer fills up.
         let client = Client::connect(&pipe).unwrap().unwrap();
@@ -883,7 +897,7 @@ pub mod tests {
     #[test]
     fn event_streams_are_capped() {
         let fake = FakeBackend::new();
-        let (pipe, _server) = locked_server(fake.clone(), |_| {});
+        let (pipe, _server) = limited_server(fake.clone(), |_| {});
         let streams: Vec<_> =
             (0..MAX_SUBSCRIBERS).map(|_| Client::connect(&pipe).unwrap().unwrap().subscribe().unwrap()).collect();
         let err = Client::connect(&pipe).unwrap().unwrap().subscribe().err().expect("one stream too many");

@@ -153,9 +153,9 @@ fn untrusted(pipe: &str, error: &io::Error) -> anyhow::Error {
     Failure::new(format!("cannot verify who serves {pipe}: {error}")).into()
 }
 
-/// The failure for an error answer; refused state changes get a hint.
+/// The failure for an error answer; refused requests get a hint.
 pub fn refusal(message: String) -> anyhow::Error {
-    if message.starts_with(ipc::DENIED) {
+    if message.starts_with(ipc::DENIED_PREFIX) {
         return Failure::new(message)
             .hint("run it from an elevated terminal, or as the user who started the engine")
             .into();

@@ -55,7 +55,16 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     // No engine (or another profile): the state file.
     let profile = ctx.profile_or_default(args.profile.as_deref())?;
     let path = ctx.paths.learned_file();
-    let mut store = LearnedStore::load(&path, &profile)?;
+    let mut store = LearnedStore::load(&path, &profile).map_err(|e| {
+        let private = std::fs::File::open(&path).is_err_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+        let failure = Failure::new(e.to_string());
+        if private {
+            // It names the hosts every user of this computer connects to.
+            failure.hint("the learned state is readable by administrators only: run this from an elevated terminal")
+        } else {
+            failure
+        }
+    })?;
     if forgetting {
         let removed = match &forget_host {
             Some(host) => usize::from(store.remove(host)),

@@ -16,14 +16,24 @@
 //!
 //! # Who may do what
 //!
-//! The pipe admits SYSTEM, administrators and interactive users. Any of them
-//! may *read*: `Hello`, `Status`, `Learned` and `Subscribe`. Requests that
-//! *change* the engine ([`Request::changes_state`]: enable, disable, unload,
-//! toggle, use, reload, forget, shutdown) are refused with [`DENIED`] unless
-//! the client process is elevated, or runs as the account that started the
-//! engine (the daemon's own account, or the user who ran `fastdpi on` /
-//! `fastdpi service install`). The server reads the client's account from
-//! the token it connected with, not from its PID, which could be reused.
+//! The pipe admits SYSTEM, administrators and interactive users. A client is
+//! *authorized* when its process is elevated, or runs as the account that
+//! started the engine (the daemon's own account, or the user who ran
+//! `fastdpi on` / `fastdpi service install`, passed as `--controller`). The
+//! server reads the client's account from the token it connected with, not
+//! from its PID, which could be reused.
+//!
+//! * Every client may read the aggregate state: `Hello` and `Status`
+//!   (state, profile, counters, plugins, driver).
+//! * Per-host detail is for authorized clients only
+//!   ([`Request::reveals_hosts`]): `Learned` lists the hosts auto mode has
+//!   seen and `Subscribe` streams events naming the hosts being connected
+//!   to, which on a shared computer are other users' browsing. Others get
+//!   [`DENIED_DETAILS`].
+//! * Requests that *change* the engine ([`Request::changes_state`]:
+//!   enable, disable, unload, toggle, use, reload, forget, shutdown) are
+//!   refused with [`DENIED`] unless the client is authorized.
+
 //!
 //! # Limits
 //!
@@ -40,9 +50,16 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Prefix of the error answering a state change the client may not make.
+/// Start of every error refusing a request for lack of rights.
+pub const DENIED_PREFIX: &str = "permission denied:";
+
+/// The error answering a state change the client may not make.
 pub const DENIED: &str = "permission denied: only an elevated (administrator) process or the account that started \
                           the engine can change it";
+
+/// The error answering a request for per-host detail the client may not see.
+pub const DENIED_DETAILS: &str = "permission denied: only an elevated (administrator) process or the account that \
+                                  started the engine can see which hosts it handles";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -73,6 +90,24 @@ impl Request {
             | Request::Reload
             | Request::Forget { .. }
             | Request::Shutdown => true,
+        }
+    }
+
+    /// True for requests whose answers name the hosts being connected to,
+    /// which only authorized clients may see (see the module docs).
+    pub fn reveals_hosts(&self) -> bool {
+        matches!(self, Request::Learned | Request::Subscribe)
+    }
+
+    /// The refusal for a client that is not authorized, `None` when anyone
+    /// may send the request.
+    pub fn refusal(&self) -> Option<&'static str> {
+        if self.changes_state() {
+            Some(DENIED)
+        } else if self.reveals_hosts() {
+            Some(DENIED_DETAILS)
+        } else {
+            None
         }
     }
 }
@@ -210,19 +245,22 @@ mod tests {
     }
 
     #[test]
-    fn only_reads_are_open_to_everyone() {
-        let reads: Vec<Request> = all_requests().into_iter().filter(|r| !r.changes_state()).collect();
-        assert_eq!(
-            reads,
-            [Request::Hello { version: PROTOCOL_VERSION }, Request::Status, Request::Learned, Request::Subscribe]
-        );
-        for request in all_requests().into_iter().filter(Request::changes_state) {
-            assert!(
-                !matches!(request, Request::Hello { .. } | Request::Status | Request::Learned | Request::Subscribe),
-                "{request:?}"
-            );
+    fn only_aggregate_reads_are_open_to_everyone() {
+        let open: Vec<Request> = all_requests().into_iter().filter(|r| r.refusal().is_none()).collect();
+        assert_eq!(open, [Request::Hello { version: PROTOCOL_VERSION }, Request::Status]);
+        let details: Vec<Request> = all_requests().into_iter().filter(Request::reveals_hosts).collect();
+        assert_eq!(details, [Request::Learned, Request::Subscribe]);
+        for request in &details {
+            assert!(!request.changes_state());
+            assert_eq!(request.refusal(), Some(DENIED_DETAILS));
         }
-        assert!(DENIED.starts_with("permission denied"));
+        for request in all_requests().into_iter().filter(Request::changes_state) {
+            assert!(!request.reveals_hosts(), "{request:?}");
+            assert_eq!(request.refusal(), Some(DENIED));
+        }
+        for message in [DENIED, DENIED_DETAILS] {
+            assert!(message.starts_with(DENIED_PREFIX), "{message}");
+        }
     }
 
     #[test]
