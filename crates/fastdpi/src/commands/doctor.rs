@@ -4,6 +4,7 @@ use crate::client::Client;
 use crate::ctx::Ctx;
 use crate::ui::{self, Tone};
 use fastdpi_config::GeneralConfig;
+use fastdpi_engine::{EngineState, EngineStatus};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -162,17 +163,7 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
 
     findings.push(match Client::connect(&ctx.pipe) {
         Ok(Some(mut client)) => match client.status() {
-            Ok(status) => finding(
-                "engine",
-                Level::Ok,
-                format!(
-                    "running (pid {}, profile {}, {})",
-                    client.daemon_pid,
-                    status.profile,
-                    ui::state_name(&status.state)
-                ),
-                None,
-            ),
+            Ok(status) => engine_finding(client.daemon_pid, &status),
             Err(e) => finding("engine", Level::Warn, format!("running but not answering: {e:#}"), None),
         },
         Ok(None) => finding("engine", Level::Ok, "not running", None),
@@ -196,6 +187,27 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     });
 
     findings
+}
+
+/// The running engine's state: a failed engine is a failure, one that
+/// stopped a warning.
+fn engine_finding(pid: u32, status: &EngineStatus) -> Finding {
+    let what = format!("pid {}, profile {}", pid, status.profile);
+    match &status.state {
+        EngineState::Failed { error } => finding(
+            "engine",
+            Level::Fail,
+            format!("failed: {error} ({what})"),
+            Some("see the engine log; `fastdpi stop` then `fastdpi on` starts it again"),
+        ),
+        EngineState::Stopped => finding(
+            "engine",
+            Level::Warn,
+            format!("stopped but still answering ({what})"),
+            Some("start it again with `fastdpi on`"),
+        ),
+        state => finding("engine", Level::Ok, format!("running ({what}, {})", ui::state_name(state)), None),
+    }
 }
 
 const HINT_LOCATION: &str =
@@ -292,6 +304,28 @@ pub fn doctor(ctx: &Ctx) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_engine_is_a_failure() {
+        let status = |state| EngineStatus {
+            state,
+            profile: "default".into(),
+            uptime_secs: 1,
+            stats: fastdpi_engine::Stats::default(),
+            windivert: None,
+            plugins: vec![],
+            workers: 1,
+        };
+        let failed = engine_finding(7, &status(EngineState::Failed { error: "no handle".into() }));
+        assert_eq!(failed.level, Level::Fail);
+        assert!(failed.detail.contains("no handle") && failed.hint.is_some(), "{failed:?}");
+        assert_eq!(engine_finding(7, &status(EngineState::Stopped)).level, Level::Warn);
+        for state in [EngineState::Running, EngineState::Disabled, EngineState::Paused { reason: "x".into() }] {
+            let ok = engine_finding(7, &status(state));
+            assert_eq!(ok.level, Level::Ok);
+            assert!(ok.detail.starts_with("running (pid 7, profile default, "), "{ok:?}");
+        }
+    }
 
     #[test]
     fn conflicting_tools() {
