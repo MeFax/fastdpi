@@ -85,6 +85,10 @@ enabled = true
 learn = true
 fail-threshold = 2
 window = 120
+dwell = 5                  # seconds a host stays on a level before it can
+                           # move up again; only a failure after that moves
+                           # it on, so a burst of parallel connections climbs
+                           # one level, not the whole chain
 reset-is-failure = true
 retransmit-is-failure = true
 # Learning fades, so one bad evening does not pin a host to an aggressive

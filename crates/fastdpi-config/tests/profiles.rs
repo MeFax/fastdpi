@@ -275,6 +275,7 @@ fn validation_rules() {
     assert_eq!(field(check(&|p| p.advanced.queue_length = 10)), "advanced.queue-length");
     assert_eq!(field(check(&|p| p.advanced.fallback_ttl = 0)), "advanced.fallback-ttl");
     assert_eq!(field(check(&|p| p.auto.fail_threshold = 0)), "auto.fail-threshold");
+    assert_eq!(field(check(&|p| p.auto.dwell = 601)), "auto.dwell");
     assert_eq!(field(check(&|p| p.auto.decay_after = 10)), "auto.decay-after");
     assert_eq!(field(check(&|p| p.auto.hostlist_expire = 40_000_000)), "auto.hostlist-expire");
     assert_eq!(field(check(&|p| p.auto.forget_after = 59)), "auto.forget-after");

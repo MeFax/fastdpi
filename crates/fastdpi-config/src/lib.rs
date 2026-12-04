@@ -497,6 +497,12 @@ pub struct AutoConfig {
     pub fail_threshold: u32,
     /// Seconds in which failures are counted.
     pub window: u64,
+    /// Seconds a host stays on a level before it can move up again (0 = no
+    /// minimum). Failures in that time count towards `fail-threshold`, but
+    /// only a failure after it moves the host on, so a burst of parallel
+    /// connections cannot climb the chain at once. Doubles each time the
+    /// whole chain failed and the host started over (up to 16 times).
+    pub dwell: u64,
     /// A RST shortly after our ClientHello counts as a failure.
     pub reset_is_failure: bool,
     /// A retransmitted ClientHello counts as a failure.
@@ -526,15 +532,17 @@ pub struct AutoConfig {
 }
 
 impl Default for AutoConfig {
-    /// Levels decay after a day of successes without failures, auto-listed
-    /// hosts expire after 30 days without failures, entries unseen for 90
-    /// days are forgotten.
+    /// A host stays at least 5 seconds on a level (as long as an unanswered
+    /// hello takes to fail), levels decay after a day of successes without
+    /// failures, auto-listed hosts expire after 30 days without failures,
+    /// entries unseen for 90 days are forgotten.
     fn default() -> Self {
         Self {
             enabled: true,
             learn: true,
             fail_threshold: 2,
             window: 120,
+            dwell: 5,
             reset_is_failure: true,
             retransmit_is_failure: true,
             decay_after: 86_400,

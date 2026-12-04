@@ -16,6 +16,8 @@ const WORKERS: RangeInclusive<usize> = 1..=16;
 const MAX_FLOWS: RangeInclusive<usize> = 256..=4_194_304;
 const AUTO_WINDOW_S: RangeInclusive<u64> = 1..=86_400;
 const FAIL_THRESHOLD: RangeInclusive<u32> = 1..=100;
+/// `auto.dwell`: up to ten minutes (doubled up to 16 times after restarts).
+const DWELL_S: RangeInclusive<u64> = 0..=600;
 const RESUME_DELAY_S: RangeInclusive<u64> = 0..=3600;
 /// Learning periods: from a minute to a year, or 0 to turn the rule off.
 const LEARNING_PERIOD_S: RangeInclusive<u64> = 60..=31_536_000;
@@ -204,6 +206,7 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
 
     in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;
     in_range("auto.window", p.auto.window, AUTO_WINDOW_S)?;
+    in_range("auto.dwell", p.auto.dwell, DWELL_S)?;
     for (field, seconds) in [
         ("auto.decay-after", p.auto.decay_after),
         ("auto.hostlist-expire", p.auto.hostlist_expire),
