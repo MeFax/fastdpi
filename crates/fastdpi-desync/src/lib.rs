@@ -71,9 +71,12 @@
 //! [`apply`] turns one captured packet into a [`Verdict`]. Planning order:
 //! payload transforms → fakes (all `fake` actions, in order, before any real
 //! data) → segmentation (with interleaved fakes for `faked*`) → `ipfrag` on
-//! the first real packet. Real packets keep their original TTL; the TCP
-//! stream content and length are never changed (`seqovl` only adds bytes
-//! before the receive window, which the server discards).
+//! the first real packet. Real packets keep their original TTL, and the TCP
+//! stream keeps its length. Its content is changed only by the HTTP payload
+//! transforms (`hostcase`, `hostmixcase`, `hostspace`), which edit the real
+//! request the server receives; everything else reaches the server byte for
+//! byte (`seqovl` only adds bytes before the receive window, which the
+//! server discards).
 //!
 //! A TCP fake is sent only if the server is certain to reject it; see
 //! [`fake_ttl`] for when a TTL counts as safe. A TTL is trusted only when

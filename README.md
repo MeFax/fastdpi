@@ -188,9 +188,14 @@ hostcase split(host+1)                           plain HTTP: "host:" header and 
 ```
 
 A TCP fake is only sent when the server is expected to reject it (with
-`md5sig`, servers on Windows are the exception, see the strategy reference),
-and the real byte stream is never changed. The [strategy reference](docs/strategies.md)
-and the [profile reference](docs/profiles.md) cover everything else.
+`md5sig`, servers on Windows are the exception, see the strategy reference).
+The real data reaches the server byte for byte, with one exception: for
+plain HTTP, `hostcase`, `hostmixcase` and `hostspace` edit the Host header
+of the real request (its length stays the same). Every built-in profile
+but `minimal` uses them in its HTTP chain (`aggressive` from its first
+strategy on, the others in fallbacks). The
+[strategy reference](docs/strategies.md) and the
+[profile reference](docs/profiles.md) cover everything else.
 
 ## Building
 

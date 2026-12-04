@@ -3,7 +3,9 @@
 A strategy tells fastdpi how to send the first packet of a connection (a TLS
 ClientHello, a plain HTTP request, a QUIC Initial, a voice handshake) so
 that a DPI box cannot read the name in it while the real server still
-receives exactly the bytes the application sent. It is a short line of text:
+receives the bytes the application sent (for plain HTTP, `hostcase`,
+`hostmixcase` and `hostspace` are the exception: they edit the real
+request). It is a short line of text:
 
 ```text
 fake(fooling=badseq) disorder(1, midsld)
@@ -86,10 +88,15 @@ would be another connection attempt. If the server does not take the
 data with the SYN, the client sends it again after the handshake, and
 that copy is desynced like any other hello.
 
-Real packets keep their TTL, valid checksums and the original bytes: the TCP
-stream the server receives is never changed. Only fakes (which the server
-discards) and the `seqovl` decoy bytes (which lie before the server's
-receive window) carry anything else.
+Real packets keep their TTL and valid checksums, and the TCP stream keeps
+its length. Its bytes reach the server unchanged, except for what step 2
+edits: with `hostcase`, `hostmixcase` or `hostspace` the server receives
+the edited HTTP request, not the one the application sent (the built-in
+HTTP chains of every profile but `minimal` use them, see
+[profiles.md](profiles.md)). TLS hellos, QUIC Initials and voice packets
+are never edited. Apart from that, only fakes (which the server discards)
+and the `seqovl` decoy bytes (which lie before the server's receive window)
+carry anything else.
 
 Post-quantum ClientHellos from current browsers (about 2 KB) and some HTTP
 request heads span several TCP segments. fastdpi holds the first segment
