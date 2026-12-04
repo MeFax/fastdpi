@@ -326,17 +326,22 @@ fn escalation_after_threshold_failures() {
     assert_eq!(learned.len(), 1);
     assert_eq!((learned[0].host.as_str(), learned[0].level, learned[0].auto_listed), ("discord.com", 1, false));
 
-    // Two more failures reach the top of the chain, where the host stays.
-    failing_connection(&policy, 4, "discord.com", now + 20 * SECOND);
+    // Two more failures reach the top of the chain (the probe connection
+    // on port 3 never got an answer either and times out with port 4).
+    let out = failing_connection(&policy, 4, "discord.com", now + 20 * SECOND);
+    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 1, to: 2 }), "{out:?}");
     failing_connection(&policy, 5, "discord.com", now + 21 * SECOND);
-    failing_connection(&policy, 6, "discord.com", now + 40 * SECOND);
+    assert_eq!(policy.learned()[0].level, 2);
+    // The last level fails as well: every level has, so the host starts
+    // over at level 0 rather than staying on a level that keeps failing
+    // (it used to stay there until `learned --forget`).
+    let out = failing_connection(&policy, 6, "discord.com", now + 40 * SECOND);
+    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 2, to: 0 }), "{out:?}");
     let out = failing_connection(&policy, 7, "discord.com", now + 41 * SECOND);
     assert!(out.iter().all(|o| !matches!(o.kind, OutcomeKind::Escalated { .. })));
-    assert_eq!(policy.learned()[0].level, 2);
+    assert_eq!(policy.learned()[0].level, 0);
     let stats = policy.stats();
-    // Seven, not six: the probe connection on port 3 never got an answer
-    // either and timed out during a later tick.
-    assert_eq!((stats.failures, stats.escalations, stats.learned_hosts), (7, 2, 1));
+    assert_eq!((stats.failures, stats.escalations, stats.restarts, stats.learned_hosts), (7, 3, 1, 1));
 }
 
 /// Opens a connection to `host` that completes its handshake.
@@ -355,8 +360,9 @@ const MINUTES: Duration = Duration::from_secs(120);
 fn levels_decay_and_one_failure_goes_straight_back() {
     let policy = policy_with(base_profile());
     let t = Instant::now();
+    // Ten seconds apart: longer than `auto.dwell`.
     for port in 1..=4 {
-        failing_connection(&policy, port, "discord.com", t + SECOND * u32::from(port));
+        failing_connection(&policy, port, "discord.com", t + 10 * SECOND * u32::from(port));
     }
     assert_eq!(policy.learned()[0].level, 2);
 
@@ -507,18 +513,27 @@ fn retransmission_counts_once_and_escalates_immediately() {
     // Same seq again: the first ClientHello went unanswered.
     let d = policy.decide(&meta(f, 1000, now + SECOND), &tls("discord.com"));
     assert_eq!(level_of(&d), Some(1), "new level used right away");
-    let d = policy.decide(&meta(f, 1000, now + 2 * SECOND), &tls("discord.com"));
-    assert_eq!(level_of(&d), Some(2), "a retransmission at the new level counts again");
-    let pending = policy.tick(now + 2 * SECOND);
+    // The connection started at level 0, where the DPI may have flagged it:
+    // its hello failing again at level 1 says nothing about level 1. (It
+    // used to count, and a burst of such retransmissions climbed a whole
+    // chain within a second.)
+    let d = policy.decide(&meta(f, 1000, now + 7 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(1), "a retransmission of an older connection does not escalate");
+    let pending = policy.tick(now + 7 * SECOND);
     assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 2);
-    assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).count(), 2);
+    assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).count(), 1);
+    // A connection started at level 1 is evidence about level 1.
+    let g = flow(2, "203.0.113.5:443");
+    assert_eq!(level_of(&policy.decide(&meta(g, 1, now + 8 * SECOND), &tls("discord.com"))), Some(1));
+    let d = policy.decide(&meta(g, 1, now + 9 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(2), "{d:?}");
 
     // A different seq on the same flow is a continuation, not a failure.
-    let g = flow(2, "203.0.113.5:443");
+    let h = flow(3, "203.0.113.5:443");
     policy.forget(None);
-    policy.decide(&meta(g, 1, now), &tls("discord.com"));
-    policy.decide(&meta(g, 500, now), &tls("discord.com"));
-    assert_eq!(policy.stats().failures, 2);
+    policy.decide(&meta(h, 1, now), &tls("discord.com"));
+    policy.decide(&meta(h, 500, now), &tls("discord.com"));
+    assert_eq!(policy.stats().failures, 3);
 }
 
 #[test]
@@ -1188,4 +1203,204 @@ fn kernel_filters() {
     let f = CompiledProfile::compile(&p, &paths()).unwrap().filters();
     assert_eq!(f.divert, "false");
     assert_eq!(f.sniff, None);
+}
+
+const MILLIS: Duration = Duration::from_millis(1);
+
+/// The field case (static.wattpad.com, level 0 to 7 within a second): a
+/// browser opens six connections at once, the DPI drops every hello, and
+/// each connection retransmits it every 200 ms. Each retransmission used to
+/// count at whatever level the host had just reached.
+#[test]
+fn a_burst_of_parallel_connections_climbs_one_level() {
+    let mut p = base_profile();
+    // Nine levels, like the turkey chain.
+    p.tls.fallback = (2..=9).map(|n| format!("split({n})").as_str().into()).collect();
+    let policy = policy_with(p);
+    let host = "static.blocked.test";
+    let level = || policy.learned().into_iter().find(|e| e.host == host).map_or(0, |e| e.level);
+    let now = Instant::now();
+    let burst: Vec<FlowKey> = (1..=6).map(|port| flow(port, "203.0.113.5:443")).collect();
+    for f in &burst {
+        policy.decide(&meta(*f, 1, now), &tls(host));
+    }
+    for round in 1..=4u32 {
+        for f in &burst {
+            policy.decide(&meta(*f, 1, now + 200 * round * MILLIS), &tls(host));
+        }
+    }
+    let out = policy.tick(now + SECOND);
+    assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
+    assert_eq!(level(), 1);
+
+    // New connections fail fast at level 1 too: within `auto.dwell` they
+    // are counted, but do not move the host on.
+    for port in 10..14 {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now + 2 * SECOND), &tls(host));
+        policy.decide(&meta(f, 1, now + 2500 * MILLIS), &tls(host));
+    }
+    assert_eq!(level(), 1);
+    // One after it does.
+    let f = flow(20, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now + 7 * SECOND), &tls(host));
+    let d = policy.decide(&meta(f, 1, now + 7500 * MILLIS), &tls(host));
+    assert_eq!(level_of(&d), Some(2));
+    assert_eq!(escalations(&policy.tick(now + 7500 * MILLIS)), [(1, 2)]);
+
+    // The last connection times out later at level 2: it started before
+    // the host got there, so it does not count there.
+    let out = policy.tick(now + 20 * SECOND);
+    assert!(matches!(&out[..], [o] if o.level == Some(2) && matches!(o.kind, OutcomeKind::Failure { .. })), "{out:?}");
+    assert_eq!(level(), 2);
+    assert_eq!(policy.stats().escalations, 2);
+}
+
+#[test]
+fn dwell_can_be_turned_off() {
+    for (dwell, expected) in [(5, 1), (0, 2)] {
+        let mut p = base_profile();
+        p.auto.fail_threshold = 1;
+        p.auto.dwell = dwell;
+        let policy = policy_with(p);
+        let now = Instant::now();
+        // Each connection's hello is retransmitted once, 100 ms apart.
+        for port in 1..=2u16 {
+            let f = flow(port, "203.0.113.5:443");
+            let at = now + 200 * MILLIS * u32::from(port);
+            policy.decide(&meta(f, 1, at), &tls("discord.com"));
+            policy.decide(&meta(f, 1, at + 100 * MILLIS), &tls("discord.com"));
+        }
+        assert_eq!(policy.learned()[0].level, expected, "dwell {dwell}");
+    }
+}
+
+/// Two connections to `host` started at `at` that time out together.
+fn two_failures(policy: &Policy, port: u16, host: &str, at: Instant) -> Vec<Outcome> {
+    for port in port..port + 2 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, at), &tls(host));
+    }
+    policy.tick(at + policy.options.handshake_timeout)
+}
+
+fn escalations(out: &[Outcome]) -> Vec<(usize, usize)> {
+    out.iter()
+        .filter_map(|o| match o.kind {
+            OutcomeKind::Escalated { from, to } => Some((from, to)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The field case of Roblox, stuck on a last level that kept failing.
+#[test]
+fn a_host_whose_whole_chain_fails_starts_over_ever_more_slowly() {
+    let policy = policy_with(base_profile());
+    let host = "discord.com";
+    let restarts = || policy.learned_detailed()[0].1.restarts;
+    let t = Instant::now();
+    assert_eq!(escalations(&two_failures(&policy, 1, host, t)), [(0, 1)]);
+    assert_eq!(escalations(&two_failures(&policy, 3, host, t + 10 * SECOND)), [(1, 2)]);
+
+    // At the top, a success between failures keeps the level that works.
+    failing_connection(&policy, 5, host, t + 20 * SECOND);
+    succeeding_connection(&policy, 6, host, t + 26 * SECOND);
+    let out = failing_connection(&policy, 7, host, t + 27 * SECOND);
+    assert!(escalations(&out).is_empty(), "{out:?}");
+    assert_eq!(policy.learned()[0].level, 2);
+
+    // The last level failing like the others did starts the chain over.
+    let out = two_failures(&policy, 8, host, t + 40 * SECOND);
+    assert_eq!(escalations(&out), [(2, 0)]);
+    assert_eq!((policy.learned()[0].level, restarts()), (0, 1));
+    let d = policy.decide(&meta(flow(10, "203.0.113.5:443"), 1, t + 46 * SECOND), &tls(host));
+    assert_eq!(strategy_of(&d), "split(1)");
+    // Decay keeps the entry at level 0: it remembers the restart.
+    policy.tick(t + 46 * SECOND + MINUTES);
+    assert_eq!(policy.learned().len(), 1);
+
+    // The next climb waits twice as long on each level: 10 s, not 5.
+    let restart_at = t + 45 * SECOND;
+    let out = two_failures(&policy, 11, host, restart_at + 2 * SECOND);
+    assert!(escalations(&out).is_empty(), "7 s after the restart: {out:?}");
+    let out = failing_connection(&policy, 13, host, restart_at + 6 * SECOND);
+    assert_eq!(escalations(&out), [(0, 1)], "11 s after the restart");
+
+    // A success ends the back-off.
+    succeeding_connection(&policy, 14, host, restart_at + 12 * SECOND);
+    assert_eq!((policy.learned()[0].level, restarts()), (1, 0));
+}
+
+#[test]
+fn forgetting_a_host_discards_its_connections_in_flight() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    two_failures(&policy, 1, "discord.com", t);
+    for port in 3..=4 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, t + 10 * SECOND), &tls("discord.com"));
+    }
+    assert_eq!(policy.forget(Some("discord.com")), 1);
+    // They tested level 1, which the host is no longer on.
+    let out = policy.tick(t + 20 * SECOND);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(escalations(&out).is_empty());
+    assert!(policy.learned().is_empty());
+}
+
+#[test]
+fn connections_in_flight_during_a_reload_do_not_count() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    for port in 1..=2 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls("discord.com"));
+    }
+    policy.swap_profile(CompiledProfile::compile(&base_profile(), &paths()).unwrap());
+    let out = policy.tick(now + 6 * SECOND);
+    assert_eq!(out.len(), 2, "both fail: {out:?}");
+    assert!(policy.learned().is_empty(), "but say nothing about the reloaded chain");
+}
+
+fn policy_with_store(profile: Profile, store: LearnedStore) -> Policy {
+    Policy::new(CompiledProfile::compile(&profile, &paths()).unwrap(), store, PolicyOptions::default())
+}
+
+/// A learned entry as files written before levels kept their strategy
+/// have it.
+fn learned(host: &str, level: usize) -> LearnedEntry {
+    LearnedEntry {
+        host: host.into(),
+        level,
+        auto_listed: false,
+        successes: 3,
+        failures: 0,
+        last_success: Some(1),
+        last_failure: None,
+        updated: 1,
+    }
+}
+
+#[test]
+fn a_shorter_http_chain_never_restarts_the_tls_level_above_it() {
+    let mut p = base_profile();
+    p.http.fallback = vec!["hostcase split(2)".into()];
+    let mut store = LearnedStore::in_memory("default");
+    store.upsert(learned("discord.com", 2));
+    let policy = policy_with_store(p, store);
+    let t = Instant::now();
+    // HTTP runs at its last level, 1; both of its levels failing is not the
+    // TLS chain failing.
+    for i in 0..4u16 {
+        let f = flow(10 + i, "203.0.113.5:80");
+        let at = t + 10 * SECOND * u32::from(i);
+        assert_eq!(level_of(&policy.decide(&meta(f, 1, at), &http("discord.com"))), Some(1));
+        let out = policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, at);
+        assert!(escalations(&out).is_empty(), "{out:?}");
+    }
+    assert_eq!(policy.learned()[0].level, 2);
+
+    // A level beyond every chain (one that got shorter) is the end of it.
+    let mut store = LearnedStore::in_memory("default");
+    store.upsert(learned("discord.com", 7));
+    let policy = policy_with_store(base_profile(), store);
+    assert_eq!(escalations(&two_failures(&policy, 1, "discord.com", t)), [(2, 0)]);
 }

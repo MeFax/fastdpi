@@ -200,10 +200,13 @@ fn levels_are_learned_per_rule() {
     // Other hosts of the profile-level chain are unaffected.
     assert_eq!(desync(&decide_tls(&policy, 3001, "203.0.113.5:443", "blocked.test", now)).1, 0);
 
-    // The rule's chain has two levels: more failures cannot go further.
+    // The rule's chain has two levels: when the last one fails too, the
+    // host starts over at the rule's level 0 (it used to stay on the
+    // failing level for good).
     let later = now + Duration::from_secs(600);
-    fail(&policy, "discord.com", 2100, 6, later);
-    assert_eq!(level_of(&policy, "discord.com#discord"), Some(1));
+    let outcomes = fail(&policy, "discord.com", 2100, 2, later);
+    assert!(outcomes.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 1, to: 0 }), "{outcomes:?}");
+    assert_eq!(level_of(&policy, "discord.com#discord"), Some(0));
 
     // A success at the rule's level lands on the rule's entry.
     let f = flow(4000, "203.0.113.5:443");

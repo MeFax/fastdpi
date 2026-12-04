@@ -36,7 +36,16 @@
 //!   kernel filter (see [`filter`]).
 //!
 //! After `auto.fail-threshold` failures within `auto.window` the host moves
-//! one level up the chain. A non-targeted host that fails while
+//! one level up the chain. Only *fresh* failures count: those of
+//! connections started at the host's current level after it got there. A
+//! browser opens several connections at once, and those that failed at one
+//! level (or were moved up by a retransmission) say nothing about the next.
+//! A host also stays `auto.dwell` seconds on a level, and only a failure
+//! after that moves it on. When the last level fails the same way, the whole
+//! chain is used up: the host starts over at level 0, and each such restart
+//! doubles the dwell until a connection succeeds, so a host nothing works
+//! for keeps being retried, ever more slowly, instead of staying on a level
+//! that keeps failing. A non-targeted host that fails while
 //! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
 //! and stalls alone never auto-list a host. Successes reset the failure
 //! counter. Learned state persists in a [`LearnedStore`].
@@ -308,7 +317,8 @@ pub enum OutcomeKind {
     Failure {
         reason: String,
     },
-    /// Host moved from level `from` to level `to`.
+    /// Host moved from level `from` to level `to`: up the chain, or from
+    /// its last level back to 0 when every level failed.
     Escalated {
         from: usize,
         to: usize,
@@ -325,7 +335,11 @@ pub struct PolicyStats {
     pub auto_listed: usize,
     pub successes: u64,
     pub failures: u64,
+    /// Levels changed by failures, restarts included.
     pub escalations: u64,
+    /// Hosts that started over at level 0 because every level failed.
+    #[serde(default)]
+    pub restarts: u64,
     /// Levels lowered by decay.
     #[serde(default)]
     pub deescalations: u64,
@@ -392,6 +406,7 @@ pub struct Policy {
     successes: AtomicU64,
     failures: AtomicU64,
     escalations: AtomicU64,
+    restarts: AtomicU64,
     deescalations: AtomicU64,
     unlisted: AtomicU64,
     forgotten: AtomicU64,
@@ -410,6 +425,10 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// when nobody collects them.
 const MAX_DECAY_EVENTS: usize = 1024;
 
+/// How long a level change is remembered in memory (beyond the longest
+/// dwell). Far longer than a flow waits for its verdict.
+const RUN_MEMORY: Duration = Duration::from_secs(600);
+
 /// Mutable auto-mode state.
 struct Learning {
     store: LearnedStore,
@@ -423,6 +442,66 @@ struct Learning {
     maintained_at: Option<Instant>,
     /// Changes made by decay, until [`Policy::take_decay_events`].
     decay_events: Vec<DecayEvent>,
+    /// Hosts whose level changed in the last [`RUN_MEMORY`]: since when,
+    /// and the epoch that opened. A flow remembers its host's epoch when
+    /// it starts; its failures count towards escalating only while that
+    /// epoch is still the host's.
+    runs: HashMap<String, Run>,
+    /// The epoch of hosts without a run.
+    base_epoch: u64,
+    /// The last epoch handed out; epochs are never reused.
+    last_epoch: u64,
+}
+
+/// A host's stay on its current level.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    epoch: u64,
+    /// When the level changed.
+    at: Instant,
+    /// The level was reached by escalating: `auto.dwell` applies.
+    dwell: bool,
+}
+
+impl Learning {
+    fn new(store: LearnedStore) -> Self {
+        Learning {
+            store,
+            windows: HashMap::new(),
+            pending: Vec::new(),
+            maintained_at: None,
+            decay_events: Vec::new(),
+            runs: HashMap::new(),
+            base_epoch: 0,
+            last_epoch: 0,
+        }
+    }
+
+    /// The epoch of `host`'s current level.
+    fn epoch_of(&self, host: &str) -> u64 {
+        self.runs.get(host).map_or(self.base_epoch, |run| run.epoch)
+    }
+
+    /// Records that `host`'s level changed at `now`: flows started before
+    /// tested another level. `dwell` when it escalated.
+    fn level_changed(&mut self, host: &str, now: Instant, dwell: bool) {
+        self.last_epoch += 1;
+        self.runs.insert(host.to_string(), Run { epoch: self.last_epoch, at: now, dwell });
+    }
+
+    /// Records that any level may have changed (another profile, or the
+    /// whole store forgotten): every flow in flight tested an old one.
+    fn all_changed(&mut self) {
+        self.last_epoch += 1;
+        self.base_epoch = self.last_epoch;
+        self.runs.clear();
+    }
+
+    /// Whether `host` has stayed long enough on its level to move on:
+    /// `dwell` since it escalated there.
+    fn dwelt(&self, host: &str, now: Instant, dwell: Duration) -> bool {
+        self.runs.get(host).is_none_or(|run| !run.dwell || now.saturating_duration_since(run.at) >= dwell)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -479,13 +558,7 @@ impl Policy {
         Policy {
             profile: ArcSwap::from_pointee(profile),
             flows: Mutex::new(FlowTable::new(options.max_flows)),
-            learning: Mutex::new(Learning {
-                store: learned,
-                windows: HashMap::new(),
-                pending: Vec::new(),
-                maintained_at: None,
-                decay_events: Vec::new(),
-            }),
+            learning: Mutex::new(Learning::new(learned)),
             hops: Mutex::new(hops::HopCache::default()),
             override_strategy: ArcSwapOption::empty(),
             pid_scope: AtomicU64::new(NO_PID),
@@ -493,6 +566,7 @@ impl Policy {
             successes: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             escalations: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
             deescalations: AtomicU64::new(0),
             unlisted: AtomicU64::new(0),
             forgotten: AtomicU64::new(0),
@@ -514,15 +588,18 @@ impl Policy {
     }
 
     /// Atomically replaces the profile. Tracked flows are kept; learned
-    /// state is switched to the new profile's namespace.
+    /// state is switched to the new profile's namespace. The chains may have
+    /// changed, so failures of flows already in flight no longer count: they
+    /// tested the old chains.
     pub fn swap_profile(&self, profile: CompiledProfile) {
         let name = profile.name().to_string();
-        self.profile.store(Arc::new(profile));
         let mut learning = self.learning.lock();
+        self.profile.store(Arc::new(profile));
         if learning.store.profile() != name {
             learning.store.switch_profile(&name);
-            learning.windows.clear();
         }
+        learning.windows.clear();
+        learning.all_changed();
     }
 
     pub fn profile(&self) -> Arc<CompiledProfile> {
@@ -756,15 +833,19 @@ impl Policy {
         learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
         if learning.maintained_at.is_none_or(|at| now.saturating_duration_since(at) >= MAINTENANCE_INTERVAL) {
             learning.maintained_at = Some(now);
-            self.apply_decay(&profile, &mut learning);
+            self.apply_decay(&profile, &mut learning, now);
+            let longest = profile.profile.auto.dwell.saturating_mul(1 << decay::MAX_BACKOFF);
+            let memory = RUN_MEMORY.max(Duration::from_secs(longest));
+            learning.runs.retain(|_, run| now.saturating_duration_since(run.at) <= memory);
         }
         outcomes
     }
 
-    fn apply_decay(&self, profile: &CompiledProfile, learning: &mut Learning) {
+    fn apply_decay(&self, profile: &CompiledProfile, learning: &mut Learning, now: Instant) {
         let rules = DecayRules::from_config(&profile.profile.auto);
         let events = learning.store.maintain(self.unix_now(), &rules);
         for event in &events {
+            learning.level_changed(event.host(), now, false);
             match event {
                 DecayEvent::Deescalated { host, from, to } => {
                     self.deescalations.fetch_add(1, Ordering::Relaxed);
@@ -839,10 +920,23 @@ impl Policy {
             Some(target) => {
                 let target = rules::normalize_key(target);
                 learning.windows.retain(|key, _| !rules::forgets(&target, key));
+                // Back to level 0: flows in flight tested the old level.
+                let keys: Vec<String> = learning
+                    .store
+                    .entries()
+                    .into_iter()
+                    .map(|e| e.host)
+                    .filter(|k| rules::forgets(&target, k))
+                    .collect();
+                let now = Instant::now();
+                for key in &keys {
+                    learning.level_changed(key, now, false);
+                }
                 learning.store.forget(&target)
             }
             None => {
                 learning.windows.clear();
+                learning.all_changed();
                 learning.store.clear()
             }
         }
@@ -873,6 +967,7 @@ impl Policy {
             successes: self.successes.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             escalations: self.escalations.load(Ordering::Relaxed),
+            restarts: self.restarts.load(Ordering::Relaxed),
             deescalations: self.deescalations.load(Ordering::Relaxed),
             unlisted: self.unlisted.load(Ordering::Relaxed),
             forgotten: self.forgotten.load(Ordering::Relaxed),
@@ -972,11 +1067,12 @@ impl Policy {
         } else {
             (None, None)
         };
+        let epoch = learning.epoch_of(&key);
         drop(learning);
 
         // Flows carry the learning key (`host#rule` under a rule); the
         // ClientHello in `l7` provides the real session id.
-        self.track(&mut flows, meta, kind, l7, &key, strategy.clone(), level);
+        self.track(&mut flows, meta, kind, l7, &key, strategy.clone(), level, epoch);
         match (strategy, level) {
             (Some(strategy), Some(level)) => strategy_decision(strategy, level, Some(host)),
             _ => Decision::Pass(PassReason::Observing),
@@ -994,15 +1090,17 @@ impl Policy {
         host: &Arc<str>,
         strategy: Option<Arc<Strategy>>,
         level: Option<usize>,
+        epoch: u64,
     ) {
         let session_id = match l7 {
             L7::Tls(hello) => hello.session_id,
             _ => None,
         };
         if let Some(state) = flows.get_mut(&meta.flow) {
-            // Same connection, still waiting: refresh what applies now. A
-            // resolved flow seeing a new first segment (HTTP keep-alive, or
-            // a reused port) starts a new attempt below.
+            // Same connection, still waiting: refresh what applies now (the
+            // epoch stays the one it started with). A resolved flow seeing
+            // a new first segment (HTTP keep-alive, or a reused port) starts
+            // a new attempt below.
             let new_attempt = state.resolved && meta.tcp_seq != state.first_seq;
             if !new_attempt {
                 state.strategy = strategy;
@@ -1019,6 +1117,7 @@ impl Policy {
             app: meta.app.map(str::to_string),
             strategy,
             level,
+            epoch,
             first_seq: meta.tcp_seq,
             hello_at: meta.now,
             resolved: false,
@@ -1107,6 +1206,8 @@ impl Policy {
             // current level is enough.
             if state.level.is_some_and(|l| l <= entry.level) {
                 decay.streak = decay.streak.saturating_add(1);
+                // Something works: the next climb need not be slower.
+                decay.restarts = 0;
             }
             learning.store.upsert_with(entry, decay);
         }
@@ -1116,6 +1217,12 @@ impl Policy {
     /// Counts a failure for the flow's host and escalates or auto-lists it
     /// once `auto.fail-threshold` failures happened within `auto.window`
     /// (auto-listing also needs one failure that is not a redirect).
+    ///
+    /// Escalating needs fresh evidence: only flows started at the host's
+    /// current level after it got there count, and the host must have
+    /// stayed `auto.dwell` seconds on the level (doubled per restart) before
+    /// a failure moves it on. When the last level fails like that, the host
+    /// starts over at level 0.
     ///
     /// Hosts on probation skip the threshold: a host that fails right below
     /// the level it was de-escalated from goes straight back to it, and an
@@ -1149,16 +1256,20 @@ impl Policy {
             // `on_signal`); the strategy keeps its level.
             return outcomes;
         }
+        if !observing && state.epoch != learning.epoch_of(host) {
+            // The host's level changed since this flow started (another
+            // flow escalated it, decay lowered it, the chain changed): the
+            // flow tested another level. That includes a flow moved up by a
+            // retransmission: the DPI may already have flagged it at the
+            // level it started at, so its failure says nothing about the
+            // new one.
+            return outcomes;
+        }
 
-        let chain_len = profile.chain_len(state.rule, host).max(1);
+        let chain_len = profile.chain_for(state.rule, host).len().max(1);
         let entry = learning.store.get(host).cloned();
         let mut decay = learning.store.decay(host).copied().unwrap_or_default();
         let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
-        if !observing && state.level.is_some_and(|l| l < current) {
-            // Another flow already escalated this host; this failure belongs
-            // to the old level.
-            return outcomes;
-        }
         let unix = self.unix_now();
 
         // Probation after a de-escalation: back to the proven level at once.
@@ -1169,6 +1280,7 @@ impl Policy {
             && to > current
         {
             learning.windows.remove(host);
+            learning.level_changed(host, now, true);
             entry.level = to;
             entry.failures = 0;
             entry.last_failure = Some(unix);
@@ -1233,8 +1345,20 @@ impl Policy {
             return outcomes;
         }
 
-        let escalate = reached && current + 1 < chain_len;
-        if !escalate && entry.is_none() {
+        // Failures before the dwell is over count, but only one after it
+        // moves the host on: a burst of connections that all failed within
+        // a moment climbs one level, not the chain.
+        let dwell = Duration::from_secs(decay.dwell(p.auto.dwell));
+        let moves = reached && learning.dwelt(host, now, dwell);
+        let escalate = moves && current + 1 < chain_len;
+        // The last level failed like the others: the chain is used up. Not
+        // when the host's level is above this chain, which the other
+        // protocol's longer chain set: a short HTTP chain failing at its
+        // end says nothing about the TLS level above it.
+        let level = entry.as_ref().map_or(0, |e| e.level);
+        let own = level < chain_len || level >= profile.levels_for(host);
+        let restart = moves && !escalate && chain_len > 1 && own;
+        if !escalate && !restart && entry.is_none() {
             // Below the threshold: keep the count in memory only.
             return outcomes;
         }
@@ -1252,18 +1376,24 @@ impl Policy {
         entry.last_failure = Some(unix);
         entry.updated = unix;
         decay.streak = 0;
-        if escalate {
+        if escalate || restart {
+            let to = if escalate { current + 1 } else { 0 };
             learning.windows.remove(host);
-            entry.level = current + 1;
+            learning.level_changed(host, now, true);
+            entry.level = to;
             entry.failures = 0;
             decay.proven = None;
             decay.restart(unix);
             self.escalations.fetch_add(1, Ordering::Relaxed);
-            outcomes.push(Self::outcome(
-                state,
-                host.to_string(),
-                OutcomeKind::Escalated { from: current, to: current + 1 },
-            ));
+            if restart {
+                // Each restart doubles the dwell: a host nothing works for
+                // is retried ever more slowly, never left on a level that
+                // keeps failing.
+                decay.restarts = decay.restarts.saturating_add(1).min(decay::MAX_BACKOFF);
+                self.restarts.fetch_add(1, Ordering::Relaxed);
+                tracing::info!(host, from = current, "every level of the chain failed: starting over at level 0");
+            }
+            outcomes.push(Self::outcome(state, host.to_string(), OutcomeKind::Escalated { from: current, to }));
         }
         learning.store.upsert_with(entry, decay);
         outcomes

@@ -11,13 +11,14 @@
 //!                        "failures": 0, "last_success": 1764300000,
 //!                        "last_failure": 1764200000, "updated": 1764300000,
 //!                        "since": 1764250000, "streak": 4, "proven": 2,
-//!                        "was_listed": false, "backoff": 1 }
+//!                        "was_listed": false, "backoff": 1, "restarts": 1 }
 //!     } } }
 //! ```
 //!
-//! `since`, `streak`, `proven`, `was_listed` and `backoff` are the
-//! [`DecayState`] (see [`crate::decay`]). They are optional: files written
-//! before decay existed load with defaults, and older readers ignore them.
+//! `since`, `streak`, `proven`, `was_listed`, `backoff` and `restarts` are
+//! the [`DecayState`] (see [`crate::decay`]). They are optional: files
+//! written before they existed load with defaults, and older readers ignore
+//! them.
 
 use crate::PolicyError;
 use crate::decay::{self, DecayEvent, DecayRules, DecayState};
@@ -70,6 +71,8 @@ struct StoredEntry {
     was_listed: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     backoff: u8,
+    #[serde(default, skip_serializing_if = "is_default")]
+    restarts: u8,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -95,6 +98,7 @@ impl StoredEntry {
                 proven: self.proven,
                 was_listed: self.was_listed,
                 backoff: self.backoff.min(decay::MAX_BACKOFF),
+                restarts: self.restarts.min(decay::MAX_BACKOFF),
             },
         }
     }
@@ -114,6 +118,7 @@ impl StoredEntry {
             proven: d.proven,
             was_listed: d.was_listed,
             backoff: d.backoff,
+            restarts: d.restarts,
         }
     }
 }
@@ -466,7 +471,8 @@ mod tests {
     fn decay_state_round_trips_and_survives_upsert() {
         let path = temp_file("decay");
         let mut store = LearnedStore::load(&path, "default").unwrap();
-        let state = DecayState { since: Some(20), streak: 4, proven: Some(3), was_listed: true, backoff: 2 };
+        let state =
+            DecayState { since: Some(20), streak: 4, proven: Some(3), was_listed: true, backoff: 2, restarts: 1 };
         store.upsert_with(entry("a.com", 2), state);
         store.upsert(entry("b.com", 1));
         // A plain upsert (as the CLI does) keeps what decay knows.
@@ -474,7 +480,7 @@ mod tests {
         assert_eq!(store.decay("a.com"), Some(&state));
         store.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("\"proven\": 3") && text.contains("\"backoff\": 2"), "{text}");
+        assert!(text.contains("\"proven\": 3") && text.contains("\"restarts\": 1"), "{text}");
 
         let store = LearnedStore::load(&path, "default").unwrap();
         assert_eq!(store.decay("a.com"), Some(&state));

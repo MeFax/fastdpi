@@ -23,7 +23,12 @@ pub(crate) struct FlowState {
     pub app: Option<String>,
     /// Strategy applied; None while only observing a non-targeted host.
     pub strategy: Option<Arc<Strategy>>,
+    /// Level of the strategy last applied; a retransmission can move it up.
     pub level: Option<usize>,
+    /// The host's level epoch when the flow started (see `Learning` in the
+    /// crate root): its failures count towards escalating only while the
+    /// host is still on the level the flow started at.
+    pub epoch: u64,
     /// Sequence number of the first ClientHello / request segment.
     pub first_seq: Option<u32>,
     /// When the last ClientHello / request was sent (handshake timeout).

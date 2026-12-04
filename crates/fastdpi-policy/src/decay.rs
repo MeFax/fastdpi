@@ -21,7 +21,9 @@
 //!   lists it again.
 //! * **Pruning** (`forget-after`): entries whose host was neither reached
 //!   nor failed for that long are deleted, as are entries left with nothing
-//!   to remember (level 0, not listed, no probation).
+//!   to remember (level 0, not listed, no probation, no restart: a host
+//!   that started its chain over is remembered until a success, see
+//!   [`DecayState::restarts`]).
 //!
 //! A value of 0 turns the corresponding rule off. Times are Unix seconds,
 //! persisted with each entry so decay continues across restarts.
@@ -73,6 +75,10 @@ pub struct DecayState {
     pub was_listed: bool,
     /// Failed probes in a row; each doubles the next quiet period.
     pub backoff: u8,
+    /// Times in a row the last level of the chain failed and the host
+    /// started over at level 0; each doubles `auto.dwell`. Cleared by a
+    /// success. An entry with restarts is kept, even at level 0.
+    pub restarts: u8,
 }
 
 impl DecayState {
@@ -95,6 +101,11 @@ impl DecayState {
 
     fn factor(&self) -> u64 {
         1 << self.backoff.min(MAX_BACKOFF)
+    }
+
+    /// `dwell` doubled once per restart, up to [`MAX_BACKOFF`] times.
+    pub(crate) fn dwell(&self, dwell: u64) -> u64 {
+        dwell.saturating_mul(1 << self.restarts.min(MAX_BACKOFF))
     }
 }
 
@@ -182,7 +193,8 @@ pub(crate) fn maintain(
         state.restart(now);
     }
 
-    let empty = entry.level == 0 && !entry.auto_listed && !state.was_listed && state.proven.is_none();
+    let empty =
+        entry.level == 0 && !entry.auto_listed && !state.was_listed && state.proven.is_none() && state.restarts == 0;
     if empty {
         events.push(DecayEvent::Forgotten { host: host.clone(), stale: false });
     }
@@ -331,6 +343,18 @@ mod tests {
         let mut s = DecayState { streak: 3, ..DecayState::default() };
         assert_eq!(run(&mut e, &mut s, T0 + DAY - 1), (true, vec![]));
         assert_eq!(run(&mut e, &mut s, T0 + DAY).1.len(), 1);
+    }
+
+    #[test]
+    fn a_restarted_entry_is_kept_at_level_0_until_a_success() {
+        let mut e = entry(0, false);
+        let mut s = DecayState { restarts: 1, ..DecayState::changed_at(T0) };
+        assert_eq!(run(&mut e, &mut s, T0 + DAY), (true, vec![]), "it remembers the restart");
+        assert_eq!(s.dwell(5), 10);
+        s.restarts = 0;
+        assert!(!run(&mut e, &mut s, T0 + DAY).0, "nothing left to remember");
+        let s = DecayState { restarts: 9, ..DecayState::default() };
+        assert_eq!(s.dwell(5), 80, "doubled at most 16 times");
     }
 
     #[test]

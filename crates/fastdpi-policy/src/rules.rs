@@ -219,11 +219,17 @@ impl CompiledProfile {
         (rule, chain)
     }
 
-    /// Length of the chain that the levels learned under `key` index. A
-    /// key whose rule no longer exists counts against the profile level.
-    pub(crate) fn chain_len(&self, kind: RuleKind, key: &str) -> usize {
+    /// The chain that the levels learned under `key` index. A key whose
+    /// rule no longer exists counts against the profile level.
+    pub(crate) fn chain_for(&self, kind: RuleKind, key: &str) -> &[Arc<Strategy>] {
         let rule = rule_of(key).and_then(|label| self.rules.get(label));
-        rule.and_then(|r| r.chain(kind)).unwrap_or(&self.rule(kind).chain).len()
+        rule.and_then(|r| r.chain(kind)).unwrap_or(&self.rule(kind).chain)
+    }
+
+    /// How many levels the key has: the length of the longer of its TLS and
+    /// HTTP chains, which share one level.
+    pub(crate) fn levels_for(&self, key: &str) -> usize {
+        self.chain_for(RuleKind::Tls, key).len().max(self.chain_for(RuleKind::Http, key).len())
     }
 
     /// QUIC action and desync strategy for a connection under `rule`.
