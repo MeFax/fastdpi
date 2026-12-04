@@ -1,0 +1,247 @@
+//! Command implementations. Each returns the process exit code.
+
+use crate::cli::Command;
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use crate::ui::{self, Tone};
+use fastdpi_config::{ProfileStore, is_valid_name};
+use fastdpi_engine::EngineStatus;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+
+pub mod auto;
+pub mod check;
+pub mod control;
+pub mod daemon;
+pub mod doctor;
+pub mod driver;
+pub mod learned;
+pub mod list;
+pub mod plugin;
+pub mod profile;
+pub mod run;
+pub mod service;
+
+pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
+    match command {
+        Command::On(args) => control::on(ctx, args),
+        Command::Off(args) => control::off(ctx, args),
+        Command::Toggle => control::toggle(ctx),
+        Command::Status => control::status(ctx),
+        Command::Use { profile } => control::use_profile(ctx, &profile),
+        Command::Reload => control::reload(ctx),
+        Command::Stop => control::stop(ctx),
+        Command::Logs(args) => control::logs(ctx, args),
+        Command::Run(args) => run::run(ctx, args),
+        Command::Check(args) => check::check(ctx, args),
+        Command::Auto(args) => auto::auto(ctx, args),
+        Command::Profile(cmd) => profile::dispatch(ctx, cmd),
+        Command::Plugin(cmd) => plugin::dispatch(ctx, cmd),
+        Command::List(cmd) => list::dispatch(ctx, cmd),
+        Command::Learned(args) => learned::learned(ctx, args),
+        Command::Driver(cmd) => driver::dispatch(ctx, cmd),
+        Command::Service(cmd) => service::dispatch(ctx, cmd),
+        Command::Doctor => doctor::doctor(ctx),
+        Command::Completions { shell } => completions(shell),
+        Command::Daemon(args) => daemon::daemon(ctx, args),
+        Command::ServiceRun(args) => service::service_run(ctx, args),
+    }
+}
+
+fn completions(shell: clap_complete::Shell) -> anyhow::Result<u8> {
+    let mut command = <crate::cli::Cli as clap::CommandFactory>::command();
+    // Into a buffer first: clap_complete panics when stdout goes away.
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command, "fastdpi", &mut script);
+    match std::io::stdout().lock().write_all(&script) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(0),
+    }
+}
+
+/// Fails unless `name` is a valid, existing profile.
+pub fn require_profile(store: &ProfileStore, name: &str) -> anyhow::Result<()> {
+    if !is_valid_name(name) {
+        return Err(Failure::usage(format!("invalid profile name '{name}' (use letters, digits, '-' and '_')")).into());
+    }
+    if !store.exists(name) {
+        return Err(Failure::new(format!("profile '{name}' not found"))
+            .hint("list the available profiles with `fastdpi profile list`")
+            .into());
+    }
+    Ok(())
+}
+
+/// Prints a profile's validation warnings on stderr.
+pub fn show_warnings(warnings: &[String]) {
+    for warning in warnings {
+        ui::warning(warning);
+    }
+}
+
+/// Makes sure WinDivert's files are available, downloading them into the
+/// data directory when needed. Returns the directory they are in.
+pub fn ensure_driver(ctx: &Ctx) -> anyhow::Result<PathBuf> {
+    let driver_dir = ctx.paths.driver_dir();
+    if let Some(dir) = fastdpi_windivert::driver::locate(Some(&driver_dir)) {
+        return Ok(dir);
+    }
+    ui::note(format!(
+        "WinDivert {} is not installed; downloading it into {}",
+        fastdpi_windivert::driver::WINDIVERT_VERSION,
+        driver_dir.display()
+    ));
+    download_driver(&driver_dir)?;
+    Ok(driver_dir)
+}
+
+/// Downloads and installs the driver files with a progress line.
+pub fn download_driver(dir: &std::path::Path) -> anyhow::Result<()> {
+    let mut progress = Progress::new("downloading WinDivert");
+    let result = fastdpi_windivert::driver::install(dir, &mut |done, total| progress.update(done, total));
+    progress.finish();
+    result.map_err(driver_error)
+}
+
+/// Driver errors with the right hint.
+pub fn driver_error(e: fastdpi_windivert::driver::DriverError) -> anyhow::Error {
+    use fastdpi_windivert::driver::DriverError;
+    let hint = match &e {
+        DriverError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied => {
+            crate::error::HINT_ELEVATE.to_string()
+        }
+        DriverError::Download(_) => format!(
+            "check the connection, or download {} yourself and run `fastdpi driver install --from-zip <file>`",
+            fastdpi_windivert::driver::DOWNLOAD_URL
+        ),
+        DriverError::Checksum { .. } => format!(
+            "the file is not the official WinDivert {} release; get it from {}",
+            fastdpi_windivert::driver::WINDIVERT_VERSION,
+            fastdpi_windivert::driver::DOWNLOAD_URL
+        ),
+        _ => "run `fastdpi driver install` to install it again".to_string(),
+    };
+    Failure::new(format!("WinDivert driver: {e}")).hint(hint).into()
+}
+
+/// One-line download progress on stderr (only on a terminal).
+pub struct Progress {
+    label: &'static str,
+    live: bool,
+    last_percent: Option<u64>,
+    done: u64,
+    /// Width of the previous line, to blank it out without ANSI codes.
+    width: usize,
+}
+
+impl Progress {
+    pub fn new(label: &'static str) -> Self {
+        Self { label, live: std::io::stderr().is_terminal() && !ui::quiet(), last_percent: None, done: 0, width: 0 }
+    }
+
+    pub fn update(&mut self, done: u64, total: Option<u64>) {
+        self.done = done;
+        if !self.live {
+            return;
+        }
+        let text = match total {
+            Some(total) if total > 0 => {
+                let percent = done.saturating_mul(100) / total;
+                if self.last_percent == Some(percent) {
+                    return;
+                }
+                self.last_percent = Some(percent);
+                format!("{}… {} / {} ({percent}%)", self.label, ui::bytes(done), ui::bytes(total))
+            }
+            _ => format!("{}… {}", self.label, ui::bytes(done)),
+        };
+        let width = self.width.max(text.chars().count());
+        self.width = width;
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "\r{text:<width$}");
+        let _ = stderr.flush();
+    }
+
+    pub fn finish(&mut self) {
+        if self.live && self.done > 0 {
+            eprintln!();
+        }
+    }
+}
+
+/// Status block shared by `status`, `on` and friends.
+pub fn print_status(status: &EngineStatus, pid: Option<u32>) {
+    let p = ui::out();
+    let mut head = format!(
+        "{} {}   profile {}   uptime {}",
+        p.bold("fastdpi"),
+        ui::state_label(p, &status.state),
+        p.bold(&status.profile),
+        ui::duration(status.uptime_secs)
+    );
+    if let Some(pid) = pid {
+        head.push_str(&format!("   {}", p.dim(format!("pid {pid}"))));
+    }
+    println!("{head}");
+    let s = &status.stats;
+    let c = ui::count;
+    let row = |label: &str, value: String| println!("  {}  {value}", p.dim(format!("{label:<10}")));
+    let dot = p.dim(" · ");
+    row(
+        "traffic",
+        [
+            format!("diverted {}", c(s.diverted)),
+            format!("desynced {}", c(s.desynced)),
+            format!("passed {}", c(s.passed)),
+            format!("dropped {}", c(s.dropped)),
+            format!("fakes {}", c(s.fakes)),
+        ]
+        .join(&dot),
+    );
+    row(
+        "protocols",
+        [
+            format!("tls {}", c(s.tls)),
+            format!("http {}", c(s.http)),
+            format!("quic {}", c(s.quic)),
+            format!("voice {}", c(s.voice)),
+            format!("dns redirected {}", c(s.dns_redirected)),
+        ]
+        .join(&dot),
+    );
+    row(
+        "auto",
+        [
+            p.green(format!("successes {}", c(s.successes))),
+            p.tone(if s.failures > 0 { Tone::Warn } else { Tone::Plain }, format!("failures {}", c(s.failures))),
+            format!("escalations {}", c(s.escalations)),
+            format!("learned hosts {}", c(s.learned_hosts)),
+            format!("flows {}", c(s.tracked_flows)),
+        ]
+        .join(&dot),
+    );
+    if s.errors > 0 || s.panics > 0 {
+        row("errors", p.red(format!("{} errors · {} panics", c(s.errors), c(s.panics))));
+    }
+    let plugins = if status.plugins.is_empty() { p.dim("none") } else { status.plugins.join(", ") };
+    row("plugins", plugins);
+    if let Some(dll) = &status.windivert {
+        row("driver", format!("{dll}{}{} workers", dot, status.workers));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_profile_checks_names_and_existence() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-cmd-test-{}", std::process::id()));
+        let store = ProfileStore::new(fastdpi_config::Paths::with_root(&dir));
+        assert!(require_profile(&store, "default").is_ok());
+        let err = require_profile(&store, "nope").unwrap_err();
+        assert!(crate::error::report(&err).hint.unwrap().contains("profile list"));
+        let err = require_profile(&store, "../x").unwrap_err();
+        assert_eq!(crate::error::report(&err).code, crate::error::EXIT_USAGE);
+    }
+}

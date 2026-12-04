@@ -1,0 +1,330 @@
+//! An engine together with its control server and hotkey: what `daemon`,
+//! `run` and `service-run` have in common.
+
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use crate::server::{Backend, ControlServer, StopReason};
+use anyhow::Context as _;
+use crossbeam_channel::{Receiver, Sender};
+use fastdpi_config::{Profile, ProfileStore};
+use fastdpi_engine::{Engine, EngineEvent, EngineOptions, EngineStatus};
+use fastdpi_policy::LearnedEntry;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Where the active profile comes from (what `reload` re-reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileOrigin {
+    Name(String),
+    File(PathBuf),
+}
+
+impl ProfileOrigin {
+    pub fn load(&self, store: &ProfileStore) -> anyhow::Result<Profile> {
+        match self {
+            ProfileOrigin::Name(name) => store.load(name).map_err(Into::into),
+            ProfileOrigin::File(path) => {
+                store.load_file(path).with_context(|| format!("cannot load {}", path.display()))
+            }
+        }
+    }
+}
+
+/// The real engine behind the control protocol.
+pub struct EngineBackend {
+    engine: Engine,
+    store: ProfileStore,
+    origin: Mutex<ProfileOrigin>,
+}
+
+impl EngineBackend {
+    pub fn new(engine: Engine, store: ProfileStore, origin: ProfileOrigin) -> Self {
+        Self { engine, store, origin: Mutex::new(origin) }
+    }
+
+    fn origin(&self) -> ProfileOrigin {
+        self.origin.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+impl Backend for EngineBackend {
+    fn status(&self) -> EngineStatus {
+        self.engine.status()
+    }
+    fn is_enabled(&self) -> bool {
+        self.engine.is_enabled()
+    }
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        Ok(self.engine.set_enabled(enabled)?)
+    }
+    fn unload_driver(&self) -> anyhow::Result<bool> {
+        Ok(self.engine.unload_driver()?)
+    }
+    fn use_profile(&self, name: &str) -> anyhow::Result<()> {
+        let profile = self.store.load(name)?;
+        self.engine.reload(profile)?;
+        *self.origin.lock().unwrap_or_else(PoisonError::into_inner) = ProfileOrigin::Name(name.to_string());
+        tracing::info!("switched to profile {name}");
+        Ok(())
+    }
+    fn reload(&self) -> anyhow::Result<()> {
+        let profile = self.origin().load(&self.store)?;
+        self.engine.reload(profile)?;
+        tracing::info!("profile reloaded");
+        Ok(())
+    }
+    fn learned(&self) -> Vec<LearnedEntry> {
+        self.engine.learned()
+    }
+    fn forget(&self, host: Option<&str>) -> usize {
+        self.engine.forget(host)
+    }
+    fn subscribe(&self) -> Receiver<EngineEvent> {
+        self.engine.subscribe()
+    }
+}
+
+/// A backend whose engine arrives later (see [`EngineHost::start`]).
+#[derive(Default)]
+pub struct LateBackend {
+    inner: std::sync::OnceLock<Arc<dyn Backend>>,
+}
+
+impl LateBackend {
+    pub fn set(&self, backend: Arc<dyn Backend>) {
+        let _ = self.inner.set(backend);
+    }
+
+    fn get(&self) -> anyhow::Result<&Arc<dyn Backend>> {
+        self.inner.get().ok_or_else(|| anyhow::anyhow!("the engine is still starting"))
+    }
+}
+
+impl Backend for LateBackend {
+    fn ready(&self) -> bool {
+        self.inner.get().is_some()
+    }
+    fn status(&self) -> EngineStatus {
+        match self.inner.get() {
+            Some(backend) => backend.status(),
+            // Not reached: the server checks `ready` first.
+            None => EngineStatus {
+                state: fastdpi_engine::EngineState::Stopped,
+                profile: String::new(),
+                uptime_secs: 0,
+                stats: Default::default(),
+                windivert: None,
+                plugins: Vec::new(),
+                workers: 0,
+            },
+        }
+    }
+    fn is_enabled(&self) -> bool {
+        self.inner.get().is_some_and(|b| b.is_enabled())
+    }
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.get()?.set_enabled(enabled)
+    }
+    fn unload_driver(&self) -> anyhow::Result<bool> {
+        self.get()?.unload_driver()
+    }
+    fn use_profile(&self, name: &str) -> anyhow::Result<()> {
+        self.get()?.use_profile(name)
+    }
+    fn reload(&self) -> anyhow::Result<()> {
+        self.get()?.reload()
+    }
+    fn learned(&self) -> Vec<LearnedEntry> {
+        self.inner.get().map(|b| b.learned()).unwrap_or_default()
+    }
+    fn forget(&self, host: Option<&str>) -> usize {
+        self.inner.get().map_or(0, |b| b.forget(host))
+    }
+    fn subscribe(&self) -> Receiver<EngineEvent> {
+        match self.inner.get() {
+            Some(backend) => backend.subscribe(),
+            None => crossbeam_channel::never(),
+        }
+    }
+}
+
+/// How to bring up an engine host.
+pub struct HostOptions {
+    pub origin: ProfileOrigin,
+    pub profile: Profile,
+    pub plugins: bool,
+    pub strategy_override: Option<String>,
+    /// Register the configured toggle hotkey (interactive sessions only).
+    pub hotkey: Option<String>,
+    /// Fail when the control pipe is taken (daemon / service); otherwise
+    /// run without serving it (foreground `run`).
+    pub require_pipe: bool,
+}
+
+pub struct EngineHost {
+    pub engine: Engine,
+    server: Option<ControlServer>,
+    _hotkey: Option<fastdpi_sys::hotkey::HotkeyGuard>,
+    pub hotkey: Option<String>,
+    stop_tx: Sender<StopReason>,
+    stop_rx: Receiver<StopReason>,
+}
+
+impl EngineHost {
+    /// Binds the pipe (first, so two engines never run at once), starts the
+    /// engine, serves the pipe and registers the hotkey.
+    pub fn start(ctx: &Ctx, opts: HostOptions) -> anyhow::Result<EngineHost> {
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(8);
+
+        // Serve the pipe before the engine starts: the name is the lock
+        // that keeps a second engine from starting, and clients polling for
+        // this one get "still starting" until it is ready.
+        let late = Arc::new(LateBackend::default());
+        let mut server = match ControlServer::bind(&ctx.pipe, late.clone(), stop_tx.clone()) {
+            Ok(server) => Some(server),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if opts.require_pipe {
+                    return Err(Failure::new("another fastdpi engine is already running")
+                        .hint("control it with `fastdpi status` / `fastdpi stop`")
+                        .into());
+                }
+                crate::ui::warning("the control pipe is in use; `fastdpi status/off` will not reach this engine");
+                None
+            }
+            Err(e) if opts.require_pipe => return Err(anyhow::Error::from(e).context("cannot create the control pipe")),
+            Err(e) => {
+                crate::ui::warning(format!("cannot create the control pipe: {e}"));
+                None
+            }
+        };
+
+        let mut options = EngineOptions::new(opts.profile, ctx.paths.clone());
+        options.plugins = opts.plugins;
+        options.strategy_override = opts.strategy_override;
+        let engine = match Engine::start(options) {
+            Ok(engine) => engine,
+            Err(e) => {
+                if let Some(server) = server.as_mut() {
+                    server.close();
+                }
+                return Err(anyhow::Error::from(e).context("cannot start the engine"));
+            }
+        };
+        late.set(Arc::new(EngineBackend::new(engine.clone(), ctx.store(), opts.origin)));
+
+        let mut hotkey_guard = None;
+        let mut hotkey_text = None;
+        if let Some(spec) = opts.hotkey.filter(|s| !s.trim().is_empty()) {
+            match fastdpi_sys::hotkey::parse(&spec) {
+                Ok(hotkey) => {
+                    let toggler = engine.clone();
+                    let on_press = Box::new(move || {
+                        let target = !toggler.is_enabled();
+                        if let Err(e) = toggler.set_enabled(target) {
+                            tracing::warn!("hotkey toggle failed: {e}");
+                        }
+                    });
+                    match fastdpi_sys::hotkey::listen(hotkey, on_press) {
+                        Ok(guard) => {
+                            hotkey_guard = Some(guard);
+                            hotkey_text = Some(spec);
+                        }
+                        Err(e) => tracing::warn!("cannot register the hotkey {spec}: {e}"),
+                    }
+                }
+                Err(e) => tracing::warn!("ignoring the hotkey in config.toml: {e}"),
+            }
+        }
+
+        Ok(EngineHost { engine, server, _hotkey: hotkey_guard, hotkey: hotkey_text, stop_tx, stop_rx })
+    }
+
+    /// True when `fastdpi status/off/...` reach this engine.
+    pub fn serving(&self) -> bool {
+        self.server.is_some()
+    }
+
+    /// Sender for Ctrl+C handlers and service control.
+    pub fn stop_sender(&self) -> Sender<StopReason> {
+        self.stop_tx.clone()
+    }
+
+    pub fn stop_receiver(&self) -> &Receiver<StopReason> {
+        &self.stop_rx
+    }
+
+    /// Blocks until something asks the host to stop.
+    pub fn wait(&self) -> StopReason {
+        self.stop_rx.recv().unwrap_or(StopReason::Ipc)
+    }
+
+    /// Stops serving, shuts the engine down (saving learned state) and
+    /// returns the final counters.
+    pub fn shutdown(mut self) -> anyhow::Result<EngineStatus> {
+        if let Some(mut server) = self.server.take() {
+            server.close();
+        }
+        let status = self.engine.status();
+        self.engine.shutdown().context("engine shutdown")?;
+        Ok(status)
+    }
+}
+
+/// Records why a background engine failed to start, for the `fastdpi on`
+/// that is waiting for it (the daemon has no console).
+pub fn record_start_failure(state_dir: &Path, message: &str) {
+    let record = serde_json::json!({
+        "ts_ms": now_ms(),
+        "pid": std::process::id(),
+        "error": message,
+    });
+    let _ = std::fs::create_dir_all(state_dir);
+    let _ = std::fs::write(state_dir.join(START_ERROR_FILE), record.to_string());
+}
+
+/// The start failure recorded at or after `since_ms`, if any.
+pub fn read_start_failure(state_dir: &Path, since_ms: u64) -> Option<String> {
+    let text = std::fs::read_to_string(state_dir.join(START_ERROR_FILE)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let ts = value.get("ts_ms")?.as_u64()?;
+    (ts >= since_ms).then(|| value.get("error")?.as_str().map(str::to_string)).flatten()
+}
+
+pub const START_ERROR_FILE: &str = "daemon-error.json";
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_failures_are_time_filtered() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-host-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let before = now_ms();
+        assert_eq!(read_start_failure(&dir, before), None);
+        record_start_failure(&dir, "driver missing");
+        assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
+        assert_eq!(read_start_failure(&dir, now_ms() + 60_000), None, "older than the spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origins_load_from_the_store() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-origin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = ProfileStore::new(fastdpi_config::Paths::with_root(&dir));
+        assert_eq!(ProfileOrigin::Name("minimal".into()).load(&store).unwrap().name, "minimal");
+        let file = dir.join("mine.toml");
+        std::fs::write(&file, "extends = \"turkey\"\n").unwrap();
+        assert_eq!(ProfileOrigin::File(file).load(&store).unwrap().name, "mine");
+        assert!(ProfileOrigin::Name("nope".into()).load(&store).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

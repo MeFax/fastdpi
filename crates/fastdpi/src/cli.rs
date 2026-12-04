@@ -14,7 +14,14 @@ Quick start:
   fastdpi run -p turkey              run in the foreground with a live event log";
 
 #[derive(Debug, Parser)]
-#[command(name = "fastdpi", version, about = ABOUT, after_help = AFTER_HELP, propagate_version = true)]
+#[command(
+    name = "fastdpi",
+    version,
+    about = ABOUT,
+    after_help = AFTER_HELP,
+    propagate_version = true,
+    arg_required_else_help = true
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -38,7 +45,9 @@ pub struct GlobalArgs {
     pub quiet: bool,
 
     /// Disable colors
-    #[arg(long, global = true, env = "NO_COLOR")]
+    // FalseyValueParser: NO_COLOR is "any non-empty value", not a strict bool
+    // (the default parser rejects `NO_COLOR=1`).
+    #[arg(long, global = true, env = "NO_COLOR", value_parser = clap::builder::FalseyValueParser::new())]
     pub no_color: bool,
 
     /// Machine-readable JSON output where supported
@@ -77,21 +86,21 @@ pub enum Command {
     Auto(AutoArgs),
 
     /// Manage profiles
-    #[command(subcommand)]
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Profile(ProfileCommand),
     /// Manage Lua plugins
-    #[command(subcommand)]
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Plugin(PluginCommand),
     /// Inspect host lists
-    #[command(subcommand)]
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     List(ListCommand),
     /// Inspect or reset what auto mode has learned
     Learned(LearnedArgs),
     /// Manage the WinDivert driver
-    #[command(subcommand)]
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Driver(DriverCommand),
     /// Install fastdpi as a Windows service (starts at boot)
-    #[command(subcommand)]
+    #[command(subcommand, subcommand_required = true, arg_required_else_help = true)]
     Service(ServiceCommand),
     /// Check the environment for common problems
     Doctor,
@@ -106,7 +115,7 @@ pub enum Command {
     Daemon(DaemonArgs),
     /// Internal: Windows service entry point
     #[command(hide = true)]
-    ServiceRun,
+    ServiceRun(DaemonArgs),
 }
 
 #[derive(Debug, Args)]

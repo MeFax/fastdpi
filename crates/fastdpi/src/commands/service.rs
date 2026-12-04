@@ -1,0 +1,320 @@
+//! `fastdpi service ...`: fastdpi as a Windows service, and the hidden
+//! `service-run` entry point the service control manager starts.
+
+#[cfg(not(windows))]
+use crate::cli::DaemonArgs;
+use crate::cli::ServiceCommand;
+use crate::client::Client;
+use crate::ctx::Ctx;
+use crate::elevate::require_admin;
+use crate::error::Failure;
+use crate::ui::{self, Tone};
+use fastdpi_sys::service::{self, InstallOptions, ServiceState};
+use std::time::Duration;
+
+pub const SERVICE_NAME: &str = "fastdpi";
+const DISPLAY_NAME: &str = "fastdpi DPI bypass";
+const DESCRIPTION: &str = "Circumvents DPI-based blocking with the fastdpi engine (WinDivert).";
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn dispatch(ctx: &Ctx, command: ServiceCommand) -> anyhow::Result<u8> {
+    if !cfg!(windows) {
+        return Err(Failure::new("Windows services are only available on Windows").into());
+    }
+    match command {
+        ServiceCommand::Install { profile, manual } => install(ctx, profile.as_deref(), manual),
+        ServiceCommand::Uninstall => uninstall(),
+        ServiceCommand::Start => start(),
+        ServiceCommand::Stop => stop(),
+        ServiceCommand::Status => status(ctx),
+    }
+}
+
+/// Arguments the service is registered with.
+pub fn service_args(ctx: &Ctx, profile: Option<&str>) -> Vec<String> {
+    let mut args = vec!["service-run".to_string()];
+    if ctx.home_explicit {
+        args.push("--home".into());
+        args.push(ctx.paths.root.display().to_string());
+    }
+    if let Some(profile) = profile {
+        args.push("--profile".into());
+        args.push(profile.to_string());
+    }
+    args
+}
+
+fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8> {
+    require_admin("install the service")?;
+    let store = ctx.store();
+    let name = ctx.profile_or_default(profile)?;
+    super::require_profile(&store, &name)?;
+    super::show_warnings(&store.load(&name)?.validate()?);
+    if Client::connect(&ctx.pipe)?.is_some() {
+        return Err(Failure::new("fastdpi is already running in the background")
+            .hint("stop it first with `fastdpi stop`; the service runs the engine from now on")
+            .into());
+    }
+    ctx.prepare_data_dir()?;
+    super::ensure_driver(ctx)?;
+
+    let exe = std::env::current_exe()?;
+    let args = service_args(ctx, profile);
+    let opts = InstallOptions {
+        name: SERVICE_NAME,
+        display_name: DISPLAY_NAME,
+        description: DESCRIPTION,
+        executable: &exe,
+        args: &args,
+        auto_start: !manual,
+    };
+    match service::install(&opts) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(Failure::new("the fastdpi service is already installed")
+                .hint("reinstall with `fastdpi service uninstall` first")
+                .into());
+        }
+        Err(e) => return Err(anyhow::Error::from(e).context("cannot install the service")),
+    }
+    ui::success(format!(
+        "installed the {SERVICE_NAME} service ({}, profile {name})",
+        if manual { "manual start" } else { "starts at boot" }
+    ));
+    ui::tip(format!("it runs {}", exe.display()));
+    service::start(SERVICE_NAME, TIMEOUT).map_err(|e| {
+        Failure::new(format!("the service was installed but did not start: {e}"))
+            .hint(format!("see the log in {}", ctx.logs_dir().display()))
+    })?;
+    ui::success("service started; control it with `fastdpi status`, `fastdpi off`, `fastdpi on`");
+    Ok(0)
+}
+
+fn uninstall() -> anyhow::Result<u8> {
+    require_admin("remove the service")?;
+    match service::query(SERVICE_NAME)? {
+        ServiceState::NotInstalled => {
+            ui::note("the fastdpi service is not installed");
+            return Ok(0);
+        }
+        ServiceState::Stopped => {}
+        _ => {
+            service::stop(SERVICE_NAME, TIMEOUT)
+                .map_err(|e| anyhow::Error::from(e).context("cannot stop the service"))?;
+        }
+    }
+    service::delete(SERVICE_NAME).map_err(|e| anyhow::Error::from(e).context("cannot remove the service"))?;
+    ui::success("removed the fastdpi service");
+    Ok(0)
+}
+
+fn start() -> anyhow::Result<u8> {
+    require_admin("start the service")?;
+    match service::start(SERVICE_NAME, TIMEOUT) {
+        Ok(()) => {
+            ui::success("fastdpi service started");
+            Ok(0)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Failure::new("the fastdpi service is not installed")
+            .hint("install it with `fastdpi service install`")
+            .into()),
+        Err(e) => Err(anyhow::Error::from(e).context("cannot start the service")),
+    }
+}
+
+fn stop() -> anyhow::Result<u8> {
+    require_admin("stop the service")?;
+    if service::stop(SERVICE_NAME, TIMEOUT).map_err(|e| anyhow::Error::from(e).context("cannot stop the service"))? {
+        ui::success("fastdpi service stopped");
+    } else {
+        ui::note("the fastdpi service is not running");
+    }
+    Ok(0)
+}
+
+fn status(ctx: &Ctx) -> anyhow::Result<u8> {
+    let state = service::query(SERVICE_NAME)?;
+    let engine = match Client::connect(&ctx.pipe) {
+        Ok(Some(mut client)) => client.status().ok(),
+        _ => None,
+    };
+    if ctx.json() {
+        ui::print_json(&serde_json::json!({
+            "service": SERVICE_NAME,
+            "state": super::driver::service_state_name(state),
+            "engine": engine,
+        }))?;
+        return Ok(0);
+    }
+    let p = ui::out();
+    let tone = match state {
+        ServiceState::Running => Tone::Ok,
+        ServiceState::NotInstalled => Tone::Dim,
+        _ => Tone::Warn,
+    };
+    println!("{} service {SERVICE_NAME}: {}", p.mark(tone), p.tone(tone, super::driver::service_state_name(state)));
+    if let Some(status) = engine {
+        println!("  engine {} · profile {}", ui::state_label(p, &status.state), status.profile);
+    }
+    Ok(0)
+}
+
+// ----------------------------------------------------------------------
+// service-run
+// ----------------------------------------------------------------------
+
+#[cfg(not(windows))]
+pub fn service_run(_ctx: &Ctx, _args: DaemonArgs) -> anyhow::Result<u8> {
+    Err(Failure::new("Windows services are only available on Windows").into())
+}
+
+#[cfg(windows)]
+pub use imp::service_run;
+
+#[cfg(windows)]
+mod imp {
+    use super::SERVICE_NAME;
+    use crate::cli::DaemonArgs;
+    use crate::ctx::Ctx;
+    use crate::error::Failure;
+    use crate::server::StopReason;
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use windows_service::service::{
+        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    };
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
+    use windows_service::service_dispatcher;
+
+    /// What the service main needs; set before the dispatcher starts (the
+    /// SCM calls the service main on its own thread without our context).
+    struct ServiceConfig {
+        global: crate::cli::GlobalArgs,
+        profile: Option<String>,
+    }
+
+    static CONFIG: OnceLock<ServiceConfig> = OnceLock::new();
+
+    /// ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: not started by the SCM.
+    const NOT_A_SERVICE: i32 = 1063;
+
+    pub fn service_run(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
+        let _ = CONFIG.set(ServiceConfig { global: ctx.global.clone(), profile: args.profile });
+        match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
+            Ok(()) => Ok(0),
+            Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(NOT_A_SERVICE) => {
+                Err(Failure::new("`service-run` is started by the Windows service manager")
+                    .hint("use `fastdpi service start`, or `fastdpi run` to run in this terminal")
+                    .into())
+            }
+            Err(e) => Err(anyhow::Error::from(e).context("cannot connect to the service manager")),
+        }
+    }
+
+    /// Service entry point called by the SCM. The arguments are ignored:
+    /// everything comes from the registered command line. Written by hand
+    /// rather than with `define_windows_service!`, whose expansion contains
+    /// an `unsafe` block, and this crate forbids `unsafe`.
+    extern "system" fn ffi_service_main(_argc: u32, _argv: *mut *mut u16) {
+        // A panic must not unwind into the SCM.
+        if std::panic::catch_unwind(service_main).is_err() {
+            tracing::error!("the service main panicked");
+        }
+    }
+
+    fn set_status(handle: &ServiceStatusHandle, state: ServiceState, exit: u32) {
+        let accepted = if state == ServiceState::Running {
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+        } else {
+            ServiceControlAccept::empty()
+        };
+        let pending = matches!(state, ServiceState::StartPending | ServiceState::StopPending);
+        let status = ServiceStatus {
+            service_type: ServiceType::OWN_PROCESS,
+            current_state: state,
+            controls_accepted: accepted,
+            exit_code: if exit == 0 { ServiceExitCode::Win32(0) } else { ServiceExitCode::ServiceSpecific(exit) },
+            checkpoint: 0,
+            wait_hint: if pending { Duration::from_secs(30) } else { Duration::default() },
+            process_id: None,
+        };
+        if let Err(e) = handle.set_service_status(status) {
+            tracing::warn!("cannot report the service status: {e}");
+        }
+    }
+
+    fn service_main() {
+        let Some(config) = CONFIG.get() else { return };
+        let ctx = Ctx::new(config.global.clone());
+        let (control_tx, control_rx) = crossbeam_channel::bounded::<()>(4);
+        let handler = move |control| match control {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = control_tx.try_send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        };
+        let handle = match service_control_handler::register(SERVICE_NAME, handler) {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::error!("cannot register the service control handler: {e}");
+                return;
+            }
+        };
+        set_status(&handle, ServiceState::StartPending, 0);
+
+        let host = match crate::commands::daemon::start_background(&ctx, config.profile.as_deref(), false) {
+            Ok(host) => host,
+            Err(e) => {
+                let report = crate::error::report(&e);
+                tracing::error!("cannot start the engine: {}", report.message);
+                set_status(&handle, ServiceState::Stopped, 1);
+                return;
+            }
+        };
+        // Service stop requests join the host's own stop channel.
+        let stop = host.stop_sender();
+        std::thread::spawn(move || {
+            if control_rx.recv().is_ok() {
+                let _ = stop.try_send(StopReason::Service);
+            }
+        });
+        set_status(&handle, ServiceState::Running, 0);
+        tracing::info!("fastdpi service running");
+
+        let reason = host.wait();
+        tracing::info!("stopping ({reason:?})");
+        set_status(&handle, ServiceState::StopPending, 0);
+        let exit = match host.shutdown() {
+            Ok(_) => 0,
+            Err(e) => {
+                tracing::error!("shutdown failed: {e:#}");
+                1
+            }
+        };
+        set_status(&handle, ServiceState::Stopped, exit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::GlobalArgs;
+
+    #[test]
+    fn registered_arguments() {
+        let global = GlobalArgs { home: None, verbose: 0, quiet: false, no_color: false, json: false };
+        let ctx = Ctx::new(global);
+        if !ctx.home_explicit {
+            assert_eq!(service_args(&ctx, None), ["service-run"]);
+        }
+        let global =
+            GlobalArgs { home: Some("D:\\data".into()), verbose: 0, quiet: false, no_color: false, json: false };
+        let ctx = Ctx::new(global);
+        let args = service_args(&ctx, Some("turkey"));
+        assert_eq!(args[0], "service-run");
+        assert_eq!(args[1], "--home");
+        assert_eq!(&args[3..], ["--profile", "turkey"]);
+    }
+}

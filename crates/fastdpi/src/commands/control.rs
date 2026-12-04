@@ -1,0 +1,271 @@
+//! Control commands: on, off, toggle, status, use, reload, stop, logs.
+
+use super::{ensure_driver, print_status, require_profile, show_warnings};
+use crate::cli::{LogsArgs, OffArgs, OnArgs};
+use crate::client::Client;
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use crate::host;
+use crate::ipc::{Request, Response};
+use crate::ui;
+use fastdpi_engine::{EngineState, EngineStatus, EventKind};
+use std::time::{Duration, Instant};
+
+/// How long `on` waits for a freshly started daemon.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long `stop` waits for the daemon to go away.
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL: Duration = Duration::from_millis(250);
+
+pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
+    let store = ctx.store();
+    if let Some(name) = &args.profile {
+        require_profile(&store, name)?;
+    }
+    if let Some(mut client) = Client::connect(&ctx.pipe)? {
+        if let Some(name) = &args.profile {
+            client.expect_status(&Request::Use { profile: name.clone() })?;
+        }
+        let status = client.expect_status(&Request::Enable)?;
+        return report_state(ctx, &status);
+    }
+
+    // Nothing is running: start the background daemon.
+    let name = ctx.profile_or_default(args.profile.as_deref())?;
+    let profile = store.load(&name)?;
+    show_warnings(&profile.validate()?);
+    ensure_driver(ctx)?;
+
+    let mut daemon_args = vec!["daemon".into()];
+    daemon_args.extend(ctx.passthrough_args());
+    daemon_args.push("--profile".into());
+    daemon_args.push(name.clone().into());
+    let since = host::now_ms().saturating_sub(1000);
+    let pid = crate::elevate::spawn_daemon(daemon_args)?;
+    if !ctx.json() {
+        ui::note(format!("starting fastdpi with profile {}…", ui::out().bold(&name)));
+    }
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    let log_hint = format!("see the log in {}", ctx.logs_dir().display());
+    loop {
+        if let Ok(Some(mut client)) = Client::connect(&ctx.pipe)
+            && let Ok(status) = client.status()
+        {
+            return report_state(ctx, &status);
+        }
+        if let Some(error) = host::read_start_failure(&ctx.paths.state_dir(), since) {
+            return Err(Failure::new(format!("the engine failed to start: {error}")).hint(log_hint).into());
+        }
+        if let Some(pid) = pid
+            && !fastdpi_sys::process::list().iter().any(|p| p.pid == pid)
+        {
+            return Err(Failure::new("the engine exited while starting").hint(log_hint).into());
+        }
+        if Instant::now() >= deadline {
+            return Err(Failure::new(format!("the engine did not answer within {}s", START_TIMEOUT.as_secs()))
+                .hint(format!("{log_hint}, or run `fastdpi run` to see errors directly"))
+                .into());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Prints the state after a control command; a failed engine is an error.
+fn report_state(ctx: &Ctx, status: &EngineStatus) -> anyhow::Result<u8> {
+    if ctx.json() {
+        ui::print_json(status)?;
+    } else {
+        let p = ui::out();
+        match &status.state {
+            EngineState::Running => ui::success(format!("fastdpi is on (profile {})", p.bold(&status.profile))),
+            EngineState::Disabled => ui::note(format!(
+                "{} fastdpi is off (profile {}); traffic flows untouched",
+                p.yellow("○"),
+                status.profile
+            )),
+            EngineState::Paused { reason } => {
+                ui::note(format!("{} fastdpi is paused: {reason}", p.yellow("◐")));
+                ui::tip("it resumes automatically when the game or anti-cheat exits");
+            }
+            EngineState::Failed { .. } | EngineState::Stopped => {}
+        }
+    }
+    match &status.state {
+        EngineState::Failed { error } => Err(Failure::new(format!("the engine failed: {error}"))
+            .hint("run `fastdpi doctor` to look for the cause")
+            .into()),
+        EngineState::Stopped => Err(Failure::new("the engine has stopped").into()),
+        _ => Ok(0),
+    }
+}
+
+pub fn off(ctx: &Ctx, args: OffArgs) -> anyhow::Result<u8> {
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    let status = client.expect_status(&Request::Disable { unload: args.unload })?;
+    if ctx.json() {
+        return ui::print_json(&status).map(|()| 0);
+    }
+    ui::success("bypass is off; traffic flows untouched");
+    if args.unload {
+        ui::note("the WinDivert driver is unloaded; `fastdpi on` loads it again");
+    } else {
+        ui::tip("`fastdpi on` turns it back on instantly; `fastdpi stop` ends the engine");
+    }
+    Ok(0)
+}
+
+pub fn toggle(ctx: &Ctx) -> anyhow::Result<u8> {
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    let status = client.expect_status(&Request::Toggle)?;
+    report_state(ctx, &status)
+}
+
+pub fn status(ctx: &Ctx) -> anyhow::Result<u8> {
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    let status = client.status()?;
+    if ctx.json() {
+        ui::print_json(&status)?;
+    } else {
+        print_status(&status, Some(client.daemon_pid));
+    }
+    Ok(0)
+}
+
+pub fn use_profile(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
+    require_profile(&ctx.store(), name)?;
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    let status = client.expect_status(&Request::Use { profile: name.to_string() })?;
+    if ctx.json() {
+        return ui::print_json(&status).map(|()| 0);
+    }
+    ui::success(format!("switched to profile {}", ui::out().bold(&status.profile)));
+    Ok(0)
+}
+
+pub fn reload(ctx: &Ctx) -> anyhow::Result<u8> {
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    let status = client.expect_status(&Request::Reload)?;
+    if ctx.json() {
+        return ui::print_json(&status).map(|()| 0);
+    }
+    ui::success(format!("reloaded profile {} and its plugins", ui::out().bold(&status.profile)));
+    Ok(0)
+}
+
+pub fn stop(ctx: &Ctx) -> anyhow::Result<u8> {
+    let mut client = Client::connect_running(&ctx.pipe)?;
+    match client.request(&Request::Shutdown)? {
+        Response::Ok { .. } => {}
+        Response::Error { message } => return Err(Failure::new(message).into()),
+        other => return Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
+    }
+    drop(client);
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while Client::connect(&ctx.pipe).ok().flatten().is_some() {
+        if Instant::now() >= deadline {
+            return Err(Failure::new("the engine is still running after the stop request")
+                .hint("check it with `fastdpi status`")
+                .into());
+        }
+        std::thread::sleep(POLL);
+    }
+    ui::success("fastdpi stopped");
+    Ok(0)
+}
+
+/// Parses `--kind` values (kebab-case event kinds).
+pub fn parse_kinds(kinds: &[String]) -> anyhow::Result<Vec<EventKind>> {
+    kinds
+        .iter()
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .map(|k| {
+            serde_json::from_value::<EventKind>(serde_json::Value::String(k.to_ascii_lowercase())).map_err(|_| {
+                let valid: Vec<String> = ui::EVENT_KINDS.iter().map(|k| ui::kind_name(*k)).collect();
+                Failure::usage(format!("unknown event kind '{k}'"))
+                    .hint(format!("valid kinds: {}", valid.join(", ")))
+                    .into()
+            })
+        })
+        .collect()
+}
+
+pub fn logs(ctx: &Ctx, args: LogsArgs) -> anyhow::Result<u8> {
+    let kinds = parse_kinds(&args.kind)?;
+    let client = Client::connect_running(&ctx.pipe)?;
+    let events = client.subscribe()?;
+    if !ctx.json() {
+        ui::tip("streaming live events; press Ctrl+C to stop");
+    }
+    let p = ui::out();
+    for event in events {
+        let event = event?;
+        if !kinds.is_empty() && !kinds.contains(&event.kind) {
+            continue;
+        }
+        if ctx.json() {
+            println!("{}", serde_json::to_string(&event)?);
+        } else {
+            println!("{}", ui::event_line(p, &event));
+        }
+    }
+    if !ctx.json() {
+        ui::note("the engine stopped");
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::{FakeBackend, fake_state, temp_home, test_ctx, unique_pipe};
+    use crate::server::{ControlServer, StopReason};
+
+    #[test]
+    fn control_commands_against_a_fake_daemon() {
+        let pipe = unique_pipe();
+        let home = temp_home("control");
+        let ctx = test_ctx(&home, &pipe);
+        let fake = FakeBackend::new();
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(4);
+        let mut server = ControlServer::bind(&pipe, fake.clone(), stop_tx).unwrap();
+
+        assert_eq!(status(&ctx).unwrap(), 0);
+        assert_eq!(off(&ctx, OffArgs { unload: false }).unwrap(), 0);
+        assert_eq!(fake_state(&fake), ("default".into(), false));
+        assert_eq!(toggle(&ctx).unwrap(), 0);
+        assert!(fake_state(&fake).1);
+        assert_eq!(use_profile(&ctx, "turkey").unwrap(), 0);
+        assert_eq!(fake_state(&fake).0, "turkey");
+        // Unknown profiles are refused locally, before the daemon is asked.
+        assert!(use_profile(&ctx, "no-such-profile").is_err());
+        assert_eq!(reload(&ctx).unwrap(), 0);
+        // `on` with a running daemon: switch profile, then enable.
+        off(&ctx, OffArgs { unload: true }).unwrap();
+        assert_eq!(on(&ctx, OnArgs { profile: Some("minimal".into()) }).unwrap(), 0);
+        assert_eq!(fake_state(&fake), ("minimal".into(), true));
+
+        // `stop` asks for a shutdown and waits until the pipe is gone.
+        let closer = std::thread::spawn(move || {
+            assert_eq!(stop_rx.recv_timeout(Duration::from_secs(10)).unwrap(), StopReason::Ipc);
+            server.close();
+        });
+        assert_eq!(stop(&ctx).unwrap(), 0);
+        closer.join().unwrap();
+
+        let err = status(&ctx).unwrap_err();
+        assert_eq!(crate::error::report(&err).code, crate::error::EXIT_NOT_RUNNING);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn kinds_are_validated() {
+        let kinds = parse_kinds(&["desync".into(), "DNS-redirect".into(), " ".into()]).unwrap();
+        assert_eq!(kinds, [EventKind::Desync, EventKind::DnsRedirect]);
+        let err = parse_kinds(&["bogus".into()]).unwrap_err();
+        let report = crate::error::report(&err);
+        assert_eq!(report.code, crate::error::EXIT_USAGE);
+        assert!(report.hint.unwrap().contains("plugin-error"));
+    }
+}

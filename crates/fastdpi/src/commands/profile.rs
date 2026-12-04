@@ -1,0 +1,335 @@
+//! `fastdpi profile list|show|new|edit|delete|validate|default`.
+
+use super::{require_profile, show_warnings};
+use crate::cli::ProfileCommand;
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use crate::ui::{self, Tone};
+use fastdpi_config::{ConfigError, ProfileSource, ProfileStore, builtin, is_valid_name};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+pub fn dispatch(ctx: &Ctx, command: ProfileCommand) -> anyhow::Result<u8> {
+    match command {
+        ProfileCommand::List => list(ctx),
+        ProfileCommand::Show { name, raw } => show(ctx, &name, raw),
+        ProfileCommand::New { name, from, description } => new(ctx, &name, &from, &description),
+        ProfileCommand::Edit { name } => edit(ctx, &name),
+        ProfileCommand::Delete { name, yes } => delete(ctx, &name, yes),
+        ProfileCommand::Validate { target } => validate(ctx, &target),
+        ProfileCommand::Default { name } => set_default(ctx, &name),
+    }
+}
+
+#[derive(Serialize)]
+struct ProfileInfo {
+    name: String,
+    description: String,
+    source: &'static str,
+    path: Option<PathBuf>,
+    default: bool,
+    error: Option<String>,
+}
+
+fn source_info(source: &ProfileSource) -> (&'static str, Option<PathBuf>) {
+    match source {
+        ProfileSource::Builtin => ("built-in", None),
+        ProfileSource::User(path) => ("user", Some(path.clone())),
+        ProfileSource::UserOverride(path) => ("user (overrides built-in)", Some(path.clone())),
+    }
+}
+
+fn list(ctx: &Ctx) -> anyhow::Result<u8> {
+    let default = ctx.default_profile()?;
+    let profiles: Vec<ProfileInfo> = ctx
+        .store()
+        .list()
+        .into_iter()
+        .map(|entry| {
+            let (source, path) = source_info(&entry.source);
+            ProfileInfo {
+                default: entry.name == default,
+                name: entry.name,
+                description: entry.description,
+                source,
+                path,
+                error: entry.error,
+            }
+        })
+        .collect();
+    if ctx.json() {
+        ui::print_json(&profiles)?;
+        return Ok(0);
+    }
+    let mut table = ui::table(["", "Profile", "Source", "Description"]);
+    for profile in &profiles {
+        let marker = if profile.default { ui::cell("*", Tone::Ok) } else { ui::cell("", Tone::Plain) };
+        let description = match &profile.error {
+            Some(error) => ui::cell(format!("error: {error}"), Tone::Bad),
+            None => ui::cell(&profile.description, Tone::Plain),
+        };
+        let source_tone = if profile.source == "built-in" { Tone::Dim } else { Tone::Info };
+        table.add_row(vec![
+            marker,
+            ui::cell(&profile.name, if profile.default { Tone::Ok } else { Tone::Plain }),
+            ui::cell(profile.source, source_tone),
+            description,
+        ]);
+    }
+    println!("{table}");
+    ui::tip(
+        "* default profile · `fastdpi profile show NAME` prints one · `fastdpi profile new NAME --from BASE` creates one",
+    );
+    if !profiles.iter().any(|p| p.default) {
+        ui::warning(format!(
+            "the default profile '{default}' does not exist; set another with `fastdpi profile default NAME`"
+        ));
+    }
+    Ok(0)
+}
+
+fn show(ctx: &Ctx, name: &str, raw: bool) -> anyhow::Result<u8> {
+    let store = ctx.store();
+    require_profile(&store, name)?;
+    if raw {
+        let text = store.source_text(name)?;
+        if ctx.json() {
+            ui::print_json(&serde_json::json!({ "name": name, "source": text }))?;
+        } else {
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
+        }
+        return Ok(0);
+    }
+    let profile = store.load(name)?;
+    if ctx.json() {
+        ui::print_json(&profile)?;
+    } else {
+        print!("{}", profile.to_toml());
+        show_warnings(&profile.validate()?);
+    }
+    Ok(0)
+}
+
+fn new(ctx: &Ctx, name: &str, from: &str, description: &str) -> anyhow::Result<u8> {
+    let store = ctx.store();
+    if !is_valid_name(name) {
+        return Err(Failure::usage(format!("invalid profile name '{name}' (use letters, digits, '-' and '_')")).into());
+    }
+    if builtin::get(name).is_some() {
+        return Err(Failure::new(format!("'{name}' is the name of a built-in profile"))
+            .hint(format!("choose another name, e.g. `fastdpi profile new my-{name} --from {name}`"))
+            .into());
+    }
+    if ctx.paths.profile_file(name).exists() {
+        return Err(Failure::new(format!("profile '{name}' already exists"))
+            .hint(format!("edit it with `fastdpi profile edit {name}`"))
+            .into());
+    }
+    require_profile(&store, from)?;
+    let path = store.create(name, from, description)?;
+    if ctx.json() {
+        ui::print_json(&serde_json::json!({ "name": name, "extends": from, "path": path }))?;
+        return Ok(0);
+    }
+    ui::success(format!("created profile {} (extends {from}) at {}", ui::out().bold(name), path.display()));
+    ui::tip(format!("edit it with `fastdpi profile edit {name}`, try it with `fastdpi run -p {name}`"));
+    Ok(0)
+}
+
+/// Splits an `$EDITOR` value into program and arguments (double quotes
+/// group words: `"C:\Program Files\Editor\ed.exe" --wait`).
+pub fn split_command(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut has_token = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if has_token {
+                    parts.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        parts.push(current);
+    }
+    parts
+}
+
+fn edit(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
+    if !is_valid_name(name) {
+        return Err(Failure::usage(format!("invalid profile name '{name}'")).into());
+    }
+    let path = ctx.paths.profile_file(name);
+    if !path.is_file() {
+        if builtin::get(name).is_some() {
+            return Err(Failure::new(format!("'{name}' is a built-in profile and cannot be edited"))
+                .hint(format!("create your own copy: `fastdpi profile new my-{name} --from {name}`"))
+                .into());
+        }
+        return Err(Failure::new(format!("profile '{name}' not found"))
+            .hint(format!("create it with `fastdpi profile new {name}`"))
+            .into());
+    }
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .or_else(|| std::env::var("EDITOR").ok())
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() });
+    let mut parts = split_command(&editor);
+    if parts.is_empty() {
+        parts.push("notepad".into());
+    }
+    let program = parts.remove(0);
+    ui::note(format!("opening {} in {program}; save and close the editor to continue…", path.display()));
+    let status = std::process::Command::new(&program).args(&parts).arg(&path).status().map_err(|e| {
+        Failure::new(format!("cannot start the editor '{program}': {e}")).hint("set EDITOR to your editor")
+    })?;
+    if !status.success() {
+        ui::warning(format!("the editor exited with {status}"));
+    }
+    report_validation(ctx, &ctx.store(), name)
+}
+
+/// Loads and validates a stored profile, printing the outcome.
+fn report_validation(ctx: &Ctx, store: &ProfileStore, name: &str) -> anyhow::Result<u8> {
+    let result = store.load(name).and_then(|p| p.validate().map(|w| (p, w)));
+    print_validation(ctx, name, result)
+}
+
+fn print_validation(
+    ctx: &Ctx,
+    label: &str,
+    result: Result<(fastdpi_config::Profile, Vec<String>), ConfigError>,
+) -> anyhow::Result<u8> {
+    match result {
+        Ok((profile, warnings)) => {
+            if ctx.json() {
+                ui::print_json(&serde_json::json!({
+                    "target": label, "name": profile.name, "valid": true, "warnings": warnings, "error": null,
+                }))?;
+            } else {
+                for warning in &warnings {
+                    println!("{} {warning}", ui::out().mark(Tone::Warn));
+                }
+                let suffix = match warnings.len() {
+                    0 => String::new(),
+                    1 => " (1 warning)".into(),
+                    n => format!(" ({n} warnings)"),
+                };
+                ui::success(format!("profile {} is valid{suffix}", ui::out().bold(&profile.name)));
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            if ctx.json() {
+                ui::print_json(&serde_json::json!({
+                    "target": label, "valid": false, "warnings": [], "error": e.to_string(),
+                }))?;
+                return Ok(crate::error::EXIT_ERROR);
+            }
+            Err(Failure::new(format!("profile {label} is invalid: {e}")).into())
+        }
+    }
+}
+
+fn delete(ctx: &Ctx, name: &str, yes: bool) -> anyhow::Result<u8> {
+    if !is_valid_name(name) {
+        return Err(Failure::usage(format!("invalid profile name '{name}'")).into());
+    }
+    let path = ctx.paths.profile_file(name);
+    let is_builtin = builtin::get(name).is_some();
+    if !path.is_file() {
+        if is_builtin {
+            return Err(Failure::new(format!("'{name}' is a built-in profile and cannot be deleted")).into());
+        }
+        return Err(Failure::new(format!("profile '{name}' not found"))
+            .hint("list the profiles with `fastdpi profile list`")
+            .into());
+    }
+    if !yes && !ui::confirm(&format!("Delete profile '{name}' ({})?", path.display())) {
+        ui::note("nothing deleted");
+        return Ok(crate::error::EXIT_ERROR);
+    }
+    ctx.store().delete(name)?;
+    ui::success(format!("deleted profile {name}"));
+    if is_builtin {
+        ui::note(format!("the built-in profile '{name}' is in effect again"));
+    } else if ctx.default_profile().is_ok_and(|d| d == name) {
+        ui::warning(format!("'{name}' was the default profile; choose another with `fastdpi profile default NAME`"));
+    }
+    Ok(0)
+}
+
+fn looks_like_path(target: &str) -> bool {
+    target.contains(['/', '\\']) || target.to_ascii_lowercase().ends_with(".toml") || !is_valid_name(target)
+}
+
+fn validate(ctx: &Ctx, target: &str) -> anyhow::Result<u8> {
+    let store = ctx.store();
+    if looks_like_path(target) || (!store.exists(target) && Path::new(target).is_file()) {
+        let path = Path::new(target);
+        if !path.is_file() {
+            return Err(Failure::new(format!("{target}: no such file")).into());
+        }
+        let result = store.load_file(path).and_then(|p| p.validate().map(|w| (p, w)));
+        return print_validation(ctx, target, result);
+    }
+    require_profile(&store, target)?;
+    report_validation(ctx, &store, target)
+}
+
+fn set_default(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
+    let store = ctx.store();
+    require_profile(&store, name)?;
+    let profile = store.load(name).map_err(|e| {
+        Failure::new(format!("profile '{name}' does not load: {e}"))
+            .hint(format!("fix it first: `fastdpi profile validate {name}`"))
+    })?;
+    let mut config = ctx.config()?;
+    config.default_profile = profile.name.clone();
+    ctx.save_config(&config)?;
+    ui::success(format!("default profile is now {}", ui::out().bold(name)));
+    ui::tip("a running engine keeps its profile; switch it with `fastdpi use NAME`");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_command_lines() {
+        assert_eq!(split_command("notepad"), ["notepad"]);
+        assert_eq!(split_command("code --wait"), ["code", "--wait"]);
+        assert_eq!(
+            split_command(r#""C:\Program Files\Notepad++\notepad++.exe" -multiInst"#),
+            [r"C:\Program Files\Notepad++\notepad++.exe", "-multiInst"]
+        );
+        assert_eq!(split_command("  vim   -u NONE "), ["vim", "-u", "NONE"]);
+        assert_eq!(split_command(r#"ed """#), ["ed", ""]);
+    }
+
+    #[test]
+    fn path_detection() {
+        assert!(looks_like_path("x.toml"));
+        assert!(looks_like_path(r"C:\x\y"));
+        assert!(looks_like_path("./x"));
+        assert!(!looks_like_path("turkey"));
+        assert!(!looks_like_path("my-profile_2"));
+    }
+}
