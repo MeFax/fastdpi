@@ -17,3 +17,11 @@ sha2.workspace = true
 hex.workspace = true
 zip.workspace = true
 fastdpi-sys.workspace = true
+
+[dev-dependencies]
+# tests/live.rs: desync a real ClientHello on loopback, answered by rustls.
+fastdpi-packet.workspace = true
+fastdpi-proto.workspace = true
+fastdpi-desync.workspace = true
+rustls.workspace = true
+ring.workspace = true
