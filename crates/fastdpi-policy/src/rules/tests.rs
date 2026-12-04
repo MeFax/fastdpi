@@ -25,7 +25,16 @@ fn profile() -> Profile {
     p.targets.lists = vec!["discord".into()];
     p.targets.domains = vec!["blocked.test".into()];
     p.targets.exclude = vec!["never.discord.com".into()];
-    p.auto = AutoConfig { enabled: true, learn: true, fail_threshold: 2, window: 60, ..AutoConfig::default() };
+    // success-bytes 0: a ServerHello alone is a success, as these tests
+    // are about chain selection, not about the success signal.
+    p.auto = AutoConfig {
+        enabled: true,
+        learn: true,
+        fail_threshold: 2,
+        window: 60,
+        success_bytes: 0,
+        ..AutoConfig::default()
+    };
     p.tls.strategy = "split(1)".into();
     p.tls.fallback = vec!["disorder(1)".into(), "fake disorder(2)".into()];
     p.rules = vec![
@@ -199,7 +208,7 @@ fn levels_are_learned_per_rule() {
     // A success at the rule's level lands on the rule's entry.
     let f = flow(4000, "203.0.113.5:443");
     policy.decide(&meta(f, later), &tls("discord.com"));
-    let outcomes = policy.on_signal(&f, Signal::ServerHello, later);
+    let outcomes = policy.on_signal(&f, Signal::ServerHello { session_id: None }, later);
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].host, "discord.com");
     let entry = policy.learned().into_iter().find(|e| e.host == "discord.com#discord").unwrap();

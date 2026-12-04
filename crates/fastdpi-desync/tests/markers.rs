@@ -144,7 +144,7 @@ fn unresolvable_sld_markers_are_ignored() {
 #[test]
 fn splitting_at_sld_markers() {
     let (packet, l7) = tls_case("www.youtube.com");
-    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 3 };
+    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 3, ..DesyncContext::default() };
     let Verdict::Replace(parts) = apply(&"split(sld, endsld)".parse().unwrap(), &packet, &l7, &ctx) else {
         panic!("expected a split")
     };
