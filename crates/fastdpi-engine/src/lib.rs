@@ -93,6 +93,8 @@ use std::sync::Arc;
 pub mod dns;
 mod events;
 pub mod flows;
+#[doc(hidden)]
+pub mod fuzzing;
 mod guard;
 mod initials;
 mod passive;

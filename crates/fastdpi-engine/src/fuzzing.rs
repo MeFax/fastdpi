@@ -1,0 +1,230 @@
+//! The engine's first-flight tables, for the fuzz targets in `fuzz/` and
+//! their replay in `cargo test`. Not an API: hidden from the docs, and it
+//! changes with the engine.
+//!
+//! Thin wrappers that hand [`crate::reasm`] and [`crate::initials`] whole
+//! packets the way the pipeline does, and return plain data instead of the
+//! crate's own types. The DNS redirector is public already
+//! ([`crate::dns::DnsRedirector`]).
+
+use crate::pipeline::Held;
+use crate::{initials, reasm};
+use fastdpi_desync::FlowPosition;
+use fastdpi_packet::{FlowKey, PROTO_UDP, Packet};
+use fastdpi_proto::L7;
+use fastdpi_proto::quic::QuicInitialInfo;
+use fastdpi_windivert::Address;
+use std::time::{Duration, Instant};
+
+/// How long an incomplete first flight (or group of Initials) is held.
+pub const HOLD_TIMEOUT: Duration = reasm::HOLD_TIMEOUT;
+/// What [`fit_single`] lets a plan grow to (when the original is shorter).
+pub const MIN_PATH_MTU: usize = reasm::MIN_PATH_MTU;
+
+/// Packets, as their bytes.
+pub type Originals = Vec<Vec<u8>>;
+
+fn bytes(held: Vec<Held>) -> Originals {
+    held.into_iter().map(|h| h.bytes).collect()
+}
+
+/// What the reassembly made of a TCP segment (see `reasm::Step`).
+#[derive(Debug)]
+pub enum Step {
+    Pass,
+    Whole(FlowPosition),
+    Held,
+    Duplicate,
+    Complete(Flight),
+    Release(Originals),
+}
+
+/// A complete first flight (see `reasm::Flight`).
+#[derive(Debug)]
+pub struct Flight {
+    pub start_seq: u32,
+    pub stream: Vec<u8>,
+    pub bounds: Vec<usize>,
+    pub max_len: usize,
+    pub originals: Originals,
+    pub retransmission: bool,
+    pub position: FlowPosition,
+}
+
+/// The TCP first-flight table.
+#[derive(Default)]
+pub struct Flights(reasm::Flights);
+
+impl Flights {
+    /// An outbound segment, as the pipeline hands it to the table: `None`
+    /// for what the pipeline decides without it (not TCP, an IP fragment,
+    /// no payload, a SYN). A ClientHello or an HTTP request starts a first
+    /// flight, as if a TLS and an HTTP rule covered the port.
+    pub fn step(&self, packet: &Packet, now: Instant) -> Option<Step> {
+        let info = packet.info();
+        let tcp = info.tcp()?;
+        if info.is_fragment || info.payload_len == 0 || tcp.flags.syn() {
+            return None;
+        }
+        let payload = packet.payload();
+        let kind = if fastdpi_proto::tls::is_client_hello(payload) {
+            Some(reasm::Kind::Tls)
+        } else if fastdpi_proto::http::is_http_request(payload) {
+            Some(reasm::Kind::Http)
+        } else {
+            None
+        };
+        let segment = reasm::Segment { seq: tcp.seq, payload, bytes: packet.as_bytes(), addr: Address::default() };
+        Some(match self.0.step(FlowKey::from_info(info, true), segment, kind, now) {
+            reasm::Step::Pass => Step::Pass,
+            reasm::Step::Whole(position) => Step::Whole(position),
+            reasm::Step::Held => Step::Held,
+            reasm::Step::Duplicate => Step::Duplicate,
+            reasm::Step::Release(held) => Step::Release(bytes(held)),
+            reasm::Step::Complete(f) => Step::Complete(Flight {
+                start_seq: f.start_seq,
+                stream: f.stream,
+                bounds: f.bounds,
+                max_len: f.max_len,
+                originals: bytes(f.originals),
+                retransmission: f.retransmission,
+                position: f.position,
+            }),
+        })
+    }
+
+    /// The flights held past their deadline, released, and how many the
+    /// table counted.
+    pub fn expire(&self, now: Instant) -> (usize, Vec<Originals>) {
+        let mut out = Vec::new();
+        let count = self.0.expire(now, &mut |held| out.push(bytes(held)));
+        (count, out)
+    }
+
+    /// Every held flight, released.
+    pub fn flush(&self) -> (usize, Vec<Originals>) {
+        let mut out = Vec::new();
+        let count = self.0.flush(&mut |held| out.push(bytes(held)));
+        (count, out)
+    }
+
+    pub fn expire_done(&self, now: Instant) {
+        self.0.expire_done(now);
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.0.next_deadline()
+    }
+}
+
+/// `reasm::fit`: a plan made on `combined` cut back to the original sizes.
+pub fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max_len: usize) -> Vec<Packet> {
+    reasm::fit(packets, combined, bounds, max_len)
+}
+
+/// `reasm::fit_single`: a plan for a flight that came in one packet.
+pub fn fit_single(packets: Vec<Packet>, original: &Packet) -> Vec<Packet> {
+    reasm::fit_single(packets, original)
+}
+
+/// `pipeline::is_real`: whether `p` carries real stream data of `original`.
+pub fn is_real(p: &Packet, original: &Packet) -> bool {
+    crate::pipeline::is_real(p, original)
+}
+
+/// How a group of Initials was decided (see `initials::Outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Pass,
+    Drop,
+    Desync,
+}
+
+impl Outcome {
+    fn from_engine(outcome: initials::Outcome) -> Self {
+        match outcome {
+            initials::Outcome::Pass => Outcome::Pass,
+            initials::Outcome::Drop => Outcome::Drop,
+            initials::Outcome::Desync => Outcome::Desync,
+        }
+    }
+
+    fn to_engine(self) -> initials::Outcome {
+        match self {
+            Outcome::Pass => initials::Outcome::Pass,
+            Outcome::Drop => initials::Outcome::Drop,
+            Outcome::Desync => initials::Outcome::Desync,
+        }
+    }
+}
+
+/// What the grouping made of a client Initial (see `initials::InitialStep`).
+#[derive(Debug)]
+pub enum InitialStep {
+    Alone,
+    Again { sni: Option<String> },
+    Follow(Outcome),
+    Held,
+    Complete { datagrams: Originals, info: Box<QuicInitialInfo> },
+    Release(Originals),
+}
+
+/// The QUIC Initial grouping table.
+#[derive(Default)]
+pub struct Initials(initials::Initials);
+
+impl Initials {
+    /// An outbound UDP datagram, as the pipeline hands it to the table:
+    /// `None` unless it is a client Initial (`fastdpi_proto::inspect` says
+    /// QUIC), otherwise what the datagram alone yields and the step.
+    pub fn step(&self, packet: &Packet, now: Instant) -> Option<(QuicInitialInfo, InitialStep)> {
+        let info = packet.info();
+        if !info.is_udp() || info.is_fragment {
+            return None;
+        }
+        let L7::Quic(initial) = fastdpi_proto::inspect(PROTO_UDP, info.dst_port, packet.payload()) else {
+            return None;
+        };
+        let range = info.payload_offset..info.payload_offset + info.payload_len;
+        let datagram = initials::Datagram { bytes: packet.as_bytes(), payload: range, addr: Address::default() };
+        let step = match self.0.step(FlowKey::from_info(info, true), &initial, datagram, now) {
+            initials::InitialStep::Alone => InitialStep::Alone,
+            initials::InitialStep::Again { sni } => InitialStep::Again { sni },
+            initials::InitialStep::Follow(outcome) => InitialStep::Follow(Outcome::from_engine(outcome)),
+            initials::InitialStep::Held => InitialStep::Held,
+            initials::InitialStep::Complete { datagrams, info } => {
+                InitialStep::Complete { datagrams: bytes(datagrams), info }
+            }
+            initials::InitialStep::Release(held) => InitialStep::Release(bytes(held)),
+        };
+        Some((initial, step))
+    }
+
+    /// Remembers how the group of `packet`'s flow and `dcid` was decided.
+    pub fn record(&self, packet: &Packet, dcid: &[u8], outcome: Outcome, sni: Option<String>, now: Instant) {
+        self.0.record(FlowKey::from_info(packet.info(), true), dcid, outcome.to_engine(), sni, now);
+    }
+
+    /// The groups held past their deadline, released, and how many the
+    /// table counted.
+    pub fn expire(&self, now: Instant) -> (usize, Vec<Originals>) {
+        let mut out = Vec::new();
+        let count = self.0.expire(now, &mut |held| out.push(bytes(held)));
+        (count, out)
+    }
+
+    /// Every held group, released.
+    pub fn flush(&self) -> (usize, Vec<Originals>) {
+        let mut out = Vec::new();
+        let count = self.0.flush(&mut |held| out.push(bytes(held)));
+        (count, out)
+    }
+
+    pub fn expire_done(&self, now: Instant) {
+        self.0.expire_done(now);
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.0.next_deadline()
+    }
+}
