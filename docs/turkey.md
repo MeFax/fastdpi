@@ -1,0 +1,132 @@
+# Using fastdpi in Turkey
+
+Sites are blocked in Turkey under law 5651, by court orders and by
+decisions of the Information and Communication Technologies Authority
+(BTK), which the ISPs carry out on their own networks. Discord, Roblox and Wattpad have
+been blocked since 2024, alongside long-standing blocks such as Ekşi
+Sözlük. fastdpi's built-in `turkey` profile is made for this setup.
+
+```text
+fastdpi check discord.com      see how the site is blocked on your line (no admin needed)
+fastdpi on -p turkey           start the engine with the turkey profile
+fastdpi logs                   watch what it does
+```
+
+## How the blocking works
+
+Turkish ISPs (Türk Telekom, Superonline, Vodafone, TurkNet and others)
+combine several techniques, and a blocked site is usually caught by more
+than one:
+
+| Technique | What you see | What fastdpi does |
+|---|---|---|
+| **DNS** | the ISP's resolver answers with a block page address (Türk Telekom's is `195.175.254.2`), and queries sent to other resolvers on port 53 are intercepted too, so switching to `8.8.8.8` is not enough | `[dns] mode = "redirect"` sends plain DNS to a resolver on a non-standard port (`77.88.8.8:1253`), which the interception does not see |
+| **SNI filtering** | the TLS connection is reset or silently stalls right after the browser sends the ClientHello naming the site | TLS strategies hide the name from the DPI box: fakes, split and reordered segments |
+| **HTTP filtering** | plain `http://` requests are redirected to a warning page (`.../guvenli_internet_uyari`) or a BTK notice ("5651 sayılı ...") | HTTP strategies: Host header tricks and splits |
+| **IP blocking and throttling** | the address itself is unreachable, or a service is slowed down during events | nothing: a VPN or proxy is needed |
+
+DNS comes first: with a hijacked answer the browser connects to the block
+page server, never to the real one, so no strategy can help and auto mode
+never sees a DPI failure to react to. That is why the `turkey` profile
+redirects every DNS query, not only those for listed sites.
+
+`fastdpi check SITE` tells these cases apart: it compares the system DNS
+answer with DNS-over-HTTPS, then tries TLS and HTTP to the real address
+and names the kind of blocking it found (see
+[troubleshooting.md](troubleshooting.md)).
+
+## The `turkey` profile
+
+`fastdpi profile show turkey` prints it in full. It extends `default` and
+changes:
+
+| Section | Setting | Why |
+|---|---|---|
+| `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
+| `[tls]` | GoodbyeDPI `-5` first, then `-9`, `-6`, `-7` and stronger fakes | the modes Turkish users of GoodbyeDPI rely on |
+| `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
+| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253`, `only-targets = false` | see above |
+| `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
+
+Inherited from `default`: every program is in scope, QUIC to targeted
+sites is blocked (browsers fall back to TCP, where the TLS strategies
+apply), auto mode and the automatic host list are on, and the anti-cheat
+pause is active.
+
+**Discord and Roblox rules.** The two services get their own TLS chains
+through [`[[rules]]`](profiles.md#rules). Both start with cuts inside the
+registered name (`midsld`, see [strategies.md](strategies.md)) and keep the
+GoodbyeDPI modes as fallbacks:
+
+```text
+discord   fake(fooling=badseq) disorder(1, midsld)
+          → fake(ttl=auto) disorder(2) → fake(fooling=badseq|badsum) disorder(2)
+          → fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)
+          → fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)
+
+roblox    fake(ttl=auto) disorder(1, midsld)
+          → fake(fooling=badseq|badsum) disorder(2) → fake(fooling=badseq, repeat=3) disorder(1, midsld)
+          → fakedsplit(midsld, fooling=badseq)
+          → fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)
+```
+
+Their hosts no longer climb the general chain, built for the rest of
+`tr-blocked`, level by level before reaching something that suits them.
+Auto mode keeps their levels per rule: in `fastdpi learned` they appear as
+`discord.com#discord`, `www.roblox.com#roblox` and so on, and a level
+learned under a rule is never applied to another chain. HTTP and QUIC for
+both come from the profile.
+
+## What to try
+
+1. **Diagnose.** `fastdpi check discord.com roblox.com` without admin
+   rights. "DNS poisoning" means the redirect is needed; "DPI: TLS reset",
+   "DPI: TLS blackhole" or "HTTP block page" mean a strategy is needed;
+   "IP block" is beyond fastdpi.
+2. **Start.** `fastdpi on -p turkey`, then open the site. Close and reopen
+   the browser (or wait a minute) so it forgets connections and DNS answers
+   from before.
+3. **Watch.** `fastdpi logs` shows a `desync` event for every handled
+   connection, then `success` or `failure`. After two failures within two
+   minutes a host moves up its chain (`escalated`); give a stubborn site a
+   few reloads.
+4. **Tune.** If a site keeps failing at every level,
+   `fastdpi auto SITE --base turkey` tries the curated candidates on your
+   line and saves the fastest working one as the profile `auto`
+   (`fastdpi on -p auto`, or add `--apply`). The winner goes into the
+   profile-level `[tls]` chain, which the `discord` and `roblox` rules
+   shadow: when tuning one of those two, copy the winning strategy into the
+   rule with `fastdpi profile edit auto`, or remove the rule there
+   (`rules = []`).
+5. **Make it yours.** `fastdpi profile new mine --from turkey` creates a
+   profile that only holds your changes, for example:
+
+   ```toml
+   extends = "turkey"
+
+   [targets]
+   lists = ["tr-blocked", "discord", "roblox", "youtube"]
+
+   [voice]
+   enabled = true          # Discord voice stuck on "RTC connecting"
+   ```
+
+   then `fastdpi profile default mine` and `fastdpi on`.
+
+**Other tips**
+
+- Browsers with "secure DNS" (DNS-over-HTTPS) enabled bypass the DNS
+  hijacking on their own; the redirect still helps every other program,
+  such as the Discord and Roblox apps.
+- If `77.88.8.8:1253` stops answering, set `[dns] upstream` to another
+  resolver that answers plain DNS on a non-standard port.
+- ISPs, and mobile and fixed lines of the same operator, filter
+  differently. A chain that works on one line may need a few escalations
+  on another; auto mode keeps what it learns per profile.
+- Games with a kernel anti-cheat pause fastdpi while they run (see
+  [troubleshooting.md](troubleshooting.md)). Roblox is not on that list.
+- `fastdpi off` turns the bypass off instantly if something misbehaves;
+  `fastdpi on` turns it back on.
+
+Laws on circumventing blocks change; you are responsible for how you use
+fastdpi (see the README).
