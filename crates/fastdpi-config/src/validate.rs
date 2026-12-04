@@ -1,6 +1,7 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
 use crate::{ConfigError, DnsMode, IpRange, Profile, QuicAction, ScopeMode, is_valid_name};
+use fastdpi_hostlist::HostPattern;
 use std::ops::RangeInclusive;
 
 fn invalid(field: impl Into<String>, message: impl Into<String>) -> ConfigError {
@@ -56,6 +57,11 @@ fn check_executable(field: &str, name: &str, warnings: &mut Vec<String>) -> Resu
 }
 
 /// Host and address selectors shared by `targets` and `[[rules]]`.
+///
+/// Host patterns go through the parser the engine matches with, so a
+/// pattern that validates is one the engine uses: a pattern it could not
+/// use (a URL, a port, `*example.com`) must never pass, least of all in
+/// `exclude`, where dropping it would modify the very hosts it protects.
 fn check_selectors(
     prefix: &str,
     lists: &[String],
@@ -66,9 +72,7 @@ fn check_selectors(
 ) -> Result<(), ConfigError> {
     for (field, patterns) in [("domains", domains), ("exclude", exclude)] {
         for (i, pattern) in patterns.iter().enumerate() {
-            if pattern.trim().is_empty() || pattern.contains(char::is_whitespace) {
-                return Err(invalid(format!("{prefix}.{field}[{i}]"), format!("'{pattern}' is not a host pattern")));
-            }
+            HostPattern::parse(pattern).map_err(|e| invalid(format!("{prefix}.{field}[{i}]"), e.to_string()))?;
         }
     }
     for (field, names) in [("lists", lists), ("ip-lists", ip_lists)] {

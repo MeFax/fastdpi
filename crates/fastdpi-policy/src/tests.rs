@@ -1122,6 +1122,44 @@ fn compile_errors_name_the_problem() {
 }
 
 #[test]
+fn inline_patterns_the_engine_cannot_use_are_errors() {
+    // An exclude that failed to load would leave the host it protects
+    // targeted, so compiling fails rather than dropping it.
+    let message = |edit: &dyn Fn(&mut Profile)| {
+        let mut p = base_profile();
+        edit(&mut p);
+        match CompiledProfile::compile(&p, &paths()) {
+            Err(PolicyError::Invalid(message)) => message,
+            other => panic!("{other:?}"),
+        }
+    };
+    let m = message(&|p| p.targets.exclude = vec!["=ok.example".into(), "https://bank.example".into()]);
+    assert!(m.starts_with("targets.exclude[1]: 'https://bank.example' is not a host pattern"), "{m}");
+    let m = message(&|p| p.targets.domains = vec!["bank.example:443".into()]);
+    assert!(m.starts_with("targets.domains[0]: "), "{m}");
+    let m = message(&|p| p.targets.exclude = vec!["*bank.example".into()]);
+    assert!(m.contains("'*.bank.example'"), "{m}");
+
+    let mut p = base_profile();
+    p.targets.exclude = vec!["*.bank.example".into(), "=Bank.example.".into()];
+    let compiled = CompiledProfile::compile(&p, &paths()).unwrap();
+    assert!(compiled.hosts.exclude.matches("www.bank.example") && compiled.hosts.exclude.matches("bank.example"));
+}
+
+#[test]
+fn invalid_list_lines_are_skipped_but_the_rest_loads() {
+    let dir = std::env::temp_dir().join(format!("fastdpi-policy-badlines-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lists")).unwrap();
+    std::fs::write(dir.join("lists").join("mixed.txt"), "good.example\nhttps://bad.example/\nother.example\n").unwrap();
+    let mut p = base_profile();
+    p.targets.lists = vec!["mixed".into()];
+    let compiled = CompiledProfile::compile(&p, &Paths::with_root(&dir)).unwrap();
+    assert!(compiled.hosts.matches("good.example") && compiled.hosts.matches("other.example"));
+    assert!(!compiled.hosts.matches("bad.example"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn user_list_files_are_loaded() {
     let dir = std::env::temp_dir().join(format!("fastdpi-policy-lists-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("lists")).unwrap();

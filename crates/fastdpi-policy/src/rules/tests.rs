@@ -375,6 +375,16 @@ fn compile_errors_name_the_rule_field() {
     let mut p = profile();
     p.rules[0].lists.push("no-such-list-file".into());
     assert!(matches!(CompiledProfile::compile(&p, &paths()), Err(PolicyError::HostList { .. })));
+
+    // A rule's patterns the engine cannot use are errors too.
+    let mut p = profile();
+    p.rules[1].exclude.push("https://x.example".into());
+    let err = CompiledProfile::compile(&p, &paths()).unwrap_err();
+    assert!(matches!(&err, PolicyError::Invalid(m) if m.starts_with("rules[1].exclude[0]: ")), "{err}");
+    let mut p = profile();
+    p.rules[0].domains.push("x.example:443".into());
+    let err = CompiledProfile::compile(&p, &paths()).unwrap_err();
+    assert!(matches!(&err, PolicyError::Invalid(m) if m.starts_with("rules[0].domains[0]: ")), "{err}");
 }
 
 #[test]

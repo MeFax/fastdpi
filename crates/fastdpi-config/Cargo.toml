@@ -13,6 +13,8 @@ thiserror.workspace = true
 serde.workspace = true
 toml.workspace = true
 fastdpi-desync.workspace = true
+# Host patterns are checked with the parser the engine matches with.
+fastdpi-hostlist.workspace = true
 
 [target."cfg(windows)".dependencies]
 # Where %ProgramData% really is (not what the environment says).

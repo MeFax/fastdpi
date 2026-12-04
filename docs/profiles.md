@@ -132,6 +132,14 @@ Which destinations are affected.
 | `lists` | `["discord", "youtube", "twitter", "telegram"]` | built-in list names, or list files in `lists\` (`.txt` added when there is no extension) or absolute paths |
 | `domains` | `[]` | inline host patterns, same syntax as list files |
 | `exclude` | `[]` | host patterns that are never touched; they win over everything, rules included |
+
+Every entry of `domains` and `exclude` (here and in `[[rules]]`) must be a
+valid [host pattern](#host-lists-and-ip-lists): a host name, optionally
+with `.`, `*.` or `=` in front. Anything else is an error that names the
+key and the pattern, and says what was probably meant: a URL
+(`https://bank.example`), a port (`bank.example:443`), a path or a `*`
+without its dot (`*bank.example`) is never silently ignored, so an
+`exclude` always protects what it names.
 | `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20` |
 | `ip-lists` | `[]` | files of such addresses in `lists\`, one per line |
 | `auto-hostlist` | `true` | add hosts that look blocked automatically (see [`[auto]`](#auto)) |
@@ -581,7 +589,17 @@ starting with `#` or `;` are ignored, as is anything after whitespace and
 | `=example.com` | exactly `example.com` |
 
 Names are compared lowercase, without a trailing dot, with international
-names in punycode. Invalid lines are skipped and counted.
+names in punycode. A pattern is a host name alone: no scheme, port, path
+or other `*`.
+
+A line of a list file that holds no valid pattern is skipped, so one bad
+line in a large community list does not stop the engine, but not
+silently: the engine logs a warning with the number of such lines and
+the first few (`host list 'mine': 2 lines skipped: line 4: 'https://x.example/'
+is not a host pattern: ...`), `fastdpi list show` counts them for each
+list, and `fastdpi list cat NAME` prints the same warning. Inline
+`domains` and `exclude` entries are checked strictly instead (see
+[`[targets]`](#targets)).
 
 IP list files (`ip-lists`) hold one address, CIDR block or range per line,
 with the same comment rules. Files may be UTF-8 (with or without BOM) or

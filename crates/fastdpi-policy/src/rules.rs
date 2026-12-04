@@ -25,7 +25,7 @@
 //! block-page checks see the plain name again through [`host_of`].
 
 use crate::flows::RuleKind;
-use crate::{CompiledProfile, IpSet, PolicyError, ipset, load_list, parse_strategy};
+use crate::{CompiledProfile, IpSet, PolicyError, add_patterns, ipset, load_list, parse_strategy};
 use fastdpi_config::{HostRule, IpRange, Paths, QuicAction, StrategyChain};
 use fastdpi_desync::Strategy;
 use fastdpi_hostlist::{HostFilter, HostList};
@@ -73,7 +73,7 @@ pub struct CompiledRules {
 impl CompiledRules {
     /// Loads each rule's lists (built-in names, else files through
     /// `paths.resolve_list`) and parses its strategies. Errors name the
-    /// field: `rules[1].tls.fallback[0]`, `rules[0].ips[2]`.
+    /// field: `rules[1].tls.fallback[0]`, `rules[0].ips[2]`, `rules[0].exclude[1]`.
     pub fn compile(rules: &[HostRule], paths: &Paths) -> Result<CompiledRules, PolicyError> {
         let rules = rules.iter().enumerate().map(|(i, rule)| compile_rule(i, rule, paths)).collect::<Result<_, _>>()?;
         Ok(CompiledRules { rules })
@@ -116,12 +116,11 @@ fn compile_rule(index: usize, rule: &HostRule, paths: &Paths) -> Result<Compiled
     let at = format!("rules[{index}]");
     let mut include = HostList::new();
     for name in &rule.lists {
-        load_list(&mut include, name, paths)?;
+        load_list(&mut include, name, paths, &format!("{at}.lists"))?;
     }
-    for pattern in &rule.domains {
-        include.insert(pattern);
-    }
-    let exclude: HostList = rule.exclude.iter().map(String::as_str).collect();
+    add_patterns(&mut include, &format!("{at}.domains"), &rule.domains)?;
+    let mut exclude = HostList::new();
+    add_patterns(&mut exclude, &format!("{at}.exclude"), &rule.exclude)?;
     let chain = |proto: &str, chain: &Option<StrategyChain>| -> Result<_, PolicyError> {
         let Some(chain) = chain else { return Ok(None) };
         let field = |name: String| format!("{at}.{proto}.{name}");

@@ -143,16 +143,19 @@ impl CompiledProfile {
     /// `domains` and `exclude`, `ips` and `ip-lists` (files via
     /// `paths.resolve_list`); parses every strategy (errors name the field,
     /// e.g. `tls.fallback[1]`).
+    ///
+    /// An inline pattern the engine cannot use is an error, never skipped:
+    /// a dropped `exclude` would modify the very hosts it protects. Invalid
+    /// lines of list files are skipped with a warning that names them.
     pub fn compile(profile: &Profile, paths: &Paths) -> Result<CompiledProfile, PolicyError> {
         let targets = &profile.targets;
         let mut include = HostList::new();
         for name in &targets.lists {
-            load_list(&mut include, name, paths)?;
+            load_list(&mut include, name, paths, "targets.lists")?;
         }
-        for pattern in &targets.domains {
-            include.insert(pattern);
-        }
-        let exclude: HostList = targets.exclude.iter().map(String::as_str).collect();
+        add_patterns(&mut include, "targets.domains", &targets.domains)?;
+        let mut exclude = HostList::new();
+        add_patterns(&mut exclude, "targets.exclude", &targets.exclude)?;
         Ok(CompiledProfile {
             hosts: HostFilter { all: targets.all, include, exclude },
             ips: compile_ips(targets, paths)?,
@@ -196,13 +199,31 @@ impl CompiledProfile {
     }
 }
 
-fn load_list(list: &mut HostList, name: &str, paths: &Paths) -> Result<(), PolicyError> {
+/// Loads host list `name` (named by `field`) into `list`. Lines that hold
+/// no valid pattern are skipped, since community lists can be large and
+/// one bad line should not stop the engine, but never silently: the
+/// warning counts them and quotes the first few.
+fn load_list(list: &mut HostList, name: &str, paths: &Paths, field: &str) -> Result<(), PolicyError> {
     let result = if fastdpi_hostlist::builtin::get(name).is_some() {
         list.load_builtin(name)
     } else {
         list.load_file(&paths.resolve_list(name))
     };
-    result.map(|_| ()).map_err(|e| PolicyError::HostList { name: name.to_string(), message: e.to_string() })
+    let stats = result.map_err(|e| PolicyError::HostList { name: name.to_string(), message: e.to_string() })?;
+    if let Some(summary) = stats.rejected_summary() {
+        tracing::warn!(list = %name, field, rejected = stats.rejected, "host list '{name}': {summary}");
+    }
+    Ok(())
+}
+
+/// Adds the inline patterns of `field` (`targets.domains`, `rules[1].exclude`)
+/// to `list`. An invalid one is an error naming it: validation rejects
+/// them, and a profile that got past it must not lose one silently.
+fn add_patterns(list: &mut HostList, field: &str, patterns: &[String]) -> Result<(), PolicyError> {
+    for (i, pattern) in patterns.iter().enumerate() {
+        list.try_insert(pattern).map_err(|e| PolicyError::Invalid(format!("{field}[{i}]: {e}")))?;
+    }
+    Ok(())
 }
 
 fn compile_ips(targets: &fastdpi_config::Targets, paths: &Paths) -> Result<IpSet, PolicyError> {

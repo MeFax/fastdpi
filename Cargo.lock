@@ -430,6 +430,7 @@ name = "fastdpi-config"
 version = "0.1.0"
 dependencies = [
  "fastdpi-desync",
+ "fastdpi-hostlist",
  "fastdpi-sys",
  "serde",
  "thiserror",

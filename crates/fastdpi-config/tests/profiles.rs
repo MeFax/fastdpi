@@ -404,3 +404,40 @@ fn paths_layout() {
     assert_eq!(paths.resolve_list(absolute.to_str().unwrap()), absolute);
     assert_eq!(paths.learned_file(), root.0.join("state").join("learned.json"));
 }
+
+#[test]
+fn every_unusable_host_pattern_is_an_error_naming_key_and_pattern() {
+    let invalid = |edit: &dyn Fn(&mut Profile)| {
+        let mut p = Profile::default();
+        edit(&mut p);
+        match p.validate() {
+            Err(ConfigError::Invalid { field, message }) => format!("{field}: {message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    };
+    let one = |pattern: &str| vec![pattern.to_string()];
+    // What the engine cannot use is rejected, wherever the pattern is.
+    for pattern in ["https://bank.example", "*bank.example", "bank.example:443", "bank.example/login", "a..b", ""] {
+        let message = invalid(&|p| p.targets.exclude = one(pattern));
+        assert!(message.starts_with("targets.exclude[0]: "), "{message}");
+        assert!(message.contains(&format!("'{pattern}' is not a host pattern")), "{message}");
+        let message = invalid(&|p| p.targets.domains = vec!["ok.example".into(), pattern.into()]);
+        assert!(message.starts_with("targets.domains[1]: "), "{message}");
+        let message = invalid(&|p| {
+            p.rules = vec![HostRule { domains: one("ok.example"), exclude: one(pattern), ..HostRule::default() }]
+        });
+        assert!(message.starts_with("rules[0].exclude[0]: "), "{message}");
+        let message = invalid(&|p| p.rules = vec![HostRule { domains: one(pattern), ..HostRule::default() }]);
+        assert!(message.starts_with("rules[0].domains[0]: "), "{message}");
+    }
+    // The message says what was meant.
+    assert!(invalid(&|p| p.targets.exclude = one("https://bank.example/")).ends_with("'bank.example'"));
+    assert!(invalid(&|p| p.targets.exclude = one("*bank.example")).contains("'*.bank.example'"));
+    // Every spelling the engine accepts passes.
+    let mut p = Profile::default();
+    p.targets.domains = ["example.com", ".example.org", "*.example.net", "=example.edu", "Bücher.de.", "1.2.3.4"]
+        .map(String::from)
+        .to_vec();
+    p.targets.exclude = one("=private.example.com");
+    assert!(p.validate().is_ok());
+}
