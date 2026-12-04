@@ -54,6 +54,11 @@
 //! hash lookup, and a flow is no longer looked at once its first flight is
 //! done (except for retransmissions of it and new HTTP requests).
 //!
+//! A first flight that came in one packet can still outgrow it when planned
+//! (the TCP option of `md5sig` fakes, a longer name in a fake hello, the
+//! `seqovl` prefix); such a plan is cut too, so that nothing goes out longer
+//! than the packet, or than 1280 bytes if that is more.
+//!
 //! # Sending
 //!
 //! Every packet the engine emits has had its checksums computed in software

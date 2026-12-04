@@ -90,7 +90,11 @@ request heads span several TCP segments. fastdpi holds the first segment
 until the rest arrives, plans the strategy on the whole hello (positions
 count from its first byte) and then cuts the plan so that no real segment
 crosses a boundary of the original segments and nothing is longer than the
-largest original packet.
+largest original packet. A hello that came in one packet is cut the same
+way when its plan outgrows it (the 20-byte option of `md5sig`, a longer
+name in the fake, the `seqovl` decoy): nothing goes out longer than that
+packet, or than 1280 bytes when that is more, so a small hello keeps the
+shape of its plan.
 
 ## Actions
 

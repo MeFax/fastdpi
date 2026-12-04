@@ -252,6 +252,69 @@ fn targeted_tls_is_desynced_and_the_stream_survives() {
     assert_eq!(event.strategy.as_deref(), Some("fake(fooling=badseq) split(1)"));
 }
 
+/// A hello to discord.com padded to `len` bytes, in one segment.
+fn hello_of(len: usize) -> Packet {
+    let payload = fastdpi_proto::tls::build_client_hello(&FakeClientHelloOptions {
+        sni: "discord.com".into(),
+        seed: 1,
+        pad_to: Some(len),
+    });
+    assert_eq!(payload.len(), len);
+    TcpPacketBuilder::new(addr(CLIENT), addr("162.159.135.232:443")).seq(1000).ack(77).ttl(128).payload(payload).build()
+}
+
+/// A hello that fills a 1460-byte MSS in one segment: plans that would
+/// grow past it (a TCP option, a longer fake name, a seqovl prefix) are
+/// cut to its size, and the stream still arrives whole.
+#[test]
+fn near_mss_hello_alone_is_cut_to_its_own_size() {
+    for (strategy, fake_pieces) in [
+        // The fake gains a 20-byte TCP option: two pieces, both signed.
+        ("fake(fooling=md5sig) split(1)", 2),
+        // The fake's name is 25 bytes longer than the real one.
+        ("fake(fooling=badseq, payload=sni:a-much-longer-decoy-name.example) split(1)", 2),
+        // 1000 real bytes behind a 681-byte decoy would make 1681.
+        ("split(1000) seqovl(681)", 0),
+        // The default fake name, www.google.com, is 3 bytes longer too.
+        ("fake(fooling=badseq) split(1000) seqovl(681)", 2),
+    ] {
+        let mut p = profile();
+        p.tls.strategy = strategy.into();
+        let pipeline = pipeline_with(p, None);
+        let events = pipeline.events.subscribe(16);
+        let original = hello_of(MSS);
+        assert_eq!(original.len(), 1500);
+        let packets = sent(run(&pipeline, &original, Instant::now()));
+        for p in &packets {
+            assert!(p.len() <= original.len(), "{strategy}: a {}-byte packet", p.len());
+        }
+        assert_eq!(stream_of(&packets, &original), original.payload(), "{strategy}");
+        let fakes = packets.iter().filter(|p| !is_real(p, &original)).count();
+        assert_eq!(fakes, fake_pieces, "{strategy}");
+        if strategy.contains("md5sig") {
+            let signed = packets.iter().filter(|p| p.tcp().unwrap().header_len == 40).count();
+            assert_eq!(signed, 2, "every piece of the fake keeps its signature");
+        }
+        let detail = &events_of(&events, EventKind::Desync)[0].detail;
+        assert_eq!(*detail, format!("{} packets, {fake_pieces} fake", packets.len()), "{strategy}");
+    }
+}
+
+/// A small hello's plan may outgrow it: no path is too narrow for that, so
+/// it goes out as planned rather than in more pieces.
+#[test]
+fn small_hello_alone_keeps_its_plan() {
+    let mut p = profile();
+    p.tls.strategy = "fake(fooling=md5sig) split(1)".into();
+    let pipeline = pipeline_with(p, None);
+    let original = hello_of(517);
+    let packets = sent(run(&pipeline, &original, Instant::now()));
+    assert_eq!(packets.len(), 3, "fake + two segments");
+    // A 20-byte TCP option, and www.google.com for discord.com.
+    assert_eq!(packets[0].len(), original.len() + 20 + 3, "the signed fake, whole");
+    assert_eq!(stream_of(&packets, &original), original.payload());
+}
+
 /// The Desync event counts fakes, not segments that differ from the
 /// original: a seqovl segment and HTTP-transformed segments are real.
 #[test]

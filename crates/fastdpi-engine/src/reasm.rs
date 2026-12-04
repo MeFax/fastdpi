@@ -590,6 +590,28 @@ pub(crate) fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max
     out
 }
 
+/// Packets up to this long are never cut by [`fit_single`]: every IPv6 link
+/// carries them (RFC 8200), and IPv4 paths narrower than that are rare.
+pub(crate) const MIN_PATH_MTU: usize = 1280;
+
+/// [`fit`] for a first flight that came in one packet, `original`. A plan
+/// can be larger than what it was made from (a TCP option on `md5sig`
+/// fakes, a longer name in a fake hello, the `seqovl` prefix), and past
+/// the path MTU it would be dropped on the way. Nothing goes out longer
+/// than the original, or than [`MIN_PATH_MTU`] if that is more: the plan
+/// for a small hello, which no path is too narrow for, keeps its shape.
+///
+/// A SYN carrying data (TCP Fast Open) is left alone: its pieces would
+/// all be SYNs.
+pub(crate) fn fit_single(packets: Vec<Packet>, original: &Packet) -> Vec<Packet> {
+    match original.tcp() {
+        Some(tcp) if !tcp.flags.syn() => {
+            fit(packets, original, &[original.payload().len()], original.len().max(MIN_PATH_MTU))
+        }
+        _ => packets,
+    }
+}
+
 /// Pieces of one unfragmented TCP packet (see [`fit`]).
 fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len: usize) -> Vec<Packet> {
     let Some(tcp) = packet.tcp().copied() else { return vec![packet] };

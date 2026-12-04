@@ -306,12 +306,14 @@ impl Pipeline {
     }
 
     /// A first flight that fits one packet; `position` is where it starts in
-    /// its TCP connection.
+    /// its TCP connection. The plan is cut so that nothing in it outgrows
+    /// the path ([`crate::reasm::fit_single`]).
     fn single(&self, packet: &Packet, l7: &L7, addr: Address, position: Option<FlowPosition>, now: Instant) -> Action {
         match self.judge(packet, l7, packet.tcp().map(|t| t.seq), position, now) {
             Judgement::Pass => Action::Reinject,
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
+                let packets = crate::reasm::fit_single(packets, packet);
                 self.report_desync(l7, &desynced, &packets, packet);
                 Action::replace(packets, addr)
             }
