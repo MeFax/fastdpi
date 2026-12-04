@@ -6,6 +6,10 @@
 //! `fastdpi on/off/status` can control an elevated daemon. Remote clients
 //! are rejected (PIPE_REJECT_REMOTE_CLIENTS).
 //!
+//! [`PipeListener::bind_restricted`] replaces the interactive-user grant
+//! with one for each account it is given: the system refuses everyone else
+//! at open time, so they cannot occupy any of the server's connections.
+//!
 //! The interactive-user grant leaves out `FILE_CREATE_PIPE_INSTANCE` (which
 //! `GW` would include), so a standard user cannot add a rogue server
 //! instance to the daemon's pipe; the pipe's owner keeps full access so a
@@ -129,7 +133,19 @@ impl PipeListener {
     /// An elevated process makes the Administrators group the pipe's owner,
     /// which clients check ([`judge_server`]).
     pub fn bind(name: &str) -> io::Result<PipeListener> {
-        Ok(PipeListener { inner: imp::Listener::bind(&full_name(name))? })
+        Ok(PipeListener { inner: imp::Listener::bind(&full_name(name), None)? })
+    }
+
+    /// [`bind`](Self::bind) for a pipe that only SYSTEM, administrators
+    /// (elevated), the pipe's owner and the accounts `allowed` (SIDs,
+    /// `S-1-5-21-…`) can open: the system refuses everyone else before the
+    /// server sees them, so they cannot take any of its connections.
+    /// `InvalidInput` for a malformed SID.
+    pub fn bind_restricted(name: &str, allowed: &[&str]) -> io::Result<PipeListener> {
+        if let Some(bad) = allowed.iter().find(|sid| !is_plain_sid(sid)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a SID: {bad:?}")));
+        }
+        Ok(PipeListener { inner: imp::Listener::bind(&full_name(name), Some(allowed))? })
     }
 
     /// Blocks until a client connects.
@@ -263,6 +279,12 @@ fn full_name(name: &str) -> String {
     if name.starts_with(r"\\") { name.to_owned() } else { format!(r"\\.\pipe\{name}") }
 }
 
+/// `S-1-<digits>-<digits>…`: nothing that could end an SDDL entry.
+fn is_plain_sid(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("S-1-").or_else(|| text.strip_prefix("s-1-")) else { return false };
+    rest.split('-').all(|part| !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(windows)]
 mod imp {
     use super::{PeerToken, ServerIdentity};
@@ -299,6 +321,21 @@ mod imp {
     /// `0x12019b` = FILE_GENERIC_READ | FILE_GENERIC_WRITE without
     /// FILE_CREATE_PIPE_INSTANCE (see the module docs).
     const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)";
+    /// What a restricted pipe grants everyone it admits besides SYSTEM,
+    /// administrators and the owner (`PIPE_SDDL` without interactive users).
+    const RESTRICTED_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
+    const CLIENT_GRANT: &str = "0x12019b";
+
+    /// The DACL of a pipe: every interactive user, or only `allowed` (SIDs
+    /// checked by the caller) besides SYSTEM, administrators and the owner.
+    pub(super) fn pipe_sddl(allowed: Option<&[&str]>) -> String {
+        match allowed {
+            None => PIPE_SDDL.to_string(),
+            Some(sids) => sids
+                .iter()
+                .fold(RESTRICTED_SDDL.to_string(), |sddl, sid| sddl + &format!("(A;;{CLIENT_GRANT};;;{sid})")),
+        }
+    }
     const BUFFER_SIZE: u32 = 64 * 1024;
     /// What a client needs, and no more: the interactive-user ACE above must
     /// cover it.
@@ -321,16 +358,17 @@ mod imp {
     }
 
     impl Listener {
-        pub(crate) fn bind(name: &str) -> io::Result<Self> {
+        pub(crate) fn bind(name: &str, allowed: Option<&[&str]>) -> io::Result<Self> {
+            let dacl = pipe_sddl(allowed);
             if crate::admin::is_elevated() {
                 // The owner is what clients check (see `judge_server`).
-                match Self::bind_with(name, &format!("O:BA{PIPE_SDDL}")) {
+                match Self::bind_with(name, &format!("O:BA{dacl}")) {
                     // A token that cannot name the group as owner.
                     Err(err) if err.raw_os_error() == Some(ERROR_INVALID_OWNER as i32) => {}
                     result => return result,
                 }
             }
-            Self::bind_with(name, PIPE_SDDL)
+            Self::bind_with(name, &dacl)
         }
 
         fn bind_with(name: &str, sddl: &str) -> io::Result<Self> {
@@ -791,6 +829,33 @@ mod imp {
         #[test]
         fn production_descriptor_parses() {
             SecurityDescriptor::from_sddl(PIPE_SDDL).unwrap();
+            let restricted = pipe_sddl(Some(&["S-1-5-21-1-2-3-1001", "S-1-5-18"]));
+            assert!(!restricted.contains(";IU)"), "{restricted}");
+            SecurityDescriptor::from_sddl(&restricted).unwrap();
+            SecurityDescriptor::from_sddl(&pipe_sddl(Some(&[]))).unwrap();
+        }
+
+        #[test]
+        fn restricted_pipes_admit_only_the_accounts_they_name() {
+            if crate::admin::is_elevated() {
+                return; // Administrators are admitted anyway.
+            }
+            let me = crate::admin::current_user_sid().unwrap();
+            // As on an elevated engine's pipe, whose owner is the
+            // Administrators group: this account is not the owner.
+            let not_owner = |allowed: &[&str]| pipe_sddl(Some(allowed)).replace("(A;;GA;;;OW)", "");
+            let name = super::super::full_name(&format!("fastdpi-restricted-test-{}", std::process::id()));
+            let listener = Listener::bind_with(&name, &not_owner(&["S-1-5-21-1-2-3-1001"])).unwrap();
+            // Refused by the system: the server never sees it.
+            let err = Stream::connect(&name, Duration::from_secs(2)).err().expect("an account outside the list got in");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+            drop(listener);
+
+            let name = super::super::full_name(&format!("fastdpi-restricted-test-me-{}", std::process::id()));
+            let listener = Listener::bind_with(&name, &not_owner(&[&me])).unwrap();
+            let server = thread::spawn(move || drop(listener.accept().unwrap()));
+            Stream::connect(&name, Duration::from_secs(5)).unwrap();
+            server.join().unwrap();
         }
 
         #[test]
@@ -825,7 +890,7 @@ mod imp {
         #[test]
         fn clients_identify_the_server() {
             let name = super::super::full_name(&format!("fastdpi-identity-test-{}", std::process::id()));
-            let listener = Listener::bind(&name).unwrap();
+            let listener = Listener::bind(&name, None).unwrap();
             let server = thread::spawn(move || {
                 let stream = listener.accept().unwrap();
                 let err = stream.server_identity().unwrap_err();
@@ -849,7 +914,7 @@ mod imp {
                 return; // Administrators may create them.
             }
             let name = format!(r"\\.\pipe\ProtectedPrefix\Administrators\fastdpi-test-{}", std::process::id());
-            let err = Listener::bind(&name).err().expect("a standard user created a protected pipe");
+            let err = Listener::bind(&name, None).err().expect("a standard user created a protected pipe");
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         }
     }
@@ -867,7 +932,7 @@ mod imp {
     pub(crate) enum Stream {}
 
     impl Listener {
-        pub(crate) fn bind(_: &str) -> io::Result<Self> {
+        pub(crate) fn bind(_: &str, _: Option<&[&str]>) -> io::Result<Self> {
             Err(crate::unsupported())
         }
         pub(crate) fn accept(&self) -> io::Result<Stream> {
@@ -915,6 +980,18 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_sids_are_admitted_to_restricted_pipes() {
+        for sid in ["S-1-5-18", "S-1-5-21-1004336348-1177238915-682003330-1001", "s-1-5-32-544"] {
+            assert!(is_plain_sid(sid), "{sid}");
+        }
+        for text in ["", "S-1-", "S-1-5--1", "S-1-5-x", "BA", "S-1-5-21)(A;;GA;;;WD", "S-1-5-18 "] {
+            assert!(!is_plain_sid(text), "{text}");
+        }
+        let err = PipeListener::bind_restricted("fastdpi-never-bound", &["S-1-5-21)(A;;GA;;;WD"]).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
 
     #[test]
     fn bare_names_get_the_pipe_prefix() {

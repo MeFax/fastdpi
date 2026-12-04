@@ -33,11 +33,26 @@ impl Client {
     /// Connects, checks who serves the pipe and exchanges hellos. `Ok(None)`
     /// when no daemon is running.
     ///
+    /// The authorized pipe ([`ipc::authorized_pipe`]) comes first: only
+    /// authorized accounts can open it, so other users' connections never
+    /// crowd them out. Anything else, a refusal included, falls back to
+    /// `pipe` itself, whose answer (or error) is the one that counts.
+    ///
     /// Nothing is sent before the server is verified
     /// ([`PipeStream::verify_server`]): a pipe created by another account,
     /// or served by a process without elevation, is a failure, never an
     /// engine whose answers are believed.
     pub fn connect(pipe: &str) -> anyhow::Result<Option<Client>> {
+        match Client::connect_to(&ipc::authorized_pipe(pipe)) {
+            Ok(Some(client)) => return Ok(Some(client)),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("not using the authorized pipe: {e:#}"),
+        }
+        Client::connect_to(pipe)
+    }
+
+    /// [`connect`](Self::connect) to exactly the pipe `pipe`.
+    pub fn connect_to(pipe: &str) -> anyhow::Result<Option<Client>> {
         let stream = match PipeStream::connect(pipe, CONNECT_TIMEOUT) {
             Ok(stream) => stream,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

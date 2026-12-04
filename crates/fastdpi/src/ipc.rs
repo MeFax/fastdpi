@@ -44,14 +44,33 @@
 //! request line within 30 s of the previous answer; a client that stays
 //! silent or dribbles bytes is disconnected. A write that cannot complete
 //! for 5 s (a client that stops reading, typically a stalled `logs` stream)
-//! drops that client. At most 32 connections are served at once, 8 of them
-//! live event streams.
+//! drops that client.
+//!
+//! The server keeps a second pipe for authorized clients,
+//! [`authorized_pipe`] (`…\fastdpi-authorized`), which the system lets only
+//! SYSTEM, elevated administrators and the controller accounts open; the
+//! CLI tries it first and falls back to the main pipe when it is refused.
+//! Every other account is turned away before the server spends anything on
+//! it, so no number of connections from other users can keep `off`, `stop`
+//! or `logs` from getting through. The server still checks every client's
+//! token on both pipes.
+//!
+//! The main pipe serves at most 32 connections at once, and once a client
+//! is identified (after its first line) at most 4 per account (all
+//! unidentified clients count as one account); the authorized pipe serves
+//! at most 16. At most 8 live event streams run at once.
 
 use fastdpi_engine::EngineStatus;
 use fastdpi_policy::LearnedEntry;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The pipe that only authorized clients can open, next to `pipe` (see
+/// "Limits" in the module docs).
+pub fn authorized_pipe(pipe: &str) -> String {
+    format!("{pipe}-authorized")
+}
 
 /// Start of every error refusing a request for lack of rights.
 pub const DENIED_PREFIX: &str = "permission denied:";

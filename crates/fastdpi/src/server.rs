@@ -10,20 +10,34 @@
 //! [`AccessPolicy`] first (see "Who may do what" in [`crate::ipc`]), and
 //! every connection is bounded in time (see the limits there): a client
 //! cannot hold a thread by staying silent or by not reading.
+//!
+//! Two pipes are served: the main one, which every interactive user may
+//! open, and [`ipc::authorized_pipe`], which the system lets only SYSTEM,
+//! elevated administrators and the policy's controller accounts open. Each
+//! has its own connection limit, and the main pipe also limits each
+//! account, so other users can neither take the connections authorized
+//! clients need nor crowd each other out.
 
 use crate::ipc::{self, PROTOCOL_VERSION, Request, Response};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use fastdpi_engine::{EngineEvent, EngineStatus};
 use fastdpi_policy::LearnedEntry;
 use fastdpi_sys::pipe::{PeerToken, PipeListener, PipeStream};
+use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Concurrent connections served; more are dropped right away.
+/// Concurrent connections served on the main pipe; more are dropped right
+/// away.
 const MAX_CONNECTIONS: usize = 32;
+/// Of those, how many one account (or all unidentified clients together)
+/// may hold once it is identified.
+const MAX_PER_ACCOUNT: usize = 4;
+/// Concurrent connections served on the authorized pipe.
+const MAX_AUTHORIZED_CONNECTIONS: usize = 16;
 /// Concurrent event streams: they last long, so they may not take every
 /// connection slot.
 const MAX_SUBSCRIBERS: usize = 8;
@@ -59,6 +73,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 const STARTING: &str = "the engine is still starting";
+const TOO_MANY_FROM_ACCOUNT: &str = "this account already has too many connections to the engine";
 
 /// Why an engine host stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +161,11 @@ impl AccessPolicy {
         AccessPolicy { controllers }
     }
 
+    /// The accounts authorized without elevation (well-formed SIDs).
+    pub fn controllers(&self) -> Vec<&str> {
+        self.controllers.iter().map(String::as_str).collect()
+    }
+
     /// True when `peer` may change the engine and see per-host detail. An
     /// unidentified client may not.
     pub fn authorizes(&self, peer: Option<&PeerToken>) -> bool {
@@ -181,19 +201,38 @@ impl ServerOptions {
     }
 }
 
-/// A running pipe server. Dropping it does not stop it; call [`close`].
+/// A running pipe server (both pipes, see the module docs). Dropping it
+/// does not stop it; call [`close`].
 ///
 /// [`close`]: ControlServer::close
 pub struct ControlServer {
-    listener: Arc<PipeListener>,
+    listeners: Vec<Arc<PipeListener>>,
     closing: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// Which of the two pipes a connection came through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lane {
+    /// The main pipe: every interactive user.
+    Main,
+    /// [`ipc::authorized_pipe`]: only what the policy authorizes.
+    Authorized,
+}
+
+impl Lane {
+    fn limit(self) -> Limit {
+        match self {
+            Lane::Main => Limit::Connections,
+            Lane::Authorized => Limit::Authorized,
+        }
+    }
 }
 
 impl ControlServer {
-    /// Binds `pipe` and serves it on a background thread, letting this
-    /// process's account and elevated clients change the engine. Fails with
-    /// `AddrInUse` when another server owns the name.
+    /// Binds `pipe` (and its authorized pipe) and serves them on background
+    /// threads, letting this process's account and elevated clients change
+    /// the engine. Fails with `AddrInUse` when another server owns a name.
     #[cfg(test)]
     pub fn bind(pipe: &str, backend: Arc<dyn Backend>, stop: Sender<StopReason>) -> io::Result<ControlServer> {
         Self::bind_with(pipe, backend, stop, ServerOptions::new(AccessPolicy::for_this_process(None)))
@@ -206,7 +245,16 @@ impl ControlServer {
         stop: Sender<StopReason>,
         options: ServerOptions,
     ) -> io::Result<ControlServer> {
-        let listener = Arc::new(PipeListener::bind(pipe)?);
+        // The main pipe first: its name is what keeps a second engine out.
+        let main = Arc::new(PipeListener::bind(pipe)?);
+        let authorized = match PipeListener::bind_restricted(&ipc::authorized_pipe(pipe), &options.policy.controllers())
+        {
+            Ok(listener) => Arc::new(listener),
+            Err(e) => {
+                main.close();
+                return Err(e);
+            }
+        };
         let closing = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             backend,
@@ -214,20 +262,34 @@ impl ControlServer {
             closing: closing.clone(),
             options,
             connections: AtomicUsize::new(0),
+            authorized: AtomicUsize::new(0),
             subscribers: AtomicUsize::new(0),
+            accounts: Mutex::new(HashMap::new()),
         });
-        let thread = {
-            let listener = listener.clone();
-            std::thread::Builder::new().name("fastdpi-ipc".into()).spawn(move || accept_loop(&listener, &shared))?
-        };
-        Ok(ControlServer { listener, closing, thread: Some(thread) })
+        let mut server =
+            ControlServer { listeners: vec![main.clone(), authorized.clone()], closing, threads: Vec::new() };
+        for (listener, lane, name) in
+            [(main, Lane::Main, "fastdpi-ipc"), (authorized, Lane::Authorized, "fastdpi-ipc-auth")]
+        {
+            let shared = shared.clone();
+            match std::thread::Builder::new().name(name.into()).spawn(move || accept_loop(&listener, &shared, lane)) {
+                Ok(thread) => server.threads.push(thread),
+                Err(e) => {
+                    server.close();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(server)
     }
 
     /// Stops accepting connections and ends subscriptions.
     pub fn close(&mut self) {
         self.closing.store(true, Ordering::Release);
-        self.listener.close();
-        if let Some(thread) = self.thread.take() {
+        for listener in &self.listeners {
+            listener.close();
+        }
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -245,14 +307,21 @@ struct Shared {
     stop: Sender<StopReason>,
     closing: Arc<AtomicBool>,
     options: ServerOptions,
+    /// Connections on the main pipe.
     connections: AtomicUsize,
+    /// Connections on the authorized pipe.
+    authorized: AtomicUsize,
     subscribers: AtomicUsize,
+    /// Identified connections on the main pipe, by account (upper-case SID;
+    /// empty for unidentified clients).
+    accounts: Mutex<HashMap<String, usize>>,
 }
 
 /// Which limited resource a [`Slot`] holds.
 #[derive(Clone, Copy)]
 enum Limit {
     Connections,
+    Authorized,
     Subscribers,
 }
 
@@ -278,6 +347,7 @@ impl Slot {
     fn counter(shared: &Shared, limit: Limit) -> (&AtomicUsize, usize) {
         match limit {
             Limit::Connections => (&shared.connections, MAX_CONNECTIONS),
+            Limit::Authorized => (&shared.authorized, MAX_AUTHORIZED_CONNECTIONS),
             Limit::Subscribers => (&shared.subscribers, MAX_SUBSCRIBERS),
         }
     }
@@ -289,7 +359,39 @@ impl Drop for Slot {
     }
 }
 
-fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>) {
+/// One of an account's connections on the main pipe, given back on drop.
+struct AccountSlot {
+    shared: Arc<Shared>,
+    account: String,
+}
+
+impl AccountSlot {
+    /// Takes one for the account of `peer` unless it holds all it may.
+    fn take(shared: &Arc<Shared>, peer: Option<&PeerToken>) -> Option<AccountSlot> {
+        let account = peer.map(|p| p.user_sid.to_ascii_uppercase()).unwrap_or_default();
+        let mut accounts = shared.accounts.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = accounts.entry(account.clone()).or_insert(0);
+        if *held >= MAX_PER_ACCOUNT {
+            return None;
+        }
+        *held += 1;
+        Some(AccountSlot { shared: shared.clone(), account })
+    }
+}
+
+impl Drop for AccountSlot {
+    fn drop(&mut self) {
+        let mut accounts = self.shared.accounts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = accounts.get_mut(&self.account) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                accounts.remove(&self.account);
+            }
+        }
+    }
+}
+
+fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>, lane: Lane) {
     loop {
         let stream = match listener.accept() {
             Ok(stream) => stream,
@@ -302,11 +404,11 @@ fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>) {
         };
         // Taken before the thread starts, so a flood of connections cannot
         // start more threads than the limit.
-        let Some(slot) = Slot::take(shared, Limit::Connections) else {
-            tracing::warn!("control pipe: too many connections, dropping one");
+        let Some(slot) = Slot::take(shared, lane.limit()) else {
+            tracing::warn!("control pipe: too many connections ({lane:?} pipe), dropping one");
             continue;
         };
-        let connection = Connection { shared: shared.clone() };
+        let connection = Connection { shared: shared.clone(), lane };
         let spawned = std::thread::Builder::new().name("fastdpi-ipc-conn".into()).spawn(move || {
             let _slot = slot;
             let pid = stream.peer_pid();
@@ -348,6 +450,7 @@ impl io::Read for DeadlineReader {
 
 struct Connection {
     shared: Arc<Shared>,
+    lane: Lane,
 }
 
 impl Connection {
@@ -360,10 +463,27 @@ impl Connection {
         // Resolved after the first line: Windows only identifies a pipe
         // client once something has been read from it.
         let mut peer: Option<Option<PeerToken>> = None;
+        // Held while the connection lasts (main pipe only).
+        let mut _account: Option<AccountSlot> = None;
         loop {
             reader.get_mut().expire_in(if greeted { options.idle_timeout } else { options.hello_timeout });
             let Some(line) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE)? else { break };
-            let peer = peer.get_or_insert_with(|| identify(&writer));
+            let peer = match &mut peer {
+                Some(known) => &*known,
+                unknown => {
+                    let identified = identify(&writer);
+                    if self.lane == Lane::Main {
+                        let Some(slot) = AccountSlot::take(&self.shared, identified.as_ref()) else {
+                            let who = identified.as_ref().map_or("unidentified clients", |p| p.user_sid.as_str());
+                            tracing::info!("control pipe: too many connections from {who}, dropping one");
+                            send(&mut writer, &Response::Error { message: TOO_MANY_FROM_ACCOUNT.into() })?;
+                            return Ok(());
+                        };
+                        _account = Some(slot);
+                    }
+                    &*unknown.insert(identified)
+                }
+            };
             let request: Request = match serde_json::from_str(line.trim_end()) {
                 Ok(request) => request,
                 Err(e) => {
@@ -894,6 +1014,65 @@ pub mod tests {
         // The server is still responsive.
         let mut other = Client::connect(&pipe).unwrap().unwrap();
         other.status().unwrap();
+    }
+
+    #[test]
+    fn a_flood_on_the_main_pipe_cannot_lock_authorized_clients_out() {
+        let fake = FakeBackend::new();
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(4);
+        let pipe = unique_pipe();
+        let mut options = ServerOptions::new(AccessPolicy::for_this_process(None));
+        options.hello_timeout = Duration::from_secs(60);
+        let _server = ControlServer::bind_with(&pipe, fake.clone(), stop_tx, options).unwrap();
+
+        // Every connection the main pipe serves, held by clients that never
+        // say hello, as any interactive user could.
+        let _flood: Vec<PipeStream> =
+            (0..MAX_CONNECTIONS).map(|_| PipeStream::connect(&pipe, Duration::from_secs(2)).unwrap()).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Client::connect_to(&pipe).is_ok() {
+            assert!(Instant::now() < deadline, "the main pipe never filled up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // An authorized client still gets through, and is obeyed.
+        let mut client = Client::connect(&pipe).unwrap().expect("the engine is reachable");
+        assert_eq!(client.expect_status(&Request::Disable { unload: false }).unwrap().state, EngineState::Disabled);
+        let Response::Ok { .. } = client.request(&Request::Shutdown).unwrap() else { panic!() };
+        assert_eq!(stop_rx.recv_timeout(Duration::from_secs(5)).unwrap(), StopReason::Ipc);
+    }
+
+    #[test]
+    fn one_account_holds_only_a_few_main_pipe_connections() {
+        let (pipe, _server) = limited_server(FakeBackend::new(), |_| {});
+        // Through the main pipe, as an account that cannot open the
+        // authorized one would come.
+        let mut held: Vec<Client> = (0..MAX_PER_ACCOUNT).map(|_| Client::connect_to(&pipe).unwrap().unwrap()).collect();
+        let err = Client::connect_to(&pipe).err().expect("one connection too many");
+        let report = crate::error::report(&err);
+        assert!(report.message.contains(TOO_MANY_FROM_ACCOUNT), "{}", report.message);
+        // Those still work, and the authorized pipe has no such limit.
+        held[0].status().unwrap();
+        Client::connect(&pipe).unwrap().unwrap().status().unwrap();
+        // A connection that ends gives its place back.
+        drop(held.pop());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Client::connect_to(&pipe) {
+            assert!(Instant::now() < deadline, "{e:#}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_taken_authorized_pipe_fails_the_bind_and_frees_the_main_one() {
+        let pipe = unique_pipe();
+        let squatter = PipeListener::bind(&ipc::authorized_pipe(&pipe)).unwrap();
+        let (stop_tx, _stop_rx) = crossbeam_channel::bounded(4);
+        let err =
+            ControlServer::bind(&pipe, FakeBackend::new(), stop_tx.clone()).err().expect("bound beside a squatter");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
+        drop(squatter);
+        let _server = ControlServer::bind(&pipe, FakeBackend::new(), stop_tx).unwrap();
     }
 
     #[test]
