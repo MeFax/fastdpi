@@ -22,7 +22,7 @@ use crate::ipc::{self, PROTOCOL_VERSION, Request, Response};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use fastdpi_engine::{EngineEvent, EngineStatus};
 use fastdpi_policy::LearnedEntry;
-use fastdpi_sys::pipe::{PeerToken, PipeListener, PipeStream};
+use fastdpi_sys::pipe::{PeerToken, PipeListener, PipeStream, is_account_sid};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -133,8 +133,9 @@ pub struct AccessPolicy {
 
 impl AccessPolicy {
     /// The account this process runs as, plus `extra` (the user who asked
-    /// for the engine: `fastdpi on`, `fastdpi service install`) when it is a
-    /// well-formed SID.
+    /// for the engine: `fastdpi on`, `fastdpi service install`) when it is
+    /// the SID of a user account ([`is_account_sid`]): a group would let its
+    /// members open the authorized pipe.
     pub fn for_this_process(extra: Option<&str>) -> AccessPolicy {
         let mut controllers = Vec::new();
         match fastdpi_sys::admin::current_user_sid() {
@@ -144,12 +145,12 @@ impl AccessPolicy {
             ),
         }
         match extra {
-            Some(sid) if is_sid(sid) => {
+            Some(sid) if is_account_sid(sid) => {
                 if !controllers.iter().any(|c| c.eq_ignore_ascii_case(sid)) {
                     controllers.push(sid.to_string());
                 }
             }
-            Some(other) => tracing::warn!("control pipe: ignoring the malformed controller SID {other:?}"),
+            Some(other) => tracing::warn!("control pipe: ignoring the controller {other:?}: not a user account's SID"),
             None => {}
         }
         AccessPolicy { controllers }
@@ -161,9 +162,12 @@ impl AccessPolicy {
         AccessPolicy { controllers }
     }
 
-    /// The accounts authorized without elevation (well-formed SIDs).
-    pub fn controllers(&self) -> Vec<&str> {
-        self.controllers.iter().map(String::as_str).collect()
+    /// The accounts the authorized pipe admits besides SYSTEM and
+    /// administrators: the controllers that are user accounts (a service
+    /// running under a virtual account still matches its own token here,
+    /// but reaches the engine through the main pipe).
+    pub fn pipe_accounts(&self) -> Vec<&str> {
+        self.controllers.iter().map(String::as_str).filter(|sid| is_account_sid(sid)).collect()
     }
 
     /// True when `peer` may change the engine and see per-host detail. An
@@ -173,13 +177,6 @@ impl AccessPolicy {
             peer.elevated || self.controllers.iter().any(|sid| sid.eq_ignore_ascii_case(&peer.user_sid))
         })
     }
-}
-
-/// `S-1-<authority>-<sub>…`: digits separated by dashes.
-pub fn is_sid(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("S-1-").or_else(|| text.strip_prefix("s-1-")) else { return false };
-    let parts: Vec<&str> = rest.split('-').collect();
-    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Limits and policy of a [`ControlServer`].
@@ -247,14 +244,14 @@ impl ControlServer {
     ) -> io::Result<ControlServer> {
         // The main pipe first: its name is what keeps a second engine out.
         let main = Arc::new(PipeListener::bind(pipe)?);
-        let authorized = match PipeListener::bind_restricted(&ipc::authorized_pipe(pipe), &options.policy.controllers())
-        {
-            Ok(listener) => Arc::new(listener),
-            Err(e) => {
-                main.close();
-                return Err(e);
-            }
-        };
+        let authorized =
+            match PipeListener::bind_restricted(&ipc::authorized_pipe(pipe), &options.policy.pipe_accounts()) {
+                Ok(listener) => Arc::new(listener),
+                Err(e) => {
+                    main.close();
+                    return Err(e);
+                }
+            };
         let closing = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
             backend,
@@ -366,9 +363,10 @@ struct AccountSlot {
 }
 
 impl AccountSlot {
-    /// Takes one for the account of `peer` unless it holds all it may.
-    fn take(shared: &Arc<Shared>, peer: Option<&PeerToken>) -> Option<AccountSlot> {
-        let account = peer.map(|p| p.user_sid.to_ascii_uppercase()).unwrap_or_default();
+    /// Takes one for the account `sid` (`None`: not known) unless it holds
+    /// all it may.
+    fn take(shared: &Arc<Shared>, sid: Option<&str>) -> Option<AccountSlot> {
+        let account = sid.map(str::to_ascii_uppercase).unwrap_or_default();
         let mut accounts = shared.accounts.lock().unwrap_or_else(PoisonError::into_inner);
         let held = accounts.entry(account.clone()).or_insert(0);
         if *held >= MAX_PER_ACCOUNT {
@@ -408,7 +406,28 @@ fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>, lane: Lane) {
             tracing::warn!("control pipe: too many connections ({lane:?} pipe), dropping one");
             continue;
         };
-        let connection = Connection { shared: shared.clone(), lane };
+        // On the main pipe a connection counts for its account from the
+        // start, by the process that opened it: silent clients, which are
+        // only identified once they send a line, cannot take more than
+        // their share either. Checked again when the client is identified.
+        let account = match lane {
+            Lane::Authorized => None,
+            Lane::Main => {
+                let sid = stream.peer_process_account();
+                match AccountSlot::take(shared, sid.as_deref()) {
+                    Some(account) => Some(account),
+                    None => {
+                        tracing::info!(
+                            "control pipe: too many connections from {}, dropping one",
+                            sid.as_deref().unwrap_or("unidentified clients")
+                        );
+                        refuse(stream, TOO_MANY_FROM_ACCOUNT);
+                        continue;
+                    }
+                }
+            }
+        };
+        let connection = Connection { shared: shared.clone(), lane, account };
         let spawned = std::thread::Builder::new().name("fastdpi-ipc-conn".into()).spawn(move || {
             let _slot = slot;
             let pid = stream.peer_pid();
@@ -451,10 +470,20 @@ impl io::Read for DeadlineReader {
 struct Connection {
     shared: Arc<Shared>,
     lane: Lane,
+    /// The account's share of the main pipe this connection holds.
+    account: Option<AccountSlot>,
+}
+
+/// Answers a client that is not served with `message` (read as the answer
+/// to its hello) and hangs up, without waiting on it.
+fn refuse(mut stream: PipeStream, message: &str) {
+    if stream.set_write_timeout(Some(Duration::from_millis(100))).is_ok() {
+        let _ = send(&mut stream, &Response::Error { message: message.into() });
+    }
 }
 
 impl Connection {
-    fn serve(self, stream: PipeStream) -> io::Result<()> {
+    fn serve(mut self, stream: PipeStream) -> io::Result<()> {
         let options = &self.shared.options;
         let mut writer = stream;
         writer.set_write_timeout(Some(options.write_timeout))?;
@@ -463,8 +492,6 @@ impl Connection {
         // Resolved after the first line: Windows only identifies a pipe
         // client once something has been read from it.
         let mut peer: Option<Option<PeerToken>> = None;
-        // Held while the connection lasts (main pipe only).
-        let mut _account: Option<AccountSlot> = None;
         loop {
             reader.get_mut().expire_in(if greeted { options.idle_timeout } else { options.hello_timeout });
             let Some(line) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE)? else { break };
@@ -472,14 +499,18 @@ impl Connection {
                 Some(known) => &*known,
                 unknown => {
                     let identified = identify(&writer);
-                    if self.lane == Lane::Main {
-                        let Some(slot) = AccountSlot::take(&self.shared, identified.as_ref()) else {
-                            let who = identified.as_ref().map_or("unidentified clients", |p| p.user_sid.as_str());
+                    let sid = identified.as_ref().map(|p| p.user_sid.as_str());
+                    // Counted again for the account it connected as, when
+                    // that is not the one its process runs as.
+                    let key = sid.map(str::to_ascii_uppercase).unwrap_or_default();
+                    if self.lane == Lane::Main && self.account.as_ref().is_none_or(|slot| slot.account != key) {
+                        let Some(slot) = AccountSlot::take(&self.shared, sid) else {
+                            let who = sid.unwrap_or("unidentified clients");
                             tracing::info!("control pipe: too many connections from {who}, dropping one");
                             send(&mut writer, &Response::Error { message: TOO_MANY_FROM_ACCOUNT.into() })?;
                             return Ok(());
                         };
-                        _account = Some(slot);
+                        self.account = Some(slot);
                     }
                     &*unknown.insert(identified)
                 }
@@ -852,20 +883,15 @@ pub mod tests {
         if let Ok(own) = &own {
             assert!(policy.authorizes(Some(&peer(own, false))));
         }
-        // Malformed or group SIDs never match a client's user SID anyway,
-        // but junk is not even recorded.
-        let policy = AccessPolicy::for_this_process(Some("Everyone"));
-        assert_eq!(policy.controllers.len(), usize::from(own.is_ok()));
-    }
-
-    #[test]
-    fn sid_syntax() {
-        for sid in ["S-1-5-18", "S-1-5-21-1004336348-1177238915-682003330-512", "s-1-5-32-544"] {
-            assert!(is_sid(sid), "{sid}");
+        // Malformed or group SIDs never match a client's user SID, and a
+        // group in the authorized pipe's DACL would let all its members in:
+        // neither is recorded.
+        for junk in ["Everyone", "S-1-1-0", "S-1-5-4", "S-1-5-32-545", "S-1-5-21-1)(A;;GA;;;WD"] {
+            let policy = AccessPolicy::for_this_process(Some(junk));
+            assert_eq!(policy.controllers.len(), usize::from(own.is_ok()), "{junk}");
         }
-        for text in ["", "S-1-", "S-1-5", "S-1-5-", "S-1-5--1", "S-2-5-18", "S-1-5-x", "Everyone", "S-1-5-18 "] {
-            assert!(!is_sid(text), "{text}");
-        }
+        let policy = AccessPolicy::with_controllers(vec!["S-1-5-21-1-2-3-1001".into(), "S-1-5-80-1-2-3-4-5".into()]);
+        assert_eq!(policy.pipe_accounts(), ["S-1-5-21-1-2-3-1001"]);
     }
 
     /// A server that authorizes this process's account, with adjusted limits.
@@ -1056,6 +1082,34 @@ pub mod tests {
         Client::connect(&pipe).unwrap().unwrap().status().unwrap();
         // A connection that ends gives its place back.
         drop(held.pop());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Client::connect_to(&pipe) {
+            assert!(Instant::now() < deadline, "{e:#}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn silent_connections_count_for_their_account_from_the_start() {
+        let (pipe, _server) = limited_server(FakeBackend::new(), |o| o.hello_timeout = Duration::from_secs(60));
+        // They never send a line, so the server never reads their token:
+        // the account of the process they come from counts instead.
+        let silent: Vec<PipeStream> =
+            (0..MAX_PER_ACCOUNT).map(|_| PipeStream::connect(&pipe, Duration::from_secs(2)).unwrap()).collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let err = loop {
+            match Client::connect_to(&pipe) {
+                Err(e) => break e,
+                Ok(_) => {
+                    assert!(Instant::now() < deadline, "silent connections took no share of the account");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        let report = crate::error::report(&err);
+        assert!(report.message.contains(TOO_MANY_FROM_ACCOUNT), "{}", report.message);
+        Client::connect(&pipe).unwrap().unwrap().status().unwrap();
+        drop(silent);
         let deadline = Instant::now() + Duration::from_secs(5);
         while let Err(e) = Client::connect_to(&pipe) {
             assert!(Instant::now() < deadline, "{e:#}");

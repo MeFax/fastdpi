@@ -55,10 +55,14 @@
 //! or `logs` from getting through. The server still checks every client's
 //! token on both pipes.
 //!
-//! The main pipe serves at most 32 connections at once, and once a client
-//! is identified (after its first line) at most 4 per account (all
-//! unidentified clients count as one account); the authorized pipe serves
-//! at most 16. At most 8 live event streams run at once.
+//! The main pipe serves at most 32 connections at once, and at most 4 per
+//! account: a connection counts from the moment it is accepted, for the
+//! account of the process that opened it (a client is only identified by
+//! its token once it has sent a line, and silent clients must not get
+//! around the limit), and again for the account of its token once it is
+//! identified, if that differs. Connections whose account cannot be told
+//! count as one account. The authorized pipe serves at most 16. At most 8
+//! live event streams run at once.
 
 use fastdpi_engine::EngineStatus;
 use fastdpi_policy::LearnedEntry;

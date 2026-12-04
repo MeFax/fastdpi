@@ -482,7 +482,7 @@ If a game still complains:
 | `fastdpi is already running in the background` (`run`, `service install`) | `fastdpi stop` first, or watch it with `fastdpi logs` |
 | `another fastdpi engine is already running` | Control it with `status` / `stop` |
 | `the running engine (fastdpi X) speaks protocol vN, this CLI speaks vM` | `fastdpi stop`, then `fastdpi on` (or restart the service) |
-| `the fastdpi engine is busy and did not accept the connection`, or `lost the connection to the fastdpi engine` right after connecting | Try again in a moment. If it keeps happening to a standard account, another program is holding the main pipe's 32 connections; an elevated terminal, and the account that started the engine, use their own pipe and still get through (`fastdpi stop`) |
+| `the fastdpi engine is busy and did not accept the connection`, or `lost the connection to the fastdpi engine` right after connecting | Try again in a moment. If it keeps happening to a standard account, programs of other accounts are holding the main pipe's 32 connections (each account may hold 4); an elevated terminal, and the account that started the engine, use their own pipe and still get through (`fastdpi stop`) |
 | `the engine refused the connection: this account already has too many connections to the engine` | This account already holds 4 connections to the main pipe (other `fastdpi` windows, `status` loops, scripts): close some. Elevated terminals and the account that started the engine are not limited this way |
 | `the engine failed: ...` | WinDivert could not be opened: see the codes above, run `fastdpi doctor` |
 

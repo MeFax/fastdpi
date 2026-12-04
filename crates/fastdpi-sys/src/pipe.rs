@@ -137,13 +137,14 @@ impl PipeListener {
     }
 
     /// [`bind`](Self::bind) for a pipe that only SYSTEM, administrators
-    /// (elevated), the pipe's owner and the accounts `allowed` (SIDs,
-    /// `S-1-5-21-…`) can open: the system refuses everyone else before the
-    /// server sees them, so they cannot take any of its connections.
-    /// `InvalidInput` for a malformed SID.
+    /// (elevated), the pipe's owner and the user accounts `allowed` (SIDs,
+    /// see [`is_account_sid`]) can open: the system refuses everyone else
+    /// before the server sees them, so they cannot take any of its
+    /// connections. `InvalidInput` for anything but an account SID: a group
+    /// (Everyone, Users, …) would let its members in.
     pub fn bind_restricted(name: &str, allowed: &[&str]) -> io::Result<PipeListener> {
-        if let Some(bad) = allowed.iter().find(|sid| !is_plain_sid(sid)) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a SID: {bad:?}")));
+        if let Some(bad) = allowed.iter().find(|sid| !is_account_sid(sid)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a user account's SID: {bad:?}")));
         }
         Ok(PipeListener { inner: imp::Listener::bind(&full_name(name), Some(allowed))? })
     }
@@ -200,6 +201,16 @@ impl PipeStream {
     /// rather than continue under the client's identity.
     pub fn peer_token(&self) -> io::Result<PeerToken> {
         self.inner.peer_token()
+    }
+
+    /// The account (user SID) of the process that opened the client end, as
+    /// far as this process may read that process's token. Known as soon as
+    /// the client connects, unlike [`peer_token`](Self::peer_token), but
+    /// found through the PID, which the client may have left or which may
+    /// be reused by then: fine for counting a client's connections, never
+    /// for deciding what it may do. Server side only (`None` otherwise).
+    pub fn peer_process_account(&self) -> Option<String> {
+        self.inner.peer_process_account()
     }
 
     /// Who serves this pipe: its owner, and the account and elevation of the
@@ -279,10 +290,22 @@ fn full_name(name: &str) -> String {
     if name.starts_with(r"\\") { name.to_owned() } else { format!(r"\\.\pipe\{name}") }
 }
 
-/// `S-1-<digits>-<digits>…`: nothing that could end an SDDL entry.
-fn is_plain_sid(text: &str) -> bool {
+/// True for the SID of a user account (`S-1-5-21-…` for local and domain
+/// accounts, `S-1-12-1-…` for Microsoft Entra ones, and SYSTEM, LOCAL
+/// SERVICE and NETWORK SERVICE), written as digits and dashes only, so
+/// nothing in it can end an SDDL entry. Groups and other well-known SIDs
+/// (Everyone, Users, INTERACTIVE, …) are not accounts.
+pub fn is_account_sid(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("S-1-").or_else(|| text.strip_prefix("s-1-")) else { return false };
-    rest.split('-').all(|part| !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit()))
+    let parts: Vec<&str> = rest.split('-').collect();
+    let plain =
+        parts.iter().all(|part| !part.is_empty() && part.len() <= 20 && part.bytes().all(|b| b.is_ascii_digit()));
+    let account = match parts.as_slice() {
+        ["5", "18" | "19" | "20"] => true,
+        ["5", "21", rest @ ..] | ["12", "1", rest @ ..] => rest.len() >= 2,
+        _ => false,
+    };
+    plain && account
 }
 
 #[cfg(windows)]
@@ -609,6 +632,13 @@ mod imp {
             (ok != 0).then_some(pid)
         }
 
+        pub(crate) fn peer_process_account(&self) -> Option<String> {
+            if !self.server {
+                return None;
+            }
+            self.peer_pid().and_then(|pid| process_identity(pid).ok()).map(|(sid, _)| sid)
+        }
+
         pub(crate) fn peer_token(&self) -> io::Result<PeerToken> {
             if !self.server {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "only the server can identify its peer"));
@@ -874,6 +904,8 @@ mod imp {
 
             let server = thread::spawn(move || {
                 let mut stream = listener.accept().unwrap();
+                // Known before anything is read, from the client's process.
+                assert_eq!(stream.peer_process_account(), crate::admin::current_user_sid().ok());
                 let mut buf = [0u8; 4];
                 let n = stream.read(&mut buf).unwrap();
                 stream.write(&buf[..n]).unwrap();
@@ -884,6 +916,77 @@ mod imp {
             let mut buf = [0u8; 4];
             assert_eq!(client.read(&mut buf).unwrap(), 4);
             assert_eq!(&buf, b"ping");
+            server.join().unwrap();
+        }
+
+        /// The DACL of the object behind `handle` (opened with READ_CONTROL)
+        /// as SDDL.
+        fn dacl_text(handle: HANDLE) -> String {
+            use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+                SE_KERNEL_OBJECT,
+            };
+            use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: valid handle; only the descriptor is requested, a
+            // LocalAlloc'd buffer freed below.
+            let status = unsafe {
+                GetSecurityInfo(
+                    handle,
+                    SE_KERNEL_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(status, ERROR_SUCCESS);
+            let mut text: *mut u16 = ptr::null_mut();
+            // SAFETY: `descriptor` is valid; `text` receives a LocalAlloc'd
+            // string, freed below.
+            let ok = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            // SAFETY: the API returned a NUL-terminated string.
+            let sddl = unsafe { crate::win::from_wide_ptr(text) }.to_string_lossy().into_owned();
+            // SAFETY: both were allocated by the APIs above, freed once.
+            unsafe {
+                LocalFree(text.cast());
+                LocalFree(descriptor);
+            }
+            sddl
+        }
+
+        #[test]
+        fn restricted_pipes_grant_no_group_of_users() {
+            // Through the public constructor, elevated or not.
+            let name = super::super::full_name(&format!("fastdpi-restricted-dacl-test-{}", std::process::id()));
+            let listener = super::super::PipeListener::bind_restricted(&name, &["S-1-5-21-1-2-3-1001"]).unwrap();
+            let server = thread::spawn(move || drop(listener.accept().unwrap()));
+            // The owner (this account, or the Administrators group when
+            // elevated) may open it.
+            let client = Stream::connect(&name, Duration::from_secs(5)).unwrap();
+            let sddl = dacl_text(client.pipe.as_raw_handle());
+            server.join().unwrap();
+            for group in [";IU)", ";AU)", ";WD)", ";BU)"] {
+                assert!(!sddl.contains(group), "{sddl}");
+            }
+            assert!(sddl.contains(";S-1-5-21-1-2-3-1001)"), "{sddl}");
+            let main = super::super::full_name(&format!("fastdpi-main-dacl-test-{}", std::process::id()));
+            let listener = super::super::PipeListener::bind(&main).unwrap();
+            let server = thread::spawn(move || drop(listener.accept().unwrap()));
+            let client = Stream::connect(&main, Duration::from_secs(5)).unwrap();
+            assert!(dacl_text(client.pipe.as_raw_handle()).contains(";IU)"), "the main pipe admits interactive users");
             server.join().unwrap();
         }
 
@@ -950,6 +1053,9 @@ mod imp {
         pub(crate) fn peer_pid(&self) -> Option<u32> {
             match *self {}
         }
+        pub(crate) fn peer_process_account(&self) -> Option<String> {
+            match *self {}
+        }
         pub(crate) fn peer_token(&self) -> io::Result<PeerToken> {
             match *self {}
         }
@@ -982,15 +1088,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_plain_sids_are_admitted_to_restricted_pipes() {
-        for sid in ["S-1-5-18", "S-1-5-21-1004336348-1177238915-682003330-1001", "s-1-5-32-544"] {
-            assert!(is_plain_sid(sid), "{sid}");
+    fn only_account_sids_are_admitted_to_restricted_pipes() {
+        for sid in [
+            "S-1-5-18",
+            "S-1-5-20",
+            "S-1-5-21-1004336348-1177238915-682003330-1001",
+            "s-1-5-21-1-2-3-500",
+            "S-1-12-1-1234567890-1234567890-1234567890-1234567890",
+        ] {
+            assert!(is_account_sid(sid), "{sid}");
         }
-        for text in ["", "S-1-", "S-1-5--1", "S-1-5-x", "BA", "S-1-5-21)(A;;GA;;;WD", "S-1-5-18 "] {
-            assert!(!is_plain_sid(text), "{text}");
+        for text in [
+            "",
+            "S-1-",
+            "S-1-5--1",
+            "S-1-5-x",
+            "BA",
+            "S-1-5-21)(A;;GA;;;WD",
+            "S-1-5-18 ",
+            // Groups: their members would all get in.
+            "S-1-1-0",
+            "S-1-5-4",
+            "S-1-5-11",
+            "S-1-5-32-545",
+            "S-1-5-32-544",
+            "S-1-5-21-1",
+        ] {
+            assert!(!is_account_sid(text), "{text}");
         }
-        let err = PipeListener::bind_restricted("fastdpi-never-bound", &["S-1-5-21)(A;;GA;;;WD"]).err().unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        for bad in ["S-1-5-21)(A;;GA;;;WD", "S-1-1-0"] {
+            let err = PipeListener::bind_restricted("fastdpi-never-bound", &[bad]).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
     }
 
     #[test]

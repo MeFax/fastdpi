@@ -12,6 +12,8 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Waiting for the hello answer.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Waiting for the reason of a server that hung up before the hello.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// Waiting for any other answer (profile switches compile host lists and
 /// unloading the driver waits for the service to stop).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -66,7 +68,14 @@ impl Client {
         let server = stream.verify_server().map_err(|e| untrusted(pipe, &e))?;
         let reader = Some(BufReader::new(stream.try_clone()?));
         let mut client = Client { writer: stream, reader, daemon_version: String::new(), daemon_pid: 0 };
-        client.send(&Request::Hello { version: PROTOCOL_VERSION })?;
+        if let Err(e) = client.send(&Request::Hello { version: PROTOCOL_VERSION }) {
+            // Turned down before the server read anything (too many
+            // connections from this account): its reason may be waiting.
+            if let Ok(Response::Error { message }) = client.receive(REFUSAL_TIMEOUT) {
+                return Err(Failure::new(format!("the engine refused the connection: {message}")).into());
+            }
+            return Err(e);
+        }
         match client.receive(HELLO_TIMEOUT)? {
             Response::Hello { version, daemon_version, pid } => {
                 if version != PROTOCOL_VERSION {
