@@ -13,6 +13,11 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
     CONFIG
         .get_or_init(|| {
             let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            // rustls 0.23.48 deprecates the ring provider (it has no
+            // post-quantum key exchange); fastdpi builds rustls with ring
+            // only, and the fuzz crate, which locks its own versions, already
+            // resolves that release.
+            #[allow(deprecated)]
             let mut config =
                 rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                     .with_safe_default_protocol_versions()
