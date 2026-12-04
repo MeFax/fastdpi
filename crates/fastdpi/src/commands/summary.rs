@@ -158,6 +158,7 @@ pub fn rows(p: Painter, profile: &Profile, strategy_override: Option<&str>) -> V
         }
         let which = if dns.only_targets { "targeted names" } else { "every query" };
         rows.push(("dns", format!("redirect {which} → {upstreams}")));
+        rows.push(("", p.dim(dns_exclusions(dns))));
     }
     let auto = &profile.auto;
     let auto_text = if auto.enabled {
@@ -174,6 +175,22 @@ pub fn rows(p: Painter, profile: &Profile, strategy_override: Option<&str>) -> V
     };
     rows.push(("auto", auto_text));
     rows
+}
+
+/// What the redirect leaves to the system's resolver.
+fn dns_exclusions(dns: &fastdpi_config::DnsConfig) -> String {
+    let mut kept = vec!["local names".to_string()];
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    if !dns.exclude_suffixes.is_empty() {
+        kept.push(count(dns.exclude_suffixes.len(), "suffix", "suffixes"));
+    }
+    if !dns.exclude_servers.is_empty() {
+        kept.push(count(dns.exclude_servers.len(), "server", "servers"));
+    }
+    if dns.exclude_tunnels {
+        kept.push("tunnel adapters".into());
+    }
+    format!("except {}", kept.join(", "))
 }
 
 #[cfg(test)]
@@ -256,5 +273,23 @@ mod tests {
         let out = text(&rows(plain(), &profile, None));
         assert!(out.contains("1 address range · ip-lists cidrs · auto-hostlist on"), "{out}");
         assert!(out.contains("dns     |redirect every query → 77.88.8.8:1253, [2a02:6b8::feed:ff]:1253"), "{out}");
+        assert!(
+            out.contains(
+                "        |except local names, tunnel adapters
+"
+            ),
+            "{out}"
+        );
+        profile.dns.exclude_suffixes = vec!["corp.example".into(), "vpn".into()];
+        profile.dns.exclude_servers = vec!["10.8.0.1".into()];
+        profile.dns.exclude_tunnels = false;
+        let out = text(&rows(plain(), &profile, None));
+        assert!(
+            out.contains(
+                "        |except local names, 2 suffixes, 1 server
+"
+            ),
+            "{out}"
+        );
     }
 }

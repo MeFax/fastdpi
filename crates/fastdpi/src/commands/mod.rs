@@ -230,6 +230,8 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
             format!("quic {}", c(s.quic)),
             format!("voice {}", c(s.voice)),
             format!("dns redirected {}", c(s.dns_redirected)),
+            // Left to the system's resolver: local names, dns.exclude-*.
+            format!("dns skipped {}", c(s.dns_skipped)),
         ]
         .join(&dot),
     ));
@@ -307,6 +309,7 @@ mod tests {
         assert!(quiet.contains("fakes: sent 0 · reached the server 0"), "{quiet}");
         assert!(quiet.contains("stalls 0") && quiet.contains("de-escalations 0") && quiet.contains("unlisted 0"));
         assert!(quiet.contains("injected 0"));
+        assert!(quiet.contains("dns redirected 0 · dns skipped 0"), "{quiet}");
         assert!(!quiet.contains("reassembly") && !quiet.contains("passive") && !quiet.contains("errors"));
 
         let s = &mut status.stats;
@@ -321,8 +324,12 @@ mod tests {
         assert!(slow.contains("plugins: none · busy 8 · results dropped 9"), "{slow}");
 
         // `status --json` prints the status as it is: every counter, by name.
+        status.stats.dns_skipped = 10;
+        assert!(text(&status).contains("dns skipped 10"));
         let json = serde_json::to_value(&status).unwrap();
-        for (key, value) in [("fakes_reached", 3), ("stalls", 4), ("hold_timeouts", 6), ("deescalations", 0)] {
+        for (key, value) in
+            [("fakes_reached", 3), ("stalls", 4), ("hold_timeouts", 6), ("deescalations", 0), ("dns_skipped", 10)]
+        {
             assert_eq!(json["stats"][key], value, "{key}: {json}");
         }
     }
