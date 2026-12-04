@@ -49,6 +49,39 @@ jobs:
           cargo test
           -p fastdpi-packet -p fastdpi-proto -p fastdpi-hostlist -p fastdpi-desync
           -p fastdpi-config -p fastdpi-policy -p fastdpi-check -p fastdpi-plugin
+      # The engine and control-pipe fuzz targets, replayed on stable.
+      - run: cargo test -p fastdpi --test fuzz_targets
+
+  live-windivert:
+    name: Windows (live WinDivert test, elevated)
+    # Hosted Windows runners run jobs as an administrator, elevated, and can
+    # load the signed WinDivert driver: the real packet path on loopback
+    # (crates/fastdpi-windivert/tests/live.rs).
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the live test
+        run: cargo test -p fastdpi-windivert --test live --no-run
+      # The release, its zip and both files checked against the SHA-256
+      # values the code pins, then put in a folder only administrators can
+      # change: an elevated process loads WinDivert from nowhere else (a
+      # folder users can write, such as the checkout, is skipped on purpose).
+      - name: Install WinDivert 2.2.2 (pinned hashes)
+        id: windivert
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:ProgramFiles 'fastdpi-ci-windivert'
+          ./.github/scripts/install-windivert.ps1 -Destination $dir
+          whoami /groups | Select-String 'Mandatory Label'
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+      - name: Run the live test
+        env:
+          # Searched first by the test, as by the engine.
+          FASTDPI_WINDIVERT_DIR: ${{ steps.windivert.outputs.dir }}
+        run: cargo test -p fastdpi-windivert --test live -- --ignored --nocapture
 
   fuzz:
     name: Fuzz (cargo fuzz, 60 s per target)

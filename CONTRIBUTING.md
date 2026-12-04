@@ -11,8 +11,9 @@ cargo test --workspace
 ```
 
 CI runs them on Windows, checks the workspace with Rust 1.88 (the minimum
-supported version), runs the portable crates' tests on Linux and fuzzes
-every target for a minute.
+supported version), runs the portable crates' tests on Linux, runs the
+live WinDivert test (below) on an elevated Windows runner and fuzzes every
+target for a minute.
 
 ## Fuzzing
 
@@ -81,15 +82,29 @@ loopback: a WinDivert handle diverts a client's real ClientHello, the
 planner splits it as the engine would, the parts are re-injected, and a
 local TLS server (rustls) must receive exactly the bytes the client sent
 and answer them. It needs administrator rights and the WinDivert driver,
-so it is ignored by default and not run in CI. From an elevated shell:
+so it is ignored by default; CI runs it in the `live-windivert` job on a
+hosted Windows runner, which runs elevated. From an elevated shell:
 
 ```text
 cargo test -p fastdpi-windivert --test live -- --ignored --nocapture
 ```
 
 The driver files are found the way the engine finds them:
-`FASTDPI_WINDIVERT_DIR`, then `<data dir>\driver` (by default
+`FASTDPI_WINDIVERT_DIR`, the test executable's folder and its `driver`
+subfolder, then `<data dir>\driver` (by default
 `%ProgramData%\fastdpi\driver`, where `fastdpi driver install` puts them).
 An elevated process only loads them from a folder that only administrators
-can change. Opening the handle starts the WinDivert driver service if it
-is not running; `fastdpi driver unload` stops it again.
+can change, so `target\debug\deps` is skipped. Opening the handle starts
+the WinDivert driver service if it is not running; `fastdpi driver unload`
+stops it again.
+
+CI gets the files with `.github/scripts/install-windivert.ps1`. It reads
+the release URL and the pinned SHA-256 of the zip and of both files from
+`crates/fastdpi-windivert/src/driver.rs` and checks them; with
+`-Destination` it writes the two files to a folder that it gives to
+Administrators. Without `-Destination` it only downloads and checks, which
+needs no elevation:
+
+```text
+powershell -File .github/scripts/install-windivert.ps1
+```
