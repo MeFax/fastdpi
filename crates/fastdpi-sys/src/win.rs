@@ -1,23 +1,149 @@
 //! Small FFI helpers shared by the Windows implementations.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, HANDLE, INVALID_HANDLE_VALUE, LocalFree, TRUE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
-    ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    ACL, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, LookupAccountSidW,
+    PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+    TokenElevation, TokenUser,
 };
-use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenProcessToken};
 
 /// NUL-terminated UTF-16 copy of `s`, for `PCWSTR` parameters.
 pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
+}
+
+/// Copies a NUL-terminated UTF-16 string.
+///
+/// # Safety
+///
+/// `ptr` must be non-null and point at a NUL-terminated UTF-16 string.
+pub(crate) unsafe fn from_wide_ptr(ptr: *const u16) -> OsString {
+    let mut len = 0;
+    // SAFETY: the caller guarantees a terminating NUL, so every unit up to
+    // and including it is readable.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: the `len` units before the NUL were just read.
+    OsString::from_wide(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// `S-1-5-32-544` form of a SID.
+pub(crate) fn sid_string(sid: PSID) -> io::Result<String> {
+    let mut raw: *mut u16 = ptr::null_mut();
+    // SAFETY: callers pass a valid SID they keep alive for the call; on
+    // success `raw` receives a LocalAlloc'd string that is freed below.
+    if unsafe { ConvertSidToStringSidW(sid, &mut raw) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the API returned a NUL-terminated string.
+    let text = unsafe { from_wide_ptr(raw) };
+    // SAFETY: allocated by ConvertSidToStringSidW, freed exactly once.
+    unsafe { LocalFree(raw.cast()) };
+    Ok(text.to_string_lossy().into_owned())
+}
+
+/// `DOMAIN\name` of a SID, when it resolves (local accounts, well-known
+/// SIDs and cached domain accounts).
+pub(crate) fn account_name(sid: PSID) -> Option<String> {
+    let mut name = vec![0u16; 256];
+    let mut domain = vec![0u16; 256];
+    loop {
+        let mut name_len = name.len() as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut kind: SID_NAME_USE = 0;
+        // SAFETY: both buffers hold the number of units passed; `sid` is a
+        // valid SID kept alive by the caller.
+        let ok = unsafe {
+            LookupAccountSidW(
+                ptr::null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        if ok != 0 {
+            let name = String::from_utf16_lossy(&name[..name_len as usize]);
+            let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+            return Some(if domain.is_empty() { name } else { format!("{domain}\\{name}") });
+        }
+        // On a short buffer the lengths are set to what is needed.
+        if last_error() != ERROR_INSUFFICIENT_BUFFER || name_len as usize > 4096 || domain_len as usize > 4096 {
+            return None;
+        }
+        name.resize((name_len as usize).max(name.len()), 0);
+        domain.resize((domain_len as usize).max(domain.len()), 0);
+    }
+}
+
+/// This process's token, opened for TOKEN_QUERY.
+pub(crate) fn process_token() -> io::Result<OwnedHandle> {
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
+    // closing; `token` receives a new handle on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle that
+    // only we hold.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// The user SID of a token opened with TOKEN_QUERY.
+pub(crate) fn token_user_sid(token: &OwnedHandle) -> io::Result<String> {
+    let mut needed = 0u32;
+    // SAFETY: a size query: no buffer, only the out-length is written.
+    unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // u64 units keep the TOKEN_USER (pointer first) aligned.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+    let len = (buffer.len() * size_of::<u64>()) as u32;
+    // SAFETY: the buffer holds `len` bytes, at least `needed`.
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, buffer.as_mut_ptr().cast(), len, &mut needed) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success the buffer starts with a TOKEN_USER whose SID
+    // points into the same buffer, which outlives the conversion.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+/// TokenElevation of a token opened with TOKEN_QUERY: true for elevated
+/// administrators, SYSTEM and administrators without UAC filtering.
+pub(crate) fn token_elevated(token: &OwnedHandle) -> io::Result<bool> {
+    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut returned = 0u32;
+    // SAFETY: the buffer is a TOKEN_ELEVATION of exactly the size passed.
+    let ok = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(elevation.TokenIsElevated != 0)
 }
 
 /// The calling thread's last Win32 error code.

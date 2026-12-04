@@ -8,6 +8,11 @@ pub fn is_elevated() -> bool {
     imp::is_elevated()
 }
 
+/// The SID (`S-1-5-21-…`) of the account this process runs as.
+pub fn current_user_sid() -> io::Result<String> {
+    imp::current_user_sid()
+}
+
 /// How to start the elevated copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevatedWindow {
@@ -36,7 +41,7 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
 mod imp {
     use super::ElevatedWindow;
     use crate::cmdline;
-    use crate::win::{last_error, os_error, wide};
+    use crate::win::{last_error, os_error, process_token, token_elevated, token_user_sid, wide};
     use std::ffi::OsString;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -44,11 +49,9 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, HANDLE, WAIT_FAILED};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_FAILED};
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-        OpenProcessToken, WaitForSingleObject,
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -56,28 +59,11 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     pub(super) fn is_elevated() -> bool {
-        let mut token: HANDLE = ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no
-        // closing; `token` receives a new handle on success.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return false;
-        }
-        // SAFETY: OpenProcessToken succeeded, so `token` is a valid handle
-        // that only we hold.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut returned = 0u32;
-        // SAFETY: the buffer is a TOKEN_ELEVATION of exactly the size passed.
-        let ok = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenElevation,
-                (&raw mut elevation).cast(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut returned,
-            )
-        };
-        ok != 0 && elevation.TokenIsElevated != 0
+        process_token().and_then(|token| token_elevated(&token)).unwrap_or(false)
+    }
+
+    pub(super) fn current_user_sid() -> io::Result<String> {
+        token_user_sid(&process_token()?)
     }
 
     pub(super) fn relaunch_elevated(args: &[OsString], window: ElevatedWindow, wait: bool) -> io::Result<Option<i32>> {
@@ -160,6 +146,10 @@ mod imp {
         false
     }
 
+    pub(super) fn current_user_sid() -> io::Result<String> {
+        Err(crate::unsupported())
+    }
+
     pub(super) fn relaunch_elevated(_: &[OsString], _: ElevatedWindow, _: bool) -> io::Result<Option<i32>> {
         Err(crate::unsupported())
     }
@@ -177,6 +167,13 @@ mod tests {
     fn elevation_query_does_not_fail() {
         // The value depends on how the tests are run; it only must not panic.
         let _ = is_elevated();
+    }
+
+    #[test]
+    fn current_user_has_an_account_sid() {
+        let sid = current_user_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "{sid}");
+        assert_eq!(current_user_sid().unwrap(), sid);
     }
 
     #[test]
