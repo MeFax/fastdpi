@@ -266,7 +266,11 @@ impl Slot {
     /// Takes a unit unless all are taken.
     fn take(shared: &Arc<Shared>, limit: Limit) -> Option<Slot> {
         let (counter, max) = Self::counter(shared, limit);
-        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).ok()?;
+        // A loser of a race overshoots briefly and gives its unit back.
+        if counter.fetch_add(1, Ordering::AcqRel) >= max {
+            counter.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
         Some(Slot { shared: shared.clone(), limit })
     }
 
