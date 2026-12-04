@@ -167,6 +167,7 @@ impl<'a> MakeWriter<'a> for DeferredFile {
 /// Opening a log file never follows a link in its place (Windows; the
 /// folder itself was checked).
 fn log_file_options() -> OpenOptions {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(windows)]
     {
