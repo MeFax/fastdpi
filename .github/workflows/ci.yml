@@ -49,3 +49,44 @@ jobs:
           cargo test
           -p fastdpi-packet -p fastdpi-proto -p fastdpi-hostlist -p fastdpi-desync
           -p fastdpi-config -p fastdpi-policy -p fastdpi-check -p fastdpi-plugin
+
+  fuzz:
+    name: Fuzz (cargo fuzz, 60 s per target)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # cargo fuzz adds its own sanitizer flags to RUSTFLAGS; a nightly-only
+      # warning must not fail the fuzz build.
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo fuzz build
+      # Every target, seeded from fuzz/corpus/<target>; a crash fails the
+      # job after the other targets have had their turn.
+      - name: Run every target
+        run: |
+          failed=""
+          for target in $(cargo fuzz list); do
+            echo "::group::$target"
+            if ! cargo fuzz run "$target" -- -max_total_time=60 -timeout=10; then
+              failed="$failed $target"
+              echo "::error::fuzz target $target failed; see the fuzz-artifacts artifact"
+            fi
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "failed:$failed"
+            exit 1
+          fi
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
