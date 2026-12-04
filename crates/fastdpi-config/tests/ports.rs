@@ -64,3 +64,16 @@ fn serde_forms() {
     let text = toml::to_string(&Doc { ports: ports("443, 50000-65535") }).unwrap();
     assert_eq!(text.trim(), "ports = \"443, 50000-65535\"");
 }
+
+#[test]
+fn intersection() {
+    let shared = |a: &str, b: &str| ports(a).intersection(&ports(b)).to_string();
+    assert_eq!(shared("443", "80"), "");
+    assert_eq!(shared("443", "443"), "443");
+    assert_eq!(shared("80, 443, 8000-8100", "443, 8080-9000"), "443, 8080-8100");
+    assert_eq!(shared("1-100, 200-300", "50-250"), "50-100, 200-250");
+    assert_eq!(shared("1-65535", "80, 65535"), "80, 65535");
+    assert_eq!(shared("", "80"), "");
+    // Symmetric.
+    assert_eq!(shared("50-250", "1-100, 200-300"), "50-100, 200-250");
+}

@@ -249,6 +249,15 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     }
 
     // Combinations that are allowed but probably not what the user wants.
+    if p.tls.enabled && p.http.enabled {
+        let shared = p.tls.ports.intersection(&p.http.ports);
+        if !shared.is_empty() {
+            warnings.push(format!(
+                "tls.ports and http.ports share {shared}; is that intended? Connections to a shared port \
+                 are taken for TLS or HTTP by their first bytes"
+            ));
+        }
+    }
     if p.targets.all && p.scope.mode == ScopeMode::Global {
         warnings.push(
             "targets.all with global scope modifies every connection of every application; \

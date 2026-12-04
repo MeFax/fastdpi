@@ -45,7 +45,7 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | Profile | Purpose |
 |---|---|
 | `default` | all programs; Discord, YouTube, Twitter and Telegram lists plus automatic detection; GoodbyeDPI `-5` style TLS chain |
-| `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox`, GoodbyeDPI `-5`/`-9` first, own chains for Discord and Roblox ([turkey.md](turkey.md)) |
+| `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox`, an MD5-signed fake (`fake(fooling=md5sig) split(1)`) first, then GoodbyeDPI `-5`/`-9`, own chains for Discord and Roblox ([turkey.md](turkey.md)) |
 | `discord` | only Discord and browsers, Discord list, voice enabled |
 | `browsers` | only common browsers, every site |
 | `minimal` | segmentation only, no fakes, QUIC untouched |
@@ -92,9 +92,12 @@ strategy = "fake(fooling=badseq) disorder(1, midsld)"   # fallback stays turkey'
 
 `[[rules]]` is an array too: a profile that sets any rule replaces all of
 the base's rules, and `rules = []` removes them. A profile without
-`extends` gets the built-in defaults for every key it leaves out; those
-defaults are exactly the `default` profile. Unknown keys are errors, so a
-typo does not silently do nothing.
+`extends` is merged the same way onto the built-in defaults, which are
+exactly the `default` profile: every key it leaves out has the `default`
+profile's value, also inside a table it sets only in part. So `[http]`
+with nothing but `strategy = "split(2)"` keeps HTTP on port 80 with the
+HTTP fallback chain. Unknown keys are errors, so a typo does not silently
+do nothing.
 
 ## Top-level keys
 
@@ -187,7 +190,9 @@ fallback = [
 
 An enabled protocol needs at least one port. Every strategy is checked on
 load; errors name the field (`tls.fallback[2]: invalid strategy at column
-...`).
+...`). Validation warns when `tls.ports` and `http.ports` share a port
+while both are enabled: connections to it are taken for TLS or HTTP by
+their first bytes.
 
 ## `[quic]`
 

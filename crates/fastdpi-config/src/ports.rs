@@ -64,6 +64,25 @@ impl PortSet {
     pub fn len(&self) -> usize {
         self.ranges.iter().map(|&(a, b)| usize::from(b - a) + 1).sum()
     }
+
+    /// The ports in both sets.
+    pub fn intersection(&self, other: &PortSet) -> PortSet {
+        let mut shared = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while let (Some(&(a1, b1)), Some(&(a2, b2))) = (self.ranges.get(i), other.ranges.get(j)) {
+            let (start, end) = (a1.max(a2), b1.min(b2));
+            if start <= end {
+                shared.push((start, end));
+            }
+            // The range that ends first cannot overlap anything further on.
+            if b1 < b2 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        PortSet::from_ranges(shared)
+    }
 }
 
 fn parse_port(s: &str) -> Result<u16, String> {
