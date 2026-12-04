@@ -286,6 +286,19 @@ fn quic_follows_the_rule() {
 }
 
 #[test]
+fn a_rule_can_block_quic_that_the_profile_passes() {
+    let mut p = profile();
+    p.quic.action = QuicAction::Pass;
+    p.rules[0].quic = Some(RuleQuic { action: Some(QuicAction::Block), strategy: None });
+    let policy = policy_with(p, LearnedStore::in_memory("rules-test"));
+    assert!(policy.profile().filters().divert.contains("udp.PayloadLength >= 1200"));
+    let m = meta(flow(1000, "203.0.113.5:443"), Instant::now());
+    assert!(matches!(policy.decide(&m, &quic(Some("discord.com"))), Decision::Drop { .. }));
+    let d = policy.decide(&m, &quic(Some("blocked.test")));
+    assert!(matches!(d, Decision::Pass(PassReason::RuleDisabled)), "{d:?}");
+}
+
+#[test]
 fn dns_redirect_counts_rule_hosts_as_targets() {
     let mut p = profile();
     p.targets.lists.clear();

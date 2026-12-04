@@ -18,7 +18,7 @@
 //!   or (inbound and tcp and tcp.Syn and tcp.Ack and (<tls/http ports on tcp.SrcPort>))
 //!                                                         -- SYN-ACKs, for auto-TTL
 //!   or (outbound and udp and <quic ports> and udp.PayloadLength >= 1200
-//!      and udp.Payload[0] >= 0xC0)                                  -- quic action != pass
+//!      and udp.Payload[0] >= 0xC0)                -- quic.action or a rule's != pass
 //!   or (outbound and udp and udp.DstPort == 53)                     -- dns redirect
 //!   or (inbound and udp and udp.SrcPort == <up port> and ip.SrcAddr == <up ip>)   -- dns replies
 //!   or (inbound and udp and udp.SrcPort == <up6 port> and ipv6.SrcAddr == <up6 ip>)
@@ -53,6 +53,12 @@
 //! reaches the client only after the engine recorded it (and re-injected
 //! it), so the hello cannot be sent before. GoodbyeDPI diverts them for the
 //! same reason. It is one packet per connection.
+//!
+//! **QUIC.** Initials are diverted while `quic.enabled` is on and either
+//! the profile-level `quic.action` or that of any `[[rules]]` entry is not
+//! `"pass"`. A profile that passes QUIC but blocks it for one rule's hosts
+//! thus diverts every QUIC Initial; the engine passes those of other hosts
+//! straight back. It is one packet per connection attempt.
 //!
 //! **Passive DPI** (`advanced.drop-passive-dpi`, GoodbyeDPI `-p`). A
 //! passive DPI box cannot drop packets, so it races the server with a forged
@@ -181,7 +187,7 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     if let Some(ports) = either(tls, http, "tcp.SrcPort") {
         parts.push(format!("(inbound and tcp and tcp.Syn and tcp.Ack and {ports})"));
     }
-    if let Some(ports) = active(p.quic.enabled && p.quic.action != QuicAction::Pass, &p.quic.ports) {
+    if let Some(ports) = active(p.quic.enabled && intercepts_quic(profile), &p.quic.ports) {
         // Long header (0x80) with the fixed bit (0x40): every QUIC v1/v2
         // Initial; clients pad those to at least 1200 bytes (RFC 9000 14.1).
         parts.push(format!(
@@ -225,6 +231,13 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
         .needs_process_info()
         .then(|| "!loopback and (event == CONNECT or event == BIND or event == CLOSE) and (tcp or udp)".to_string());
     KernelFilters { divert, sniff, socket }
+}
+
+/// True when QUIC needs to be seen at all: the profile-level action, or a
+/// rule's, does something with it.
+fn intercepts_quic(profile: &CompiledProfile) -> bool {
+    let acts = |action: QuicAction| action != QuicAction::Pass;
+    acts(profile.profile.quic.action) || profile.rules.iter().any(|r| r.quic_action.is_some_and(acts))
 }
 
 /// The ports of a rule that is enabled and has any.
@@ -425,6 +438,37 @@ mod tests {
         let http = filters(|p| p.tls.enabled = false).sniff.unwrap();
         assert!(!http.contains("random8") && http.contains("tcp.Payload[1] == 0x54"), "{http}");
         assert!(!http.contains("tcp.Payload[5] == 0x02"));
+    }
+
+    #[test]
+    fn quic_is_diverted_when_the_profile_or_a_rule_acts_on_it() {
+        const QUIC: &str = "(outbound and udp and (udp.DstPort == 443) and udp.PayloadLength >= 1200";
+        assert!(filters(|_| {}).divert.contains(QUIC), "block by default");
+        let pass = |p: &mut Profile| p.quic.action = QuicAction::Pass;
+        assert!(!filters(pass).divert.contains("udp"));
+
+        let rule = |action: Option<QuicAction>| {
+            move |p: &mut Profile| {
+                pass(p);
+                p.rules.push(fastdpi_config::HostRule {
+                    domains: vec!["example.com".into()],
+                    quic: Some(fastdpi_config::RuleQuic { action, strategy: None }),
+                    ..Default::default()
+                });
+            }
+        };
+        let f = filters(rule(Some(QuicAction::Block)));
+        assert!(f.divert.contains(QUIC) && balanced(&f.divert), "{}", f.divert);
+        assert!(filters(rule(Some(QuicAction::Desync))).divert.contains(QUIC));
+        // A rule that passes too, or leaves the action to the profile.
+        assert!(!filters(rule(Some(QuicAction::Pass))).divert.contains("udp"));
+        assert!(!filters(rule(None)).divert.contains("udp"));
+        // Disabled stays disabled.
+        let off = |p: &mut Profile| {
+            rule(Some(QuicAction::Block))(p);
+            p.quic.enabled = false;
+        };
+        assert!(!filters(off).divert.contains("udp"));
     }
 
     #[test]

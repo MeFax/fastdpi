@@ -151,8 +151,13 @@ fn questionable_rules_warn() {
     let w = warnings("[tls]\nenabled = false\n[[rules]]\nlists = [\"x\"]\ntls.strategy = \"split(1)\"");
     assert!(w.iter().any(|w| w.starts_with("rules[0].tls has no effect")), "{w:?}");
 
-    let w = warnings("[quic]\naction = \"pass\"\n[[rules]]\nlists = [\"x\"]\nquic.action = \"block\"");
-    assert!(w.iter().any(|w| w.starts_with("rules[0].quic.action has no effect")), "{w:?}");
+    // QUIC is intercepted for a rule's hosts even when the profile passes it.
+    assert_eq!(
+        warnings("[quic]\naction = \"pass\"\n[[rules]]\nlists = [\"x\"]\nquic.action = \"block\""),
+        Vec::<String>::new()
+    );
+    let w = warnings("[quic]\nenabled = false\n[[rules]]\nlists = [\"x\"]\nquic.action = \"block\"");
+    assert!(w.iter().any(|w| w.starts_with("rules[0].quic has no effect")), "{w:?}");
 
     // The profile-level action is "block": a rule can pass QUIC for its hosts.
     assert_eq!(warnings("[[rules]]\nlists = [\"x\"]\nquic.action = \"pass\""), Vec::<String>::new());
