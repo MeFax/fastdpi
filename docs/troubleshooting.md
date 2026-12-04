@@ -562,7 +562,10 @@ reparse point inside it.
 
 To fix it, replace the link with a plain folder or file holding the same
 content, from an elevated terminal. `fastdpi doctor`, run elevated, lists
-what the next elevated start would repair under `data security`.
+what the next elevated start would repair under `data security`. Leave
+owners and permissions to fastdpi: fixing them by hand (`takeown`,
+`icacls`) does not take back access that a program already has, and
+afterwards the directory looks secure, so it is not rebuilt.
 
 ### A profile or list does not load
 
