@@ -7,7 +7,9 @@
 //! 1. **Scope** – which process sent it (`scope.mode`, `apps`,
 //!    `exclude-apps`, or a PID restriction used by the tuner).
 //! 2. **Targets** – is the hostname (SNI / Host / QUIC SNI) in the target
-//!    lists, `all = true`, or auto-listed by the smart mode?
+//!    lists, `all = true`, or auto-listed by the smart mode? Failing that,
+//!    is the destination address in `targets.ips` / `targets.ip-lists`
+//!    ([`ipset`])? Exclusions by name always win.
 //! 3. **Escalation level** – auto mode keeps a per-host level into the rule's
 //!    chain `[strategy, fallback...]`, learned from feedback.
 //!
@@ -52,11 +54,13 @@ pub mod decay;
 pub mod filter;
 mod flows;
 mod hops;
+pub mod ipset;
 pub mod learned;
 pub mod psl;
 
 pub use decay::{DecayEvent, DecayRules, DecayState};
 pub use filter::KernelFilters;
+pub use ipset::IpSet;
 pub use learned::{LearnedEntry, LearnedStore};
 
 /// Errors from compiling a profile or persisting state.
@@ -66,6 +70,8 @@ pub enum PolicyError {
     Strategy { field: String, text: String, source: fastdpi_desync::StrategyError },
     #[error("host list '{name}': {message}")]
     HostList { name: String, message: String },
+    #[error("IP list '{name}': {message}")]
+    IpList { name: String, message: String },
     #[error("invalid profile: {0}")]
     Invalid(String),
     #[error("state file {path}: {message}")]
@@ -87,6 +93,8 @@ pub struct CompiledRule {
 pub struct CompiledProfile {
     pub profile: Profile,
     pub hosts: fastdpi_hostlist::HostFilter,
+    /// `targets.ips` and `targets.ip-lists`.
+    pub ips: IpSet,
     pub tls: CompiledRule,
     pub http: CompiledRule,
     /// QUIC strategy (only meaningful when action = desync).
@@ -98,7 +106,8 @@ pub struct CompiledProfile {
 impl CompiledProfile {
     /// Compiles `profile`: loads `targets.lists` (built-in names via
     /// fastdpi-hostlist, otherwise files via `paths.resolve_list`), inline
-    /// `domains` and `exclude`; parses every strategy (errors name the field,
+    /// `domains` and `exclude`, `ips` and `ip-lists` (files via
+    /// `paths.resolve_list`); parses every strategy (errors name the field,
     /// e.g. `tls.fallback[1]`).
     pub fn compile(profile: &Profile, paths: &Paths) -> Result<CompiledProfile, PolicyError> {
         let targets = &profile.targets;
@@ -112,6 +121,7 @@ impl CompiledProfile {
         let exclude: HostList = targets.exclude.iter().map(String::as_str).collect();
         Ok(CompiledProfile {
             hosts: HostFilter { all: targets.all, include, exclude },
+            ips: compile_ips(targets, paths)?,
             tls: compile_rule("tls", &profile.tls)?,
             http: compile_rule("http", &profile.http)?,
             quic_strategy: parse_strategy("quic.strategy", &profile.quic.strategy)?,
@@ -160,6 +170,24 @@ fn load_list(list: &mut HostList, name: &str, paths: &Paths) -> Result<(), Polic
     result.map(|_| ()).map_err(|e| PolicyError::HostList { name: name.to_string(), message: e.to_string() })
 }
 
+fn compile_ips(targets: &fastdpi_config::Targets, paths: &Paths) -> Result<IpSet, PolicyError> {
+    let mut ranges = Vec::new();
+    for (i, entry) in targets.ips.iter().enumerate() {
+        let range = entry.parse().map_err(|e| PolicyError::Invalid(format!("targets.ips[{i}]: {e}")))?;
+        ranges.push(range);
+    }
+    for name in &targets.ip_lists {
+        let path = paths.resolve_list(name);
+        let (list, stats) = ipset::load_list(&path)
+            .map_err(|e| PolicyError::IpList { name: name.clone(), message: format!("{}: {e}", path.display()) })?;
+        if stats.rejected > 0 {
+            tracing::warn!(list = %name, rejected = stats.rejected, "IP list has lines that are not addresses; skipped");
+        }
+        ranges.extend(list);
+    }
+    Ok(IpSet::from_ranges(ranges))
+}
+
 fn parse_strategy(field: &str, spec: &StrategySpec) -> Result<Arc<Strategy>, PolicyError> {
     spec.parse().map(Arc::new).map_err(|source| PolicyError::Strategy {
         field: field.to_string(),
@@ -200,7 +228,8 @@ pub enum PassReason {
     NotTargeted,
     /// Not targeted, but tracked so auto-hostlist can learn from failures.
     Observing,
-    /// No hostname could be extracted and targets are not `all`.
+    /// No hostname could be extracted, targets are not `all` and no IP set
+    /// covers the destination.
     NoHost,
     /// Protocol rule disabled or port not covered.
     RuleDisabled,
@@ -452,6 +481,8 @@ impl Policy {
     ///   escalates the host, the *new* level is used right away.
     /// * QUIC: action pass → Pass; block → Drop for targeted hosts (or all
     ///   when targets.all, also when SNI is unknown); desync → Desync.
+    /// * TLS, HTTP and QUIC destinations in the IP sets are targeted when the
+    ///   name is missing or matches no list (an excluded name still passes).
     /// * DiscordVoice/Stun: voice rule enabled + sub-flag + port + scope →
     ///   Desync(voice strategy).
     /// * DNS/Unknown → Pass (DNS is handled via [`Policy::dns_should_redirect`]).
@@ -700,9 +731,9 @@ impl Policy {
             return Decision::Pass(PassReason::RuleDisabled);
         }
         let Some(host) = host else {
-            // Without a name there is nothing to target or learn; only
-            // `targets.all` reaches such connections.
-            return if profile.hosts.all {
+            // Without a name there is nothing to learn; only `targets.all`
+            // and the IP sets reach such connections.
+            return if profile.hosts.all || profile.ips.contains(meta.flow.remote.ip()) {
                 strategy_decision(rule.chain[0].clone(), 0, None)
             } else {
                 Decision::Pass(PassReason::NoHost)
@@ -712,7 +743,8 @@ impl Policy {
             return Decision::Pass(PassReason::Excluded);
         }
         let p = &profile.profile;
-        let listed = profile.hosts.all || profile.hosts.include.matches(&host);
+        let listed =
+            profile.hosts.all || profile.hosts.include.matches(&host) || profile.ips.contains(meta.flow.remote.ip());
         if !listed && !p.targets.auto_hostlist && !self.is_auto_listed(&host) {
             return Decision::Pass(PassReason::NotTargeted);
         }
@@ -813,10 +845,11 @@ impl Policy {
         if !quic.enabled || quic.action == QuicAction::Pass || !quic.ports.contains(meta.flow.remote.port()) {
             return Decision::Pass(PassReason::RuleDisabled);
         }
+        let by_ip = || profile.ips.contains(meta.flow.remote.ip());
         let targeted = match &host {
             Some(h) if profile.hosts.exclude.matches(h) => return Decision::Pass(PassReason::Excluded),
-            Some(h) => profile.hosts.all || profile.hosts.include.matches(h) || self.is_auto_listed(h),
-            None => profile.hosts.all,
+            Some(h) => profile.hosts.all || profile.hosts.include.matches(h) || by_ip() || self.is_auto_listed(h),
+            None => profile.hosts.all || by_ip(),
         };
         if !targeted {
             return Decision::Pass(if host.is_some() { PassReason::NotTargeted } else { PassReason::NoHost });

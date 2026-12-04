@@ -52,6 +52,19 @@ fn http(host: &str) -> L7 {
     })
 }
 
+/// HTTP/1.0 style request without a Host header.
+fn http_without_host() -> L7 {
+    L7::Http(HttpRequestInfo {
+        method: "GET".into(),
+        uri_offset: 4,
+        host: None,
+        host_line_offset: None,
+        host_value_offset: None,
+        host_value_len: 0,
+        headers_end: None,
+    })
+}
+
 fn quic(host: Option<&str>) -> L7 {
     L7::Quic(QuicInitialInfo {
         version: fastdpi_proto::quic::QUIC_V1,
@@ -145,6 +158,94 @@ fn targets_all_reaches_hosts_without_a_name() {
     assert_eq!(strategy_of(&policy.decide(&m, &tls("anything.example"))), "split(1)");
     assert_eq!(strategy_of(&policy.decide(&m, &tls_without_sni())), "split(1)");
     assert_eq!(pass_reason(&policy.decide(&m, &tls("safe.blocked.test"))), PassReason::Excluded);
+}
+
+#[test]
+fn ip_sets_target_connections_without_a_usable_name() {
+    let mut p = base_profile();
+    p.targets.ips = vec!["198.51.100.0/24".into(), "2001:db8::/32".into()];
+    let policy = policy_with(p);
+    let now = Instant::now();
+    let to = |port: u16, remote: &str| meta(flow(port, remote), 1, now);
+
+    // No SNI: only the address can tell.
+    assert_eq!(strategy_of(&policy.decide(&to(1, "198.51.100.9:443"), &tls_without_sni())), "split(1)");
+    assert_eq!(strategy_of(&policy.decide(&to(2, "[2001:db8::7]:443"), &tls_without_sni())), "split(1)");
+    assert_eq!(pass_reason(&policy.decide(&to(3, "203.0.113.5:443"), &tls_without_sni())), PassReason::NoHost);
+
+    // A name that matches no list (an ECH outer SNI) on a listed address.
+    let d = policy.decide(&to(4, "198.51.100.9:443"), &tls("cloudflare-ech.com"));
+    assert!(matches!(&d, Decision::Desync { level: 0, host: Some(h), .. } if &**h == "cloudflare-ech.com"));
+    assert_eq!(
+        pass_reason(&policy.decide(&to(5, "203.0.113.5:443"), &tls("cloudflare-ech.com"))),
+        PassReason::Observing
+    );
+    // Exclusions keep priority.
+    assert_eq!(
+        pass_reason(&policy.decide(&to(6, "198.51.100.9:443"), &tls("safe.blocked.test"))),
+        PassReason::Excluded
+    );
+
+    // HTTP, with and without a Host header.
+    let http_strategy = Profile::default().http.strategy;
+    assert_eq!(strategy_of(&policy.decide(&to(7, "198.51.100.9:80"), &http("plain.example"))), http_strategy.as_str());
+    let no_host = http_without_host();
+    assert_eq!(strategy_of(&policy.decide(&to(8, "198.51.100.9:80"), &no_host)), http_strategy.as_str());
+    assert_eq!(pass_reason(&policy.decide(&to(9, "203.0.113.5:80"), &no_host)), PassReason::NoHost);
+
+    // QUIC: the SNI is often in a later Initial.
+    let udp = |remote: &str| PacketMeta {
+        flow: FlowKey { protocol: 17, ..flow(10, remote) },
+        tcp_seq: None,
+        ..to(10, remote)
+    };
+    assert!(matches!(policy.decide(&udp("198.51.100.9:443"), &quic(None)), Decision::Drop { host: None }));
+    assert!(matches!(policy.decide(&udp("[2001:db8::1]:443"), &quic(Some("unlisted.example"))), Decision::Drop { .. }));
+    assert_eq!(pass_reason(&policy.decide(&udp("203.0.113.5:443"), &quic(None))), PassReason::NoHost);
+    assert_eq!(
+        pass_reason(&policy.decide(&udp("198.51.100.9:443"), &quic(Some("safe.blocked.test")))),
+        PassReason::Excluded
+    );
+}
+
+#[test]
+fn hosts_reached_through_an_ip_set_still_learn() {
+    let mut p = base_profile();
+    p.targets.ips = vec!["198.51.100.0/24".into()];
+    let policy = policy_with(p);
+    let now = Instant::now();
+    for port in 1..=2 {
+        policy.decide(&meta(flow(port, "198.51.100.9:443"), 1, now), &tls("cloudflare-ech.com"));
+    }
+    let out = policy.tick(now + 6 * SECOND);
+    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
+    let d = policy.decide(&meta(flow(3, "198.51.100.9:443"), 1, now + 7 * SECOND), &tls("cloudflare-ech.com"));
+    assert_eq!(level_of(&d), Some(1));
+}
+
+#[test]
+fn ip_list_files() {
+    let dir = std::env::temp_dir().join(format!("fastdpi-policy-iplists-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("lists")).unwrap();
+    std::fs::write(dir.join("lists").join("voice.txt"), "# Discord media\n66.22.192.0/18\nbogus line\n").unwrap();
+    let paths = Paths::with_root(&dir);
+    let mut p = base_profile();
+    p.targets.ip_lists = vec!["voice".into()];
+    let compiled = CompiledProfile::compile(&p, &paths).unwrap();
+    assert!(compiled.ips.contains("66.22.200.1".parse().unwrap()));
+    assert!(!compiled.ips.contains("66.22.0.1".parse().unwrap()));
+
+    p.targets.ip_lists = vec!["missing".into()];
+    match CompiledProfile::compile(&p, &paths) {
+        Err(PolicyError::IpList { name, .. }) => assert_eq!(name, "missing"),
+        other => panic!("{other:?}"),
+    }
+    p.targets.ip_lists = vec![];
+    p.targets.ips = vec!["198.51.100.0/33".into()];
+    assert!(
+        matches!(CompiledProfile::compile(&p, &paths), Err(PolicyError::Invalid(m)) if m.contains("targets.ips[0]"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
