@@ -168,7 +168,7 @@ fn is_device_name(name: &str) -> bool {
 const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
 #[cfg(windows)]
-pub(crate) use imp::{Role, Rules, Security, evaluate_with};
+pub(crate) use imp::{Role, Rules, Security, evaluate_with, untrusted_owner};
 
 #[cfg(windows)]
 mod imp {
@@ -334,12 +334,8 @@ mod imp {
         rules: Rules<'_>,
     ) -> io::Result<Option<(String, Option<String>, &'static str)>> {
         let trusted = |sid: &str| is_trusted(sid) || rules.also_trusted.is_some_and(|t| t.eq_ignore_ascii_case(sid));
-        if owner.is_null() {
-            return Err(io::Error::other("the security descriptor names no owner"));
-        }
-        let owner_sid = sid_string(owner)?;
-        if !trusted(&owner_sid) {
-            return Ok(Some((owner_sid, account_name(owner), "owns")));
+        if let Some((sid, account)) = untrusted_owner(owner, rules.also_trusted)? {
+            return Ok(Some((sid, account, "owns")));
         }
         if dacl.is_null() {
             // No DACL at all: everyone has full access.
@@ -414,6 +410,22 @@ mod imp {
             }
         }
         Ok(None)
+    }
+
+    /// `(sid, account)` of `owner` unless it is SYSTEM, Administrators,
+    /// TrustedInstaller or `also_trusted`. An owner can always rewrite the
+    /// DACL, and owning an entry shows that its account could once create
+    /// it there.
+    pub(crate) fn untrusted_owner(
+        owner: PSID,
+        also_trusted: Option<&str>,
+    ) -> io::Result<Option<(String, Option<String>)>> {
+        if owner.is_null() {
+            return Err(io::Error::other("the security descriptor names no owner"));
+        }
+        let sid = sid_string(owner)?;
+        let trusted = is_trusted(&sid) || also_trusted.is_some_and(|t| t.eq_ignore_ascii_case(&sid));
+        Ok((!trusted).then(|| (sid, account_name(owner))))
     }
 
     /// Owner and DACL of a file or directory, freed on drop.
@@ -658,6 +670,21 @@ mod imp {
             // CREATOR OWNER becomes whoever creates the file: only
             // administrators can, in a protected folder.
             assert_eq!(exposure_with("O:BAD:P(A;OICIIO;GA;;;CO)", Role::Dir, both), None);
+        }
+
+        #[test]
+        fn owners_are_judged_on_their_own() {
+            let owner = |sddl: &str, also: Option<&str>| {
+                let descriptor = SecurityDescriptor::from_sddl(sddl).unwrap();
+                untrusted_owner(descriptor.owner().unwrap(), also).unwrap().map(|(sid, _)| sid)
+            };
+            let user = "S-1-5-21-1-2-3-1001";
+            for trusted in ["O:SY", "O:BA", &format!("O:{TI}")] {
+                assert_eq!(owner(trusted, None), None, "{trusted}");
+            }
+            assert_eq!(owner(&format!("O:{user}D:P(A;;FA;;;SY)"), None).as_deref(), Some(user));
+            assert_eq!(owner(&format!("O:{user}"), Some(user)), None);
+            assert_eq!(owner("O:BU", Some(user)).as_deref(), Some("S-1-5-32-545"));
         }
 
         #[test]

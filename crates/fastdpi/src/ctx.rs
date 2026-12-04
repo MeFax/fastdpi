@@ -92,19 +92,23 @@ impl Ctx {
         if !fastdpi_sys::admin::is_elevated() || self.home_explicit {
             return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
         }
-        // Only the root itself is created here: everything below it is
-        // created, or repaired, after the root has been taken over. Whatever
-        // is there already (a link, say) is for `secure` to judge.
-        if std::fs::symlink_metadata(root).is_err() {
-            std::fs::create_dir_all(root)
-                .with_context(|| format!("cannot create the data directory {}", root.display()))?;
-        }
+        // `secure` creates a missing root itself, with its final permissions
+        // from the start: one created here would inherit what
+        // %ProgramData% passes on, which lets every user add to it.
+        // Whatever is there already (a link, say) is for `secure` to judge.
         let secured = fastdpi_sys::datadir::secure(root, &crate::datadir::LAYOUT).map_err(|e| {
             Failure::new(format!("cannot secure the data directory {}: {e}", root.display())).hint(
                 "fastdpi runs with administrator rights and does not use a data directory that other accounts \
                  could have changed; fix what is named above (`fastdpi doctor` lists it)",
             )
         })?;
+        if secured.rebuilt {
+            crate::ui::warning(format!(
+                "rebuilt the data directory {} from new folders and files: another account owned part of it or \
+                 could change it, and handles opened there before no longer reach it",
+                root.display()
+            ));
+        }
         for link in &secured.removed_links {
             crate::ui::warning(format!(
                 "removed {} from the data directory: it was a link to somewhere else (what it pointed to was \

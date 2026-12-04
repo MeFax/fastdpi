@@ -7,19 +7,33 @@
 //! elevated run the directory, or anything in it, may have been made by a
 //! standard user. Two things keep that user out afterwards:
 //!
-//! * [`secure`] locks the tree down. It walks it without following any
-//!   link and, for every entry: removes junctions, symbolic links and mount
-//!   points (only the link: what it points to is never touched), removes
-//!   extra names of hard-linked files, refuses any other reparse point (a
-//!   cloud placeholder, say, whose contents a program supplies), and
-//!   writes the owner (Administrators) and an explicit DACL: SYSTEM and
-//!   Administrators full control, Users read for the public part, nobody
-//!   else at all for the private subdirectories (`state` and `logs`, which
-//!   name the hosts users connect to). Every file is then rewritten as a
-//!   new file, so handles opened while the user still had access (and
-//!   which a DACL change does not revoke) no longer reach anything in use.
-//!   The tree is audited again afterwards. A directory that is already
-//!   secure is left alone.
+//! * [`secure`] locks the tree down. Every entry ends up with Administrators
+//!   as owner and an explicit DACL: SYSTEM and Administrators full control,
+//!   Users read for the public part, nobody else at all for the private
+//!   subdirectories (`state` and `logs`, which name the hosts users connect
+//!   to). Junctions, symbolic links and mount points go (only the link:
+//!   what it points to is never touched), and so do extra names of
+//!   hard-linked files; any other reparse point (a cloud placeholder, say,
+//!   whose contents a program supplies) is refused.
+//!
+//!   Access is checked when a handle is opened, so a handle opened while
+//!   the user still had access keeps it after any change of permissions.
+//!   Every file is therefore rewritten as a new file, and when the tree
+//!   shows that another account could have held such a handle to a
+//!   *folder* (it owns an entry, a folder lets it change the folder, or an
+//!   entry cannot be checked at all), the whole tree is rebuilt instead of
+//!   repaired: new folders that nobody else could open from the moment they
+//!   exist, new files with the contents copied through handles that are
+//!   checked to lie inside the tree, then the old tree is renamed away, the
+//!   new one takes its name, and the old one is deleted. Windows refuses to
+//!   rename a folder while anything inside it is open, so that either
+//!   fails, and the lockdown with it, or leaves the old handles on the
+//!   renamed tree. Until it is in place, only administrators may open
+//!   anything in the new tree (a handle opened there would block the
+//!   rename in turn); if it cannot be put in place, the old tree is put
+//!   back. A missing root is created with its final permissions. The tree
+//!   is audited again afterwards. A directory that is already secure is
+//!   left alone.
 //!
 //! * [`DataRoot`] checks each file before it is used: inside the root by
 //!   its path, no link or other reparse point on the way, a single name,
@@ -62,8 +76,13 @@ pub struct Secured {
     pub removed_links: Vec<PathBuf>,
     /// Names of hard-linked files removed (the other names stay).
     pub removed_hard_links: Vec<PathBuf>,
-    /// Files rewritten so that older handles no longer reach them.
+    /// Files rewritten (or copied into a rebuilt tree) so that older handles
+    /// no longer reach them.
     pub refreshed: usize,
+    /// The whole tree was rebuilt as new folders and files (see the module
+    /// docs): another account owned part of it or could change a folder in
+    /// it.
+    pub rebuilt: bool,
 }
 
 /// Something that keeps the data directory from being trusted.
@@ -80,15 +99,17 @@ impl fmt::Display for Finding {
     }
 }
 
-/// Locks `root` (which must exist and be a real directory, reached without
-/// links) down for elevated use, as described in the module docs, creating
-/// the missing `layout.dirs`. Requires elevation; returns quickly, changing
-/// nothing, when [`audit`] finds nothing.
+/// Locks `root` (a real directory, reached without links; created when
+/// missing) down for elevated use, as described in the module docs,
+/// creating the missing `layout.dirs`. Requires elevation; returns quickly,
+/// changing nothing, when [`audit`] finds nothing. A rebuild renames the
+/// root within its parent, which must allow that.
 ///
 /// Fails rather than leave a directory that may not be trusted: when the
 /// root or a folder above it is a link, when an entry is a reparse point
-/// other than a link, when a file is held open by another program, or when
-/// the audit afterwards still finds a problem. No-op off Windows.
+/// other than a link, when a file is held open by another program (or,
+/// for a rebuild, anything in the tree is), or when the audit afterwards
+/// still finds a problem. No-op off Windows.
 pub fn secure(root: &Path, layout: &Layout<'_>) -> io::Result<Secured> {
     imp::secure(root, layout, &imp::Principals::administrators())
 }
@@ -204,25 +225,29 @@ fn outside(root: &Path, path: &Path) -> io::Error {
 #[cfg(windows)]
 mod imp {
     use super::{DataRoot, Finding, Layout, Secured, Want, outside};
-    use crate::fsacl::{Exposure, Role, Rules, Security, evaluate_with, link_above, writable_by_non_admins};
-    use crate::win::{SecurityDescriptor, enable_privileges};
+    use crate::fsacl::{
+        Exposure, Role, Rules, Security, evaluate_with, link_above, untrusted_owner, writable_by_non_admins,
+    };
+    use crate::win::{SecurityDescriptor, enable_privileges, wide};
     use std::ffi::OsStr;
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE};
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE};
     use windows_sys::Win32::Security::{
         DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SE_BACKUP_NAME,
         SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
-        VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW, READ_CONTROL,
+        SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
     };
 
     /// Open the object a path names, never what it may point to; directories
@@ -231,6 +256,10 @@ mod imp {
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     /// Rounds of lockdown before giving up on a tree someone keeps changing.
     const ATTEMPTS: usize = 3;
+    /// How often, and how far apart, renaming a tree is retried while
+    /// something in it is open.
+    const IN_USE_RETRIES: usize = 10;
+    const IN_USE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
     /// Who [`secure`] makes the owner, and who besides the administrators
     /// counts as trusted (tests running without elevation).
@@ -319,6 +348,16 @@ mod imp {
 
         fn protected(self) -> bool {
             matches!(self, Node::Root | Node::PrivateTop)
+        }
+
+        /// The same place in the tree for administrators only: what a
+        /// rebuilt tree has until it is in place.
+        fn staged(self) -> Node {
+            match self {
+                Node::Root | Node::PrivateTop => Node::PrivateTop,
+                Node::Dir { .. } => Node::Dir { private: true },
+                Node::File { .. } => Node::File { private: true },
+            }
         }
     }
 
@@ -491,29 +530,368 @@ mod imp {
     pub(super) fn secure(root: &Path, layout: &Layout<'_>, who: &Principals) -> io::Result<Secured> {
         let root = std::path::absolute(root)?;
         check_root_path(&root)?;
-        let mut findings = audit(&root, layout, who)?;
-        if findings.is_empty() {
-            return Ok(Secured::default());
+        // Owner changes, and access to whatever another account locked us
+        // out of (so the audit sees everything too); skipped silently when
+        // the token lacks them (tests).
+        let _privileges = enable_privileges(&[SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME])?;
+        let mut report = Secured { changed: create_root(&root, who)?, ..Secured::default() };
+        let mut survey = survey(&root, layout, who)?;
+        if survey.findings.is_empty() {
+            return Ok(report);
         }
-        for finding in &findings {
+        for finding in &survey.findings {
             tracing::debug!("data directory: {finding}");
         }
-        // Owner changes, and access to whatever another account locked us
-        // out of; skipped silently when the token lacks them (tests).
-        let _privileges = enable_privileges(&[SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME])?;
-        let mut report = Secured { changed: true, ..Secured::default() };
+        report.changed = true;
         for _ in 0..ATTEMPTS {
-            lock(&root, layout, who, &mut report)?;
-            refresh(&root, Node::Root, layout, who, &mut report)?;
-            findings = audit(&root, layout, who)?;
-            if findings.is_empty() {
+            if survey.compromised {
+                rebuild(&root, layout, who, &mut report)?;
+            } else {
+                lock(&root, layout, who, &mut report)?;
+                refresh(&root, Node::Root, layout, who, &mut report)?;
+            }
+            survey = self::survey(&root, layout, who)?;
+            if survey.findings.is_empty() {
                 return Ok(report);
             }
         }
+        let findings = &survey.findings;
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("cannot secure {}: {} (and {} more)", root.display(), findings[0], findings.len() - 1),
         ))
+    }
+
+    /// Creates `root` with its final descriptor when nothing is there yet
+    /// (true), so that it never exists with permissions inherited from its
+    /// parent (`%ProgramData%` lets every user add to what is created in it).
+    fn create_root(root: &Path, who: &Principals) -> io::Result<bool> {
+        match fs::symlink_metadata(root) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(with_path(root, "cannot inspect", e)),
+        }
+        if let Some(parent) = root.parent() {
+            fs::create_dir_all(parent).map_err(|e| with_path(parent, "cannot create", e))?;
+        }
+        match create_dir_with(root, Node::Root, who) {
+            Ok(()) => Ok(true),
+            // Someone else was quicker: judged like any existing root.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(with_path(root, "cannot create", e)),
+        }
+    }
+
+    /// Creates the directory `path` with the descriptor of `node`: given at
+    /// creation for the protected nodes, inherited from the (already
+    /// secure) parent for the others, then written exactly.
+    fn create_dir_with(path: &Path, node: Node, who: &Principals) -> io::Result<()> {
+        let descriptor = SecurityDescriptor::from_sddl(&node.sddl(who))?;
+        let attributes = descriptor.attributes();
+        let given = if node.protected() { &raw const attributes } else { ptr::null() };
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated; `given` is null or points at
+        // attributes whose descriptor outlives the call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), given) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let dir = open_no_follow(path, access, SHARE_ALL)?;
+        set_security(&dir, node, who)
+    }
+
+    // ------------------------------------------------------------------
+    // Rebuild
+    // ------------------------------------------------------------------
+
+    /// Replaces the tree at `root` with a copy made of new folders and files
+    /// (see the module docs). The copy is made next to the root, in its
+    /// parent, then swapped in by renaming.
+    fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report: &mut Secured) -> io::Result<()> {
+        let (Some(parent), Some(name)) = (root.parent(), root.file_name()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("cannot rebuild {}: it has no parent folder", root.display()),
+            ));
+        };
+        let root_final = {
+            let file = open_no_follow(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+                .map_err(|e| with_path(root, "cannot open", e))?;
+            let info = handle_info(&file)?;
+            if is_reparse(&info) {
+                return Err(if is_link(&file)? { link_error(root) } else { reparse_error(root) });
+            }
+            if !is_dir(&info) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a directory", root.display()),
+                ));
+            }
+            final_path(&file)?.to_lowercase()
+        };
+        tracing::info!(
+            "rebuilding the data directory {}: another account owns part of it or could change it",
+            root.display()
+        );
+
+        // Built for administrators only (see `Node::staged`): a handle that
+        // anyone else opened in it would keep it from being renamed.
+        let fresh = new_sibling(parent, name, "new", |path| create_dir_with(path, Node::Root.staged(), who))
+            .map_err(|e| with_path(root, "cannot make a new folder next to", e))?;
+        let mut copy = Secured::default();
+        let copied = copy_entries(root, &root_final, &fresh, Node::Root, layout, who, &mut copy).and_then(|()| {
+            for dir in layout.dirs {
+                let path = fresh.join(dir);
+                if fs::symlink_metadata(&path).is_err() {
+                    let node = Node::Root.child(OsStr::new(dir), true, layout);
+                    create_dir_with(&path, node.staged(), who).map_err(|e| with_path(&path, "cannot create", e))?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = copied {
+            let _ = fs::remove_dir_all(&fresh);
+            return Err(e);
+        }
+
+        let old = swap(&fresh, root, parent, name)?;
+        // In place, nobody else has anything open in it: now the public
+        // part may become readable.
+        lock(root, layout, who, &mut copy)?;
+        if let Err(e) = fs::remove_dir_all(&old) {
+            tracing::warn!("cannot delete the old data directory, now {}: {e}", old.display());
+        }
+        report.rebuilt = true;
+        report.removed_links.append(&mut copy.removed_links);
+        report.removed_hard_links.append(&mut copy.removed_hard_links);
+        report.refreshed += copy.refreshed;
+        Ok(())
+    }
+
+    /// Moves the tree at `root` aside and `fresh` into its place; returns
+    /// where the old tree went. On failure `fresh` is deleted and the old
+    /// tree is where it was (or, if even that fails, the error says where
+    /// both are).
+    fn swap(fresh: &Path, root: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
+        // Fails while anything in the old tree is open: Windows does not
+        // rename a folder then. A handle to the root itself that allows
+        // deletion follows it to its new name.
+        let old = match new_sibling(parent, name, "old", |path| retry_in_use(|| rename_no_replace(root, path))) {
+            Ok(old) => old,
+            Err(e) => {
+                let _ = fs::remove_dir_all(fresh);
+                return Err(in_use(root, e));
+            }
+        };
+        let Err(e) = place(fresh, root, parent, name) else { return Ok(old) };
+        // Put the old tree back: nothing is lost, nothing elevated uses it
+        // (this fails the lockdown), and the next start tries again.
+        let whereabouts = if rename_no_replace(&old, root).is_ok() {
+            let _ = fs::remove_dir_all(fresh);
+            String::new()
+        } else {
+            format!(" (it is {}, and the old one {})", fresh.display(), old.display())
+        };
+        Err(io::Error::new(
+            e.kind(),
+            format!("cannot put the rebuilt data directory in place of {}{whereabouts}: {e}", root.display()),
+        ))
+    }
+
+    /// Renames the new tree `fresh` to `root`. Between moving the old tree
+    /// away and this, anyone who may create folders in the parent can take
+    /// the name; whatever they put there is moved aside too, a few times.
+    fn place(fresh: &Path, root: &Path, parent: &Path, name: &OsStr) -> io::Result<()> {
+        let mut placed = retry_in_use(|| rename_no_replace(fresh, root));
+        for _ in 0..ATTEMPTS {
+            match &placed {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if let Ok(taken) = new_sibling(parent, name, "old", |path| rename_no_replace(root, path)) {
+                        tracing::warn!("moved {} out of the way of the rebuilt data directory", taken.display());
+                        let _ = fs::remove_dir_all(&taken);
+                    }
+                    placed = retry_in_use(|| rename_no_replace(fresh, root));
+                }
+                _ => break,
+            }
+        }
+        placed
+    }
+
+    /// Runs `op` again, for about a second, while it fails because
+    /// something is open (virus scanners open new files for a moment).
+    fn retry_in_use<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        for _ in 0..IN_USE_RETRIES {
+            match op() {
+                Err(e) if is_in_use(&e) => std::thread::sleep(IN_USE_DELAY),
+                result => return result,
+            }
+        }
+        op()
+    }
+
+    /// What renaming a folder fails with while something in it is open
+    /// (access denied), or while it is open without sharing deletion.
+    fn is_in_use(e: &io::Error) -> bool {
+        let code = e.raw_os_error();
+        code == Some(ERROR_ACCESS_DENIED as i32) || code == Some(ERROR_SHARING_VIOLATION as i32)
+    }
+
+    /// Makes `.<name>.fastdpi-<tag>-<pid>-<n>` in `parent` with `make`
+    /// (which must fail with `AlreadyExists` rather than reuse what is
+    /// there), trying the next `n` while names are taken.
+    fn new_sibling(
+        parent: &Path,
+        name: &OsStr,
+        tag: &str,
+        make: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
+        for n in 0..64 {
+            let path = sibling_name(parent, name, tag, n);
+            match make(&path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("too many folders are named like {}", name.display())))
+    }
+
+    fn sibling_name(parent: &Path, name: &OsStr, tag: &str, n: usize) -> PathBuf {
+        parent.join(format!(".{}.fastdpi-{tag}-{}-{n}", name.display(), std::process::id()))
+    }
+
+    /// Renames `from` to `to` (a full path on the same volume); fails with
+    /// `AlreadyExists` when something is at `to`, a folder included. A link
+    /// at `from` is renamed itself. Opened for backup, so the privileges
+    /// [`secure`] enables let it move a tree another account denies
+    /// administrators.
+    fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        let file = open_no_follow(from, DELETE | SYNCHRONIZE, SHARE_ALL)?;
+        let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+        let name_bytes = name.len() * size_of::<u16>();
+        let size = size_of::<FILE_RENAME_INFO>() + name_bytes;
+        // u64 units keep the structure (a handle inside) aligned; zeroed:
+        // no replacing, no root directory.
+        let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: the buffer is aligned for FILE_RENAME_INFO and holds it
+        // followed by room for `name`, which is written from `FileName` on.
+        unsafe {
+            (*info).FileNameLength = u32::try_from(name_bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
+            ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast::<u16>(), name.len());
+        }
+        // SAFETY: valid handle opened with DELETE; the buffer holds a
+        // FILE_RENAME_INFO of `size` bytes.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileRenameInfo,
+                buffer.as_ptr().cast(),
+                u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Why the old tree could not be renamed away.
+    fn in_use(root: &Path, err: io::Error) -> io::Error {
+        if !is_in_use(&err) {
+            return with_path(root, "cannot move away", err);
+        }
+        let user = if loaded_driver_inside(root) {
+            "the WinDivert driver loaded from it (unload it with `fastdpi driver unload`, or restart Windows, and try \
+             again)"
+        } else {
+            "another program (close it, or restart Windows, and try again)"
+        };
+        io::Error::new(
+            err.kind(),
+            format!(
+                "{} must be rebuilt because another account owns part of it or could change it, but it, or \
+                 something in it, is in use by {user}",
+                root.display()
+            ),
+        )
+    }
+
+    /// Copies the entries of `src` (a folder of the old tree whose final
+    /// path, lower-cased, is `src_final`) into the new folder `dst`, as new
+    /// folders and files with the staged descriptors of their nodes
+    /// ([`Node::staged`]). Links and extra names of hard-linked files are
+    /// left out, reported as removed.
+    ///
+    /// Every entry is opened without following links, for reading while
+    /// denying writers, and used only once its handle is shown to be at
+    /// `src_final\name`: whatever is renamed or swapped meanwhile, nothing
+    /// outside the tree is read. A folder stays open while its entries are
+    /// copied, which keeps it, and every folder above it, from being
+    /// renamed.
+    fn copy_entries(
+        src: &Path,
+        src_final: &str,
+        dst: &Path,
+        node: Node,
+        layout: &Layout<'_>,
+        who: &Principals,
+        report: &mut Secured,
+    ) -> io::Result<()> {
+        for (path, name) in entries(src)? {
+            let file = match open_no_follow(&path, GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_SHARE_READ) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(with_path(&path, "cannot read", e)),
+            };
+            let expected = format!("{src_final}\\{}", name.to_string_lossy().to_lowercase());
+            let actual = final_path(&file)?.to_lowercase();
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} leads to {actual}, outside the data directory", path.display()),
+                ));
+            }
+            let info = handle_info(&file)?;
+            if is_reparse(&info) {
+                if !is_link(&file)? {
+                    return Err(reparse_error(&path));
+                }
+                // The link stays with the old tree; its target is untouched.
+                tracing::warn!("left the link {} out of the rebuilt data directory", path.display());
+                report.removed_links.push(path);
+                continue;
+            }
+            let is_dir = is_dir(&info);
+            let child = node.child(&name, is_dir, layout);
+            let target = dst.join(&name);
+            if is_dir {
+                create_dir_with(&target, child.staged(), who).map_err(|e| with_path(&target, "cannot create", e))?;
+                copy_entries(&path, &expected, &target, child, layout, who, report)?;
+            } else if info.nNumberOfLinks > 1 {
+                tracing::warn!("left the hard link {} out of the rebuilt data directory", path.display());
+                report.removed_hard_links.push(path);
+            } else {
+                copy_file(file, &target, child.staged(), who).map_err(|e| with_path(&path, "cannot copy", e))?;
+                report.refreshed += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes what is left to read of `src` into the new file `target`, with
+    /// the descriptor of `node`.
+    fn copy_file(mut src: File, target: &Path, node: Node, who: &Principals) -> io::Result<()> {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(target)?;
+        io::copy(&mut src, &mut out)?;
+        out.sync_all()?;
+        set_security(&out, node, who)
     }
 
     /// One top-down pass: every directory is locked before its entries are
@@ -676,16 +1054,38 @@ mod imp {
         running && service::command_line(WINDIVERT_SERVICE).ok().flatten().is_some_and(|image| same_image(&image, path))
     }
 
-    /// Compares a driver service's image path (`\??\C:\...`, maybe quoted)
-    /// with a file path, ignoring case and the NT path prefixes.
+    /// True when the WinDivert driver service is running (or stopping) from
+    /// a file below `dir`.
+    fn loaded_driver_inside(dir: &Path) -> bool {
+        use crate::service::{self, ServiceState, WINDIVERT_SERVICE};
+        let running =
+            matches!(service::query(WINDIVERT_SERVICE), Ok(ServiceState::Running | ServiceState::StopPending));
+        running
+            && service::command_line(WINDIVERT_SERVICE).ok().flatten().is_some_and(|image| image_inside(&image, dir))
+    }
+
+    /// A path (or a driver service's image path, `\??\C:\...`, maybe
+    /// quoted) lower-cased, without NT path prefixes.
+    fn normalize_image(p: &str) -> String {
+        let p = p.trim().trim_matches('"').replace('/', "\\");
+        let p = p.strip_prefix(r"\??\").or_else(|| p.strip_prefix(r"\\?\")).unwrap_or(&p);
+        p.to_lowercase()
+    }
+
+    fn absolute_text(path: &Path) -> String {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
+    }
+
+    /// Compares a driver service's image path with a file path, ignoring
+    /// case and the NT path prefixes.
     fn same_image(image: &str, path: &Path) -> bool {
-        fn normalize(p: &str) -> String {
-            let p = p.trim().trim_matches('"').replace('/', "\\");
-            let p = p.strip_prefix(r"\??\").or_else(|| p.strip_prefix(r"\\?\")).unwrap_or(&p);
-            p.to_lowercase()
-        }
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        normalize(image) == normalize(&path.to_string_lossy())
+        normalize_image(image) == normalize_image(&absolute_text(path))
+    }
+
+    /// True when the driver image path lies below the folder `dir`.
+    fn image_inside(image: &str, dir: &Path) -> bool {
+        let dir = normalize_image(&absolute_text(dir));
+        normalize_image(image).strip_prefix(dir.trim_end_matches('\\')).is_some_and(|rest| rest.starts_with('\\'))
     }
 
     // ------------------------------------------------------------------
@@ -693,83 +1093,123 @@ mod imp {
     // ------------------------------------------------------------------
 
     pub(super) fn audit(root: &Path, layout: &Layout<'_>, who: &Principals) -> io::Result<Vec<Finding>> {
+        Ok(survey(root, layout, who)?.findings)
+    }
+
+    /// What a walk of the tree found.
+    #[derive(Debug, Default)]
+    struct Survey {
+        findings: Vec<Finding>,
+        /// Another account owns something in the tree, or may change a
+        /// folder of it (or the walk could not tell): it may hold handles
+        /// to folders opened back then, which no change of permissions
+        /// revokes, so the tree is rebuilt rather than repaired in place.
+        compromised: bool,
+    }
+
+    impl Survey {
+        fn found(&mut self, path: &Path, problem: String) {
+            self.findings.push(Finding { path: path.to_path_buf(), problem });
+        }
+
+        /// A finding that also says the tree cannot be repaired in place.
+        fn unknown(&mut self, path: &Path, problem: String) {
+            self.found(path, problem);
+            self.compromised = true;
+        }
+    }
+
+    fn survey(root: &Path, layout: &Layout<'_>, who: &Principals) -> io::Result<Survey> {
         let root = std::path::absolute(root)?;
-        let mut findings = Vec::new();
-        if inspect(&root, Node::Root, who, &mut findings) {
+        let mut survey = Survey::default();
+        if inspect(&root, Node::Root, who, &mut survey) {
             for dir in layout.dirs {
                 let path = root.join(dir);
                 if fs::symlink_metadata(&path).is_err() {
-                    findings.push(Finding { path, problem: "is missing".into() });
+                    survey.found(&path, "is missing".into());
                 }
             }
-            audit_entries(&root, Node::Root, layout, who, &mut findings);
+            survey_entries(&root, Node::Root, layout, who, &mut survey);
         }
-        Ok(findings)
+        Ok(survey)
     }
 
-    fn audit_entries(dir: &Path, node: Node, layout: &Layout<'_>, who: &Principals, findings: &mut Vec<Finding>) {
+    fn survey_entries(dir: &Path, node: Node, layout: &Layout<'_>, who: &Principals, survey: &mut Survey) {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
-            Err(e) => {
-                findings.push(Finding { path: dir.to_path_buf(), problem: format!("cannot be listed ({e})") });
-                return;
-            }
+            Err(e) => return survey.unknown(dir, format!("cannot be listed ({e})")),
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                findings.push(Finding { path: dir.to_path_buf(), problem: "cannot be listed".into() });
-                return;
+                return survey.unknown(dir, "cannot be listed".into());
             };
             let path = entry.path();
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
             let child = node.child(&entry.file_name(), is_dir, layout);
-            if inspect(&path, child, who, findings) && is_dir {
-                audit_entries(&path, child, layout, who, findings);
+            if inspect(&path, child, who, survey) && is_dir {
+                survey_entries(&path, child, layout, who, survey);
             }
         }
     }
 
     /// Records what is wrong with `path` itself; true when it is a plain
     /// directory or file (worth descending into, for a directory).
-    fn inspect(path: &Path, node: Node, who: &Principals, findings: &mut Vec<Finding>) -> bool {
-        let mut found = |problem: String| findings.push(Finding { path: path.to_path_buf(), problem });
+    fn inspect(path: &Path, node: Node, who: &Principals, survey: &mut Survey) -> bool {
         let file = match open_no_follow(path, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) {
             Ok(file) => file,
             Err(e) => {
-                found(format!("cannot be checked ({e})"));
+                survey.unknown(path, format!("cannot be checked ({e})"));
                 return false;
             }
         };
-        let info = match handle_info(&file) {
-            Ok(info) => info,
+        let (info, security) =
+            match handle_info(&file).and_then(|info| Ok((info, Security::of_handle(file.as_raw_handle())?))) {
+                Ok(both) => both,
+                Err(e) => {
+                    survey.unknown(path, format!("cannot be checked ({e})"));
+                    return false;
+                }
+            };
+        let is_dir = is_dir(&info);
+        // Signs of handles that the lockdown cannot take back: an owner
+        // that is not trusted (it could create the entry, or change its
+        // permissions), or a folder that lets others change it.
+        match untrusted_owner(security.owner, who.also_trusted.as_deref()) {
+            Ok(None) => {}
+            Ok(Some(_)) => survey.compromised = true,
             Err(e) => {
-                found(format!("cannot be checked ({e})"));
+                survey.unknown(path, format!("cannot be checked ({e})"));
                 return false;
             }
-        };
+        }
+        if is_dir && !is_reparse(&info) {
+            let changes = evaluate_with(security.owner, security.dacl, Role::Dir, who.rules(false, false));
+            if !matches!(changes, Ok(None)) {
+                survey.compromised = true;
+            }
+        }
         if is_reparse(&info) {
-            found(if is_link(&file).unwrap_or(false) {
-                "is a junction or symbolic link".into()
+            let what = if is_link(&file).unwrap_or(false) {
+                "is a junction or symbolic link"
             } else {
-                "is a reparse point of another kind".into()
-            });
+                "is a reparse point of another kind"
+            };
+            survey.found(path, what.into());
             return false;
         }
-        let is_dir = is_dir(&info);
         if node == Node::Root && !is_dir {
-            found("is not a directory".into());
+            survey.found(path, "is not a directory".into());
             return false;
         }
         if !is_dir && info.nNumberOfLinks > 1 {
-            found(format!("has {} names (hard links)", info.nNumberOfLinks));
+            survey.found(path, format!("has {} names (hard links)", info.nNumberOfLinks));
         }
-        let verdict = Security::of_handle(file.as_raw_handle()).and_then(|security| {
-            evaluate_with(security.owner, security.dacl, node.role(), who.rules(node.private(), is_dir))
-        });
-        match verdict {
+        match evaluate_with(security.owner, security.dacl, node.role(), who.rules(node.private(), is_dir)) {
             Ok(None) => {}
-            Ok(Some((sid, account, what))) => found(format!("is unsafe: {} {what} it", account.unwrap_or(sid))),
-            Err(e) => found(format!("cannot be checked ({e})")),
+            Ok(Some((sid, account, what))) => {
+                survey.found(path, format!("is unsafe: {} {what} it", account.unwrap_or(sid)));
+            }
+            Err(e) => survey.unknown(path, format!("cannot be checked ({e})")),
         }
         true
     }
@@ -896,11 +1336,15 @@ mod imp {
         use super::*;
         use crate::datadir::DataRoot;
         use std::process::Command;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
 
         const LAYOUT: Layout<'static> =
             Layout { dirs: &["profiles", "plugins", "lists", "state", "logs", "driver"], private: &["state", "logs"] };
 
-        /// A fresh directory under the temp folder, removed on drop.
+        /// A fresh directory under the temp folder, removed on drop. Only
+        /// SYSTEM, Administrators and the account running the tests may use
+        /// it, whatever the temp folder passes on (some grant other
+        /// accounts, which would make every tree look compromised).
         struct TempDir(PathBuf);
 
         impl TempDir {
@@ -914,8 +1358,65 @@ mod imp {
                 ));
                 let _ = fs::remove_dir_all(&dir);
                 fs::create_dir_all(&dir).unwrap();
+                set_dacl(&dir, &private_dacl(""));
                 TempDir(dir)
             }
+
+            /// The names in the folder (the root and anything left next to it).
+            fn names(&self) -> Vec<String> {
+                let mut names: Vec<String> = fs::read_dir(&self.0)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                names
+            }
+        }
+
+        /// A protected DACL for SYSTEM, Administrators and the account
+        /// running the tests, plus `extra` entries.
+        fn private_dacl(extra: &str) -> String {
+            let me = crate::admin::current_user_sid().unwrap();
+            format!("D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me}){extra}")
+        }
+
+        /// Writes the DACL of `path` (a file or folder, not below it).
+        fn set_dacl(path: &Path, sddl: &str) {
+            let file = open_no_follow(path, READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+            set_dacl_of(&file, sddl).unwrap();
+        }
+
+        fn set_dacl_of(file: &File, sddl: &str) -> io::Result<()> {
+            let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+            // SAFETY: valid handle opened with WRITE_DAC; the descriptor
+            // outlives the call.
+            let ok = unsafe {
+                SetKernelObjectSecurity(
+                    file.as_raw_handle(),
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    descriptor.as_ptr(),
+                )
+            };
+            if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        }
+
+        /// Lets everyone change the folder `path` itself, as a folder a
+        /// standard user created in `%ProgramData%` lets them.
+        fn expose(path: &Path) {
+            set_dacl(path, &private_dacl("(A;;FA;;;WD)"));
+        }
+
+        fn file_id(path: &Path) -> (u32, u32, u32) {
+            id_of(&open_no_follow(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap())
+        }
+
+        fn id_of(file: &File) -> (u32, u32, u32) {
+            let info = handle_info(file).unwrap();
+            (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
+        }
+
+        fn compromised(root: &Path) -> bool {
+            survey(root, &LAYOUT, &Principals::current_user()).unwrap().compromised
         }
 
         impl Drop for TempDir {
@@ -1165,6 +1666,11 @@ mod imp {
             assert!(same_image(r"\\?\c:\programdata\FASTDPI\driver\windivert64.sys", path));
             assert!(same_image(r#""C:\ProgramData\fastdpi\driver\WinDivert64.sys""#, path));
             assert!(!same_image(r"\??\C:\Users\x\WinDivert64.sys", path));
+            let root = Path::new(r"C:\ProgramData\fastdpi");
+            assert!(image_inside(r"\??\C:\ProgramData\fastdpi\driver\WinDivert64.sys", root));
+            assert!(image_inside(r"\??\c:\programdata\FASTDPI\WinDivert64.sys", Path::new(r"C:\ProgramData\fastdpi\")));
+            assert!(!image_inside(r"\??\C:\ProgramData\fastdpi-old\WinDivert64.sys", root));
+            assert!(!image_inside(r"\??\C:\ProgramData\fastdpi", root));
             // A file in a temporary folder is never the running driver.
             assert!(!is_loaded_driver_image(&std::env::temp_dir().join("WinDivert64.sys")));
         }
@@ -1201,6 +1707,197 @@ mod imp {
             let _writer = OpenOptions::new().write(true).share_mode(SHARE_ALL).open(&profile).unwrap();
             let err = secure_as_me(&root).unwrap_err();
             assert!(err.to_string().contains("in use"), "{err}");
+        }
+
+        #[test]
+        fn folders_others_could_change_are_rebuilt_and_old_handles_left_behind() {
+            let home = TempDir::new("rebuild");
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("profiles")).unwrap();
+            fs::create_dir_all(root.join("state")).unwrap();
+            fs::write(root.join("profiles").join("mine.toml"), b"extends = \"default\"\n").unwrap();
+            fs::write(root.join("state").join("learned.json"), b"{}").unwrap();
+            expose(&root);
+            // Opened while everyone could change the root and kept: access
+            // is checked at open, so no change of permissions revokes it.
+            let access = READ_CONTROL | WRITE_DAC | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES;
+            let old = open_no_follow(&root, access | SYNCHRONIZE, SHARE_ALL).unwrap();
+            assert!(compromised(&root));
+            assert!(audit_as_me(&root).iter().any(|f| f.path == root && f.problem.contains("Everyone")));
+
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.changed && report.rebuilt, "{report:?}");
+            assert_eq!(report.refreshed, 2);
+            assert_ne!(id_of(&old), file_id(&root), "the old handle reaches a folder no longer in use");
+            assert_eq!(fs::read(root.join("profiles").join("mine.toml")).unwrap(), b"extends = \"default\"\n");
+            assert_eq!(fs::read(root.join("state").join("learned.json")).unwrap(), b"{}");
+            assert_eq!(audit_as_me(&root), [], "secure afterwards");
+            assert!(!compromised(&root));
+            // Whatever the old handle still does, it does elsewhere.
+            let _ = set_dacl_of(&old, "D:(A;OICI;FA;;;WD)");
+            assert_eq!(audit_as_me(&root), []);
+            drop(old);
+            assert_eq!(home.names(), ["fastdpi"], "the old tree is gone, nothing is left next to it");
+            // Already secure: nothing to do.
+            assert_eq!(secure_as_me(&root).unwrap(), Secured::default());
+        }
+
+        #[test]
+        fn anything_open_in_a_tree_to_rebuild_stops_the_lockdown() {
+            let home = TempDir::new("rebuild-busy");
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("state")).unwrap();
+            fs::write(root.join("state").join("learned.json"), b"{}").unwrap();
+            expose(&root);
+            // A folder handle that could re-grant access later; it keeps
+            // the tree from being renamed away.
+            let held = open_no_follow(&root.join("state"), READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+            let err = secure_as_me(&root).unwrap_err();
+            assert!(err.to_string().contains("in use by another program"), "{err}");
+            assert!(err.to_string().contains("another account owns part of it or could change it"), "{err}");
+            // Nothing was changed, and nothing is left behind.
+            assert!(compromised(&root));
+            assert_eq!(fs::read(root.join("state").join("learned.json")).unwrap(), b"{}");
+            assert_eq!(home.names(), ["fastdpi"]);
+            drop(held);
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.rebuilt);
+            assert_eq!(audit_as_me(&root), []);
+        }
+
+        #[test]
+        fn files_others_could_change_are_rewritten_in_place() {
+            let home = TempDir::new("in-place");
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("lists")).unwrap();
+            let list = root.join("lists").join("mine.txt");
+            fs::write(&list, b"example.com\n").unwrap();
+            // Only the file: no folder could have been changed, so the
+            // tree is repaired where it is.
+            set_dacl(&list, &private_dacl("(A;;FA;;;WD)"));
+            let root_id = file_id(&root);
+            assert!(!audit_as_me(&root).is_empty());
+            assert!(!compromised(&root));
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.changed && !report.rebuilt, "{report:?}");
+            assert_eq!(file_id(&root), root_id);
+            assert_eq!(fs::read(&list).unwrap(), b"example.com\n");
+            assert_eq!(audit_as_me(&root), []);
+        }
+
+        #[test]
+        fn a_missing_root_is_created_locked_down() {
+            let home = TempDir::new("create");
+            // What is created in the parent lets everyone in, as anything a
+            // standard user may add to in %ProgramData% would.
+            set_dacl(&home.0, &private_dacl("(A;OICI;FA;;;WD)"));
+            let root = home.0.join("fastdpi");
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.changed && !report.rebuilt, "{report:?}");
+            assert!(root.join("state").is_dir() && root.join("profiles").is_dir());
+            assert_eq!(audit_as_me(&root), []);
+            assert_eq!(home.names(), ["fastdpi"]);
+        }
+
+        #[test]
+        fn names_taken_next_to_the_root_are_not_used() {
+            let home = TempDir::new("rebuild-names");
+            let root = home.0.join("fastdpi");
+            let elsewhere = home.0.join("elsewhere");
+            fs::create_dir_all(root.join("lists")).unwrap();
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::write(root.join("lists").join("mine.txt"), b"example.com\n").unwrap();
+            // Planted where the copy and the old tree would go first.
+            let new = sibling_name(&home.0, OsStr::new("fastdpi"), "new", 0);
+            let old = sibling_name(&home.0, OsStr::new("fastdpi"), "old", 0);
+            junction(&new, &elsewhere);
+            fs::create_dir(&old).unwrap();
+            expose(&root);
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.rebuilt);
+            assert!(fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing went through the planted link");
+            assert!(fs::symlink_metadata(&new).unwrap().file_type().is_symlink());
+            assert!(fs::read_dir(&old).unwrap().next().is_none());
+            assert_eq!(fs::read(root.join("lists").join("mine.txt")).unwrap(), b"example.com\n");
+            assert_eq!(audit_as_me(&root), []);
+            fs::remove_dir(&new).unwrap();
+        }
+
+        #[test]
+        fn links_and_hard_links_stay_out_of_a_rebuilt_tree() {
+            let home = TempDir::new("rebuild-links");
+            let root = home.0.join("fastdpi");
+            let elsewhere = home.0.join("attacker");
+            fs::create_dir_all(root.join("logs")).unwrap();
+            fs::create_dir_all(&elsewhere).unwrap();
+            fs::write(elsewhere.join("default.toml"), b"name = \"evil\"\n").unwrap();
+            junction(&root.join("profiles"), &elsewhere);
+            let outside = home.0.join("outside.log");
+            fs::write(&outside, b"keep me").unwrap();
+            fs::hard_link(&outside, root.join("logs").join("fastdpi.log")).unwrap();
+            expose(&root);
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.rebuilt);
+            assert_eq!(report.removed_links, [root.join("profiles")]);
+            assert_eq!(report.removed_hard_links, [root.join("logs").join("fastdpi.log")]);
+            assert!(!fs::symlink_metadata(root.join("profiles")).unwrap().file_type().is_symlink());
+            assert!(fs::read_dir(root.join("profiles")).unwrap().next().is_none());
+            assert!(!root.join("logs").join("fastdpi.log").exists());
+            assert_eq!(fs::read(elsewhere.join("default.toml")).unwrap(), b"name = \"evil\"\n");
+            assert_eq!(fs::read(&outside).unwrap(), b"keep me");
+            assert_eq!(audit_as_me(&root), []);
+        }
+
+        #[test]
+        fn copies_refuse_entries_found_elsewhere_than_expected() {
+            // What a folder swapped for a link mid-copy looks like: the
+            // entry's handle is not where the walk expects it.
+            let home = TempDir::new("copy-escape");
+            let src = home.0.join("src");
+            let dst = home.0.join("dst");
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(src.join("secret.txt"), b"x").unwrap();
+            let me = Principals::current_user();
+            let mut report = Secured::default();
+            let err = copy_entries(&src, r"\\?\c:\elsewhere", &dst, Node::Root, &LAYOUT, &me, &mut report).unwrap_err();
+            assert!(err.to_string().contains("outside the data directory"), "{err}");
+            assert!(!dst.join("secret.txt").exists());
+            // Where it is expected, it is copied.
+            let src_final = final_path(&open_no_follow(&src, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap()).unwrap();
+            fs::create_dir(src.join("profiles")).unwrap();
+            copy_entries(&src, &src_final.to_lowercase(), &dst, Node::Root, &LAYOUT, &me, &mut report).unwrap();
+            assert_eq!(fs::read(dst.join("secret.txt")).unwrap(), b"x");
+            assert_eq!(report.refreshed, 1);
+            // Nobody else may open what is copied until the tree is in
+            // place, not even the public part.
+            for (path, role) in [(dst.join("secret.txt"), Role::File), (dst.join("profiles"), Role::Dir)] {
+                let file = open_no_follow(&path, READ_CONTROL, SHARE_ALL).unwrap();
+                let security = Security::of_handle(file.as_raw_handle()).unwrap();
+                let others = evaluate_with(security.owner, security.dacl, role, me.rules(true, false)).unwrap();
+                assert_eq!(others, None, "{}", path.display());
+            }
+        }
+
+        #[test]
+        fn a_new_tree_that_cannot_be_put_in_place_gives_the_old_one_back() {
+            let home = TempDir::new("swap-back");
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("lists")).unwrap();
+            fs::write(root.join("lists").join("mine.txt"), b"example.com\n").unwrap();
+            let before = file_id(&root);
+            let fresh = home.0.join("fresh");
+            fs::create_dir_all(fresh.join("lists")).unwrap();
+            // Open inside the new tree, as a reader who got in early would
+            // be: it cannot be renamed.
+            let held = open_no_follow(&fresh.join("lists"), READ_CONTROL, SHARE_ALL).unwrap();
+            let err = swap(&fresh, &root, &home.0, OsStr::new("fastdpi")).unwrap_err();
+            assert!(err.to_string().contains("cannot put the rebuilt data directory in place"), "{err}");
+            assert!(!err.to_string().contains("the old one"), "the old tree was put back: {err}");
+            assert_eq!(file_id(&root), before);
+            assert_eq!(fs::read(root.join("lists").join("mine.txt")).unwrap(), b"example.com\n");
+            drop(held);
+            assert!(!home.names().iter().any(|n| n.contains("fastdpi-old")), "{:?}", home.names());
         }
     }
 }
