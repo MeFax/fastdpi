@@ -35,6 +35,17 @@ pub fn exe_name(pid: u32) -> Option<String> {
     })
 }
 
+/// Makes every later DLL load by name search System32 only
+/// (SetDefaultDllDirectories): never the executable's folder, the current
+/// directory or `PATH`, where another program could have planted a DLL for
+/// an elevated fastdpi to load. Loads by full path are unaffected. Call it
+/// first thing in `main`; the executable's static imports are resolved
+/// before that and are covered by its `/DEPENDENTLOADFLAG` link option.
+/// Returns false when it could not be applied (always off Windows).
+pub fn restrict_dll_search() -> bool {
+    imp::restrict_dll_search()
+}
+
 /// How long a failed lookup is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 
@@ -114,12 +125,19 @@ mod imp {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
 
     /// Longest path QueryFullProcessImageNameW can return (in UTF-16 units).
     const MAX_PATH_WIDE: usize = 32 * 1024;
+
+    pub(super) fn restrict_dll_search() -> bool {
+        // SAFETY: plain call with a valid flag; it only changes the
+        // process's default DLL search path.
+        unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0 }
+    }
 
     pub(super) fn list() -> Vec<ProcessEntry> {
         // SAFETY: plain call; the returned handle is taken over right away.
@@ -169,6 +187,10 @@ mod imp {
 mod imp {
     use super::ProcessEntry;
     use std::path::PathBuf;
+
+    pub(super) fn restrict_dll_search() -> bool {
+        false
+    }
 
     pub(super) fn list() -> Vec<ProcessEntry> {
         Vec::new()

@@ -22,6 +22,9 @@ use cli::Command;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Before anything can load a DLL by name: this process may run with
+    // administrator rights from a folder others can write.
+    fastdpi_sys::process::restrict_dll_search();
     let cli = match parse_cli(std::env::args_os().collect()) {
         Ok(cli) => cli,
         Err(Parse::GroupHelp(help)) => {
