@@ -21,6 +21,13 @@
 //! goes for the folder the files are installed into or removed from, so an
 //! elevated `driver install` never writes, and `driver remove` never
 //! deletes, through a link planted in the data directory.
+//!
+//! The DLL starts the `WinDivert` driver service that is already registered,
+//! whatever file it names (another program's WinDivert, another version),
+//! and only registers one for the `.sys` next to it when there is none. So
+//! before every `WinDivertOpen`, [`check_service`] requires the registered
+//! service to name the verified file next to the DLL, or another file that
+//! passes the same checks.
 
 use crate::Error;
 use sha2::{Digest, Sha256};
@@ -125,7 +132,164 @@ impl fmt::Display for Rejection {
 pub(crate) struct Pinned {
     /// Canonical path of the DLL.
     pub(crate) dll: PathBuf,
+    /// Canonical path of the driver file next to it.
+    pub(crate) sys: PathBuf,
     pub(crate) files: Vec<File>,
+}
+
+/// The WinDivert driver service as Windows has it registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceImage {
+    /// The image path the service control manager reports
+    /// (`\??\C:\…\WinDivert64.sys`).
+    pub registered: String,
+    /// The file that path names, when it can be told ([`image_file`]).
+    pub file: Option<PathBuf>,
+}
+
+/// The registered WinDivert driver service, `None` when there is none.
+pub fn service_image() -> io::Result<Option<ServiceImage>> {
+    #[cfg(windows)]
+    {
+        let Some(registered) = fastdpi_sys::service::command_line(fastdpi_sys::service::WINDIVERT_SERVICE)? else {
+            return Ok(None);
+        };
+        let file = image_file(&registered, &fastdpi_sys::install::windows_dir()?);
+        Ok(Some(ServiceImage { registered, file }))
+    }
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+/// The file a kernel driver service's image path names: `\??\C:\…` (and
+/// `\\?\`, `\DosDevices\`, `\GLOBAL??\`) as the drive path, `\SystemRoot\…`
+/// and relative paths (`System32\drivers\…`) below `windows`, the folder
+/// Windows runs from, as the kernel resolves them; quotes are removed.
+/// `None` for anything else, such as a device path
+/// (`\Device\HarddiskVolume3\…`).
+pub fn image_file(registered: &str, windows: &Path) -> Option<PathBuf> {
+    let text = registered.trim().trim_matches('"');
+    let strip = |prefix: &str| {
+        text.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(prefix)).map(|_| &text[prefix.len()..])
+    };
+    let on_a_drive = |path: &str| {
+        let bytes = path.as_bytes();
+        bytes.len() > 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
+    };
+    for prefix in [r"\??\", r"\\?\", r"\DosDevices\", r"\GLOBAL??\"] {
+        if let Some(rest) = strip(prefix) {
+            return on_a_drive(rest).then(|| PathBuf::from(rest));
+        }
+    }
+    if let Some(rest) = strip(r"\SystemRoot\") {
+        return (!rest.is_empty()).then(|| windows.join(rest));
+    }
+    if on_a_drive(text) {
+        return Some(PathBuf::from(text));
+    }
+    let relative = !text.is_empty() && !text.starts_with(['\\', '/']) && !text.contains(':');
+    relative.then(|| windows.join(text))
+}
+
+/// Why the registered WinDivert driver service is not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceProblem {
+    /// The service's image path, as registered.
+    pub image: String,
+    /// What is wrong with it.
+    pub reason: String,
+}
+
+impl fmt::Display for ServiceProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the WinDivert driver service is registered for {}, {}", self.image, self.reason)
+    }
+}
+
+/// Decides whether WinDivert may be opened while the driver service is
+/// registered as it is. `WinDivertOpen` starts an existing `WinDivert`
+/// service whatever file it names, a driver another program installed
+/// included; only a missing service is created from the verified
+/// `pinned_sys` next to the DLL. So the service must name `pinned_sys`
+/// itself, or a file that passes the same checks under `trust`: the pinned
+/// release's hash, no link on the way, and, with [`Trust::Protected`],
+/// nobody but administrators able to change it (a driver that is already
+/// loaded included: it was loaded from that file).
+///
+/// Returns that other file held open without write or delete sharing, to
+/// be kept until WinDivert is open, so the file the service loads is the
+/// one checked.
+pub fn check_service(pinned_sys: &Path, trust: Trust) -> Result<Option<File>, ServiceProblem> {
+    match service_image() {
+        Ok(None) => Ok(None),
+        Ok(Some(image)) => judge_service(&image, pinned_sys, trust, SYS_SHA256),
+        Err(e) => Err(ServiceProblem {
+            image: fastdpi_sys::service::WINDIVERT_SERVICE.into(),
+            reason: format!("whose configuration cannot be read ({e})"),
+        }),
+    }
+}
+
+/// [`check_service`] for `image`, with the expected hash as a parameter.
+fn judge_service(
+    image: &ServiceImage,
+    pinned_sys: &Path,
+    trust: Trust,
+    expected: &str,
+) -> Result<Option<File>, ServiceProblem> {
+    let problem = |reason: String| ServiceProblem { image: image.registered.clone(), reason };
+    let Some(file) = &image.file else {
+        return Err(problem("a path fastdpi cannot check".into()));
+    };
+    let same = |a: &Path, b: &Path| {
+        let text =
+            |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+        text(a) == text(b)
+    };
+    if same(file, pinned_sys) {
+        return Ok(None); // Checked, and held open, with the DLL.
+    }
+    verify_driver_file(file, trust, expected).map(Some).map_err(|rejection| {
+        problem(match rejection {
+            Rejection::Missing => "a file that does not exist".into(),
+            Rejection::Mismatch { .. } => {
+                format!("which is not the WinDivert {WINDIVERT_VERSION} driver fastdpi verifies (another program's?)")
+            }
+            other => format!("which fastdpi will not use: {other}"),
+        })
+    })
+}
+
+/// Checks one driver file the way [`pin`] checks the files of a directory.
+fn verify_driver_file(path: &Path, trust: Trust, expected: &str) -> Result<File, Rejection> {
+    match fastdpi_sys::fsacl::link_above(path) {
+        Ok(None) => {}
+        Ok(Some(link)) => return Err(Rejection::Link(link)),
+        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
+    }
+    match fastdpi_sys::fsacl::is_reparse_point(path) {
+        Ok(false) => {}
+        Ok(true) => return Err(Rejection::Link(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
+        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
+    }
+    let file = open_locked(path).map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
+    if trust == Trust::Protected {
+        match fastdpi_sys::fsacl::writable_by_non_admins(path) {
+            Ok(None) => {}
+            Ok(Some(exposure)) => return Err(Rejection::Exposed(exposure.to_string())),
+            Err(e) => return Err(Rejection::Unreadable(e.to_string())),
+        }
+    }
+    let mut data = Vec::new();
+    (&file)
+        .take(MAX_ENTRY_SIZE + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
+    if sha256_hex(&data) != expected {
+        return Err(Rejection::Mismatch { file: SYS_NAME });
+    }
+    Ok(file)
 }
 
 /// Checks `dir` for `trust` and keeps the files open (see [`Pinned`]).
@@ -169,7 +333,7 @@ fn pin_against(dir: &Path, trust: Trust, expected: &[(&'static str, &str)]) -> R
         }
         files.push(file);
     }
-    Ok(Pinned { dll: dir.join(DLL_NAME), files })
+    Ok(Pinned { dll: dir.join(DLL_NAME), sys: dir.join(SYS_NAME), files })
 }
 
 /// Opens `path` for reading while sharing read access only: nobody can
@@ -246,13 +410,15 @@ pub fn verify_files(dir: &Path) -> Result<(), DriverError> {
 /// Removes the driver files from `dir` (the service must be stopped).
 pub fn remove_files(dir: &Path) -> Result<(), DriverError> {
     refuse_link(dir)?;
+    let folder = match fastdpi_sys::datadir::DataRoot::open(dir, &[], false) {
+        Ok(folder) => folder,
+        Err(_) if !dir.exists() => return Ok(()),
+        Err(source) => return Err(DriverError::Io { path: dir.to_path_buf(), source }),
+    };
     for name in [DLL_NAME, SYS_NAME] {
         let path = dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(DriverError::Io { path, source }),
-        }
+        // Through a checked handle: a link put there is deleted itself.
+        folder.remove(&path).map_err(|source| DriverError::Io { path, source })?;
     }
     Ok(())
 }
@@ -354,28 +520,18 @@ fn read_x64_entry(archive: &mut zip::ZipArchive<io::Cursor<&[u8]>>, name: &str) 
     Ok(data)
 }
 
-/// Writes every file under a temporary name first and renames afterwards,
-/// so a failure while writing never leaves a truncated driver file behind.
+/// Writes every file atomically, so a failure never leaves a truncated
+/// driver file behind, and without following links: through
+/// [`fastdpi_sys::datadir::DataRoot::write`] (a new file with a random
+/// name, renamed over the old one through checked handles), since an
+/// elevated install may write into a folder that another account could
+/// still change.
 fn write_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), DriverError> {
-    let temp_path = |name: &str| dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let cleanup = || {
-        for (name, _) in files {
-            let _ = fs::remove_file(temp_path(name));
-        }
-    };
+    let folder = fastdpi_sys::datadir::DataRoot::open(dir, &[], false)
+        .map_err(|source| DriverError::Io { path: dir.to_path_buf(), source })?;
     for (name, data) in files {
-        let path = temp_path(name);
-        if let Err(source) = fs::write(&path, data) {
-            cleanup();
-            return Err(DriverError::Io { path, source });
-        }
-    }
-    for (name, _) in files {
         let path = dir.join(name);
-        if let Err(source) = fs::rename(temp_path(name), &path) {
-            cleanup();
-            return Err(DriverError::Io { path, source });
-        }
+        folder.write(&path, data).map_err(|source| DriverError::Io { path, source })?;
     }
     Ok(())
 }
@@ -617,6 +773,100 @@ mod tests {
         assert!(matches!(remove_files(&link), Err(DriverError::Io { .. })));
         assert!(real.join(DLL_NAME).exists());
         let _ = fs::remove_dir(&link);
+    }
+
+    #[test]
+    fn service_image_paths_are_resolved_as_the_kernel_does() {
+        let windows = Path::new(r"C:\Windows");
+        let file = |registered: &str| image_file(registered, windows);
+        for (registered, expected) in [
+            (r"\??\C:\ProgramData\fastdpi\driver\WinDivert64.sys", r"C:\ProgramData\fastdpi\driver\WinDivert64.sys"),
+            (r#""\??\D:\Tools\x64\WinDivert64.sys""#, r"D:\Tools\x64\WinDivert64.sys"),
+            (r"\\?\C:\a\WinDivert64.sys", r"C:\a\WinDivert64.sys"),
+            (r"\DosDevices\C:\a\WinDivert64.sys", r"C:\a\WinDivert64.sys"),
+            (r"\systemroot\System32\drivers\WinDivert64.sys", r"C:\Windows\System32\drivers\WinDivert64.sys"),
+            (r"System32\drivers\WinDivert64.sys", r"C:\Windows\System32\drivers\WinDivert64.sys"),
+            (r"C:\a\WinDivert64.sys", r"C:\a\WinDivert64.sys"),
+        ] {
+            assert_eq!(file(registered).as_deref(), Some(Path::new(expected)), "{registered}");
+        }
+        for registered in [
+            r"\Device\HarddiskVolume3\a\WinDivert64.sys",
+            r"\??\UNC\server\share\WinDivert64.sys",
+            r"\??\",
+            r"\SystemRoot\",
+            r"\\server\share\WinDivert64.sys",
+            "",
+        ] {
+            assert_eq!(file(registered), None, "{registered}");
+        }
+    }
+
+    #[test]
+    fn a_driver_service_for_another_file_is_only_used_when_that_file_checks_out() {
+        let dir = TempDir::new();
+        let pinned = dir.0.join("pinned").join(SYS_NAME);
+        let other = dir.0.join("other").join(SYS_NAME);
+        for (path, data) in [(&pinned, &b"x64 sys"[..]), (&other, b"x64 sys")] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        let expected = sha256_hex(b"x64 sys");
+        let image = |path: &Path| {
+            let registered = format!(r"\??\{}", path.display());
+            ServiceImage { file: image_file(&registered, Path::new(r"C:\Windows")), registered }
+        };
+        let judge = |path: &Path, trust| judge_service(&image(path), &pinned, trust, &expected);
+
+        // The verified file next to the DLL: nothing more to check.
+        assert!(judge(&pinned, Trust::Verified).unwrap().is_none());
+        // A genuine copy elsewhere is fine, and stays as checked while held.
+        let held = judge(&other, Trust::Verified).unwrap().expect("held open");
+        assert!(fs::write(&other, b"swapped").is_err(), "nobody can change it while it is held");
+        drop(held);
+        // Not for an elevated engine when other accounts could change it
+        // (the temp folder belongs to the user running the tests).
+        let err = judge(&other, Trust::Protected).unwrap_err();
+        assert!(err.reason.contains("not limited to administrators"), "{err}");
+        // Another driver, or none at all, is never started.
+        fs::write(&other, b"another WinDivert version").unwrap();
+        let err = judge(&other, Trust::Verified).unwrap_err();
+        assert!(err.to_string().contains(&format!("not the WinDivert {WINDIVERT_VERSION} driver")), "{err}");
+        assert!(err.to_string().contains(&other.display().to_string()), "{err}");
+        let err = judge(&dir.0.join("missing").join(SYS_NAME), Trust::Verified).unwrap_err();
+        assert!(err.reason.contains("does not exist"), "{err}");
+        let device = ServiceImage { registered: r"\Device\HarddiskVolume9\WinDivert64.sys".into(), file: None };
+        let err = judge_service(&device, &pinned, Trust::Verified, &expected).unwrap_err();
+        assert!(err.reason.contains("cannot check"), "{err}");
+        // The message tells the user what to do.
+        let text = crate::Error::ForeignDriver { problem: err }.to_string();
+        assert!(text.contains("fastdpi driver remove"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_driver_service_reached_through_a_link_is_refused() {
+        let dir = TempDir::new();
+        let real = dir.0.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join(SYS_NAME), b"x64 sys").unwrap();
+        let link = dir.0.join("link");
+        junction(&link, &real);
+        let registered = format!(r"\??\{}", link.join(SYS_NAME).display());
+        let image = ServiceImage { file: image_file(&registered, Path::new(r"C:\Windows")), registered };
+        let err = judge_service(&image, &dir.0.join(SYS_NAME), Trust::Verified, &sha256_hex(b"x64 sys")).unwrap_err();
+        assert!(err.reason.contains("link"), "{err}");
+        let _ = fs::remove_dir(&link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_registered_driver_service_can_be_read() {
+        // Whatever this machine has registered, reading it works and a
+        // registered image resolves to a file path.
+        if let Some(image) = service_image().unwrap() {
+            assert!(image.file.is_some(), "{image:?}");
+        }
     }
 
     #[test]

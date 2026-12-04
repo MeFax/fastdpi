@@ -112,6 +112,10 @@ rights, so keep it where only administrators can change it:
 - The engine loads `WinDivert.dll` and `WinDivert64.sys` only
   if they match the pinned SHA-256 hashes and sit in a folder non-administrators
   cannot change; copies next to the executable in a user folder are ignored.
+  WinDivert starts a driver service that is already registered, whatever file
+  it names, so the engine only opens it when that service names such a file;
+  one another program registered is refused (`fastdpi driver remove` clears
+  it).
 - `--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
   you choose. Elevated commands treat it like the default one: they lock it
   down (or rebuild it) before they use it, so afterwards your own account

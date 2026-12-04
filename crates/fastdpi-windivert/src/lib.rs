@@ -9,7 +9,9 @@
 //! Nothing is loaded unverified: both files must match the hashes pinned in
 //! [`driver`], and an elevated process only loads them from a folder that
 //! non-administrators cannot change ([`driver::Trust`]). See
-//! [`WinDivert::load`].
+//! [`WinDivert::load`]. Nor is a driver service registered for any other
+//! file started: [`WinDivert::open`] checks it first
+//! ([`driver::check_service`]).
 //!
 //! On non-Windows targets everything compiles and [`WinDivert::load`] returns
 //! [`Error::Unsupported`].
@@ -380,6 +382,13 @@ pub enum Error {
     Filter { message: String, pos: u32 },
     #[error("WinDivertOpen failed (code {code}): {hint}")]
     Open { code: u32, hint: String },
+    /// The registered driver service names a file other than the verified
+    /// driver, which `WinDivertOpen` would start ([`driver::check_service`]).
+    #[error(
+        "{problem}; close the program that installed it (GoodbyeDPI, zapret, ...) and run `fastdpi driver remove`, \
+         or restart Windows"
+    )]
+    ForeignDriver { problem: driver::ServiceProblem },
     #[error("{op} failed (code {code})")]
     Io { op: &'static str, code: u32 },
     /// The handle was shut down / closed (ERROR_NO_DATA after shutdown).
@@ -489,6 +498,11 @@ pub struct WinDivert {
     /// sharing for as long as the DLL is loaded (the DLL installs the kernel
     /// driver from the `.sys` file on the first `WinDivertOpen`).
     _pinned: Vec<std::fs::File>,
+    /// The verified driver file (canonical path).
+    sys: PathBuf,
+    /// How far files were trusted when they were loaded, for the driver
+    /// service's file too.
+    trust: driver::Trust,
 }
 
 impl std::fmt::Debug for WinDivert {
@@ -528,7 +542,7 @@ impl WinDivert {
         let mut searched = Vec::new();
         for dir in Self::search_dirs(extra) {
             match driver::pin(&dir, trust) {
-                Ok(pinned) => return Self::load_pinned(pinned),
+                Ok(pinned) => return Self::load_pinned(pinned, trust),
                 Err(rejection) => {
                     if rejection != driver::Rejection::Missing {
                         tracing::warn!("not loading WinDivert from {}: {rejection}", dir.display());
@@ -546,8 +560,9 @@ impl WinDivert {
         if !cfg!(windows) {
             return Err(Error::Unsupported);
         }
-        match driver::pin(dir, driver::Trust::current()) {
-            Ok(pinned) => Self::load_pinned(pinned),
+        let trust = driver::Trust::current();
+        match driver::pin(dir, trust) {
+            Ok(pinned) => Self::load_pinned(pinned, trust),
             Err(driver::Rejection::Missing) => Err(Error::LibraryNotFound { searched: dir.display().to_string() }),
             Err(rejection) => Err(Error::Untrusted { dir: dir.display().to_string(), reason: rejection.to_string() }),
         }
@@ -555,9 +570,9 @@ impl WinDivert {
 
     /// Maps the checked DLL by its canonical, absolute path (no search) and
     /// keeps the files pinned.
-    fn load_pinned(pinned: driver::Pinned) -> Result<Arc<WinDivert>, Error> {
+    fn load_pinned(pinned: driver::Pinned, trust: driver::Trust) -> Result<Arc<WinDivert>, Error> {
         let api = ffi::Api::load(&pinned.dll)?;
-        Ok(Arc::new(WinDivert { api, path: pinned.dll, _pinned: pinned.files }))
+        Ok(Arc::new(WinDivert { api, path: pinned.dll, _pinned: pinned.files, sys: pinned.sys, trust }))
     }
 
     /// Path of the loaded DLL.
@@ -590,8 +605,10 @@ impl WinDivert {
 
     /// Opens a handle.
     ///
-    /// Invalid filters are reported as [`Error::Filter`], everything else
-    /// as [`Error::Open`] with a hint ([`Error::open_hint`]).
+    /// Invalid filters are reported as [`Error::Filter`], a driver service
+    /// registered for a file other than the verified driver as
+    /// [`Error::ForeignDriver`], everything else as [`Error::Open`] with a
+    /// hint ([`Error::open_hint`]).
     pub fn open(
         self: &Arc<Self>,
         filter: &str,
@@ -601,6 +618,10 @@ impl WinDivert {
     ) -> Result<Handle, Error> {
         validate_open(layer, priority, flags)?;
         let filter_c = filter_cstring(filter)?;
+        // Held until the service has started from it (if it is not the
+        // pinned file itself).
+        let _driver =
+            driver::check_service(&self.sys, self.trust).map_err(|problem| Error::ForeignDriver { problem })?;
         // SAFETY: `filter_c` is NUL-terminated; layer, priority and flags
         // were validated above.
         let raw = unsafe { (self.api.open)(filter_c.as_ptr(), layer as u32, priority, flags.0) };

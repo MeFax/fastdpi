@@ -58,6 +58,18 @@ pub struct DriverStatus {
     /// The first directory that has files the engine would refuse.
     pub rejected: Option<Rejected>,
     pub service: String,
+    /// The file the driver service is registered for, when there is one.
+    pub service_image: Option<ServiceImage>,
+}
+
+#[derive(Serialize)]
+pub struct ServiceImage {
+    /// As Windows reports it (`\??\C:\…`).
+    pub registered: String,
+    /// Why the engine would refuse to open WinDivert while it is
+    /// registered so (absent when it is the verified driver).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -91,7 +103,18 @@ pub fn driver_status(ctx: &Ctx) -> DriverStatus {
         Ok(state) => service_state_name(state),
         Err(e) => format!("unknown ({e})"),
     };
-    DriverStatus { pinned_version: driver::WINDIVERT_VERSION, search, located, rejected, service }
+    // What the engine checks before it opens WinDivert, against the files
+    // it would load.
+    let pinned_sys = located.as_deref().unwrap_or(&driver_dir).join(driver::SYS_NAME);
+    let service_image = match driver::service_image() {
+        Ok(None) => None,
+        Ok(Some(image)) => Some(ServiceImage {
+            problem: driver::check_service(&pinned_sys, driver::Trust::Protected).err().map(|p| p.to_string()),
+            registered: image.registered,
+        }),
+        Err(e) => Some(ServiceImage { registered: "?".into(), problem: Some(format!("cannot be read: {e}")) }),
+    };
+    DriverStatus { pinned_version: driver::WINDIVERT_VERSION, search, located, rejected, service, service_image }
 }
 
 fn status(ctx: &Ctx) -> anyhow::Result<u8> {
@@ -136,6 +159,16 @@ fn status(ctx: &Ctx) -> anyhow::Result<u8> {
     }
     let tone = if status.service == "running" { Tone::Ok } else { Tone::Info };
     println!("{} kernel driver service: {}", p.mark(tone), p.tone(tone, &status.service));
+    if let Some(image) = &status.service_image {
+        println!("  {}", p.dim(format!("registered for {}", image.registered)));
+        if let Some(problem) = &image.problem {
+            println!("{} the engine will not open WinDivert: {problem}", p.mark(Tone::Warn));
+            ui::tip(
+                "close the program that registered it (GoodbyeDPI, zapret, ...), then `fastdpi driver remove` \
+                 (elevated) removes the registration",
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -182,12 +215,17 @@ fn unload(ctx: &Ctx) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+/// Removes the driver files from the data directory and the driver
+/// service's registration, which may name another program's driver that
+/// the engine refuses to start ([`driver::check_service`]).
 fn remove(ctx: &Ctx) -> anyhow::Result<u8> {
     require_admin("remove the WinDivert driver")?;
     ctx.prepare_data_dir()?;
     let dir = ctx.paths.driver_dir();
-    if !dir.join(driver::DLL_NAME).exists() && !dir.join(driver::SYS_NAME).exists() {
-        ui::note(format!("no driver files in {}", dir.display()));
+    let files = dir.join(driver::DLL_NAME).exists() || dir.join(driver::SYS_NAME).exists();
+    let registered = service::query(WINDIVERT_SERVICE)? != ServiceState::NotInstalled;
+    if !files && !registered {
+        ui::note(format!("no driver files in {}, and no driver service", dir.display()));
         return Ok(0);
     }
     // A running engine keeps WinDivert.dll loaded, so the files cannot go.
@@ -196,8 +234,20 @@ fn remove(ctx: &Ctx) -> anyhow::Result<u8> {
             .hint("stop it first with `fastdpi stop` (or `fastdpi service stop`)")
             .into());
     }
-    service::stop(WINDIVERT_SERVICE, SERVICE_TIMEOUT)
-        .map_err(|e| Failure::new(format!("cannot stop the WinDivert driver: {e}")))?;
+    service::stop(WINDIVERT_SERVICE, SERVICE_TIMEOUT).map_err(|e| {
+        Failure::new(format!("cannot stop the WinDivert driver: {e}"))
+            .hint("close other programs that use WinDivert (GoodbyeDPI, zapret, ...)")
+    })?;
+    if registered {
+        match service::delete(WINDIVERT_SERVICE) {
+            Ok(()) => ui::success("removed the WinDivert driver service registration"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Failure::new(format!("cannot remove the WinDivert driver service: {e}")).into()),
+        }
+    }
+    if !files {
+        return Ok(0);
+    }
     driver::remove_files(&dir).map_err(driver_error)?;
     ui::success(format!("removed the driver files from {}", dir.display()));
     if let Some(other) = driver::locate(Some(&dir), driver::Trust::Protected) {

@@ -396,10 +396,10 @@ verified). Downloads honour `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`.
 
 | Command | What it does |
 |---|---|
-| `driver status` | Searched folders, the one in use, the kernel service state (any user) |
+| `driver status` | Searched folders, the one in use, the kernel service state and the file it is registered for (any user) |
 | `driver install [--from-zip ZIP]` | Download or extract, and verify, into `<data dir>\driver` (elevated) |
 | `driver unload` | Stop the kernel driver; a running engine is turned off first (elevated) |
-| `driver remove` | Delete the files; refused while the engine runs (elevated) |
+| `driver remove` | Delete the files and the driver service's registration; refused while the engine runs (elevated) |
 
 If the engine cannot open WinDivert, the error reads
 `WinDivertOpen failed (code N): hint`:
@@ -417,6 +417,18 @@ If the engine cannot open WinDivert, the error reads
 
 `driver unload` fails with `cannot stop the WinDivert driver` while another
 program (GoodbyeDPI, zapret, ...) holds the driver.
+
+`WinDivertOpen` starts a `WinDivert` driver service that is already
+registered, whatever file it names, so the engine checks the registration
+before it opens WinDivert. It must name the verified `WinDivert64.sys` next
+to the `WinDivert.dll` in use, or another file with the pinned hash in a
+folder only administrators can change; otherwise nothing is opened:
+`the WinDivert driver service is registered for X, which is not the
+WinDivert 2.2.2 driver fastdpi verifies (another program's?); close the
+program that installed it (GoodbyeDPI, zapret, ...) and run `fastdpi
+driver remove`, or restart Windows`. `driver status` and `doctor` show the
+same. The driver fastdpi loaded itself stays usable after the engine stops:
+the service then still names `<data dir>\driver\WinDivert64.sys`.
 
 ## Anti-cheat and games
 

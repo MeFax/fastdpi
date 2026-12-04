@@ -80,7 +80,18 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
             "not installed" => "WinDivert kernel driver not installed yet (installed on first start)".to_string(),
             other => format!("WinDivert kernel driver {other}"),
         };
-        finding("driver service", Level::Ok, detail, None)
+        match driver.service_image.as_ref().and_then(|image| image.problem.as_deref()) {
+            Some(problem) => finding(
+                "driver service",
+                Level::Warn,
+                format!("{detail}; the engine will not open WinDivert: {problem}"),
+                Some(
+                    "close the program that registered it (GoodbyeDPI, zapret, ...), then run `fastdpi driver remove` \
+                     (elevated)",
+                ),
+            ),
+            None => finding("driver service", Level::Ok, detail, None),
+        }
     });
     findings.push(service_registration());
 
