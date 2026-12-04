@@ -249,7 +249,7 @@ pub enum ProfileCommand {
         #[arg(long, default_value = "")]
         description: String,
     },
-    /// Open a user profile in an editor ($EDITOR or notepad)
+    /// Open a user profile in an editor ($VISUAL, $EDITOR or Notepad; Notepad when elevated)
     Edit { name: String },
     /// Delete a user profile
     Delete {

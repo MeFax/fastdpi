@@ -204,16 +204,25 @@ fn edit(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
             .hint(format!("create it with `fastdpi profile new {name}`"))
             .into());
     }
-    let editor = std::env::var("VISUAL")
-        .ok()
-        .or_else(|| std::env::var("EDITOR").ok())
-        .filter(|e| !e.trim().is_empty())
-        .unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() });
-    let mut parts = split_command(&editor);
-    if parts.is_empty() {
-        parts.push("notepad".into());
-    }
-    let program = parts.remove(0);
+    let configured =
+        std::env::var("VISUAL").ok().or_else(|| std::env::var("EDITOR").ok()).filter(|e| !e.trim().is_empty());
+    let (program, parts) = if fastdpi_sys::admin::is_elevated() {
+        if let Some(editor) = &configured {
+            ui::note(format!(
+                "not starting '{editor}' with administrator rights: VISUAL and EDITOR come from your user \
+                 environment, which other programs you run can change; using Notepad"
+            ));
+        }
+        (system_notepad()?, Vec::new())
+    } else {
+        let editor = configured.unwrap_or_else(|| if cfg!(windows) { "notepad".into() } else { "vi".into() });
+        let mut parts = split_command(&editor);
+        if parts.is_empty() {
+            parts.push("notepad".into());
+        }
+        let program = parts.remove(0);
+        (program, parts)
+    };
     ui::note(format!("opening {} in {program}; save and close the editor to continue…", path.display()));
     let status = std::process::Command::new(&program).args(&parts).arg(&path).status().map_err(|e| {
         Failure::new(format!("cannot start the editor '{program}': {e}")).hint("set EDITOR to your editor")
@@ -222,6 +231,17 @@ fn edit(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
         ui::warning(format!("the editor exited with {status}"));
     }
     report_validation(ctx, &ctx.store(), name)
+}
+
+/// Notepad in the folder Windows runs from, as the system reports it: the
+/// editor of an elevated `profile edit`. `VISUAL`, `EDITOR`, `PATH` and
+/// `SystemRoot` all come from the user's own environment, which reaches the
+/// programs they elevate, so none of them may choose what runs with
+/// administrator rights.
+fn system_notepad() -> anyhow::Result<String> {
+    let windows = fastdpi_sys::install::windows_dir()
+        .map_err(|e| Failure::new(format!("cannot locate the Windows folder: {e}")))?;
+    Ok(windows.join("System32").join("notepad.exe").display().to_string())
 }
 
 /// Loads and validates a stored profile, printing the outcome.
@@ -357,6 +377,14 @@ mod tests {
         // Still a profile.
         let shown = format!("{comment}{}", profile.to_toml());
         assert_eq!(fastdpi_config::parse_profile(&shown, "shown").unwrap(), profile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_edits_use_notepad_from_the_windows_folder() {
+        let notepad = std::path::PathBuf::from(system_notepad().unwrap());
+        assert!(notepad.is_absolute() && notepad.ends_with(r"System32\notepad.exe"), "{}", notepad.display());
+        assert!(notepad.starts_with(fastdpi_sys::install::windows_dir().unwrap()));
     }
 
     #[test]
