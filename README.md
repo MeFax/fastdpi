@@ -51,6 +51,31 @@ installs the official, signed release and checks its hashes; if the files
 are quarantined, restore them and allow them in Defender, or install from a
 zip you downloaded yourself with `fastdpi driver install --from-zip FILE`.
 
+## Installing
+
+`on`, `run`, `auto` and the service run `fastdpi.exe` with administrator
+rights, so keep it where only administrators can change it:
+
+- Put `fastdpi.exe` in `C:\Program Files\fastdpi\` (from an elevated
+  terminal) and add that folder to `PATH`. Run as administrator from
+  `Downloads` or another folder your account can write, any program running
+  as you could replace it, or drop a DLL next to it, and take over those
+  rights. `fastdpi doctor` and the elevated commands warn about this.
+- `fastdpi service install` copies the running binary into
+  `%ProgramFiles%\fastdpi`, restricts that folder to administrators, checks
+  the permissions of the copy and every folder above it, and only then
+  registers it to run as SYSTEM. `fastdpi service uninstall` removes the
+  service and the copy.
+- Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
+  which the first elevated start restricts to administrators (other users
+  can read it). The engine loads `WinDivert.dll` and `WinDivert64.sys` only
+  if they match the pinned SHA-256 hashes and sit in a folder non-administrators
+  cannot change; copies next to the executable in a user folder are ignored.
+- Every user signed in to the PC can see `status` and `logs`. Changing the
+  running engine (`on`, `off`, `toggle`, `use`, `reload`, `stop`,
+  `learned --forget`, `driver unload`) takes an elevated terminal or the
+  account that started it.
+
 ## Commands
 
 | Command | What it does |
