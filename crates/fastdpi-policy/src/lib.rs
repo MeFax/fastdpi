@@ -12,12 +12,14 @@
 //!    chain `[strategy, fallback...]`, learned from feedback.
 //!
 //! Feedback arrives through [`Policy::on_signal`] (ServerHello = success; RST
-//! before ServerHello or retransmitted ClientHello = failure) and
-//! [`Policy::tick`] (no answer within the timeout = failure). After
-//! `auto.fail-threshold` failures within `auto.window` the host moves one
-//! level up the chain. A non-targeted host that fails while
-//! `targets.auto-hostlist` is on becomes *auto-listed* at level 0. Successes
-//! reset the failure counter. Learned state persists in a [`LearnedStore`].
+//! before ServerHello or retransmitted ClientHello = failure; for plain
+//! HTTP, a 451 or a redirect that looks like a block page = failure, see
+//! `blockpage`) and [`Policy::tick`] (no answer within the timeout =
+//! failure). After `auto.fail-threshold` failures within `auto.window` the
+//! host moves one level up the chain. A non-targeted host that fails while
+//! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
+//! alone never auto-list a host. Successes reset the failure counter.
+//! Learned state persists in a [`LearnedStore`].
 //!
 //! Thread-safety: `Policy` is `Send + Sync`; `decide`/`on_signal` are called
 //! concurrently from several engine threads. The compiled profile is swapped
@@ -41,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 mod apps;
+mod blockpage;
 pub mod filter;
 mod flows;
 mod hops;
@@ -308,7 +311,21 @@ struct Learning {
 #[derive(Debug, Clone, Copy)]
 struct FailWindow {
     count: u32,
+    /// Failures in `count` backed by more than a redirect.
+    strong: u32,
     since: Instant,
+}
+
+/// How much a failure says about censorship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+    /// No answer, a reset, a retransmitted hello or HTTP 451.
+    Strong,
+    /// A redirect that looks like a block page. Counts towards escalating a
+    /// targeted host, but never auto-lists a host on its own: a redirect is
+    /// the server's (or a shortener's) business far more often than the
+    /// censor's.
+    Redirect,
 }
 
 fn unix_now() -> u64 {
@@ -416,15 +433,16 @@ impl Policy {
         if state.resolved {
             return Vec::new();
         }
-        let verdict: Result<(), String> = match (&signal, state.rule) {
+        let verdict: Result<(), (String, Evidence)> = match (&signal, state.rule) {
             (Signal::ServerHello, RuleKind::Tls) => Ok(()),
             (Signal::HttpResponse { status, location }, RuleKind::Http) => {
-                match http_block_reason(*status, location.as_deref(), state.host.as_deref()) {
-                    Some(reason) => Err(reason),
+                match blockpage::classify_response(*status, location.as_deref(), state.host.as_deref()) {
+                    Some(blocked) if blocked.redirect => Err((blocked.reason, Evidence::Redirect)),
+                    Some(blocked) => Err((blocked.reason, Evidence::Strong)),
                     None => Ok(()),
                 }
             }
-            (Signal::Reset, _) if auto.reset_is_failure => Err("connection reset by peer".into()),
+            (Signal::Reset, _) if auto.reset_is_failure => Err(("connection reset by peer".into(), Evidence::Strong)),
             (Signal::Reset, _) => {
                 state.resolved = true;
                 return Vec::new();
@@ -439,7 +457,9 @@ impl Policy {
         match verdict {
             Ok(()) => self.record_success(&mut learning, &snapshot),
             Err(_) if snapshot.failed_at_level == Some(snapshot.failure_level()) => Vec::new(),
-            Err(reason) => self.record_failure(&profile, &mut learning, &snapshot, flow, &reason, now),
+            Err((reason, evidence)) => {
+                self.record_failure(&profile, &mut learning, &snapshot, flow, &reason, evidence, now)
+            }
         }
     }
 
@@ -464,7 +484,15 @@ impl Policy {
         let mut learning = self.learning.lock();
         let mut outcomes = std::mem::take(&mut learning.pending);
         for (key, state) in stalled {
-            outcomes.extend(self.record_failure(&profile, &mut learning, &state, &key, "no answer (timeout)", now));
+            outcomes.extend(self.record_failure(
+                &profile,
+                &mut learning,
+                &state,
+                &key,
+                "no answer (timeout)",
+                Evidence::Strong,
+                now,
+            ));
         }
         let window = Duration::from_secs(profile.profile.auto.window);
         learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
@@ -607,8 +635,15 @@ impl Policy {
             if p.auto.retransmit_is_failure && state.failed_at_level != Some(state.failure_level()) {
                 state.failed_at_level = Some(state.failure_level());
                 let snapshot = state.clone();
-                let outcomes =
-                    self.record_failure(profile, &mut learning, &snapshot, &meta.flow, "retransmission", meta.now);
+                let outcomes = self.record_failure(
+                    profile,
+                    &mut learning,
+                    &snapshot,
+                    &meta.flow,
+                    "retransmission",
+                    Evidence::Strong,
+                    meta.now,
+                );
                 learning.pending.extend(outcomes);
             }
         }
@@ -744,7 +779,9 @@ impl Policy {
     }
 
     /// Counts a failure for the flow's host and escalates or auto-lists it
-    /// once `auto.fail-threshold` failures happened within `auto.window`.
+    /// once `auto.fail-threshold` failures happened within `auto.window`
+    /// (auto-listing also needs one failure that is not a redirect).
+    #[allow(clippy::too_many_arguments)]
     fn record_failure(
         &self,
         profile: &CompiledProfile,
@@ -752,6 +789,7 @@ impl Policy {
         state: &FlowState,
         flow: &FlowKey,
         reason: &str,
+        evidence: Evidence,
         now: Instant,
     ) -> Vec<Outcome> {
         self.failures.fetch_add(1, Ordering::Relaxed);
@@ -777,17 +815,19 @@ impl Policy {
         }
 
         let window = Duration::from_secs(p.auto.window);
-        let w = learning.windows.entry(host.to_string()).or_insert(FailWindow { count: 0, since: now });
+        let fresh = FailWindow { count: 0, strong: 0, since: now };
+        let w = learning.windows.entry(host.to_string()).or_insert(fresh);
         if now.saturating_duration_since(w.since) > window {
-            *w = FailWindow { count: 0, since: now };
+            *w = fresh;
         }
         w.count += 1;
-        let count = w.count;
+        w.strong += u32::from(evidence == Evidence::Strong);
+        let (count, strong) = (w.count, w.strong);
         let reached = count >= p.auto.fail_threshold.max(1);
         let unix = unix_now();
 
         if observing {
-            if reached && !entry.as_ref().is_some_and(|e| e.auto_listed) {
+            if reached && strong > 0 && !entry.as_ref().is_some_and(|e| e.auto_listed) {
                 learning.windows.remove(host);
                 learning.store.upsert(LearnedEntry {
                     host: host.to_string(),
@@ -836,38 +876,6 @@ impl Policy {
         learning.store.upsert(entry);
         outcomes
     }
-}
-
-/// Recognises block pages served instead of the real response: HTTP 451, or
-/// a redirect to a different site or a bare IP address (how most ISPs show
-/// their "this site is blocked" notice).
-fn http_block_reason(status: u16, location: Option<&str>, host: Option<&str>) -> Option<String> {
-    if status == 451 {
-        return Some("HTTP 451 (unavailable for legal reasons)".into());
-    }
-    if !(300..400).contains(&status) {
-        return None;
-    }
-    let location = location?.trim();
-    // Relative redirects stay on the same site.
-    if !location.contains("://") && !location.starts_with("//") {
-        return None;
-    }
-    let target = fastdpi_hostlist::normalize_host_input(location)?;
-    if same_site(&target, host?) { None } else { Some(format!("redirected to {target}")) }
-}
-
-/// Same registrable domain, approximated by the last two labels (good enough
-/// to tell `www.example.com` from an ISP block page).
-fn same_site(a: &str, b: &str) -> bool {
-    fn site(host: &str) -> String {
-        if host.parse::<IpAddr>().is_ok() {
-            return host.to_string();
-        }
-        let labels: Vec<&str> = host.trim_end_matches('.').rsplit('.').take(2).collect();
-        labels.into_iter().rev().collect::<Vec<_>>().join(".").to_ascii_lowercase()
-    }
-    site(a) == site(b)
 }
 
 /// Convenience: compile + learned store from disk in one call.

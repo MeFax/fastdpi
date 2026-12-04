@@ -344,7 +344,11 @@ fn resets_and_http_block_pages() {
         (302, Some("https://www.discord.com/app"), true),
         (302, Some("http://195.175.254.2/"), false),
         (302, Some("https://blockpage.isp.example/"), false),
+        (302, Some("http://warning.rt.ru/?id=1"), false),
         (451, None, false),
+        // Leaving the site is not a failure by itself.
+        (301, Some("https://www.example.org/news/discord-blocked"), true),
+        (302, Some("https://discordapp.com/invite/x"), true),
     ];
     for (i, (status, location, ok)) in cases.into_iter().enumerate() {
         let h = flow(100 + i as u16, "203.0.113.5:80");
@@ -361,6 +365,48 @@ fn resets_and_http_block_pages() {
     assert!(policy.on_signal(&t, response, now).is_empty());
     assert!(policy.on_signal(&t, Signal::Closed, now).is_empty());
     assert_eq!(policy.flow_protocol(&t), None);
+}
+
+/// Sends an HTTP request to `host` and answers it with a redirect.
+fn redirected(policy: &Policy, port: u16, host: &str, location: &str, now: Instant) -> Vec<Outcome> {
+    let f = flow(port, "203.0.113.5:80");
+    policy.decide(&meta(f, 1, now), &http(host));
+    policy.on_signal(&f, Signal::HttpResponse { status: 302, location: Some(location.into()) }, now)
+}
+
+#[test]
+fn ordinary_redirects_never_auto_list() {
+    // Two bit.ly links opened in a row: the bug that auto-listed bit.ly.
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    assert!(redirected(&policy, 1, "bit.ly", "https://www.example.com/a", now).is_empty());
+    assert!(redirected(&policy, 2, "bit.ly", "https://www.example.org/b", now + SECOND).is_empty());
+    assert!(policy.learned().is_empty());
+}
+
+#[test]
+fn block_page_redirects_alone_never_auto_list() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    for i in 0..4u16 {
+        let out = redirected(&policy, i, "news.example", "http://195.175.254.2/", now + SECOND * u32::from(i));
+        assert!(matches!(&out[0].kind, OutcomeKind::Failure { reason } if reason.contains("block page")), "{out:?}");
+        assert!(out.iter().all(|o| o.kind != OutcomeKind::AutoListed), "{out:?}");
+    }
+    assert!(policy.learned().is_empty());
+
+    // A redirect plus a timeout: there is more than a redirect to go on.
+    let out = failing_connection(&policy, 10, "news.example", now + 5 * SECOND);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+}
+
+#[test]
+fn block_page_redirects_escalate_targeted_hosts() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    redirected(&policy, 1, "discord.com", "http://warning.rt.ru/", now);
+    let out = redirected(&policy, 2, "discord.com", "http://warning.rt.ru/", now + SECOND);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::Escalated { from: 0, to: 1 });
 }
 
 #[test]
