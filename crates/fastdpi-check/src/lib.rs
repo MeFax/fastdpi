@@ -28,6 +28,7 @@ use std::time::Duration;
 pub mod dns;
 pub mod probe;
 pub mod tune;
+pub mod verdict;
 
 /// Options for checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,7 +93,10 @@ pub struct DnsReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProbeOutcome {
     /// Handshake / request succeeded. `detail` e.g. "TLSv1.3 h2" or "HTTP 200".
-    Ok { latency_ms: u64, detail: String },
+    Ok {
+        latency_ms: u64,
+        detail: String,
+    },
     /// Connection reset (typical RST injection).
     Reset,
     /// No answer within the timeout (typical blackholing).
@@ -177,13 +181,106 @@ pub struct DomainReport {
 /// Runs the full check for one domain (blocking; uses threads internally for
 /// the resolvers).
 pub fn check_domain(domain: &str, opts: &CheckOptions) -> DomainReport {
-    let _ = (domain, opts);
-    todo!("fastdpi-check: check_domain")
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut report = resolve_all(&domain, opts);
+
+    let attempts = opts.attempts.max(1);
+    let best_of = |probe: &dyn Fn() -> ProbeResult| -> ProbeResult {
+        let mut best = probe();
+        for _ in 1..attempts {
+            if best.outcome.is_ok() {
+                break;
+            }
+            best = probe();
+        }
+        best
+    };
+
+    let chosen = report.chosen;
+    let tls = match (opts.tls, chosen) {
+        (true, Some(ip)) => Some(best_of(&|| probe::probe_tls(SocketAddr::new(ip, 443), &domain, opts.timeout))),
+        _ => None,
+    };
+    let http = match (opts.http, chosen) {
+        (true, Some(ip)) => Some(best_of(&|| probe::probe_http(SocketAddr::new(ip, 80), &domain, opts.timeout))),
+        _ => None,
+    };
+
+    // A system answer that merely differs from DoH (CDNs!) only counts as
+    // poisoning when the system address fails where the trusted one works.
+    if !report.poisoned
+        && verdict::disjoint(&report)
+        && let Some(trusted) = &tls
+        && trusted.outcome.is_ok()
+        && let Some(system_ip) = report.system.addrs().iter().copied().find(|ip| !verdict::is_bogon(*ip))
+    {
+        report.poisoned = !probe::probe_tls(SocketAddr::new(system_ip, 443), &domain, opts.timeout).outcome.is_ok();
+    }
+
+    let blocking = verdict::classify(&report, tls.as_ref(), http.as_ref());
+    let advice = verdict::advice(&domain, blocking, &report);
+    DomainReport { domain, dns: report, tls, http, blocking, advice }
 }
+
+/// Runs the three resolvers in parallel and picks the probe address.
+fn resolve_all(domain: &str, opts: &CheckOptions) -> DnsReport {
+    let (system, doh, alt) = std::thread::scope(|s| {
+        let system = s.spawn(|| dns::resolve_system(domain, opts.timeout));
+        let doh = s.spawn(|| dns::resolve_doh(domain, opts.timeout));
+        let alt = s.spawn(|| match opts.alt_dns {
+            Some(server) => dns::resolve_udp(domain, server, opts.timeout),
+            None => Resolution::Skipped,
+        });
+        let join = |h: std::thread::ScopedJoinHandle<'_, Resolution>| {
+            h.join().unwrap_or_else(|_| Resolution::Failed("resolver panicked".into()))
+        };
+        (join(system), join(doh), join(alt))
+    });
+    let mut report = DnsReport { system, doh, alt, poisoned: false, chosen: None };
+    report.poisoned = verdict::obviously_poisoned(&report);
+    report.chosen = verdict::choose_address(&report, opts.prefer_ipv4);
+    report
+}
+
+/// Most domains are checked in parallel; more threads mostly add noise to
+/// the timing-based verdicts.
+const MAX_PARALLEL_CHECKS: usize = 8;
 
 /// Checks several domains concurrently (bounded parallelism, results in
 /// input order).
 pub fn check_many(domains: &[String], opts: &CheckOptions) -> Vec<DomainReport> {
-    let _ = (domains, opts);
-    todo!("fastdpi-check: check_many")
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<DomainReport>>> = domains.iter().map(|_| Default::default()).collect();
+    std::thread::scope(|s| {
+        for _ in 0..MAX_PARALLEL_CHECKS.min(domains.len()) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(domain) = domains.get(i) else { break };
+                    let report = check_domain(domain, opts);
+                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+                }
+            });
+        }
+    });
+    results
+        .into_iter()
+        .zip(domains)
+        .map(|(slot, domain)| {
+            slot.into_inner().unwrap_or_else(|e| e.into_inner()).unwrap_or_else(|| unknown_report(domain))
+        })
+        .collect()
+}
+
+/// Placeholder for a check that did not complete (a worker panicked).
+fn unknown_report(domain: &str) -> DomainReport {
+    let dns = DnsReport {
+        system: Resolution::Skipped,
+        doh: Resolution::Skipped,
+        alt: Resolution::Skipped,
+        poisoned: false,
+        chosen: None,
+    };
+    let advice = verdict::advice(domain, Blocking::Unknown, &dns);
+    DomainReport { domain: domain.to_string(), dns, tls: None, http: None, blocking: Blocking::Unknown, advice }
 }

@@ -1,21 +1,184 @@
 //! TLS / HTTP reachability probes.
 
-use crate::ProbeResult;
-use std::net::SocketAddr;
-use std::time::Duration;
+use crate::verdict::{block_page_marker, same_site, url_host};
+use crate::{ProbeOutcome, ProbeResult};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Shared client configuration: building it parses every root certificate.
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let mut config =
+                rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("ring supports the default TLS versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+            // Look like a browser: DPI boxes treat ALPN-less hellos differently.
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Arc::new(config)
+        })
+        .clone()
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// TCP connect with the outcome mapping shared by both probes.
+fn connect(addr: SocketAddr, timeout: Duration) -> Result<TcpStream, ProbeOutcome> {
+    match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(stream) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => Err(ProbeOutcome::Refused),
+        Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+            Err(ProbeOutcome::ConnectFailed("connect timed out".into()))
+        }
+        Err(e) => Err(ProbeOutcome::ConnectFailed(e.to_string())),
+    }
+}
+
+/// Maps an I/O error that happened after the TCP connection was up.
+fn classify_io(e: &std::io::Error) -> ProbeOutcome {
+    if let Some(tls) = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        return match tls {
+            rustls::Error::InvalidCertificate(cert) => ProbeOutcome::CertError(format!("{cert:?}")),
+            rustls::Error::AlertReceived(alert) => ProbeOutcome::Alert(format!("{alert:?}")),
+            other => ProbeOutcome::Other(other.to_string()),
+        };
+    }
+    match e.kind() {
+        // An injected FIN ends the handshake just as an injected RST does.
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::UnexpectedEof => ProbeOutcome::Reset,
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => ProbeOutcome::Timeout,
+        _ => ProbeOutcome::Other(e.to_string()),
+    }
+}
 
 /// TCP connect + full rustls handshake with `sni`. Classifies failures:
 /// ECONNRESET → Reset, timeouts → Timeout (if TCP connected) or
 /// ConnectFailed (if not), certificate errors → CertError, alerts → Alert.
 pub fn probe_tls(addr: SocketAddr, sni: &str, timeout: Duration) -> ProbeResult {
-    let _ = (addr, sni, timeout);
-    todo!("fastdpi-check: probe::probe_tls")
+    let start = Instant::now();
+    let outcome = tls_handshake(addr, sni, timeout, start);
+    ProbeResult { addr, outcome, elapsed_ms: ms(start.elapsed()) }
 }
+
+fn tls_handshake(addr: SocketAddr, sni: &str, timeout: Duration, start: Instant) -> ProbeOutcome {
+    let server_name = match rustls::pki_types::ServerName::try_from(sni.to_string()) {
+        Ok(name) => name,
+        Err(e) => return ProbeOutcome::Other(format!("invalid server name '{sni}': {e}")),
+    };
+    let mut stream = match connect(addr, timeout) {
+        Ok(stream) => stream,
+        Err(outcome) => return outcome,
+    };
+    let mut conn = match rustls::ClientConnection::new(tls_config(), server_name) {
+        Ok(conn) => conn,
+        Err(e) => return ProbeOutcome::Other(e.to_string()),
+    };
+    let handshake_start = Instant::now();
+    while conn.is_handshaking() {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return ProbeOutcome::Timeout;
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        let _ = stream.set_write_timeout(Some(left));
+        match conn.complete_io(&mut stream) {
+            Ok((0, 0)) if conn.is_handshaking() => return ProbeOutcome::Reset,
+            Ok(_) => {}
+            Err(e) => return classify_io(&e),
+        }
+    }
+    let version = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "TLS",
+    };
+    let alpn = conn.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned());
+    let detail = match alpn {
+        Some(alpn) => format!("{version} {alpn}"),
+        None => version.to_string(),
+    };
+    ProbeOutcome::Ok { latency_ms: ms(handshake_start.elapsed()), detail }
+}
+
+/// How much of the response is read to look for block-page markers.
+const MAX_HTTP_READ: usize = 64 * 1024;
 
 /// `GET / HTTP/1.1` with `Host: host` to `addr` (port 80). A 3xx whose
 /// Location points to another registrable domain, or a body containing
 /// known block-page markers, yields BlockPage.
 pub fn probe_http(addr: SocketAddr, host: &str, timeout: Duration) -> ProbeResult {
-    let _ = (addr, host, timeout);
-    todo!("fastdpi-check: probe::probe_http")
+    let start = Instant::now();
+    let outcome = http_request(addr, host, timeout, start);
+    ProbeResult { addr, outcome, elapsed_ms: ms(start.elapsed()) }
+}
+
+fn http_request(addr: SocketAddr, host: &str, timeout: Duration, start: Instant) -> ProbeOutcome {
+    let mut stream = match connect(addr, timeout) {
+        Ok(stream) => stream,
+        Err(outcome) => return outcome,
+    };
+    let request = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\
+         Accept: text/html,*/*\r\nConnection: close\r\n\r\n"
+    );
+    let request_sent = Instant::now();
+    let _ = stream.set_write_timeout(Some(timeout));
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return classify_io(&e);
+    }
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut first_byte = None;
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        if left.is_zero() || response.len() >= MAX_HTTP_READ {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(left));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                first_byte.get_or_insert_with(|| request_sent.elapsed());
+                response.extend_from_slice(&chunk[..n]);
+            }
+            // A reset after a complete response is just a rude close.
+            Err(e) if response.is_empty() => return classify_io(&e),
+            Err(_) => break,
+        }
+    }
+    if response.is_empty() {
+        return ProbeOutcome::Timeout;
+    }
+
+    let info = match fastdpi_proto::http::parse_response(&response) {
+        Ok(info) => info,
+        Err(e) => return ProbeOutcome::Other(format!("not an HTTP response: {e}")),
+    };
+    if info.status == 451 {
+        return ProbeOutcome::BlockPage("HTTP 451 Unavailable For Legal Reasons".into());
+    }
+    if (300..400).contains(&info.status)
+        && let Some(location) = &info.location
+        && let Some(target) = url_host(location)
+        && !same_site(&target, host)
+    {
+        return ProbeOutcome::BlockPage(format!("redirect to {location}"));
+    }
+    if let Some(marker) = block_page_marker(&String::from_utf8_lossy(&response)) {
+        return ProbeOutcome::BlockPage(format!("block page text \"{marker}\""));
+    }
+    let latency_ms = ms(first_byte.unwrap_or_default());
+    ProbeOutcome::Ok { latency_ms, detail: format!("HTTP {}", info.status) }
 }
