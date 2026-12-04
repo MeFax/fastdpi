@@ -1226,11 +1226,24 @@ fn decay_events_are_published() {
         DecayEvent::Deescalated { host: "discord.com".into(), from: 2, to: 1 },
         DecayEvent::Unlisted { host: "old.example".into() },
         DecayEvent::Forgotten { host: "gone.example".into(), stale: true },
+        // Learned under a rule: the plain host, the rule in the detail.
+        DecayEvent::Deescalated { host: "discord.com#discord".into(), from: 1, to: 0 },
+        DecayEvent::Unlisted { host: "cdn.example#rules[2]".into() },
     ]);
-    let got: Vec<(EventKind, Option<String>)> = events.try_iter().map(|e| (e.kind, e.host)).collect();
+    let got: Vec<(EventKind, Option<String>, String)> =
+        events.try_iter().map(|e| (e.kind, e.host, e.detail)).collect();
     assert_eq!(
         got,
-        [(EventKind::Deescalated, Some("discord.com".into())), (EventKind::Unlisted, Some("old.example".into()))]
+        [
+            (EventKind::Deescalated, Some("discord.com".into()), "level 2 -> 1 after a quiet period".into()),
+            (EventKind::Unlisted, Some("old.example".into()), "left the automatic host list".into()),
+            (
+                EventKind::Deescalated,
+                Some("discord.com".into()),
+                "level 1 -> 0 after a quiet period (rule discord)".into()
+            ),
+            (EventKind::Unlisted, Some("cdn.example".into()), "left the automatic host list (rule rules[2])".into()),
+        ]
     );
 }
 
