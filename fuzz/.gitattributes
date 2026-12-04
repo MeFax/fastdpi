@@ -1,0 +1,2 @@
+# Seeds are wire bytes (HTTP heads end in CRLF): never normalize them.
+corpus/** binary
