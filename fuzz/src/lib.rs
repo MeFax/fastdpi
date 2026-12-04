@@ -11,4 +11,5 @@
 //! ```
 
 pub mod mutate;
+pub mod replay;
 pub mod targets;

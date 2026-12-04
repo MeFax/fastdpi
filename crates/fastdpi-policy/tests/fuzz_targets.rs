@@ -8,8 +8,11 @@
 //! the targets building and checks their invariants on stable.
 //!
 //! Hosted here because this crate already depends on every crate the
-//! targets cover. A failing input is saved under the test target directory
-//! (`fuzz-failures/`) and the panic names the file.
+//! targets cover; the runtime targets (`fuzz/src/runtime.rs`) need the
+//! engine and the command, and are replayed by
+//! `crates/fastdpi/tests/fuzz_targets.rs` with the same harness
+//! (`fuzz/src/replay.rs`). A failing input is saved under the test target
+//! directory (`fuzz-failures/`) and the panic names the file.
 //!
 //! * `FASTDPI_FUZZ_SCALE=20 cargo test -p fastdpi-policy --test fuzz_targets`
 //!   runs twenty times as many mutations.
@@ -18,11 +21,14 @@
 
 #[path = "../../../fuzz/src/mutate.rs"]
 mod mutate;
+#[path = "../../../fuzz/src/replay.rs"]
+mod replay;
 #[path = "../../../fuzz/src/targets.rs"]
 mod targets;
 
 use arbitrary::{Arbitrary, Unstructured};
-use std::path::{Path, PathBuf};
+use replay::Replay;
+use std::path::Path;
 use targets::{Cuts, QuicLayout, Shape, quic_seal};
 
 /// Mutations per seed, before `FASTDPI_FUZZ_SCALE`.
@@ -32,7 +38,8 @@ macro_rules! replay_tests {
         $(
             #[test]
             fn $name() {
-                replay(stringify!($name), targets::$name, $rounds);
+                host().replay(stringify!($name), targets::$name, $rounds);
+                targets::remove_scratch_dir(stringify!($name));
             }
         )*
     };
@@ -52,63 +59,11 @@ replay_tests! {
     hostlist: 2000,
 }
 
-fn fuzz_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz")
-}
-
-fn scale() -> usize {
-    std::env::var("FASTDPI_FUZZ_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
-}
-
-/// The seeds of a target, sorted by file name.
-fn corpus(name: &str) -> Vec<(String, Vec<u8>)> {
-    let dir = fuzz_dir().join("corpus").join(name);
-    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-    let mut seeds: Vec<(String, Vec<u8>)> = entries
-        .map(|entry| {
-            let path = entry.unwrap().path();
-            (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap())
-        })
-        .collect();
-    seeds.sort();
-    seeds
-}
-
-/// FNV-1a, to seed the RNG per target and name saved inputs.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
-fn replay(name: &str, target: fn(&[u8]), rounds: usize) {
-    let seeds = corpus(name);
-    assert!(!seeds.is_empty(), "fuzz/corpus/{name} has no seeds");
-    let material: Vec<Vec<u8>> = seeds.iter().map(|(_, bytes)| bytes.clone()).collect();
-    let mut rng = mutate::Rng::new(fnv1a(name.as_bytes()));
-    for (file, seed) in &seeds {
-        run(name, target, seed, &format!("seed {file}"));
-        for round in 0..rounds * scale() {
-            let input = mutate::mutate(&mut rng, seed, &material);
-            run(name, target, &input, &format!("mutation {round} of seed {file}"));
-        }
+fn host() -> Replay {
+    Replay {
+        fuzz_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz"),
+        failures: Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-failures"),
     }
-    targets::remove_scratch_dir(name);
-}
-
-fn run(name: &str, target: fn(&[u8]), input: &[u8], what: &str) {
-    let Err(panic) = std::panic::catch_unwind(|| target(input)) else { return };
-    let message = panic
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| panic.downcast_ref::<&str>().copied())
-        .unwrap_or("non-string panic");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fuzz-failures");
-    let file = dir.join(format!("{name}-{:016x}.bin", fnv1a(input)));
-    let saved = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, input));
-    let saved = match saved {
-        Ok(()) => format!("saved as {}; reproduce with `cargo +nightly fuzz run {name} <file>`", file.display()),
-        Err(e) => format!("not saved: {e}"),
-    };
-    panic!("fuzz target {name} failed on {what} ({} bytes, {saved}): {message}", input.len());
 }
 
 #[test]
@@ -118,28 +73,7 @@ fn every_target_is_wired_up() {
     let mut replayed = REPLAYED.to_vec();
     replayed.sort_unstable();
     assert_eq!(replayed, names, "a target is not replayed here");
-
-    let mut files: Vec<String> = std::fs::read_dir(fuzz_dir().join("fuzz_targets"))
-        .unwrap()
-        .map(|e| e.unwrap().path().file_stem().unwrap().to_string_lossy().into_owned())
-        .collect();
-    files.sort_unstable();
-    assert_eq!(files, names, "fuzz/fuzz_targets/*.rs and targets::ALL differ");
-
-    let manifest = std::fs::read_to_string(fuzz_dir().join("Cargo.toml")).unwrap();
-    for name in &names {
-        let entry = format!("name = \"{name}\"\npath = \"fuzz_targets/{name}.rs\"");
-        assert!(manifest.replace("\r\n", "\n").contains(&entry), "fuzz/Cargo.toml has no [[bin]] {name}");
-        let source = std::fs::read_to_string(fuzz_dir().join(format!("fuzz_targets/{name}.rs"))).unwrap();
-        assert!(source.contains(&format!("fastdpi_fuzz::targets::{name}(data)")), "{name}.rs runs another target");
-        assert!(!corpus(name).is_empty(), "fuzz/corpus/{name} is empty");
-    }
-    let mut dirs: Vec<String> = std::fs::read_dir(fuzz_dir().join("corpus"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    dirs.sort_unstable();
-    assert_eq!(dirs, names, "fuzz/corpus has a directory for a target that does not exist");
+    host().check_wiring("targets", &names);
 }
 
 #[test]
@@ -201,14 +135,8 @@ fn quic_seal_reproduces_the_rfc_vectors() {
 #[test]
 #[ignore = "rewrites fuzz/corpus; run by hand"]
 fn write_seed_corpus() {
-    let corpus = fuzz_dir().join("corpus");
     for (name, _) in targets::ALL {
-        let dir = corpus.join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for (file, bytes) in seeds::of(name) {
-            std::fs::write(dir.join(file), bytes).unwrap();
-        }
+        host().write_corpus(name, seeds::of(name));
     }
 }
 
