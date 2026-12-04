@@ -20,6 +20,8 @@ fastdpi-proto.workspace = true
 fastdpi-hostlist.workspace = true
 fastdpi-desync.workspace = true
 fastdpi-config.workspace = true
+# Saves that links in the state folder cannot redirect.
+fastdpi-sys.workspace = true
 
 [dev-dependencies]
 # A real TLS server, to answer captured hellos and the fakes built from them.

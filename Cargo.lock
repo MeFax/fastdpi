@@ -509,6 +509,7 @@ dependencies = [
  "fastdpi-hostlist",
  "fastdpi-packet",
  "fastdpi-proto",
+ "fastdpi-sys",
  "parking_lot",
  "ring",
  "rustls",

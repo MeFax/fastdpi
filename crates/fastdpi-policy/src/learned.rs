@@ -26,9 +26,16 @@
 //! [`crate::decay`]). All of them are optional: files written before they
 //! existed load with defaults (an entry without `strategy` keeps its bare
 //! level), and older readers ignore them.
+//!
+//! The engine rewrites the file every 30 seconds with administrator rights,
+//! so it is never written by path: the folder is opened without following
+//! links when the store is loaded (or first saved) and every save goes
+//! through [`DataRoot::write`], which refuses a link that appears there
+//! later and never follows one in place of the file.
 
 use crate::decay::{self, DecayEvent, DecayRules, DecayState};
 use crate::{PolicyError, RuleKind};
+use fastdpi_sys::datadir::DataRoot;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -180,6 +187,10 @@ pub struct LearnedStore {
     others: BTreeMap<String, Namespace>,
     dirty: bool,
     path: Option<PathBuf>,
+    /// The file's folder, checked and opened without following links when
+    /// the store was loaded, or at the first save when it did not exist
+    /// yet: saves go there, wherever a link appears on the way later.
+    folder: Option<DataRoot>,
 }
 
 impl LearnedStore {
@@ -191,6 +202,7 @@ impl LearnedStore {
             others: BTreeMap::new(),
             dirty: false,
             path: None,
+            folder: None,
         }
     }
 
@@ -198,7 +210,10 @@ impl LearnedStore {
     /// empty store; a corrupt file is renamed to `learned.json.corrupt` and
     /// an empty store is returned (logged with tracing::warn).
     pub fn load(path: &Path, profile: &str) -> Result<Self, PolicyError> {
-        let mut store = Self { path: Some(path.to_path_buf()), ..Self::in_memory(profile) };
+        // A folder that cannot be opened safely (a link) is reported by the
+        // first save, which tries again.
+        let folder = path.parent().and_then(|dir| DataRoot::open(dir, &[], false).ok());
+        let mut store = Self { path: Some(path.to_path_buf()), folder, ..Self::in_memory(profile) };
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
@@ -207,11 +222,11 @@ impl LearnedStore {
         let file = match serde_json::from_str::<LearnedFile>(&text) {
             Ok(file) if file.version == FILE_VERSION => file,
             Ok(file) => {
-                set_aside(path, &format!("unsupported version {}", file.version))?;
+                set_aside(store.folder()?, path, &format!("unsupported version {}", file.version))?;
                 return Ok(store);
             }
             Err(e) => {
-                set_aside(path, &e.to_string())?;
+                set_aside(store.folder()?, path, &e.to_string())?;
                 return Ok(store);
             }
         };
@@ -326,8 +341,10 @@ impl LearnedStore {
         self.dirty
     }
 
-    /// Atomic write (temp + rename), preserving other profiles' namespaces.
-    /// No-op for in-memory stores. Clears the dirty flag.
+    /// Atomic write (a new file with a random name renamed over the old
+    /// one, through [`DataRoot::write`]: links are never followed),
+    /// preserving other profiles' namespaces. No-op for in-memory stores.
+    /// Clears the dirty flag.
     pub fn save(&mut self) -> Result<(), PolicyError> {
         let Some(path) = self.path.clone() else {
             self.dirty = false;
@@ -341,9 +358,23 @@ impl LearnedStore {
         let file = LearnedFile { version: FILE_VERSION, profiles };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| PolicyError::State { path: path.clone(), message: e.to_string() })?;
-        write_atomic(&path, json.as_bytes()).map_err(|e| state_error(&path, e))?;
+        self.folder()?.write(&path, json.as_bytes()).map_err(|e| state_error(&path, e))?;
         self.dirty = false;
         Ok(())
+    }
+
+    /// The file's folder for writing (see `folder`), created and opened at
+    /// the first save when it did not exist when the store was loaded.
+    fn folder(&mut self) -> Result<&DataRoot, PolicyError> {
+        if self.folder.is_none() {
+            let path = self.path.clone().unwrap_or_default();
+            let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            if !dir.exists() {
+                std::fs::create_dir_all(dir).map_err(|e| state_error(dir, e))?;
+            }
+            self.folder = Some(DataRoot::open(dir, &[], false).map_err(|e| state_error(dir, e))?);
+        }
+        Ok(self.folder.as_ref().expect("opened above"))
     }
 
     /// Number of entries in the current namespace.
@@ -380,34 +411,14 @@ fn state_error(path: &Path, e: std::io::Error) -> PolicyError {
 }
 
 /// Renames an unreadable state file so the next save does not destroy what
-/// may still be recoverable by hand.
-fn set_aside(path: &Path, reason: &str) -> Result<(), PolicyError> {
+/// may still be recoverable by hand: through `folder`, so a link there is
+/// renamed itself, never followed.
+fn set_aside(folder: &DataRoot, path: &Path, reason: &str) -> Result<(), PolicyError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".corrupt");
     let aside = path.with_file_name(name);
     tracing::warn!(path = %path.display(), aside = %aside.display(), "learned state is unreadable ({reason}); starting fresh");
-    std::fs::rename(path, &aside).map_err(|e| state_error(path, e))
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".{}.tmp", std::process::id()));
-    let tmp = path.with_file_name(tmp_name);
-    let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    folder.rename(path, &aside).map_err(|e| state_error(path, e))
 }
 
 #[cfg(test)]
@@ -454,6 +465,82 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"version\": 1") && text.contains("youtube.com"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// A directory junction `link` → `target` (no elevation needed).
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn saves_leave_no_temporary_files() {
+        let path = temp_file("temp");
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        for n in 0..3 {
+            store.upsert(entry("a.com", n));
+            store.save().unwrap();
+        }
+        assert_eq!(names_in(path.parent().unwrap()), ["learned.json"]);
+        assert_eq!(LearnedStore::load(&path, "default").unwrap().get("a.com").unwrap().level, 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn periodic_saves_never_follow_a_link_that_appears_later() {
+        let path = temp_file("swap");
+        let state = path.parent().unwrap().to_path_buf();
+        let home = state.parent().unwrap().to_path_buf();
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        store.upsert(entry("a.com", 1));
+        store.save().unwrap();
+
+        // Between two saves of the engine, the state folder is moved away
+        // and a junction put in its place.
+        std::fs::rename(&state, home.join("moved")).unwrap();
+        junction(&state, &elsewhere);
+        store.upsert(entry("b.com", 1));
+        let err = store.save().unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        assert!(names_in(&elsewhere).is_empty(), "nothing was written through the junction");
+        std::fs::remove_dir(&state).unwrap();
+
+        // A link where the file should be is not written through either.
+        std::fs::rename(home.join("moved"), &state).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        junction(&path, &elsewhere);
+        assert!(store.save().is_err());
+        assert!(names_in(&elsewhere).is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        store.save().unwrap();
+        assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 2);
+
+        // A second name of a file elsewhere is replaced, not written into.
+        let outside = home.join("outside.json");
+        std::fs::write(&outside, "keep me").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&outside, &path).unwrap();
+        store.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
