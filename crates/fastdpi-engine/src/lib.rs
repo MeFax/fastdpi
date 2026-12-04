@@ -33,10 +33,13 @@
 //!
 //! # Toggling
 //!
-//! `set_enabled(false)` shuts down and closes every handle (traffic flows
-//! natively, the kernel driver stays loaded so re-enabling is instant);
-//! `set_enabled(true)` re-opens them. `reload` swaps the compiled policy
-//! atomically and re-opens handles only when the generated filters changed.
+//! `set_enabled(false)` closes every handle (traffic flows natively, the
+//! kernel driver stays loaded so re-enabling is instant); `set_enabled(true)`
+//! re-opens them. `reload` swaps the compiled policy atomically and re-opens
+//! handles only when the generated filters changed. Closing loses nothing:
+//! the divert handle first stops receiving (new packets flow natively), the
+//! packets already queued are drained and sent, and only then is the handle
+//! closed.
 
 use fastdpi_config::{Paths, Profile};
 use fastdpi_policy::LearnedEntry;

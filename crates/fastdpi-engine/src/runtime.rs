@@ -8,7 +8,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use fastdpi_config::{DnsMode, Paths, Profile};
 use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, Policy, PolicyOptions};
-use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, WinDivert};
+use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, ShutdownHow, WinDivert};
 use parking_lot::{Condvar, Mutex};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -20,22 +20,17 @@ const DNS_ENTRY_TTL: Duration = Duration::from_secs(10);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const GUARD_EVERY: Duration = Duration::from_secs(2);
 const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a close waits for queued and in-flight packets to go out.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The open WinDivert handles; replaced as a whole on toggle / reload.
+///
+/// Every thread working with them holds a reference, so a close can tell
+/// when the last packet has been sent.
 struct Handles {
     divert: Handle,
     sniff: Option<Handle>,
     socket: Option<Handle>,
-}
-
-impl Handles {
-    fn close(&self) {
-        for handle in [Some(&self.divert), self.sniff.as_ref(), self.socket.as_ref()].into_iter().flatten() {
-            if let Err(e) = handle.close() {
-                tracing::warn!("closing WinDivert handle: {e}");
-            }
-        }
-    }
 }
 
 #[derive(Default)]
@@ -212,13 +207,40 @@ impl Inner {
         Ok(Handles { divert, sniff, socket })
     }
 
-    /// Takes the handles away and closes them; `close` waits until no
-    /// thread is inside a WinDivert call, so interception is off on return.
+    /// Takes the handles away and closes them without losing a packet:
+    ///
+    /// 1. the passive handles are closed (what they queued is only a copy);
+    /// 2. the divert handle stops receiving: the kernel no longer queues
+    ///    packets for it (they flow natively), but those already queued are
+    ///    still delivered;
+    /// 3. the workers drain that queue and send every packet;
+    /// 4. the divert handle is closed.
+    ///
+    /// Interception is off on return.
     fn close_handles(&self) {
-        if let Some(handles) = self.handles.swap(None) {
-            handles.close();
+        let Some(handles) = self.handles.swap(None) else {
+            self.notify();
+            return;
+        };
+        for handle in [handles.sniff.as_ref(), handles.socket.as_ref()].into_iter().flatten() {
+            if let Err(e) = handle.close() {
+                tracing::warn!("closing WinDivert handle: {e}");
+            }
+        }
+        if let Err(e) = handles.divert.shutdown(ShutdownHow::Recv) {
+            tracing::warn!("WinDivert shutdown (recv): {e}");
         }
         self.notify();
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        while Arc::strong_count(&handles) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if Arc::strong_count(&handles) > 1 {
+            tracing::warn!("closing the WinDivert handle while packets are still being processed");
+        }
+        if let Err(e) = handles.divert.close() {
+            tracing::warn!("closing WinDivert handle: {e}");
+        }
     }
 
     fn notify(&self) {
@@ -380,13 +402,24 @@ impl Inner {
     // Threads.
     // ------------------------------------------------------------------
 
+    /// A handle is drained until `recv` reports it shut down, so a close
+    /// (or the engine stopping) loses none of the packets the kernel already
+    /// queued.
     fn worker_loop(self: Arc<Self>) {
         let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
         while let Some(handles) = self.wait_for_handles() {
-            match handles.divert.recv(&mut buf) {
-                Ok((n, addr)) => self.handle_packet(&handles.divert, &buf[..n], addr),
-                Err(fastdpi_windivert::Error::Shutdown) => {}
-                Err(e) => self.io_error("recv", &e),
+            loop {
+                match handles.divert.recv(&mut buf) {
+                    Ok((n, addr)) => self.handle_packet(&handles.divert, &buf[..n], addr),
+                    Err(fastdpi_windivert::Error::Shutdown) => break,
+                    Err(e) => self.io_error("recv", &e),
+                }
+            }
+            if self.handles.load().as_ref().is_some_and(|h| Arc::ptr_eq(h, &handles)) {
+                // Shut down by someone other than `close_handles` (which
+                // swaps the handles out first): do not spin on it.
+                drop(handles);
+                self.wait(Duration::from_millis(10));
             }
         }
     }
@@ -401,11 +434,7 @@ impl Inner {
             Action::Reinject
         });
         match action {
-            Action::Reinject => {
-                if let Err(e) = handle.send(bytes, &addr) {
-                    self.io_error("send", &e);
-                }
-            }
+            Action::Reinject => self.send(handle, bytes, &addr),
             Action::Drop => {}
             Action::Send(packets) => {
                 let mut out = addr;
@@ -413,21 +442,30 @@ impl Inner {
                 // offload must not touch them.
                 out.set_checksums_valid();
                 let mut sent = 0u64;
+                let mut failed = false;
                 for packet in &packets {
                     match handle.send(packet.as_bytes(), &out) {
                         Ok(_) => sent += 1,
                         Err(e) => {
+                            failed = true;
                             self.io_error("send", &e);
-                            break;
                         }
                     }
                 }
-                if sent == 0 {
-                    // Never black-hole a connection because injection failed.
-                    let _ = handle.send(bytes, &addr);
+                if failed {
+                    // Never black-hole a connection because injection failed:
+                    // the original carries every byte; repeats are harmless.
+                    self.send(handle, bytes, &addr);
                 }
                 counters.injected.fetch_add(sent, Ordering::Relaxed);
             }
+        }
+    }
+
+    /// Sends a packet unchanged.
+    fn send(&self, handle: &Handle, bytes: &[u8], addr: &Address) {
+        if let Err(e) = handle.send(bytes, addr) {
+            self.io_error("send", &e);
         }
     }
 
