@@ -135,7 +135,7 @@ fn entry_of_line(line: &str) -> Option<&str> {
 
 fn decode(bytes: &[u8]) -> Cow<'_, str> {
     fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Cow<'_, str> {
-        let units = bytes.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+        let units = bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair));
         Cow::Owned(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect())
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
