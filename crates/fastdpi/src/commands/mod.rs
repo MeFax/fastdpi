@@ -194,22 +194,34 @@ pub fn print_status(status: &EngineStatus, pid: Option<u32>) {
         head.push_str(&format!("   {}", p.dim(format!("pid {pid}"))));
     }
     println!("{head}");
+    for (label, value) in status_rows(p, status) {
+        println!("  {}  {value}", p.dim(format!("{label:<11}")));
+    }
+}
+
+/// The counter rows of [`print_status`], label first. Rows and counters
+/// that only matter when something went wrong appear when non-zero.
+fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, String)> {
     let s = &status.stats;
     let c = ui::count;
-    let row = |label: &str, value: String| println!("  {}  {value}", p.dim(format!("{label:<10}")));
     let dot = p.dim(" · ");
-    row(
-        "traffic",
-        [
-            format!("diverted {}", c(s.diverted)),
-            format!("desynced {}", c(s.desynced)),
-            format!("passed {}", c(s.passed)),
-            format!("dropped {}", c(s.dropped)),
-            format!("fakes {}", c(s.fakes)),
-        ]
-        .join(&dot),
-    );
-    row(
+    // Counters that are bad news when they are not zero.
+    let warn = |label: &str, n: u64| p.tone(if n > 0 { Tone::Warn } else { Tone::Plain }, format!("{label} {}", c(n)));
+    let mut rows = Vec::new();
+    let mut traffic = vec![
+        format!("diverted {}", c(s.diverted)),
+        format!("desynced {}", c(s.desynced)),
+        format!("passed {}", c(s.passed)),
+        format!("dropped {}", c(s.dropped)),
+        format!("injected {}", c(s.injected)),
+    ];
+    if s.passive_dropped > 0 {
+        traffic.push(format!("passive DPI dropped {}", c(s.passive_dropped)));
+    }
+    rows.push(("traffic", traffic.join(&dot)));
+    // A fake that reached the server got past its TTL or its fooling.
+    rows.push(("fakes", [format!("sent {}", c(s.fakes)), warn("reached the server", s.fakes_reached)].join(&dot)));
+    rows.push((
         "protocols",
         [
             format!("tls {}", c(s.tls)),
@@ -219,31 +231,85 @@ pub fn print_status(status: &EngineStatus, pid: Option<u32>) {
             format!("dns redirected {}", c(s.dns_redirected)),
         ]
         .join(&dot),
-    );
-    row(
+    ));
+    if s.reassembled > 0 || s.hold_timeouts > 0 {
+        // First flights split over several packets, and those whose rest
+        // never came (sent on unchanged).
+        rows.push((
+            "reassembly",
+            [format!("reassembled {}", c(s.reassembled)), warn("timed out", s.hold_timeouts)].join(&dot),
+        ));
+    }
+    rows.push((
         "auto",
         [
             p.green(format!("successes {}", c(s.successes))),
-            p.tone(if s.failures > 0 { Tone::Warn } else { Tone::Plain }, format!("failures {}", c(s.failures))),
+            warn("failures", s.failures),
+            warn("stalls", s.stalls),
             format!("escalations {}", c(s.escalations)),
-            format!("learned hosts {}", c(s.learned_hosts)),
-            format!("flows {}", c(s.tracked_flows)),
+            format!("de-escalations {}", c(s.deescalations)),
         ]
         .join(&dot),
-    );
+    ));
+    rows.push((
+        "learned",
+        [
+            format!("hosts {}", c(s.learned_hosts)),
+            format!("unlisted {}", c(s.unlisted)),
+            format!("tracked flows {}", c(s.tracked_flows)),
+        ]
+        .join(&dot),
+    ));
     if s.errors > 0 || s.panics > 0 {
-        row("errors", p.red(format!("{} errors · {} panics", c(s.errors), c(s.panics))));
+        rows.push(("errors", p.red(format!("{} errors · {} panics", c(s.errors), c(s.panics)))));
     }
     let plugins = if status.plugins.is_empty() { p.dim("none") } else { status.plugins.join(", ") };
-    row("plugins", plugins);
+    rows.push(("plugins", plugins));
     if let Some(dll) = &status.windivert {
-        row("driver", format!("{dll}{}{} workers", dot, status.workers));
+        rows.push(("driver", format!("{dll}{}{} workers", dot, status.workers)));
     }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_shows_every_counter() {
+        let mut status = EngineStatus {
+            state: fastdpi_engine::EngineState::Running,
+            profile: "default".into(),
+            uptime_secs: 5,
+            stats: fastdpi_engine::Stats::default(),
+            windivert: None,
+            plugins: vec![],
+            workers: 2,
+        };
+        let text = |status: &EngineStatus| {
+            status_rows(ui::out(), status)
+                .into_iter()
+                .map(|(l, v)| {
+                    format!(
+                        "{l}: {v}
+"
+                    )
+                })
+                .collect::<String>()
+        };
+        let quiet = text(&status);
+        assert!(quiet.contains("fakes: sent 0 · reached the server 0"), "{quiet}");
+        assert!(quiet.contains("stalls 0") && quiet.contains("de-escalations 0") && quiet.contains("unlisted 0"));
+        assert!(quiet.contains("injected 0"));
+        assert!(!quiet.contains("reassembly") && !quiet.contains("passive") && !quiet.contains("errors"));
+
+        let s = &mut status.stats;
+        (s.fakes_reached, s.stalls, s.reassembled, s.hold_timeouts, s.passive_dropped) = (3, 4, 5, 6, 7);
+        let busy = text(&status);
+        assert!(busy.contains("reached the server 3") && busy.contains("stalls 4"), "{busy}");
+        assert!(busy.contains("reassembly: reassembled 5 · timed out 6"), "{busy}");
+        assert!(busy.contains("passive DPI dropped 7"), "{busy}");
+    }
 
     #[test]
     fn require_profile_checks_names_and_existence() {

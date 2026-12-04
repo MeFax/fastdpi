@@ -204,17 +204,19 @@ fn print_summary(status: &EngineStatus) {
     let c = ui::count;
     println!("{} after {}", p.bold("Stopped"), ui::duration(status.uptime_secs));
     println!(
-        "  diverted {} · desynced {} · passed {} · dropped {} · fakes {}",
+        "  diverted {} · desynced {} · passed {} · dropped {} · fakes {} ({} reached the server)",
         c(s.diverted),
         c(s.desynced),
         c(s.passed),
         c(s.dropped),
-        c(s.fakes)
+        c(s.fakes),
+        c(s.fakes_reached)
     );
     println!(
-        "  successes {} · failures {} · escalations {} · learned hosts {}",
+        "  successes {} · failures {} · stalls {} · escalations {} · learned hosts {}",
         p.green(c(s.successes)),
         c(s.failures),
+        c(s.stalls),
         c(s.escalations),
         c(s.learned_hosts)
     );
