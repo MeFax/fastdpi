@@ -153,7 +153,8 @@ fn compile_ips(at: &str, rule: &HostRule, paths: &Paths) -> Result<IpSet, Policy
         let (list, stats) = ipset::load_list(&path)
             .map_err(|e| PolicyError::IpList { name: name.clone(), message: format!("{}: {e}", path.display()) })?;
         if stats.rejected > 0 {
-            tracing::warn!(rule = %at, list = %name, rejected = stats.rejected, "IP list has lines that are not addresses; skipped");
+            let rejected = stats.rejected;
+            tracing::warn!(rule = %at, list = %name, rejected, "IP list has lines that are not addresses; skipped");
         }
         ranges.extend(list);
     }

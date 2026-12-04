@@ -153,7 +153,8 @@ fn parse_pos(s: &str) -> Result<Pos, String> {
     };
     let marker = Marker::from_name(name).ok_or_else(|| {
         format!(
-            "unknown position '{s}' (expected a number or sni, midsni, endsni, sniext, host, midhost, endhost,              method, sld, midsld, endsld)"
+            "unknown position '{s}' (expected a number or sni, midsni, endsni, sniext, host, midhost, endhost, \
+             method, sld, midsld, endsld)"
         )
     })?;
     Ok(Pos::marker(marker, offset))

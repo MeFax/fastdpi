@@ -131,7 +131,8 @@ fn rules(p: &Profile, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
                 warnings.push(format!("{at}.quic has no effect while quic.enabled is false"));
             } else if action != QuicAction::Pass && p.quic.action == QuicAction::Pass {
                 warnings.push(format!(
-                    "{at}.quic.action has no effect while quic.action is \"pass\": QUIC is only intercepted                      when the profile-level action is \"block\" or \"desync\" (rules can then pass it)"
+                    "{at}.quic.action has no effect while quic.action is \"pass\": QUIC is only intercepted \
+                     when the profile-level action is \"block\" or \"desync\" (rules can then pass it)"
                 ));
             }
             if quic.strategy.is_some() && action != QuicAction::Desync {
