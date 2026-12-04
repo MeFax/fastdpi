@@ -108,7 +108,7 @@
 //! Generated filters must be accepted by `WinDivertHelperCompileFilter`.
 
 use crate::CompiledProfile;
-use fastdpi_config::{DnsMode, PortSet, QuicAction};
+use fastdpi_config::{DnsMode, PortSet};
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +187,7 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     if let Some(ports) = either(tls, http, "tcp.SrcPort") {
         parts.push(format!("(inbound and tcp and tcp.Syn and tcp.Ack and {ports})"));
     }
-    if let Some(ports) = active(p.quic.enabled && intercepts_quic(profile), &p.quic.ports) {
+    if let Some(ports) = active(p.intercepts_quic(), &p.quic.ports) {
         // Long header (0x80) with the fixed bit (0x40): every QUIC v1/v2
         // Initial; clients pad those to at least 1200 bytes (RFC 9000 14.1).
         parts.push(format!(
@@ -231,13 +231,6 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
         .needs_process_info()
         .then(|| "!loopback and (event == CONNECT or event == BIND or event == CLOSE) and (tcp or udp)".to_string());
     KernelFilters { divert, sniff, socket }
-}
-
-/// True when QUIC needs to be seen at all: the profile-level action, or a
-/// rule's, does something with it.
-fn intercepts_quic(profile: &CompiledProfile) -> bool {
-    let acts = |action: QuicAction| action != QuicAction::Pass;
-    acts(profile.profile.quic.action) || profile.rules.iter().any(|r| r.quic_action.is_some_and(acts))
 }
 
 /// The ports of a rule that is enabled and has any.
@@ -322,7 +315,7 @@ const PROGRESS_SAMPLE: u8 = 16;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fastdpi_config::{Paths, Profile};
+    use fastdpi_config::{Paths, Profile, QuicAction};
 
     fn filters(edit: impl FnOnce(&mut Profile)) -> KernelFilters {
         let mut p = Profile::default();

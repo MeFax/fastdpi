@@ -155,6 +155,16 @@ impl Profile {
         validate::profile(self)
     }
 
+    /// Whether QUIC is intercepted at all: `quic.enabled`, and the
+    /// profile-level action or that of any rule blocks or desyncs it. With
+    /// the profile passing QUIC, only the hosts of such rules are touched.
+    pub fn intercepts_quic(&self) -> bool {
+        let acts = |action: QuicAction| action != QuicAction::Pass;
+        self.quic.enabled
+            && (acts(self.quic.action)
+                || self.rules.iter().any(|r| r.quic.as_ref().and_then(|q| q.action).is_some_and(acts)))
+    }
+
     /// Serializes to pretty TOML (round-trips through [`parse_profile`]).
     pub fn to_toml(&self) -> String {
         // Every field is a string, number, bool, array or table, so
