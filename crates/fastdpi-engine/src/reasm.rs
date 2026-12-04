@@ -278,17 +278,20 @@ impl Flights {
             }
             return Step::Pass;
         };
+        // What the connection saw before this segment (`start` counts it): a
+        // new connection starts from scratch.
         let mut count = Count { origin: seg.seq, packets: 0 };
         if let Some(done) = shard.done.get_mut(&key) {
             done.last_seen = now;
+            let before = done.count;
             done.count.bump();
-            count = done.count;
-            count.packets -= 1;
             let off = seg.seq.wrapping_sub(done.start_seq) as usize;
             if off == 0 {
                 if let Some(flight) = done.complete_from_memory(kind, seg) {
                     return Step::Complete(flight);
                 }
+                // The first segment again, with nothing to complete it from.
+                count = before;
             } else {
                 // `off` wrapped around: the segment lies before the flight.
                 let behind = off > u32::MAX as usize / 2;
@@ -299,6 +302,10 @@ impl Flights {
                 };
                 if !behind && !next && off <= done.len + NEAR {
                     return Step::Pass;
+                }
+                if next {
+                    // The next flight of the same connection.
+                    count = before;
                 }
             }
             shard.forget(&key);

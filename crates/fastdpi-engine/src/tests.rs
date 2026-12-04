@@ -585,6 +585,25 @@ fn finished_flows_are_cut_off() {
 }
 
 #[test]
+fn a_reused_port_starts_counting_afresh() {
+    // cutoff(d3): only flights starting at data packet 1 or 2.
+    let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(1) cutoff(d3)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let _ = run(&pipeline, &segs[0], now);
+    assert!(matches!(run(&pipeline, &segs[1], now), Action::Emit { .. }));
+    for i in 0..5u32 {
+        let later = segments(&[0x17, 3, 3, 0, 1, 0], &[], 1000 + 1829 + 6 * i, SERVER);
+        assert!(matches!(run(&pipeline, &later[0], now), Action::Reinject));
+    }
+    // A new connection on the same ports: its hello is data packet 1 again.
+    let reused = segments(TLS_EDGE_YOUTUBE, &[MSS], 0x8000_0000, SERVER);
+    assert!(matches!(run(&pipeline, &reused[0], now), Action::Hold));
+    let _ = run(&pipeline, &reused[1], now);
+    assert_eq!(pipeline.counters.snapshot().desynced, 2, "both connections' hellos");
+}
+
+#[test]
 fn a_second_hello_right_after_the_first_is_a_new_flight() {
     let pipeline = pipeline_with(youtube("fake split(1)"), None);
     let now = Instant::now();
