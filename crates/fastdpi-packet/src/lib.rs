@@ -30,8 +30,13 @@ pub const PROTO_TCP: u8 = 6;
 /// IP protocol number for UDP.
 pub const PROTO_UDP: u8 = 17;
 
-/// Largest packet an IP length field can describe.
+/// Largest packet an IP length field can describe: IPv4's total length
+/// counts the whole packet. See [`MAX_PACKET_LEN_V6`].
 pub const MAX_PACKET_LEN: usize = 65535;
+/// Largest IPv6 packet: its payload length leaves out the 40-byte fixed
+/// header, so it can be 40 bytes longer than [`MAX_PACKET_LEN`]. WinDivert
+/// hands such packets over too.
+pub const MAX_PACKET_LEN_V6: usize = 40 + 65535;
 
 /// Errors produced while parsing or transforming packets.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -271,18 +276,22 @@ impl Packet {
     ///
     /// # Panics
     ///
-    /// If the resulting packet would exceed [`MAX_PACKET_LEN`] bytes.
+    /// If the resulting packet would exceed what its IP length field can
+    /// describe ([`MAX_PACKET_LEN`], [`MAX_PACKET_LEN_V6`]); a payload no
+    /// longer than the current one always fits. Code that handles packets
+    /// from the network uses [`Self::try_with_payload`].
     pub fn with_payload(&self, payload: &[u8]) -> Packet {
-        self.try_with_payload(payload).expect("packet with the new payload exceeds 65535 bytes")
+        self.try_with_payload(payload).expect("packet with the new payload exceeds the IP length limit")
     }
 
     /// Fallible [`Self::with_payload`]: [`PacketError::Invalid`] instead of a
-    /// panic when the packet would exceed [`MAX_PACKET_LEN`] bytes. Code that
-    /// builds packets from network-sized inputs (fakes, segments) uses this.
+    /// panic when the packet would be too long for its IP length field. Code
+    /// that builds packets from network-sized inputs (fakes, segments) uses
+    /// this.
     pub fn try_with_payload(&self, payload: &[u8]) -> Result<Packet, PacketError> {
         let headers = self.info.payload_offset;
-        if headers + payload.len() > MAX_PACKET_LEN {
-            return Err(PacketError::Invalid("packet would exceed 65535 bytes"));
+        if headers + payload.len() > self.max_len() {
+            return Err(PacketError::Invalid("packet would exceed the IP length limit"));
         }
         let mut buf = Vec::with_capacity(headers + payload.len());
         buf.extend_from_slice(&self.buf[..headers]);
@@ -311,7 +320,7 @@ impl Packet {
         if start >= end || end > self.info.payload_len {
             return Err(PacketError::Invalid("segment range is empty or exceeds the payload"));
         }
-        let mut segment = self.with_payload(&self.payload()[start..end]);
+        let mut segment = self.try_with_payload(&self.payload()[start..end])?;
         let last = end == self.info.payload_len;
         let flags = if last { header.flags } else { header.flags.with(TcpFlags::FIN | TcpFlags::PSH, false) };
         segment.update_tcp(|h| {
@@ -436,8 +445,8 @@ impl Packet {
         if header.header_len + OPTION_LEN > 60 {
             return Err(PacketError::Invalid("TCP header would exceed 60 bytes"));
         }
-        if self.buf.len() + OPTION_LEN > MAX_PACKET_LEN {
-            return Err(PacketError::Invalid("packet would exceed 65535 bytes"));
+        if self.buf.len() + OPTION_LEN > self.max_len() {
+            return Err(PacketError::Invalid("packet would exceed the IP length limit"));
         }
 
         let t = self.info.transport_offset;
@@ -557,6 +566,14 @@ impl Packet {
         self.buf[at..at + 4].copy_from_slice(&value.to_be_bytes());
     }
 
+    /// Longest packet of this IP version.
+    fn max_len(&self) -> usize {
+        match self.info.version {
+            IpVersion::V4 => MAX_PACKET_LEN,
+            IpVersion::V6 => MAX_PACKET_LEN_V6,
+        }
+    }
+
     fn has_ports(&self) -> bool {
         matches!(self.info.transport, Transport::Tcp(_) | Transport::Udp { .. })
     }
@@ -590,7 +607,7 @@ impl Packet {
     /// Writes the IP (and UDP) length fields from the buffer length.
     fn write_lengths(&mut self) -> Result<(), PacketError> {
         let total = self.buf.len();
-        let too_long = PacketError::Invalid("packet would exceed 65535 bytes");
+        let too_long = PacketError::Invalid("packet would exceed the IP length limit");
         match self.info.version {
             IpVersion::V4 => self.put_u16(2, u16::try_from(total).map_err(|_| too_long)?),
             IpVersion::V6 => self.put_u16(4, u16::try_from(total - 40).map_err(|_| too_long)?),

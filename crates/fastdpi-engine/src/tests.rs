@@ -1453,6 +1453,28 @@ fn pipeline_never_panics_on_random_input() {
     assert_eq!(pipeline.counters.panics.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn the_largest_ipv6_packets_are_planned_without_panics() {
+    // An IPv6 packet can be 65575 bytes (the payload length leaves out the
+    // header). Cutting one used to hit an `expect` in the packet crate.
+    let pipeline = pipeline_with(profile(), None);
+    let hello = hello("discord.com");
+    let mut payload = hello.payload().to_vec();
+    payload.resize(65535 - 20, 0);
+    let big = TcpPacketBuilder::new(addr("[2001:db8::2]:50000"), addr("[2606:4700::1]:443"))
+        .seq(1000)
+        .ttl(128)
+        .payload(payload.clone())
+        .build();
+    assert_eq!(big.len(), 65575);
+    let packets = sent(run(&pipeline, &big, Instant::now()));
+    assert_eq!(packets.len(), 2, "split; the fake is too long for badseq, so it is not sent");
+    assert!(packets.iter().all(|p| p.len() <= big.len()));
+    let real: Vec<u8> = packets.iter().filter(|p| is_real(p, &big)).flat_map(|p| p.payload().to_vec()).collect();
+    assert_eq!(real, payload);
+    assert_eq!(pipeline.counters.panics.load(Ordering::Relaxed), 0);
+}
+
 /// Every filter the engine can generate compiles with the real
 /// `WinDivertHelperCompileFilter` (no driver or elevation needed).
 #[cfg(windows)]

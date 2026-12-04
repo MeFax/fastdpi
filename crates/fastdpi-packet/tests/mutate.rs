@@ -175,6 +175,27 @@ fn try_with_payload_refuses_oversized_packets() {
 }
 
 #[test]
+fn ipv6_packets_over_65535_bytes_are_handled_without_panics() {
+    // The IPv6 payload length leaves out the 40-byte header: the largest
+    // packet is 65575 bytes, and WinDivert hands such packets over.
+    let p = tcp6(&vec![7u8; 65535 - 20]);
+    assert_eq!(p.len(), 65575);
+    let same = p.with_payload(p.payload());
+    assert_eq!(same, p, "the same payload always fits");
+    let head = p.tcp_segment(0, 1).unwrap();
+    let tail = p.tcp_segment(1, p.payload().len()).unwrap();
+    assert_eq!((head.payload().len(), tail.len()), (1, 65574));
+    assert!(head.verify_checksums() && tail.verify_checksums());
+    assert!(matches!(p.try_with_payload(&vec![0u8; 65535 - 20 + 1]), Err(PacketError::Invalid(_))));
+    // A packet already at the limit has no room for the md5sig option.
+    let mut full = p.clone();
+    assert!(matches!(full.add_tcp_md5_option(), Err(PacketError::Invalid(_))));
+    // Fragments of it are fine too.
+    let [a, b] = p.ip_fragment(1000).unwrap();
+    assert!(a.len() + b.len() > 65575);
+}
+
+#[test]
 fn timestamp_option() {
     // NOP NOP TS(kind 8, len 10, TSval 0x01020304, TSecr 5).
     let options = vec![1, 1, 8, 10, 1, 2, 3, 4, 0, 0, 0, 5];

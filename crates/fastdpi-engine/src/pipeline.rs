@@ -288,7 +288,9 @@ impl Pipeline {
         let Some(lead) = flight.originals.first() else { return Action::Reinject };
         let addr = lead.addr;
         let Ok(lead) = Packet::from_slice(&lead.bytes) else { return Action::originals(flight.originals) };
-        let mut combined = lead.with_payload(&flight.stream);
+        let Ok(mut combined) = lead.try_with_payload(&flight.stream) else {
+            return Action::originals(flight.originals);
+        };
         if let Some(tcp) = combined.tcp().copied() {
             // PSH (and a FIN) belong to the end of the flight, where the
             // last original segment had them.
