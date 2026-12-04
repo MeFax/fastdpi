@@ -310,6 +310,12 @@ mod tests {
         assert!(busy.contains("reached the server 3") && busy.contains("stalls 4"), "{busy}");
         assert!(busy.contains("reassembly: reassembled 5 · timed out 6"), "{busy}");
         assert!(busy.contains("passive DPI dropped 7"), "{busy}");
+
+        // `status --json` prints the status as it is: every counter, by name.
+        let json = serde_json::to_value(&status).unwrap();
+        for (key, value) in [("fakes_reached", 3), ("stalls", 4), ("hold_timeouts", 6), ("deescalations", 0)] {
+            assert_eq!(json["stats"][key], value, "{key}: {json}");
+        }
     }
 
     #[test]
