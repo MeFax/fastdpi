@@ -8,12 +8,14 @@
 //! expects that hand-built `L7` values cannot.
 
 use fastdpi_config::{Paths, Profile, QuicAction, StrategySpec};
-use fastdpi_packet::FlowKey;
+use fastdpi_desync::{DesyncContext, Verdict};
+use fastdpi_packet::{FlowKey, TcpPacketBuilder};
 use fastdpi_policy::{
     CompiledProfile, Decision, LearnedStore, OutcomeKind, PacketMeta, PassReason, Policy, PolicyOptions, Signal,
 };
-use fastdpi_proto::{L7, Protocol, inspect};
+use fastdpi_proto::{L7, Protocol, inspect, tls};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 macro_rules! capture {
@@ -234,4 +236,89 @@ fn voice_payloads() {
     // Voice is off by default.
     let default = policy(Profile::default());
     assert_eq!(pass_reason(&decide(&default, &discovery, now)), PassReason::RuleDisabled);
+}
+
+/// A TLS server (rustls) that accepts any name. Its certificate is a
+/// placeholder: only its first flight is used.
+fn tls_server() -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::sign::CertifiedKey;
+
+    #[derive(Debug)]
+    struct AnyName(Arc<CertifiedKey>);
+    impl rustls::server::ResolvesServerCert for AnyName {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 =
+        ring::signature::EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()));
+    let signer = rustls::crypto::ring::sign::any_supported_type(&key).unwrap();
+    let certified = CertifiedKey::new(vec![CertificateDer::from(vec![0x30, 0x00])], signer);
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(AnyName(Arc::new(certified))));
+    Arc::new(config)
+}
+
+/// The ServerHello signal the sniffer derives from what `server` answers to
+/// the stream `wire`, and the answer's first segment length.
+fn answer(server: &Arc<rustls::ServerConfig>, wire: &[u8]) -> (Signal, usize) {
+    let mut conn = rustls::ServerConnection::new(server.clone()).unwrap();
+    let mut reader = wire;
+    while !reader.is_empty() && conn.read_tls(&mut reader).unwrap() > 0 {}
+    conn.process_new_packets().unwrap();
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).unwrap();
+    }
+    let hello = tls::parse_server_hello(&out).unwrap();
+    (Signal::ServerHello { session_id: Some(hello.session_id) }, out.len().min(MSS))
+}
+
+#[test]
+fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
+    let policy = policy(Profile::default());
+    let server = tls_server();
+    let now = Instant::now();
+
+    for (i, hello) in [TLS_CHROME_DISCORD, TLS_EDGE_YOUTUBE].into_iter().enumerate() {
+        let remote = SocketAddr::from(([128, 116, 13, 3 + i as u8], 443));
+        // The SYN-ACK came back over 17 hops, so ttl=auto sends the fake
+        // with TTL 10. The way there is shorter, as for www.roblox.com in
+        // the field.
+        policy.record_synack_ttl(remote.ip(), 128 - 17);
+        let p = packet(TCP, 50100 + i as u16, &remote.to_string(), hello);
+        let Decision::Desync { strategy, .. } = decide(&policy, &p, now) else { panic!("targeted") };
+        // Plan as the engine does, on the whole hello.
+        let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote).seq(1000).ack(1).ttl(128).payload(hello).build();
+        let ctx = DesyncContext { hops: policy.hops(remote.ip()), fallback_ttl: 5, seed: 7 + i as u64 };
+        let plan = fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx);
+        let Verdict::Replace(packets) = &plan.verdict else { panic!("desynced") };
+        assert_eq!(plan.fakes.len(), 1, "{strategy}");
+        assert_eq!(plan.fakes[0].ttl_only, Some(10), "{strategy}");
+        policy.note_fakes(&p.flow, &plan.fakes);
+
+        // The fake got through: the server answers it, not the real hello
+        // that follows at the same sequence numbers.
+        let fake = packets.iter().find(|q| q.info().ttl == 10).expect("the fake");
+        let (echo, _) = answer(&server, fake.payload());
+        let out = policy.on_signal(&p.flow, echo, now);
+        assert!(
+            matches!(&out[0].kind, OutcomeKind::Failure { reason } if reason == "fake reached the server (ttl 10)"),
+            "{out:?}"
+        );
+        assert_eq!(policy.hops(remote.ip()), Some(9), "the next fake stays below TTL 10");
+    }
+    // With the lower estimate the next fake gets TTL 5 (9 hops, margin 4).
+    let remote = SocketAddr::from(([128, 116, 13, 3], 443));
+    let ctx = DesyncContext { hops: policy.hops(remote.ip()), fallback_ttl: 5, seed: 1 };
+    let p = packet(TCP, 50110, &remote.to_string(), TLS_CHROME_DISCORD);
+    let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote).seq(1).payload(TLS_CHROME_DISCORD).build();
+    let strategy: fastdpi_desync::Strategy = Profile::default().tls.strategy.parse().unwrap();
+    assert_eq!(fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx).fakes[0].ttl_only, Some(5));
 }

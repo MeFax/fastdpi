@@ -451,6 +451,7 @@ impl Inner {
         stats.escalations = policy.escalations;
         stats.deescalations = policy.deescalations;
         stats.unlisted = policy.unlisted;
+        stats.fakes_reached = policy.fakes_reached;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
         let plugins =

@@ -20,3 +20,8 @@ fastdpi-proto.workspace = true
 fastdpi-hostlist.workspace = true
 fastdpi-desync.workspace = true
 fastdpi-config.workspace = true
+
+[dev-dependencies]
+# A real TLS server, to answer captured hellos and the fakes built from them.
+rustls.workspace = true
+ring.workspace = true

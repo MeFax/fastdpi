@@ -443,7 +443,10 @@ impl Pipeline {
                 // broken on purpose afterwards.
                 let mut packet = packet.clone();
                 packet.recompute_checksums();
-                match fastdpi_desync::apply(&strategy, &packet, l7, &ctx) {
+                let plan = fastdpi_desync::plan_packet(&strategy, &packet, l7, &ctx);
+                // So that a ServerHello answering a fake is recognised.
+                self.policy.note_fakes(&meta.flow, &plan.fakes);
+                match plan.verdict {
                     Verdict::Pass => {
                         bump(&self.counters.passed);
                         Judgement::Pass
@@ -599,7 +602,8 @@ impl Pipeline {
         let signal = if tcp.flags.rst() {
             Some(Signal::Reset)
         } else if fastdpi_proto::tls::is_server_hello(payload) {
-            Some(Signal::ServerHello)
+            let session_id = fastdpi_proto::tls::parse_server_hello(payload).ok().map(|hello| hello.session_id);
+            Some(Signal::ServerHello { session_id })
         } else if fastdpi_proto::http::is_http_response(payload) {
             fastdpi_proto::http::parse_response(payload)
                 .ok()

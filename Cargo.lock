@@ -504,6 +504,8 @@ dependencies = [
  "fastdpi-packet",
  "fastdpi-proto",
  "parking_lot",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",

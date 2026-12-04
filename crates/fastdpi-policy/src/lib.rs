@@ -15,15 +15,23 @@
 //!    `[[rules]]` entry matches use that rule's chains and are learned per
 //!    rule ([`rules`]).
 //!
-//! Feedback arrives through [`Policy::on_signal`] (ServerHello = success; RST
-//! before ServerHello or retransmitted ClientHello = failure; for plain
-//! HTTP, a 451 or a redirect that looks like a block page = failure, see
-//! `blockpage`) and [`Policy::tick`] (no answer within the timeout =
-//! failure). After `auto.fail-threshold` failures within `auto.window` the
-//! host moves one level up the chain. A non-targeted host that fails while
+//! Feedback arrives through [`Policy::on_signal`] and [`Policy::tick`]:
+//!
+//! * **Failures**: a RST before the answer, a retransmitted ClientHello, no
+//!   answer within the timeout; for plain HTTP, a 451 or a redirect that
+//!   looks like a block page (see `blockpage`); a ServerHello that answers
+//!   one of the *fakes* (it echoes the fake's session id, see
+//!   [`fastdpi_desync::Plan`]): the fake reached the server, and when only
+//!   its TTL should have stopped it, the hop estimate for that address is
+//!   lowered below that TTL ([`Policy::hops`]).
+//! * **Successes**: a ServerHello that answers the real hello; an HTTP
+//!   response that is no block page.
+//!
+//! After `auto.fail-threshold` failures within `auto.window` the host moves
+//! one level up the chain. A non-targeted host that fails while
 //! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
-//! alone never auto-list a host. Successes reset the failure counter.
-//! Learned state persists in a [`LearnedStore`].
+//! alone never auto-list a host. Successes reset the failure
+//! counter. Learned state persists in a [`LearnedStore`].
 //!
 //! Learning decays ([`decay`]): a quiet period with successes lowers a level
 //! by one (a failure right after returns to it at once), auto-listed hosts
@@ -36,11 +44,12 @@
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use fastdpi_config::{DnsMode, Paths, Profile, QuicAction, StrategySpec};
-use fastdpi_desync::Strategy;
+use fastdpi_desync::{FakeHello, Strategy};
 use fastdpi_hostlist::{HostFilter, HostList};
 use fastdpi_packet::FlowKey;
+use fastdpi_proto::tls::SessionId;
 use fastdpi_proto::{L7, Protocol};
-use flows::{FlowState, FlowTable, RuleKind};
+use flows::{FlowState, FlowTable, MAX_FAKES, RuleKind};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -255,7 +264,9 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signal {
     /// TLS ServerHello received from the remote: handshake progressed.
-    ServerHello,
+    /// `session_id` is the session id it echoes, when it could be read; a
+    /// TLS 1.3 server echoes the one of the hello it answered.
+    ServerHello { session_id: Option<SessionId> },
     /// TCP RST received from the remote.
     Reset,
     /// HTTP response head received (status, Location).
@@ -309,6 +320,9 @@ pub struct PolicyStats {
     /// Entries deleted by decay.
     #[serde(default)]
     pub forgotten: u64,
+    /// Fakes the server answered (they echoed in its ServerHello).
+    #[serde(default)]
+    pub fakes_reached: u64,
 }
 
 /// Tunables that are not part of the profile.
@@ -330,7 +344,8 @@ impl Default for PolicyOptions {
 
 /// The decision engine.
 ///
-/// Lock order, wherever more than one is held: `flows` before `learning`.
+/// Lock order, wherever more than one is held: `flows` before `learning`,
+/// and `flows` before `hops`.
 pub struct Policy {
     profile: ArcSwap<CompiledProfile>,
     flows: Mutex<FlowTable>,
@@ -346,6 +361,7 @@ pub struct Policy {
     deescalations: AtomicU64,
     unlisted: AtomicU64,
     forgotten: AtomicU64,
+    fakes_reached: AtomicU64,
     /// Seconds added to the wall clock; only tests move it.
     clock_skew: AtomicU64,
 }
@@ -433,6 +449,7 @@ impl Policy {
             deescalations: AtomicU64::new(0),
             unlisted: AtomicU64::new(0),
             forgotten: AtomicU64::new(0),
+            fakes_reached: AtomicU64::new(0),
             clock_skew: AtomicU64::new(0),
         }
     }
@@ -462,6 +479,10 @@ impl Policy {
 
     pub fn profile(&self) -> Arc<CompiledProfile> {
         self.profile.load_full()
+    }
+
+    pub fn options(&self) -> &PolicyOptions {
+        &self.options
     }
 
     /// Tuner support: when set, every in-scope TLS/HTTP packet is desynced
@@ -522,8 +543,21 @@ impl Policy {
         if state.resolved {
             return Vec::new();
         }
+        let mut reached = None;
         let verdict: Result<(), (String, Evidence)> = match (&signal, state.rule) {
-            (Signal::ServerHello, RuleKind::Tls) => Ok(()),
+            (Signal::ServerHello { session_id }, RuleKind::Tls) => {
+                match session_id.and_then(|echo| state.answered_fake(echo)) {
+                    Some(fake) => {
+                        reached = Some(fake);
+                        let reason = match fake.ttl_only {
+                            Some(ttl) => format!("fake reached the server (ttl {ttl})"),
+                            None => "fake reached the server".to_string(),
+                        };
+                        Err((reason, Evidence::Strong))
+                    }
+                    None => Ok(()),
+                }
+            }
             (Signal::HttpResponse { status, location }, RuleKind::Http) => {
                 match blockpage::classify_response(
                     *status,
@@ -546,12 +580,48 @@ impl Policy {
         };
         state.resolved = true;
         let snapshot = state.clone();
+        if let Some(fake) = reached {
+            self.fakes_reached.fetch_add(1, Ordering::Relaxed);
+            let host = snapshot.host.as_deref().unwrap_or("?");
+            match fake.ttl_only {
+                Some(ttl) => {
+                    let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
+                    tracing::info!(
+                        host,
+                        remote = %flow.remote.ip(),
+                        ttl,
+                        hops = ?estimate,
+                        "a fake reached the server: later fakes to it get a lower TTL"
+                    );
+                }
+                None => tracing::info!(host, remote = %flow.remote.ip(), "a fake reached the server"),
+            }
+        }
         let mut learning = self.learning.lock();
         match verdict {
             Ok(()) => self.record_success(&mut learning, &snapshot),
             Err(_) if snapshot.failed_at_level == Some(snapshot.failure_level()) => Vec::new(),
             Err((reason, evidence)) => {
                 self.record_failure(&profile, &mut learning, &snapshot, flow, &reason, evidence, now)
+            }
+        }
+    }
+
+    /// Remembers the fake hellos the engine sent on `flow` (from
+    /// [`fastdpi_desync::plan_packet`]), so that a ServerHello answering
+    /// one of them is recognised. Call it after [`Policy::decide`].
+    pub fn note_fakes(&self, flow: &FlowKey, fakes: &[FakeHello]) {
+        if fakes.is_empty() {
+            return;
+        }
+        let mut flows = self.flows.lock();
+        let Some(state) = flows.get_mut(flow).filter(|s| !s.resolved) else { return };
+        for fake in fakes {
+            if !state.fakes.contains(fake) {
+                if state.fakes.len() >= MAX_FAKES {
+                    state.fakes.remove(0);
+                }
+                state.fakes.push(*fake);
             }
         }
     }
@@ -636,7 +706,8 @@ impl Policy {
 
     /// Estimated hop count to `remote`: `initial - observed` where initial is
     /// the smallest of 64/128 that is >= observed, trusted up to 29 hops as
-    /// GoodbyeDPI does. None if never seen or implausible.
+    /// GoodbyeDPI does, and kept below the TTL of any fake that reached the
+    /// server. None if never seen or implausible.
     pub fn hops(&self, remote: IpAddr) -> Option<u8> {
         self.hops.lock().hops(remote)
     }
@@ -719,6 +790,7 @@ impl Policy {
             deescalations: self.deescalations.load(Ordering::Relaxed),
             unlisted: self.unlisted.load(Ordering::Relaxed),
             forgotten: self.forgotten.load(Ordering::Relaxed),
+            fakes_reached: self.fakes_reached.load(Ordering::Relaxed),
         }
     }
 
@@ -815,7 +887,9 @@ impl Policy {
         };
         drop(learning);
 
-        self.track(&mut flows, meta, kind, l7.protocol(), &key, strategy.clone(), level);
+        // Flows carry the learning key (`host#rule` under a rule); the
+        // ClientHello in `l7` provides the real session id.
+        self.track(&mut flows, meta, kind, l7, &key, strategy.clone(), level);
         match (strategy, level) {
             (Some(strategy), Some(level)) => strategy_decision(strategy, level, Some(host)),
             _ => Decision::Pass(PassReason::Observing),
@@ -829,11 +903,15 @@ impl Policy {
         flows: &mut FlowTable,
         meta: &PacketMeta<'_>,
         kind: RuleKind,
-        protocol: Protocol,
+        l7: &L7,
         host: &Arc<str>,
         strategy: Option<Arc<Strategy>>,
         level: Option<usize>,
     ) {
+        let session_id = match l7 {
+            L7::Tls(hello) => hello.session_id,
+            _ => None,
+        };
         if let Some(state) = flows.get_mut(&meta.flow) {
             // Same connection, still waiting: refresh what applies now. A
             // resolved flow seeing a new first segment (HTTP keep-alive, or
@@ -843,11 +921,12 @@ impl Policy {
                 state.strategy = strategy;
                 state.level = level;
                 state.last_seen = meta.now;
+                state.session_id = session_id.or(state.session_id);
                 return;
             }
         }
         let state = FlowState {
-            protocol,
+            protocol: l7.protocol(),
             rule: kind,
             host: Some(host.clone()),
             app: meta.app.map(str::to_string),
@@ -858,6 +937,8 @@ impl Policy {
             resolved: false,
             failed_at_level: None,
             last_seen: meta.now,
+            session_id,
+            fakes: Vec::new(),
         };
         flows.insert(meta.flow, state, meta.now, self.options.flow_ttl);
     }

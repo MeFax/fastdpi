@@ -33,6 +33,9 @@ mod captures {
     pub const QUIC_CHROME_GOOGLE_2: &[u8] = capture!("quic_chrome_www_google_com_2.bin");
     pub const QUIC_EDGE_DISCORD_1: &[u8] = capture!("quic_edge_discord_com_1.bin");
     pub const QUIC_EDGE_DISCORD_2: &[u8] = capture!("quic_edge_discord_com_2.bin");
+    /// RFC 8448's ServerHello record.
+    pub const RFC8448_SERVER_HELLO: &[u8] =
+        include_bytes!("../../fastdpi-proto/tests/data/rfc/rfc8448_server_hello_record.bin");
 }
 use captures::*;
 
@@ -827,29 +830,78 @@ fn both_directions_of_a_flow_go_to_the_same_worker() {
     assert_eq!(spread.len(), 4, "flows spread over the workers");
 }
 
+/// A ServerHello record echoing `session` (RFC 8448's, with that
+/// legacy_session_id_echo put in).
+fn server_hello_echoing(session: &[u8]) -> Vec<u8> {
+    let mut record = RFC8448_SERVER_HELLO.to_vec();
+    let len = session.len() as u8;
+    record.splice(43..44, std::iter::once(len).chain(session.iter().copied()));
+    record[4] += len;
+    record[8] += len;
+    record
+}
+
+/// A segment from the server of the hello's flow.
+fn from_server(original: &Packet, seq: u32, flags: u8, payload: &[u8]) -> Packet {
+    TcpPacketBuilder::new(original.dst(), original.src())
+        .seq(seq)
+        .ack(original.tcp().unwrap().seq + original.payload().len() as u32)
+        .ttl(52)
+        .flags(TcpFlags(flags))
+        .payload(payload.to_vec())
+        .build()
+}
+
+fn session_of(payload: &[u8]) -> Vec<u8> {
+    fastdpi_proto::tls::parse_client_hello(payload).unwrap().session_id.unwrap().as_bytes().to_vec()
+}
+
 #[test]
 fn sniffed_packets_feed_the_policy() {
     let pipeline = pipeline_with(profile(), None);
     let events = pipeline.events.subscribe(16);
     let now = Instant::now();
-    let _ = run(&pipeline, &hello("discord.com"), now);
+    let original = hello("discord.com");
+    let _ = run(&pipeline, &original, now);
 
-    let synack = TcpPacketBuilder::new(addr("162.159.135.232:443"), addr("10.0.0.2:50001"))
-        .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
-        .ttl(52)
-        .build();
-    pipeline.on_sniffed(synack.as_bytes(), now);
-    assert_eq!(pipeline.policy.hops("162.159.135.232".parse().unwrap()), Some(12));
-
-    let server_hello = TcpPacketBuilder::new(addr("162.159.135.232:443"), addr("10.0.0.2:50000"))
-        .payload(vec![0x16, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c, 0x03, 0x03])
-        .build();
-    pipeline.on_sniffed(server_hello.as_bytes(), now);
+    let answer =
+        from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(original.payload())));
+    pipeline.on_sniffed(answer.as_bytes(), now);
     let success = events_of(&events, EventKind::Success);
     assert_eq!(success.len(), 1);
     assert_eq!(success[0].host.as_deref(), Some("discord.com"));
     assert_eq!(pipeline.policy.stats().successes, 1);
     pipeline.on_sniffed(&[1, 2, 3], now);
+}
+
+#[test]
+fn a_fake_that_reached_the_server_lowers_the_next_fake_ttl() {
+    let mut p = profile();
+    p.tls.strategy = "fake disorder(2)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    pipeline.process(synack(&original, 111).as_bytes(), inbound(), now);
+    let packets = sent(run(&pipeline, &original, now));
+    let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+    assert_ne!(session_of(fake.payload()), session_of(original.payload()), "fakes get a fresh session id");
+
+    // The server answers the fake: its ServerHello echoes the fake's id.
+    let answer = from_server(&original, 5_000_001, TcpFlags::ACK, &server_hello_echoing(&session_of(fake.payload())));
+    pipeline.on_sniffed(answer.as_bytes(), now);
+    let failures = events_of(&events, EventKind::Failure);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].detail, "fake reached the server (ttl 10)");
+    assert_eq!(pipeline.policy.hops(original.dst().ip()), Some(9));
+    assert_eq!(pipeline.policy.stats().fakes_reached, 1);
+
+    // The next connection's fake stays below the TTL that got through.
+    let mut next = original.clone();
+    next.set_src(addr("10.0.0.2:50001")).unwrap();
+    let packets = sent(run(&pipeline, &next, now));
+    let fake = packets.iter().find(|q| !is_real(q, &next)).unwrap();
+    assert_eq!(fake.info().ttl, 5, "9 hops less a margin of 4");
 }
 
 fn synack(original: &Packet, ttl: u8) -> Packet {

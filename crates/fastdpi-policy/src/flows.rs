@@ -1,8 +1,9 @@
 //! Flows the policy has made a decision for and waits to hear back about.
 
-use fastdpi_desync::Strategy;
+use fastdpi_desync::{FakeHello, Strategy};
 use fastdpi_packet::FlowKey;
 use fastdpi_proto::Protocol;
+use fastdpi_proto::tls::SessionId;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -34,11 +35,26 @@ pub(crate) struct FlowState {
     /// stalled connection is not counted once per retransmission.
     pub failed_at_level: Option<usize>,
     pub last_seen: Instant,
+    /// Session id of the real ClientHello.
+    pub session_id: Option<SessionId>,
+    /// Fake hellos sent on this flow (see [`fastdpi_desync::Plan`]).
+    pub fakes: Vec<FakeHello>,
 }
+
+/// Most fake hellos remembered per flow (a few attempts' worth).
+pub(crate) const MAX_FAKES: usize = 8;
 
 impl FlowState {
     pub(crate) fn observing(&self) -> bool {
         self.strategy.is_none()
+    }
+
+    /// The fake hello a ServerHello echoing `echo` answered, if any.
+    pub(crate) fn answered_fake(&self, echo: SessionId) -> Option<FakeHello> {
+        if echo.is_empty() || self.session_id == Some(echo) {
+            return None;
+        }
+        self.fakes.iter().find(|f| f.session_id == echo).copied()
     }
 
     /// Level used for "already failed at this level" bookkeeping; observing

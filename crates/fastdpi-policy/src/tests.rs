@@ -2,10 +2,13 @@ use super::*;
 use fastdpi_config::{AutoConfig, DnsMode, QuicAction, ScopeMode};
 use fastdpi_proto::http::HttpRequestInfo;
 use fastdpi_proto::quic::QuicInitialInfo;
-use fastdpi_proto::tls::{ClientHelloInfo, SniInfo};
+use fastdpi_proto::tls::{ClientHelloInfo, SessionId, SniInfo};
 use std::net::SocketAddr;
 
 const SECOND: Duration = Duration::from_secs(1);
+
+/// A ServerHello whose session id was not read.
+const HELLO: Signal = Signal::ServerHello { session_id: None };
 
 fn paths() -> Paths {
     Paths::with_root(std::env::temp_dir().join("fastdpi-policy-tests-unused"))
@@ -331,7 +334,7 @@ fn escalation_after_threshold_failures() {
 fn succeeding_connection(policy: &Policy, port: u16, host: &str, now: Instant) -> Decision {
     let f = flow(port, "203.0.113.5:443");
     let d = policy.decide(&meta(f, 1, now), &tls(host));
-    policy.on_signal(&f, Signal::ServerHello, now);
+    policy.on_signal(&f, HELLO, now);
     d
 }
 
@@ -475,10 +478,10 @@ fn success_resets_the_failure_count() {
     failing_connection(&policy, 1, "discord.com", now);
     let f = flow(2, "203.0.113.5:443");
     policy.decide(&meta(f, 1, now), &tls("discord.com"));
-    let out = policy.on_signal(&f, Signal::ServerHello, now + SECOND);
+    let out = policy.on_signal(&f, HELLO, now + SECOND);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].kind, OutcomeKind::Success);
-    assert!(policy.on_signal(&f, Signal::ServerHello, now + SECOND).is_empty(), "counted once");
+    assert!(policy.on_signal(&f, HELLO, now + SECOND).is_empty(), "counted once");
     let out = failing_connection(&policy, 3, "discord.com", now + 2 * SECOND);
     assert!(out.iter().all(|o| !matches!(o.kind, OutcomeKind::Escalated { .. })));
     assert_eq!(policy.stats().successes, 1);
@@ -536,7 +539,7 @@ fn auto_hostlist_learns_blocked_sites() {
     // A working, observed site is never listed.
     let f = flow(4, "203.0.113.6:443");
     policy.decide(&meta(f, 1, now), &tls("fine.example"));
-    assert!(policy.on_signal(&f, Signal::ServerHello, now).is_empty());
+    assert!(policy.on_signal(&f, HELLO, now).is_empty());
     assert_eq!(policy.stats().learned_hosts, 1);
 }
 
@@ -577,7 +580,7 @@ fn resets_and_http_block_pages() {
         assert_eq!(success, ok, "{status} {location:?}: {out:?}");
     }
     // Signals for unknown flows and mismatched protocols are ignored.
-    assert!(policy.on_signal(&flow(999, "203.0.113.5:443"), Signal::ServerHello, now).is_empty());
+    assert!(policy.on_signal(&flow(999, "203.0.113.5:443"), HELLO, now).is_empty());
     let t = flow(500, "203.0.113.5:443");
     policy.decide(&meta(t, 1, now), &tls("discord.com"));
     let response = Signal::HttpResponse { status: 200, location: None };
@@ -745,6 +748,103 @@ fn implausible_ttls_give_no_estimate() {
     }
 }
 
+fn tls_with_session(host: &str, session: u8) -> L7 {
+    let L7::Tls(mut hello) = tls(host) else { unreachable!() };
+    hello.session_id = SessionId::new(&[session; 32]);
+    L7::Tls(hello)
+}
+
+fn echo(session: u8) -> Signal {
+    Signal::ServerHello { session_id: SessionId::new(&[session; 32]) }
+}
+
+fn fake(session: u8, ttl_only: Option<u8>) -> FakeHello {
+    FakeHello { session_id: SessionId::new(&[session; 32]).unwrap(), ttl_only }
+}
+
+fn failure_reason(out: &[Outcome]) -> &str {
+    match &out[0].kind {
+        OutcomeKind::Failure { reason } => reason,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_fake_answered_by_the_server_is_a_failure_and_lowers_the_ttl() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    // The SYN-ACK came back over 17 hops.
+    policy.record_synack_ttl(ip, 111);
+    assert_eq!(policy.hops(ip), Some(17));
+
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xF1, Some(10))]);
+    let out = policy.on_signal(&f, echo(0xF1), now);
+    assert_eq!(failure_reason(&out), "fake reached the server (ttl 10)");
+    assert_eq!(policy.hops(ip), Some(9), "later fakes stay below the TTL that got through");
+    assert_eq!(policy.stats().fakes_reached, 1);
+
+    // The second time it escalates like any other failure. A fake that
+    // other fooling should have stopped says nothing about the distance.
+    let g = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(g, 1, now), &tls_with_session("discord.com", 0xAB));
+    policy.note_fakes(&g, &[fake(0xF2, None), fake(0xF3, Some(9))]);
+    let out = policy.on_signal(&g, echo(0xF2), now + SECOND);
+    assert_eq!(failure_reason(&out), "fake reached the server");
+    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
+    assert_eq!(policy.hops(ip), Some(9));
+    assert_eq!(policy.stats().fakes_reached, 2);
+}
+
+#[test]
+fn the_real_hello_answered_is_a_success() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    let answers = [
+        echo(0xAA),                               // TLS 1.3: the real hello's id
+        echo(0x77),                               // TLS 1.2: an id of the server's own
+        Signal::ServerHello { session_id: None }, // not read
+        Signal::ServerHello { session_id: SessionId::new(&[]) },
+    ];
+    for (i, answer) in answers.into_iter().enumerate() {
+        let f = flow(10 + i as u16, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+        policy.note_fakes(&f, &[fake(0xF1, Some(10))]);
+        let out = policy.on_signal(&f, answer.clone(), now);
+        assert_eq!(out[0].kind, OutcomeKind::Success, "{answer:?}");
+    }
+    // tlsmod=dupsid: a fake with the real id is no evidence either way.
+    let f = flow(20, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xAA, Some(10))]);
+    assert_eq!(policy.on_signal(&f, echo(0xAA), now)[0].kind, OutcomeKind::Success);
+    assert_eq!(policy.stats().fakes_reached, 0);
+    // Fakes for flows nobody tracks are ignored.
+    policy.note_fakes(&flow(99, "203.0.113.5:443"), &[fake(1, None)]);
+}
+
+#[test]
+fn fakes_of_a_retransmitted_hello_add_up() {
+    let mut p = base_profile();
+    p.auto.retransmit_is_failure = false;
+    let policy = policy_with(p);
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xF1, Some(10))]);
+    // The hello is sent again and planned with new fakes.
+    policy.decide(&meta(f, 1, now + SECOND), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xF2, Some(10))]);
+    for i in 0..10u8 {
+        policy.note_fakes(&f, &[fake(0xF2, Some(10))]);
+        assert!(i < 2 || policy.flows.lock().get(&f).unwrap().fakes.len() <= flows::MAX_FAKES);
+    }
+    let out = policy.on_signal(&f, echo(0xF1), now + 2 * SECOND);
+    assert!(failure_reason(&out).starts_with("fake reached"));
+}
+
 #[test]
 fn dns_redirection() {
     let policy = policy_with(base_profile());
@@ -866,7 +966,7 @@ fn concurrent_use_does_not_deadlock() {
                         &tls(if i % 2 == 0 { "discord.com" } else { "x.example" }),
                     );
                     match i % 4 {
-                        0 => drop(policy.on_signal(&f, Signal::ServerHello, now)),
+                        0 => drop(policy.on_signal(&f, HELLO, now)),
                         1 => drop(policy.on_signal(&f, Signal::Reset, now)),
                         2 => drop(policy.tick(now + Duration::from_secs(6))),
                         _ => drop(policy.stats()),
