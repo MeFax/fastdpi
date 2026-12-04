@@ -36,6 +36,9 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     show_warnings(&profile.validate()?);
     // The daemon runs this same executable with administrator rights.
     crate::install::warn_if_unsafe_location(ctx);
+    // Downloading the driver writes into the data directory: elevated, only
+    // once it is secured (the daemon secures it again before it starts).
+    ctx.prepare_for_changes()?;
     ensure_driver(ctx)?;
 
     let mut daemon_args = vec!["daemon".into()];

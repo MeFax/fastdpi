@@ -297,33 +297,17 @@ impl EngineHost {
 ///
 /// This may run elevated right after the data directory was refused, so the
 /// record is only written into a root that is no link and reached through
-/// none, and never through a link in place of the file.
+/// none, and never through a link, whenever one appears
+/// ([`fastdpi_sys::datadir::DataRoot::write`]).
 pub fn record_start_failure(root: &Path, message: &str) {
-    let plain = |path: &Path| fastdpi_sys::fsacl::is_reparse_point(path).is_ok_and(|link| !link);
-    if !plain(root) || !matches!(fastdpi_sys::fsacl::link_above(root), Ok(None)) {
-        return;
-    }
-    let path = root.join(START_ERROR_FILE);
-    match fastdpi_sys::fsacl::is_reparse_point(&path) {
-        Ok(false) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return,
-    }
+    let Ok(data) = fastdpi_sys::datadir::DataRoot::open(root, &[], false) else { return };
     let record = serde_json::json!({
         "ts_ms": now_ms(),
         "pid": std::process::id(),
         "error": message,
     });
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    if let Ok(mut file) = options.open(&path) {
-        let _ = std::io::Write::write_all(&mut file, record.to_string().as_bytes());
+    if let Err(e) = data.write(&root.join(START_ERROR_FILE), record.to_string().as_bytes()) {
+        tracing::debug!("cannot record the start failure in {}: {e}", root.display());
     }
 }
 

@@ -143,6 +143,7 @@ fn new(ctx: &Ctx, name: &str, from: &str, description: &str) -> anyhow::Result<u
             .into());
     }
     require_profile(&store, from)?;
+    ctx.prepare_for_changes()?;
     let path = store.create(name, from, description)?;
     if ctx.json() {
         ui::print_json(&serde_json::json!({ "name": name, "extends": from, "path": path }))?;
@@ -189,7 +190,9 @@ fn edit(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
         return Err(Failure::usage(format!("invalid profile name '{name}'")).into());
     }
     let path = ctx.paths.profile_file(name);
-    // The editor would follow a link wherever it points.
+    // The editor writes by path, wherever a link leads: an elevated one
+    // only gets a data directory that nobody else can change.
+    ctx.prepare_for_changes()?;
     ctx.paths.check_no_links(&path)?;
     if !path.is_file() {
         if builtin::get(name).is_some() {
@@ -281,6 +284,7 @@ fn delete(ctx: &Ctx, name: &str, yes: bool) -> anyhow::Result<u8> {
         ui::note("nothing deleted");
         return Ok(crate::error::EXIT_ERROR);
     }
+    ctx.prepare_for_changes()?;
     ctx.store().delete(name)?;
     ui::success(format!("deleted profile {name}"));
     if is_builtin {
@@ -316,6 +320,7 @@ fn set_default(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
         Failure::new(format!("profile '{name}' does not load: {e}"))
             .hint(format!("fix it first: `fastdpi profile validate {name}`"))
     })?;
+    ctx.prepare_for_changes()?;
     let mut config = ctx.config()?;
     config.default_profile = profile.name.clone();
     ctx.save_config(&config)?;

@@ -134,16 +134,10 @@ fn list(ctx: &Ctx) -> anyhow::Result<u8> {
 fn new(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     check_name(name)?;
     let path = ctx.paths.plugin_file(name);
-    let dir = ctx.paths.plugins_dir();
+    ctx.prepare_for_changes()?;
     ctx.paths.check_no_links(&path)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        // create_new: never overwrite an existing plugin.
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-        file.write_all(fastdpi_plugin::template(name).as_bytes())
-    };
-    match write() {
+    // Never overwrites an existing plugin, nor follows a link.
+    match ctx.writable_root()?.create(&path, fastdpi_plugin::template(name).as_bytes()) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(Failure::new(format!("plugin '{name}' already exists at {}", path.display()))
@@ -200,13 +194,15 @@ fn set_enabled(ctx: &Ctx, name: &str, profile: Option<&str>, enable: bool) -> an
         (false, true) => enabled.retain(|p| p != name),
     }
 
+    ctx.prepare_for_changes()?;
     let original = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
     let updated = set_plugins_enabled(&original, &enabled)
         .map_err(|e| Failure::new(format!("cannot update {}: {e}", file.display())))?;
-    write_atomic(&file, &updated)?;
+    let data = ctx.writable_root()?;
+    write_atomic(&data, &file, &updated)?;
     // Keep the file only if the profile still loads.
     if let Err(e) = store.load(&target) {
-        write_atomic(&file, &original)?;
+        write_atomic(&data, &file, &original)?;
         return Err(Failure::new(format!("the change would break profile '{target}': {e}")).into());
     }
     let verb = if enable { "enabled" } else { "disabled" };
@@ -274,15 +270,10 @@ fn edit_in_place(text: &str, line: &str) -> Option<String> {
     Some(joined)
 }
 
-fn write_atomic(path: &Path, text: &str) -> anyhow::Result<()> {
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.with_context(|| format!("cannot write {}", path.display()))
+/// Replaces `path` with `text`, atomically and without following links
+/// ([`fastdpi_sys::datadir::DataRoot::write`]).
+fn write_atomic(data: &fastdpi_sys::datadir::DataRoot, path: &Path, text: &str) -> anyhow::Result<()> {
+    data.write(path, text.as_bytes()).with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
@@ -439,5 +430,52 @@ mod tests {
     #[test]
     fn rejects_broken_toml() {
         assert!(set_plugins_enabled("this is = = not toml", &names(&["a"])).is_err());
+    }
+
+    /// The names in `dir`, sorted.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn new_enable_and_disable_write_the_data_directory() {
+        let home = crate::server::tests::temp_home("plugin-writes");
+        let ctx = crate::server::tests::test_ctx(&home, "unused");
+        assert_eq!(new(&ctx, "mine").unwrap(), 0);
+        let err = new(&ctx, "mine").unwrap_err();
+        assert!(crate::error::report(&err).message.contains("already exists"), "{err:#}");
+        ctx.store().create("work", "minimal", "").unwrap();
+        assert_eq!(set_enabled(&ctx, "mine", Some("work"), true).unwrap(), 0);
+        assert_eq!(ctx.store().load("work").unwrap().plugins.enabled, ["mine"]);
+        assert_eq!(set_enabled(&ctx, "mine", Some("work"), false).unwrap(), 0);
+        assert!(ctx.store().load("work").unwrap().plugins.enabled.is_empty());
+        assert_eq!(listing(&ctx.paths.profiles_dir()), ["work.toml"], "no temporary file is left");
+        assert_eq!(listing(&ctx.paths.plugins_dir()), ["mine.lua"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugins_are_never_written_through_a_link() {
+        let home = crate::server::tests::temp_home("plugin-link");
+        let elsewhere = home.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let ctx = crate::server::tests::test_ctx(&home.join("fastdpi"), "unused");
+        std::fs::create_dir_all(&ctx.paths.root).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(ctx.paths.plugins_dir())
+            .arg(&elsewhere)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(new(&ctx, "mine").is_err());
+        assert!(listing(&elsewhere).is_empty(), "nothing was created through the junction");
+        let _ = std::fs::remove_dir(ctx.paths.plugins_dir());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

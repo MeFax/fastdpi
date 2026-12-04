@@ -129,6 +129,32 @@ impl Ctx {
         Ok(())
     }
 
+    /// Before a command changes the data directory (profiles, plugins,
+    /// `config.toml`): when this process is elevated, the directory is
+    /// secured first ([`prepare_data_dir`](Self::prepare_data_dir)), like
+    /// for the engine. Until then another account could still change its
+    /// folders, and an administrator's write or delete there must not be
+    /// redirected by a link swapped in at the right moment. The writes
+    /// themselves never follow links either ([`Self::writable_root`]).
+    pub fn prepare_for_changes(&self) -> anyhow::Result<()> {
+        if fastdpi_sys::admin::is_elevated() { self.prepare_data_dir() } else { Ok(()) }
+    }
+
+    /// The data directory (created when missing) for checked writes:
+    /// nothing written, created or deleted through it follows a link
+    /// ([`fastdpi_sys::datadir::DataRoot::write`]).
+    pub fn writable_root(&self) -> anyhow::Result<fastdpi_sys::datadir::DataRoot> {
+        let root = &self.paths.root;
+        if !root.exists() {
+            std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
+        }
+        fastdpi_sys::datadir::DataRoot::open(root, &[], false).map_err(|e| {
+            Failure::new(format!("cannot use the data directory {}: {e}", root.display()))
+                .hint("fastdpi does not follow links in its data directory; use its real location")
+                .into()
+        })
+    }
+
     /// Arguments that make a child process use the same data directory and
     /// verbosity (`--home DIR -v`). Elevated children do not inherit the
     /// environment, so `FASTDPI_HOME` is passed explicitly too.
