@@ -11,7 +11,12 @@ Quick start:
   fastdpi auto discord.com           find the best strategy for your ISP and save it
   fastdpi on                         start the background engine (default profile)
   fastdpi off                        turn bypass off instantly
-  fastdpi run -p turkey              run in the foreground with a live event log";
+  fastdpi run -p turkey              run in the foreground with a live event log
+
+Who controls the running engine:
+  status and logs work for every user signed in to this PC. Changing the engine
+  (on, off, toggle, use, reload, stop, learned --forget, driver unload) needs an
+  elevated terminal or the account that started it (with `on` or `service install`).";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -333,4 +338,8 @@ pub enum ServiceCommand {
 pub struct DaemonArgs {
     #[arg(short, long)]
     pub profile: Option<String>,
+    /// SID of the account that may change the engine without elevation
+    /// (set by `on` and `service install` to the user who ran them)
+    #[arg(long, value_name = "SID")]
+    pub controller: Option<String>,
 }

@@ -5,20 +5,33 @@
 //! `Shutdown` is not handled by the backend: it is forwarded to the owner of
 //! the server through a stop channel, so whoever started the engine also
 //! shuts it down.
+//!
+//! Requests that change the engine pass an [`AccessPolicy`] first, and every
+//! connection is bounded in time (see the limits in [`crate::ipc`]): a
+//! client cannot hold a thread by staying silent or by not reading.
 
 use crate::ipc::{self, PROTOCOL_VERSION, Request, Response};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use fastdpi_engine::{EngineEvent, EngineStatus};
 use fastdpi_policy::LearnedEntry;
-use fastdpi_sys::pipe::{PipeListener, PipeStream};
+use fastdpi_sys::pipe::{PeerToken, PipeListener, PipeStream};
 use std::io::{self, BufReader, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Concurrent connections served; more are dropped right away.
 const MAX_CONNECTIONS: usize = 32;
+/// Concurrent event streams: they last long, so they may not take every
+/// connection slot.
+const MAX_SUBSCRIBERS: usize = 8;
+/// How long a new client may take to send its hello (the CLI sends it
+/// right away), and later request lines.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a write may wait for the client to read before it is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often an idle subscription checks for a departed client.
 const SUBSCRIBER_POLL: Duration = Duration::from_millis(250);
 
@@ -93,6 +106,80 @@ pub fn handle(backend: &dyn Backend, request: &Request) -> Response {
     }
 }
 
+/// Who may change the engine through the pipe (see [`crate::ipc`]): every
+/// client may read; state changes need an elevated client or one running as
+/// a controller account.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccessPolicy {
+    /// SIDs of the accounts allowed to change the engine without elevation.
+    controllers: Vec<String>,
+}
+
+impl AccessPolicy {
+    /// The account this process runs as, plus `extra` (the user who asked
+    /// for the engine: `fastdpi on`, `fastdpi service install`) when it is a
+    /// well-formed SID.
+    pub fn for_this_process(extra: Option<&str>) -> AccessPolicy {
+        let mut controllers = Vec::new();
+        match fastdpi_sys::admin::current_user_sid() {
+            Ok(sid) => controllers.push(sid),
+            Err(e) => tracing::warn!(
+                "control pipe: cannot read this process's account ({e}); only elevated clients may change the engine"
+            ),
+        }
+        match extra {
+            Some(sid) if is_sid(sid) => {
+                if !controllers.iter().any(|c| c.eq_ignore_ascii_case(sid)) {
+                    controllers.push(sid.to_string());
+                }
+            }
+            Some(other) => tracing::warn!("control pipe: ignoring the malformed controller SID {other:?}"),
+            None => {}
+        }
+        AccessPolicy { controllers }
+    }
+
+    /// Exactly these accounts (and elevated clients).
+    #[cfg(test)]
+    pub fn with_controllers(controllers: Vec<String>) -> AccessPolicy {
+        AccessPolicy { controllers }
+    }
+
+    /// True when `peer` may send requests that change the engine. An
+    /// unidentified client may not.
+    pub fn may_change(&self, peer: Option<&PeerToken>) -> bool {
+        peer.is_some_and(|peer| {
+            peer.elevated || self.controllers.iter().any(|sid| sid.eq_ignore_ascii_case(&peer.user_sid))
+        })
+    }
+}
+
+/// `S-1-<authority>-<sub>…`: digits separated by dashes.
+pub fn is_sid(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("S-1-").or_else(|| text.strip_prefix("s-1-")) else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    parts.len() >= 2 && parts.iter().all(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Limits and policy of a [`ControlServer`].
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    pub policy: AccessPolicy,
+    /// How long a new client may take to send its hello line.
+    pub hello_timeout: Duration,
+    /// How long a client may take to send each later request line, counted
+    /// from the previous answer.
+    pub idle_timeout: Duration,
+    /// How long one write may wait for the client to read.
+    pub write_timeout: Duration,
+}
+
+impl ServerOptions {
+    pub fn new(policy: AccessPolicy) -> ServerOptions {
+        ServerOptions { policy, hello_timeout: HELLO_TIMEOUT, idle_timeout: IDLE_TIMEOUT, write_timeout: WRITE_TIMEOUT }
+    }
+}
+
 /// A running pipe server. Dropping it does not stop it; call [`close`].
 ///
 /// [`close`]: ControlServer::close
@@ -103,17 +190,34 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
-    /// Binds `pipe` and serves it on a background thread. Fails with
+    /// Binds `pipe` and serves it on a background thread, letting this
+    /// process's account and elevated clients change the engine. Fails with
     /// `AddrInUse` when another server owns the name.
+    #[cfg(test)]
     pub fn bind(pipe: &str, backend: Arc<dyn Backend>, stop: Sender<StopReason>) -> io::Result<ControlServer> {
+        Self::bind_with(pipe, backend, stop, ServerOptions::new(AccessPolicy::for_this_process(None)))
+    }
+
+    /// [`bind`](Self::bind) with explicit limits and policy.
+    pub fn bind_with(
+        pipe: &str,
+        backend: Arc<dyn Backend>,
+        stop: Sender<StopReason>,
+        options: ServerOptions,
+    ) -> io::Result<ControlServer> {
         let listener = Arc::new(PipeListener::bind(pipe)?);
         let closing = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared {
+            backend,
+            stop,
+            closing: closing.clone(),
+            options,
+            connections: AtomicUsize::new(0),
+            subscribers: AtomicUsize::new(0),
+        });
         let thread = {
             let listener = listener.clone();
-            let closing = closing.clone();
-            std::thread::Builder::new()
-                .name("fastdpi-ipc".into())
-                .spawn(move || accept_loop(&listener, backend, stop, closing))?
+            std::thread::Builder::new().name("fastdpi-ipc".into()).spawn(move || accept_loop(&listener, &shared))?
         };
         Ok(ControlServer { listener, closing, thread: Some(thread) })
     }
@@ -134,49 +238,127 @@ impl Drop for ControlServer {
     }
 }
 
-fn accept_loop(listener: &PipeListener, backend: Arc<dyn Backend>, stop: Sender<StopReason>, closing: Arc<AtomicBool>) {
-    let active = Arc::new(AtomicUsize::new(0));
+/// State every connection thread shares.
+struct Shared {
+    backend: Arc<dyn Backend>,
+    stop: Sender<StopReason>,
+    closing: Arc<AtomicBool>,
+    options: ServerOptions,
+    connections: AtomicUsize,
+    subscribers: AtomicUsize,
+}
+
+/// Which limited resource a [`Slot`] holds.
+#[derive(Clone, Copy)]
+enum Limit {
+    Connections,
+    Subscribers,
+}
+
+/// One unit of a limited resource, given back on drop (also when the
+/// connection thread panics).
+struct Slot {
+    shared: Arc<Shared>,
+    limit: Limit,
+}
+
+impl Slot {
+    /// Takes a unit unless all are taken.
+    fn take(shared: &Arc<Shared>, limit: Limit) -> Option<Slot> {
+        let (counter, max) = Self::counter(shared, limit);
+        counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max).then_some(n + 1)).ok()?;
+        Some(Slot { shared: shared.clone(), limit })
+    }
+
+    fn counter(shared: &Shared, limit: Limit) -> (&AtomicUsize, usize) {
+        match limit {
+            Limit::Connections => (&shared.connections, MAX_CONNECTIONS),
+            Limit::Subscribers => (&shared.subscribers, MAX_SUBSCRIBERS),
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        Self::counter(&self.shared, self.limit).0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>) {
     loop {
         let stream = match listener.accept() {
             Ok(stream) => stream,
-            Err(_) if closing.load(Ordering::Acquire) => return,
+            Err(_) if shared.closing.load(Ordering::Acquire) => return,
             Err(e) => {
                 tracing::warn!("control pipe: accept failed: {e}");
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
-        if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+        // Taken before the thread starts, so a flood of connections cannot
+        // start more threads than the limit.
+        let Some(slot) = Slot::take(shared, Limit::Connections) else {
             tracing::warn!("control pipe: too many connections, dropping one");
             continue;
-        }
-        active.fetch_add(1, Ordering::AcqRel);
-        let connection = Connection { backend: backend.clone(), stop: stop.clone(), closing: closing.clone() };
-        let active_for_thread = active.clone();
+        };
+        let connection = Connection { shared: shared.clone() };
         let spawned = std::thread::Builder::new().name("fastdpi-ipc-conn".into()).spawn(move || {
+            let _slot = slot;
+            let pid = stream.peer_pid();
             if let Err(e) = connection.serve(stream) {
-                tracing::debug!("control pipe: connection ended: {e}");
+                tracing::debug!("control pipe: connection from pid {pid:?} ended: {e}");
             }
-            active_for_thread.fetch_sub(1, Ordering::AcqRel);
         });
-        if spawned.is_err() {
-            active.fetch_sub(1, Ordering::AcqRel);
+        if let Err(e) = spawned {
+            tracing::warn!("control pipe: cannot start a connection thread: {e}");
         }
     }
 }
 
+/// Reads with a deadline for a whole request line rather than for each
+/// read, so a client sending one byte at a time cannot hold a connection.
+struct DeadlineReader {
+    stream: PipeStream,
+    deadline: Option<Instant>,
+}
+
+impl DeadlineReader {
+    fn expire_in(&mut self, limit: Duration) {
+        self.deadline = Instant::now().checked_add(limit);
+    }
+}
+
+impl io::Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the client sent no complete request in time"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
 struct Connection {
-    backend: Arc<dyn Backend>,
-    stop: Sender<StopReason>,
-    closing: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 impl Connection {
     fn serve(self, stream: PipeStream) -> io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+        let options = &self.shared.options;
         let mut writer = stream;
+        writer.set_write_timeout(Some(options.write_timeout))?;
+        let mut reader = BufReader::new(DeadlineReader { stream: writer.try_clone()?, deadline: None });
         let mut greeted = false;
-        while let Some(line) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE)? {
+        // Resolved after the first line: Windows only identifies a pipe
+        // client once something has been read from it.
+        let mut peer: Option<Option<PeerToken>> = None;
+        loop {
+            reader.get_mut().expire_in(if greeted { options.idle_timeout } else { options.hello_timeout });
+            let Some(line) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE)? else { break };
+            let peer = peer.get_or_insert_with(|| identify(&writer));
             let request: Request = match serde_json::from_str(line.trim_end()) {
                 Ok(request) => request,
                 Err(e) => {
@@ -202,49 +384,45 @@ impl Connection {
                     send(&mut writer, &Response::Error { message: "expected a hello first".into() })?;
                     return Ok(());
                 }
-                Request::Subscribe if !self.backend.ready() => {
+                ref request if request.changes_state() && !options.policy.may_change(peer.as_ref()) => {
+                    let who = peer.as_ref().map_or("an unidentified client", |p| p.user_sid.as_str());
+                    tracing::info!("control pipe: refused {request:?} from {who} (pid {:?})", writer.peer_pid());
+                    send(&mut writer, &Response::Error { message: ipc::DENIED.into() })?;
+                }
+                Request::Subscribe if !self.shared.backend.ready() => {
                     send(&mut writer, &Response::Error { message: STARTING.into() })?;
                 }
                 Request::Subscribe => {
-                    let events = self.backend.subscribe();
+                    let Some(_slot) = Slot::take(&self.shared, Limit::Subscribers) else {
+                        send(&mut writer, &Response::Error { message: "too many live event streams are open".into() })?;
+                        continue;
+                    };
+                    let events = self.shared.backend.subscribe();
                     send(&mut writer, &Response::Ok { message: None })?;
-                    return self.stream_events(reader, writer, events);
+                    return self.stream_events(writer, events);
                 }
                 Request::Shutdown => {
                     send(&mut writer, &Response::Ok { message: Some("shutting down".into()) })?;
-                    let _ = self.stop.try_send(StopReason::Ipc);
+                    let _ = self.shared.stop.try_send(StopReason::Ipc);
                     return Ok(());
                 }
-                other => send(&mut writer, &handle(self.backend.as_ref(), &other))?,
+                other => send(&mut writer, &handle(self.shared.backend.as_ref(), &other))?,
             }
         }
         Ok(())
     }
 
-    /// Writes events until the client goes away or the server closes.
-    fn stream_events(
-        &self,
-        mut reader: BufReader<PipeStream>,
-        mut writer: PipeStream,
-        events: Receiver<EngineEvent>,
-    ) -> io::Result<()> {
-        // The client never sends anything after Subscribe: a read returning
-        // means it disconnected.
-        let departed = Arc::new(AtomicBool::new(false));
-        {
-            let departed = departed.clone();
-            std::thread::Builder::new().name("fastdpi-ipc-watch".into()).spawn(move || {
-                let mut sink = [0u8; 256];
-                while let Ok(n) = io::Read::read(&mut reader, &mut sink) {
-                    if n == 0 {
-                        break;
-                    }
-                }
-                departed.store(true, Ordering::Release);
-            })?;
-        }
+    /// Writes events until the client goes away, the server closes, or a
+    /// write stalls for the write timeout (the client stopped reading: it
+    /// is dropped, and the engine's queue sheds events meanwhile).
+    fn stream_events(&self, mut writer: PipeStream, events: Receiver<EngineEvent>) -> io::Result<()> {
         loop {
-            if departed.load(Ordering::Acquire) || self.closing.load(Ordering::Acquire) {
+            if self.shared.closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // The client sends nothing after Subscribe: a broken pipe means
+            // it left, anything else that it is not a `logs` client.
+            if writer.available()? > 0 {
                 return Ok(());
             }
             match events.recv_timeout(SUBSCRIBER_POLL) {
@@ -252,6 +430,18 @@ impl Connection {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
+        }
+    }
+}
+
+/// The client's account and elevation, `None` when they cannot be read
+/// (the client is then treated as unprivileged).
+fn identify(stream: &PipeStream) -> Option<PeerToken> {
+    match stream.peer_token() {
+        Ok(token) => Some(token),
+        Err(e) => {
+            tracing::debug!("control pipe: cannot identify the client (pid {:?}): {e}", stream.peer_pid());
+            None
         }
     }
 }
@@ -509,5 +699,203 @@ pub mod tests {
         BufReader::new(stream).read_line(&mut line).unwrap();
         let response: Response = serde_json::from_str(&line).unwrap();
         assert!(matches!(response, Response::Error { .. }), "{line}");
+    }
+
+    fn peer(sid: &str, elevated: bool) -> PeerToken {
+        PeerToken { user_sid: sid.into(), elevated }
+    }
+
+    #[test]
+    fn policy_admits_elevated_clients_and_controllers_only() {
+        let policy = AccessPolicy::with_controllers(vec!["S-1-5-21-1-2-3-1001".into()]);
+        assert!(policy.may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+        assert!(policy.may_change(Some(&peer("s-1-5-21-1-2-3-1001", false))), "SIDs compare case-insensitively");
+        assert!(policy.may_change(Some(&peer("S-1-5-21-9-9-9-2002", true))));
+        assert!(!policy.may_change(Some(&peer("S-1-5-21-9-9-9-2002", false))));
+        assert!(!policy.may_change(None), "unidentified clients only read");
+        assert!(!AccessPolicy::default().may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+    }
+
+    #[test]
+    fn this_process_controls_itself_and_extra_sids_are_validated() {
+        let own = fastdpi_sys::admin::current_user_sid();
+        let policy = AccessPolicy::for_this_process(Some("S-1-5-21-1-2-3-1001"));
+        assert!(policy.may_change(Some(&peer("S-1-5-21-1-2-3-1001", false))));
+        if let Ok(own) = &own {
+            assert!(policy.may_change(Some(&peer(own, false))));
+        }
+        // Malformed or group SIDs never match a client's user SID anyway,
+        // but junk is not even recorded.
+        let policy = AccessPolicy::for_this_process(Some("Everyone"));
+        assert_eq!(policy.controllers.len(), usize::from(own.is_ok()));
+    }
+
+    #[test]
+    fn sid_syntax() {
+        for sid in ["S-1-5-18", "S-1-5-21-1004336348-1177238915-682003330-512", "s-1-5-32-544"] {
+            assert!(is_sid(sid), "{sid}");
+        }
+        for text in ["", "S-1-", "S-1-5", "S-1-5-", "S-1-5--1", "S-2-5-18", "S-1-5-x", "Everyone", "S-1-5-18 "] {
+            assert!(!is_sid(text), "{text}");
+        }
+    }
+
+    /// A server whose policy trusts nobody but elevated clients.
+    fn locked_server(fake: Arc<FakeBackend>, options: impl FnOnce(&mut ServerOptions)) -> (String, ControlServer) {
+        let pipe = unique_pipe();
+        let (stop_tx, _stop_rx) = crossbeam_channel::bounded(4);
+        let mut opts = ServerOptions::new(AccessPolicy::with_controllers(vec!["S-1-5-21-0-0-0-1".into()]));
+        options(&mut opts);
+        let server = ControlServer::bind_with(&pipe, fake, stop_tx, opts).unwrap();
+        (pipe, server)
+    }
+
+    #[test]
+    fn other_accounts_may_read_but_not_change_the_engine() {
+        let fake = FakeBackend::new();
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded(4);
+        let pipe = unique_pipe();
+        let policy = AccessPolicy::with_controllers(vec!["S-1-5-21-0-0-0-1".into()]);
+        let mut server = ControlServer::bind_with(&pipe, fake.clone(), stop_tx, ServerOptions::new(policy)).unwrap();
+        let elevated = fastdpi_sys::admin::is_elevated();
+
+        let mut client = Client::connect(&pipe).unwrap().unwrap();
+        assert_eq!(client.status().unwrap().state, EngineState::Running);
+        let Response::Learned { entries } = client.request(&Request::Learned).unwrap() else { panic!() };
+        assert_eq!(entries.len(), 2);
+        for request in [
+            Request::Toggle,
+            Request::Disable { unload: true },
+            Request::Use { profile: "turkey".into() },
+            Request::Reload,
+            Request::Forget { host: None },
+            Request::Shutdown,
+        ] {
+            let response = client.request(&request).unwrap();
+            if elevated {
+                // Elevated test runs are administrators: always allowed.
+                assert!(!matches!(&response, Response::Error { message } if message == ipc::DENIED), "{request:?}");
+            } else {
+                assert_eq!(response, Response::Error { message: ipc::DENIED.into() }, "{request:?}");
+            }
+        }
+        if !elevated {
+            assert_eq!(fake_state(&fake), ("default".into(), true), "nothing changed");
+            assert!(lock(&fake.calls).is_empty());
+            assert!(stop_rx.try_recv().is_err(), "no shutdown");
+            // The connection stays usable, and the CLI explains the refusal.
+            let err = client.expect_status(&Request::Enable).unwrap_err();
+            let report = crate::error::report(&err);
+            assert!(report.message.starts_with("permission denied"), "{}", report.message);
+            assert!(report.hint.unwrap().contains("elevated"));
+            assert_eq!(client.status().unwrap().profile, "default");
+        }
+        drop(client);
+        server.close();
+    }
+
+    #[test]
+    fn silent_and_dribbling_clients_are_disconnected() {
+        use std::io::Read;
+        let (pipe, _server) = locked_server(FakeBackend::new(), |o| {
+            o.hello_timeout = Duration::from_millis(300);
+            o.idle_timeout = Duration::from_millis(300);
+        });
+
+        let started = std::time::Instant::now();
+        let mut silent = PipeStream::connect(&pipe, Duration::from_secs(2)).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(silent.read(&mut buf).unwrap(), 0, "the server hangs up");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+
+        // One byte at a time, each well within the timeout: the deadline
+        // covers the whole line.
+        let started = std::time::Instant::now();
+        let mut slow = PipeStream::connect(&pipe, Duration::from_secs(2)).unwrap();
+        let hello = ipc::encode(&Request::Hello { version: PROTOCOL_VERSION });
+        let mut closed = false;
+        for byte in hello.as_bytes() {
+            if slow.write_all(&[*byte]).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !closed {
+            let mut reader = BufReader::new(slow);
+            let mut line = String::new();
+            closed = std::io::BufRead::read_line(&mut reader, &mut line).map_or(true, |n| n == 0);
+        }
+        assert!(closed, "a dribbling client is cut off");
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        // Prompt clients are served as usual, until they idle too long.
+        let mut client = Client::connect(&pipe).unwrap().unwrap();
+        client.status().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(client.status().is_err(), "an idle connection is closed");
+    }
+
+    fn big_event(n: usize) -> EngineEvent {
+        EngineEvent {
+            ts_ms: n as u64,
+            kind: EventKind::Desync,
+            protocol: Some("tls".into()),
+            host: Some("example.com".into()),
+            app: None,
+            strategy: None,
+            level: None,
+            detail: "x".repeat(16 * 1024),
+        }
+    }
+
+    #[test]
+    fn subscribers_that_stop_reading_are_dropped() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = locked_server(fake.clone(), |o| o.write_timeout = Duration::from_millis(200));
+
+        // Subscribes, then never reads: the pipe buffer fills up.
+        let client = Client::connect(&pipe).unwrap().unwrap();
+        let _stalled = client.subscribe().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fake.subscriber_count() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut n = 0;
+        while fake.subscriber_count() > 0 {
+            assert!(std::time::Instant::now() < deadline, "the stalled subscriber was never dropped");
+            fake.emit(big_event(n));
+            n += 1;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The server is still responsive.
+        let mut other = Client::connect(&pipe).unwrap().unwrap();
+        other.status().unwrap();
+    }
+
+    #[test]
+    fn event_streams_are_capped() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = locked_server(fake.clone(), |_| {});
+        let streams: Vec<_> =
+            (0..MAX_SUBSCRIBERS).map(|_| Client::connect(&pipe).unwrap().unwrap().subscribe().unwrap()).collect();
+        let err = Client::connect(&pipe).unwrap().unwrap().subscribe().err().expect("one stream too many");
+        assert!(crate::error::report(&err).message.contains("too many"), "{err:#}");
+        // Requests still get through, and a slot frees up when a stream ends.
+        Client::connect(&pipe).unwrap().unwrap().status().unwrap();
+        drop(streams);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match Client::connect(&pipe).unwrap().unwrap().subscribe() {
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(std::time::Instant::now() < deadline, "{e:#}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
 }

@@ -249,11 +249,18 @@ fn misc_commands() {
         Command::Completions { shell: clap_complete::Shell::PowerShell }
     ));
     assert_eq!(parse_err(&["completions", "tcsh"]), ErrorKind::InvalidValue);
-    assert!(matches!(command(&["daemon", "-p", "x"]), Command::Daemon(DaemonArgs { profile: Some(_) })));
-    assert!(matches!(command(&["service-run"]), Command::ServiceRun(DaemonArgs { profile: None })));
+    assert!(matches!(
+        command(&["daemon", "-p", "x"]),
+        Command::Daemon(DaemonArgs { profile: Some(_), controller: None })
+    ));
+    assert!(matches!(command(&["service-run"]), Command::ServiceRun(DaemonArgs { profile: None, .. })));
     assert!(matches!(
         command(&["service-run", "--profile", "x"]),
-        Command::ServiceRun(DaemonArgs { profile: Some(_) })
+        Command::ServiceRun(DaemonArgs { profile: Some(_), .. })
+    ));
+    assert!(matches!(
+        command(&["daemon", "--controller", "S-1-5-21-1-2-3-1001"]),
+        Command::Daemon(DaemonArgs { controller: Some(sid), .. }) if sid == "S-1-5-21-1-2-3-1001"
     ));
 }
 

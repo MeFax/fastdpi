@@ -8,12 +8,36 @@
 //! Requests only reference profiles *by name* (resolved inside the daemon's
 //! protected data directory), never file paths, so a non-elevated client
 //! cannot make the elevated daemon load attacker-controlled files.
+//!
+//! # Who may do what
+//!
+//! The pipe admits SYSTEM, administrators and interactive users. Any of them
+//! may *read*: `Hello`, `Status`, `Learned` and `Subscribe`. Requests that
+//! *change* the engine ([`Request::changes_state`]: enable, disable, unload,
+//! toggle, use, reload, forget, shutdown) are refused with [`DENIED`] unless
+//! the client process is elevated, or runs as the account that started the
+//! engine (the daemon's own account, or the user who ran `fastdpi on` /
+//! `fastdpi service install`). The server reads the client's account from
+//! the token it connected with, not from its PID, which could be reused.
+//!
+//! # Limits
+//!
+//! The hello line must arrive within 5 s of connecting, and every later
+//! request line within 30 s of the previous answer; a client that stays
+//! silent or dribbles bytes is disconnected. A write that cannot complete
+//! for 5 s (a client that stops reading, typically a stalled `logs` stream)
+//! drops that client. At most 32 connections are served at once, 8 of them
+//! live event streams.
 
 use fastdpi_engine::EngineStatus;
 use fastdpi_policy::LearnedEntry;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Prefix of the error answering a state change the client may not make.
+pub const DENIED: &str = "permission denied: only an elevated (administrator) process or the account that started \
+                          the engine can change it";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
@@ -29,6 +53,23 @@ pub enum Request {
     Forget { host: Option<String> },
     Subscribe,
     Shutdown,
+}
+
+impl Request {
+    /// True for requests that change the engine, which only privileged
+    /// clients may send (see the module docs).
+    pub fn changes_state(&self) -> bool {
+        match self {
+            Request::Hello { .. } | Request::Status | Request::Learned | Request::Subscribe => false,
+            Request::Enable
+            | Request::Disable { .. }
+            | Request::Toggle
+            | Request::Use { .. }
+            | Request::Reload
+            | Request::Forget { .. }
+            | Request::Shutdown => true,
+        }
+    }
 }
 
 // Responses are built, sent and dropped one at a time; boxing the status
@@ -161,6 +202,22 @@ mod tests {
         let status = encode(&Response::Status { status: status() });
         assert!(status.contains("\"state\":\"paused\""), "{status}");
         assert!(status.contains("\"reason\":\"EasyAntiCheat.exe\""), "{status}");
+    }
+
+    #[test]
+    fn only_reads_are_open_to_everyone() {
+        let reads: Vec<Request> = all_requests().into_iter().filter(|r| !r.changes_state()).collect();
+        assert_eq!(
+            reads,
+            [Request::Hello { version: PROTOCOL_VERSION }, Request::Status, Request::Learned, Request::Subscribe]
+        );
+        for request in all_requests().into_iter().filter(Request::changes_state) {
+            assert!(
+                !matches!(request, Request::Hello { .. } | Request::Status | Request::Learned | Request::Subscribe),
+                "{request:?}"
+            );
+        }
+        assert!(DENIED.starts_with("permission denied"));
     }
 
     #[test]

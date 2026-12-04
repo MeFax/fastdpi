@@ -59,6 +59,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             strategy_override: args.strategy.clone(),
             hotkey: config.hotkey,
             require_pipe: false,
+            controller: None,
         },
     )?;
     let events = host.engine.subscribe();

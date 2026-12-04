@@ -5,7 +5,7 @@ use crate::ctx::Ctx;
 use crate::host::{self, EngineHost, HostOptions, ProfileOrigin};
 
 pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
-    let host = match start_background(ctx, args.profile.as_deref(), true) {
+    let host = match start_background(ctx, &args, true) {
         Ok(host) => host,
         Err(e) => {
             let report = crate::error::report(&e);
@@ -25,11 +25,11 @@ pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
 /// Common start-up of the daemon and the Windows service: data directory,
 /// profile, engine and control pipe. `interactive` enables the hotkey
 /// (not available to services).
-pub fn start_background(ctx: &Ctx, profile: Option<&str>, interactive: bool) -> anyhow::Result<EngineHost> {
+pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyhow::Result<EngineHost> {
     crate::elevate::require_admin("run the engine")?;
     ctx.prepare_data_dir()?;
     let config = ctx.config()?;
-    let name = profile.map_or_else(|| config.default_profile.clone(), str::to_string);
+    let name = args.profile.clone().unwrap_or_else(|| config.default_profile.clone());
     let profile = ctx.store().load(&name)?;
     for warning in profile.validate()? {
         tracing::warn!("profile {name}: {warning}");
@@ -43,6 +43,7 @@ pub fn start_background(ctx: &Ctx, profile: Option<&str>, interactive: bool) -> 
             strategy_override: None,
             hotkey: if interactive { config.hotkey } else { None },
             require_pipe: true,
+            controller: args.controller.clone(),
         },
     )
 }

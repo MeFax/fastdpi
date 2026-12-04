@@ -40,6 +40,12 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     daemon_args.extend(ctx.passthrough_args());
     daemon_args.push("--profile".into());
     daemon_args.push(name.clone().into());
+    // Whoever turns the engine on may turn it off without elevation, even
+    // when the elevation prompt switched to another (administrator) account.
+    if let Ok(sid) = fastdpi_sys::admin::current_user_sid() {
+        daemon_args.push("--controller".into());
+        daemon_args.push(sid.into());
+    }
     let since = host::now_ms().saturating_sub(1000);
     let pid = crate::elevate::spawn_daemon(daemon_args)?;
     if !ctx.json() {
@@ -157,7 +163,7 @@ pub fn stop(ctx: &Ctx) -> anyhow::Result<u8> {
     let mut client = Client::connect_running(&ctx.pipe)?;
     match client.request(&Request::Shutdown)? {
         Response::Ok { .. } => {}
-        Response::Error { message } => return Err(Failure::new(message).into()),
+        Response::Error { message } => return Err(crate::client::refusal(message)),
         other => return Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
     }
     drop(client);

@@ -3,7 +3,7 @@
 
 use crate::ctx::Ctx;
 use crate::error::Failure;
-use crate::server::{Backend, ControlServer, StopReason};
+use crate::server::{AccessPolicy, Backend, ControlServer, ServerOptions, StopReason};
 use anyhow::Context as _;
 use crossbeam_channel::{Receiver, Sender};
 use fastdpi_config::{Profile, ProfileStore};
@@ -159,6 +159,10 @@ pub struct HostOptions {
     /// Fail when the control pipe is taken (daemon / service); otherwise
     /// run without serving it (foreground `run`).
     pub require_pipe: bool,
+    /// SID of the user who asked for this engine (`fastdpi on`, `service
+    /// install`): besides this process's own account and elevated clients,
+    /// the only one allowed to change it through the pipe.
+    pub controller: Option<String>,
 }
 
 pub struct EngineHost {
@@ -180,7 +184,8 @@ impl EngineHost {
         // that keeps a second engine from starting, and clients polling for
         // this one get "still starting" until it is ready.
         let late = Arc::new(LateBackend::default());
-        let mut server = match ControlServer::bind(&ctx.pipe, late.clone(), stop_tx.clone()) {
+        let options = ServerOptions::new(AccessPolicy::for_this_process(opts.controller.as_deref()));
+        let mut server = match ControlServer::bind_with(&ctx.pipe, late.clone(), stop_tx.clone(), options) {
             Ok(server) => Some(server),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 if opts.require_pipe {

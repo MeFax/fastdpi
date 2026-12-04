@@ -81,7 +81,7 @@ impl Client {
     pub fn expect_status(&mut self, request: &Request) -> anyhow::Result<EngineStatus> {
         match self.request(request)? {
             Response::Status { status } => Ok(status),
-            Response::Error { message } => Err(Failure::new(message).into()),
+            Response::Error { message } => Err(refusal(message)),
             other => Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
         }
     }
@@ -97,7 +97,7 @@ impl Client {
                 let reader = self.reader.take().ok_or_else(|| lost(None))?;
                 Ok(Events { _writer: self.writer, reader })
             }
-            Response::Error { message } => Err(Failure::new(message).into()),
+            Response::Error { message } => Err(refusal(message)),
             other => Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
         }
     }
@@ -130,6 +130,16 @@ impl Client {
         serde_json::from_str(line.trim_end())
             .map_err(|e| Failure::new(format!("the engine sent an unreadable answer: {e}")).into())
     }
+}
+
+/// The failure for an error answer; refused state changes get a hint.
+pub fn refusal(message: String) -> anyhow::Error {
+    if message.starts_with(ipc::DENIED) {
+        return Failure::new(message)
+            .hint("run it from an elevated terminal, or as the user who started the engine")
+            .into();
+    }
+    Failure::new(message).into()
 }
 
 fn lost(error: Option<io::Error>) -> anyhow::Error {

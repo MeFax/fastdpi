@@ -30,14 +30,14 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
                     Response::Ok { message } => {
                         ui::success(message.unwrap_or_else(|| "forgotten".into()));
                     }
-                    Response::Error { message } => return Err(Failure::new(message).into()),
+                    Response::Error { message } => return Err(crate::client::refusal(message)),
                     other => return Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
                 }
                 return Ok(0);
             }
             let entries = match client.request(&Request::Learned)? {
                 Response::Learned { entries } => entries,
-                Response::Error { message } => return Err(Failure::new(message).into()),
+                Response::Error { message } => return Err(crate::client::refusal(message)),
                 other => return Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into()),
             };
             return print_entries(ctx, &active, &entries, true);

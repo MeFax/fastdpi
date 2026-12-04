@@ -30,8 +30,10 @@ pub fn dispatch(ctx: &Ctx, command: ServiceCommand) -> anyhow::Result<u8> {
     }
 }
 
-/// Arguments the service is registered with.
-pub fn service_args(ctx: &Ctx, profile: Option<&str>) -> Vec<String> {
+/// Arguments the service is registered with. `controller` is the SID of
+/// the user installing it, who may then change the engine without
+/// elevation, like the user who ran `fastdpi on` for the daemon.
+pub fn service_args(ctx: &Ctx, profile: Option<&str>, controller: Option<&str>) -> Vec<String> {
     let mut args = vec!["service-run".to_string()];
     if ctx.home_explicit {
         args.push("--home".into());
@@ -40,6 +42,10 @@ pub fn service_args(ctx: &Ctx, profile: Option<&str>) -> Vec<String> {
     if let Some(profile) = profile {
         args.push("--profile".into());
         args.push(profile.to_string());
+    }
+    if let Some(controller) = controller {
+        args.push("--controller".into());
+        args.push(controller.to_string());
     }
     args
 }
@@ -59,7 +65,8 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
     super::ensure_driver(ctx)?;
 
     let exe = std::env::current_exe()?;
-    let args = service_args(ctx, profile);
+    let controller = fastdpi_sys::admin::current_user_sid().ok();
+    let args = service_args(ctx, profile, controller.as_deref());
     let opts = InstallOptions {
         name: SERVICE_NAME,
         display_name: DISPLAY_NAME,
@@ -191,6 +198,7 @@ mod imp {
     struct ServiceConfig {
         global: crate::cli::GlobalArgs,
         profile: Option<String>,
+        controller: Option<String>,
     }
 
     static CONFIG: OnceLock<ServiceConfig> = OnceLock::new();
@@ -199,7 +207,11 @@ mod imp {
     const NOT_A_SERVICE: i32 = 1063;
 
     pub fn service_run(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
-        let _ = CONFIG.set(ServiceConfig { global: ctx.global.clone(), profile: args.profile });
+        let _ = CONFIG.set(ServiceConfig {
+            global: ctx.global.clone(),
+            profile: args.profile,
+            controller: args.controller,
+        });
         match service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
             Ok(()) => Ok(0),
             Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(NOT_A_SERVICE) => {
@@ -264,7 +276,8 @@ mod imp {
         };
         set_status(&handle, ServiceState::StartPending, 0);
 
-        let host = match crate::commands::daemon::start_background(&ctx, config.profile.as_deref(), false) {
+        let args = DaemonArgs { profile: config.profile.clone(), controller: config.controller.clone() };
+        let host = match crate::commands::daemon::start_background(&ctx, &args, false) {
             Ok(host) => host,
             Err(e) => {
                 let report = crate::error::report(&e);
@@ -307,14 +320,26 @@ mod tests {
         let global = GlobalArgs { home: None, verbose: 0, quiet: false, no_color: false, json: false };
         let ctx = Ctx::new(global);
         if !ctx.home_explicit {
-            assert_eq!(service_args(&ctx, None), ["service-run"]);
+            assert_eq!(service_args(&ctx, None, None), ["service-run"]);
         }
         let global =
             GlobalArgs { home: Some("D:\\data".into()), verbose: 0, quiet: false, no_color: false, json: false };
         let ctx = Ctx::new(global);
-        let args = service_args(&ctx, Some("turkey"));
+        let args = service_args(&ctx, Some("turkey"), Some("S-1-5-21-1-2-3-1001"));
         assert_eq!(args[0], "service-run");
         assert_eq!(args[1], "--home");
-        assert_eq!(&args[3..], ["--profile", "turkey"]);
+        assert_eq!(&args[3..], ["--profile", "turkey", "--controller", "S-1-5-21-1-2-3-1001"]);
+    }
+
+    #[test]
+    fn registered_arguments_parse_back() {
+        use clap::Parser;
+        let global = GlobalArgs { home: None, verbose: 0, quiet: false, no_color: false, json: false };
+        let ctx = Ctx::new(global);
+        let args = service_args(&ctx, Some("turkey"), Some("S-1-5-21-1-2-3-1001"));
+        let cli = crate::cli::Cli::try_parse_from(std::iter::once("fastdpi".to_string()).chain(args)).unwrap();
+        let Some(crate::cli::Command::ServiceRun(parsed)) = cli.command else { panic!("not service-run") };
+        assert_eq!(parsed.profile.as_deref(), Some("turkey"));
+        assert_eq!(parsed.controller.as_deref(), Some("S-1-5-21-1-2-3-1001"));
     }
 }
