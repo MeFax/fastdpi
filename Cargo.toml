@@ -9,7 +9,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/MeFax/fastdpi"
-homepage = "https://github.com/MeFax/fastdpi"
 authors = ["MeFax"]
 keywords = ["dpi", "censorship", "windivert", "networking", "bypass"]
 categories = ["network-programming", "command-line-utilities"]

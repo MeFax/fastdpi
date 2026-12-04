@@ -12,11 +12,11 @@
 /// slice except the last has an even length.
 pub fn sum(initial: u32, data: &[u8]) -> u32 {
     let mut acc = u64::from(initial);
-    let mut words = data.chunks_exact(4);
-    for w in &mut words {
-        acc += u64::from(u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+    let (words, rest) = data.as_chunks::<4>();
+    for w in words {
+        acc += u64::from(u32::from_be_bytes(*w));
     }
-    match *words.remainder() {
+    match *rest {
         [a, b, c] => acc += u64::from(u32::from_be_bytes([a, b, c, 0])),
         [a, b] => acc += u64::from(u16::from_be_bytes([a, b])),
         [a] => acc += u64::from(a) << 8,

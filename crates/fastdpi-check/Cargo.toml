@@ -12,7 +12,6 @@ authors.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 serde.workspace = true
-tracing.workspace = true
 rustls.workspace = true
 webpki-roots.workspace = true
 ureq.workspace = true

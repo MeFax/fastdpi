@@ -267,11 +267,12 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
         return Err(format!("hex payload is longer than {MAX_HEX_PAYLOAD} bytes"));
     }
     let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    hex.as_bytes()
-        .chunks_exact(2)
-        .map(|pair| match (nibble(pair[0]), nibble(pair[1])) {
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    pairs
+        .iter()
+        .map(|&[a, b]| match (nibble(a), nibble(b)) {
             (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
-            _ => Err(format!("invalid hex digits '{}'", String::from_utf8_lossy(pair))),
+            _ => Err(format!("invalid hex digits '{}'", String::from_utf8_lossy(&[a, b]))),
         })
         .collect()
 }

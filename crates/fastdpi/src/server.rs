@@ -54,6 +54,7 @@ pub enum StopReason {
     /// Ctrl+C in the foreground.
     CtrlC,
     /// Service control manager (stop / system shutdown).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Service,
 }
 
