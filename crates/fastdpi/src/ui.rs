@@ -354,6 +354,8 @@ pub const EVENT_KINDS: &[EventKind] = &[
     EventKind::Failure,
     EventKind::Escalated,
     EventKind::AutoListed,
+    EventKind::Deescalated,
+    EventKind::Unlisted,
     EventKind::Enabled,
     EventKind::Disabled,
     EventKind::Paused,
@@ -368,7 +370,11 @@ fn kind_tone(kind: EventKind) -> Tone {
         EventKind::Success | EventKind::Enabled | EventKind::Resumed => Tone::Ok,
         EventKind::Failure | EventKind::Error | EventKind::PluginError => Tone::Bad,
         EventKind::Escalated | EventKind::AutoListed | EventKind::Paused | EventKind::Disabled => Tone::Warn,
-        EventKind::Desync | EventKind::DnsRedirect | EventKind::Reloaded => Tone::Info,
+        EventKind::Desync
+        | EventKind::DnsRedirect
+        | EventKind::Reloaded
+        | EventKind::Deescalated
+        | EventKind::Unlisted => Tone::Info,
         EventKind::Drop => Tone::Dim,
     }
 }
