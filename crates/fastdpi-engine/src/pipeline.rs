@@ -11,17 +11,17 @@ use crate::dns::DnsRedirector;
 use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
 use crate::initials::{Datagram, InitialStep, Initials, Outcome};
+use crate::plugins::Plugins;
 use crate::reasm::{Flight, Flights, Kind, Segment, Step};
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
 use fastdpi_desync::{DesyncContext, FlowPosition, Strategy, Verdict};
 use fastdpi_packet::{FlowKey, PROTO_TCP, PROTO_UDP, Packet, PacketInfo, TcpFlags, TcpHeader, Transport};
-use fastdpi_plugin::{ConnectionEvent, PluginHost, ResultEvent};
+use fastdpi_plugin::ConnectionEvent;
 use fastdpi_policy::{Decision, Outcome as PolicyOutcome, OutcomeKind, PacketMeta, PassReason, Policy, Signal};
 use fastdpi_proto::quic::QuicInitialInfo;
 use fastdpi_proto::{L7, Protocol};
 use fastdpi_windivert::Address;
-use parking_lot::Mutex;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,6 +95,8 @@ pub(crate) struct Counters {
     pub reassembled: AtomicU64,
     pub hold_timeouts: AtomicU64,
     pub passive_dropped: AtomicU64,
+    pub plugin_busy: AtomicU64,
+    pub plugin_results_dropped: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -121,6 +123,8 @@ impl Counters {
             reassembled: get(&self.reassembled),
             hold_timeouts: get(&self.hold_timeouts),
             passive_dropped: get(&self.passive_dropped),
+            plugin_busy: get(&self.plugin_busy),
+            plugin_results_dropped: get(&self.plugin_results_dropped),
             ..Stats::default()
         }
     }
@@ -146,7 +150,7 @@ struct Desynced {
 
 pub(crate) struct Pipeline {
     pub policy: Arc<Policy>,
-    pub plugins: ArcSwapOption<Mutex<PluginHost>>,
+    pub plugins: ArcSwapOption<Plugins>,
     pub dns: ArcSwapOption<DnsRedirector>,
     pub owners: OwnerTable,
     pub names: fastdpi_sys::process::NameCache,
@@ -162,7 +166,7 @@ pub(crate) struct Pipeline {
 impl Pipeline {
     pub(crate) fn new(
         policy: Arc<Policy>,
-        plugins: Option<Arc<Mutex<PluginHost>>>,
+        plugins: Option<Arc<Plugins>>,
         dns: Option<Arc<DnsRedirector>>,
         owners: OwnerTable,
         names: fastdpi_sys::process::NameCache,
@@ -421,7 +425,7 @@ impl Pipeline {
         }
 
         let profile = self.policy.profile();
-        let plugins = self.plugins.load_full().filter(|p| p.lock().wants_connections());
+        let plugins = self.plugins.load_full().filter(|p| p.wants_connections());
         let (pid, app) = if profile.needs_process_info() || plugins.is_some() || self.track_pid.load(Ordering::Relaxed)
         {
             self.owner_of(info, now)
@@ -566,10 +570,11 @@ impl Pipeline {
     }
 
     /// Lets plugins override the policy's decision; an invalid strategy from
-    /// a plugin is reported and ignored.
+    /// a plugin is reported and ignored. When the plugins are busy with
+    /// another call for too long, the policy's decision stands.
     fn consult_plugins(
         &self,
-        plugins: &Mutex<PluginHost>,
+        plugins: &Plugins,
         decision: Decision,
         l7: &L7,
         info: &PacketInfo,
@@ -593,7 +598,12 @@ impl Pipeline {
             level,
             payload_len: info.payload_len,
         };
-        match plugins.lock().on_connection(&event) {
+        let Some(answer) = plugins.on_connection(&event) else {
+            bump(&self.counters.plugin_busy);
+            tracing::debug!(host = l7.host(), "plugins busy: decided without them");
+            return decision;
+        };
+        match answer {
             fastdpi_plugin::Decision::Default => decision,
             fastdpi_plugin::Decision::Pass => Decision::Pass(PassReason::Noop),
             fastdpi_plugin::Decision::Drop => Decision::Drop { host },
@@ -703,12 +713,13 @@ impl Pipeline {
         }
     }
 
-    /// Publishes policy outcomes as events and to plugins.
+    /// Publishes policy outcomes as events and to plugins (whose `on_result`
+    /// runs later, on the plugin thread).
     pub(crate) fn report(&self, outcomes: Vec<PolicyOutcome>) {
         if outcomes.is_empty() {
             return;
         }
-        let plugins = self.plugins.load_full().filter(|p| p.lock().wants_results());
+        let plugins = self.plugins.load_full().filter(|p| p.wants_results());
         for o in outcomes {
             let (kind, detail) = match &o.kind {
                 OutcomeKind::Success => (EventKind::Success, "handshake completed".to_string()),
@@ -719,13 +730,17 @@ impl Pipeline {
             if let Some(plugins) = &plugins
                 && let OutcomeKind::Success | OutcomeKind::Failure { .. } = o.kind
             {
-                plugins.lock().on_result(&ResultEvent {
-                    host: &o.host,
-                    app: o.app.as_deref(),
-                    strategy: o.strategy.as_deref(),
+                let queued = plugins.on_result(crate::plugins::Outcome {
+                    host: o.host.clone(),
+                    app: o.app.clone(),
+                    strategy: o.strategy.clone(),
                     success: kind == EventKind::Success,
-                    reason: &detail,
+                    reason: detail.clone(),
                 });
+                if !queued {
+                    bump(&self.counters.plugin_results_dropped);
+                    tracing::debug!(host = %o.host, "plugin result queue full: outcome not reported to plugins");
+                }
             }
             self.emit(kind, None, Some(&o.host), o.app.as_deref(), o.strategy.as_deref(), o.level, &detail);
         }

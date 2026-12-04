@@ -3,6 +3,7 @@ use crate::events::EventBus;
 use crate::flows::OwnerTable;
 use crate::guard::{Guard, GuardAction};
 use crate::pipeline::{Action, Held, Out, Pipeline, is_real};
+use crate::plugins::{Plugins, RESULT_QUEUE};
 use crate::reasm::HOLD_TIMEOUT;
 use crate::{EngineEvent, EventKind};
 use fastdpi_config::{DnsMode, Paths, Profile, QuicAction};
@@ -11,7 +12,6 @@ use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, LearnedStore, Policy, PolicyOptions};
 use fastdpi_proto::tls::FakeClientHelloOptions;
 use fastdpi_windivert::Address;
-use parking_lot::Mutex;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -72,7 +72,7 @@ fn pipeline_with(profile: Profile, plugin: Option<&str>) -> Pipeline {
     let plugins = plugin.map(|source| {
         let mut host = PluginHost::new(PluginLimits::default());
         host.load_source("test.lua", source, None).unwrap();
-        Arc::new(Mutex::new(host))
+        Arc::new(Plugins::new(host))
     });
     let dns = (profile.dns.mode == DnsMode::Redirect)
         .then(|| Arc::new(DnsRedirector::new(profile.dns.upstream, profile.dns.upstream_v6, Duration::from_secs(10))));
@@ -428,6 +428,119 @@ fn plugins_can_override_decisions() {
     assert!(matches!(run(&pipeline, &hello("bad.example"), now), Action::Reinject));
     let kinds: Vec<EventKind> = events.try_iter().map(|e| e.kind).collect();
     assert!(kinds.contains(&EventKind::PluginError), "{kinds:?}");
+}
+
+/// [`hello`] from another source port: a connection of its own.
+fn hello_from(host: &str, port: u16) -> Packet {
+    let hello = hello(host);
+    TcpPacketBuilder::new(addr(&format!("10.0.0.2:{port}")), addr("162.159.135.232:443"))
+        .seq(1000)
+        .ttl(128)
+        .payload(hello.payload())
+        .build()
+}
+
+fn outcome(host: &str, success: bool) -> fastdpi_policy::Outcome {
+    let kind = if success {
+        fastdpi_policy::OutcomeKind::Success
+    } else {
+        fastdpi_policy::OutcomeKind::Failure { reason: "connection reset by peer".into() }
+    };
+    fastdpi_policy::Outcome { host: host.into(), app: None, strategy: Some("split(1)".into()), level: Some(0), kind }
+}
+
+fn plugins_of(pipeline: &Pipeline) -> Arc<Plugins> {
+    pipeline.plugins.load_full().expect("plugins loaded")
+}
+
+/// on_result runs on the plugin thread, in the Lua state on_connection
+/// runs in: what one learns, the other sees. Reporting never waits.
+#[test]
+fn plugin_results_reach_the_plugins_off_the_packet_path() {
+    let plugin = r#"
+        local failed = {}
+        return {
+          name = "memory",
+          on_result = function(ev) if not ev.success then failed[ev.host] = ev.reason end end,
+          on_connection = function(ev) if failed[ev.host] then return "pass" end end,
+        }
+    "#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let plugins = plugins_of(&pipeline);
+    assert!(matches!(run(&pipeline, &hello_from("discord.com", 50001), Instant::now()), Action::Emit { .. }));
+    {
+        // As if a long call held the plugins.
+        let _busy = plugins.hold();
+        let started = Instant::now();
+        pipeline.report(vec![outcome("discord.com", false)]);
+        assert!(started.elapsed() < Duration::from_millis(100), "reporting waited for the plugins");
+    }
+    plugins.flush();
+    assert!(
+        matches!(run(&pipeline, &hello_from("discord.com", 50002), Instant::now()), Action::Reinject),
+        "on_connection saw what on_result was told"
+    );
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.plugin_busy, stats.plugin_results_dropped), (0, 0));
+}
+
+/// A worker waits only briefly for plugins busy with another call, then
+/// goes on with the policy's decision.
+#[test]
+fn busy_plugins_do_not_hold_up_packets() {
+    let plugin = r#"return { name = "passer", on_connection = function() return "pass" end }"#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let plugins = plugins_of(&pipeline);
+    let busy = plugins.hold();
+    let started = Instant::now();
+    let action = run(&pipeline, &hello_from("discord.com", 50001), Instant::now());
+    let waited = started.elapsed();
+    drop(busy);
+    assert!(matches!(action, Action::Emit { .. }), "the policy's decision, without the plugin");
+    assert!(waited < Duration::from_millis(100), "waited {waited:?}");
+    assert_eq!(pipeline.counters.snapshot().plugin_busy, 1);
+    // Free again: the plugin decides.
+    assert!(matches!(run(&pipeline, &hello_from("discord.com", 50002), Instant::now()), Action::Reinject));
+    assert_eq!(pipeline.counters.snapshot().plugin_busy, 1);
+}
+
+/// The result queue is bounded: when the plugins fall behind, outcomes are
+/// dropped and counted rather than piling up.
+#[test]
+fn outcomes_are_dropped_when_plugins_fall_behind() {
+    let plugin = r#"return { name = "listener", on_result = function() end }"#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let plugins = plugins_of(&pipeline);
+    let busy = plugins.hold();
+    pipeline.report((0..RESULT_QUEUE + 2).map(|_| outcome("discord.com", true)).collect());
+    // The plugin thread holds at most one outcome, waiting for the lock.
+    let dropped = pipeline.counters.snapshot().plugin_results_dropped;
+    assert!((1..=2).contains(&dropped), "{dropped} dropped");
+    drop(busy);
+    plugins.flush();
+}
+
+/// Packets that no plugin hook applies to never wait for the plugins.
+#[test]
+fn packets_skip_plugins_without_a_hook_for_them() {
+    let plugin = r#"return { name = "listener", on_result = function() end }"#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let plugins = plugins_of(&pipeline);
+    let busy = plugins.hold();
+    assert!(matches!(run(&pipeline, &hello_from("discord.com", 50001), Instant::now()), Action::Emit { .. }));
+    drop(busy);
+    assert_eq!(pipeline.counters.snapshot().plugin_busy, 0, "the lock was never asked for");
+
+    // A plugin disabled after failing is no longer asked either.
+    let plugin = r#"return { name = "broken", on_connection = function() error("boom") end }"#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let plugins = plugins_of(&pipeline);
+    for port in 50001..50006 {
+        assert!(plugins.wants_connections());
+        run(&pipeline, &hello_from("discord.com", port), Instant::now());
+    }
+    assert!(!plugins.wants_connections(), "disabled after five failures");
+    assert!(!plugins.wants_results());
 }
 
 // ----------------------------------------------------------------------

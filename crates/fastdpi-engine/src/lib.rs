@@ -33,6 +33,11 @@
 //!   `save_learned` (every 30 s when dirty), DNS map expiry, expiry of
 //!   finished flows; every 30 s, whether the IPv6 DNS upstream has a route
 //!   (IPv6 queries are only redirected while it has).
+//! * **plugins** – only while a plugin has `on_result`: calls it for the
+//!   outcomes the sniffer and maintenance threads queue (bounded, lossy),
+//!   so a slow plugin never holds those threads up. Workers call
+//!   `on_connection` themselves, but wait at most 2 ms for the Lua state
+//!   and otherwise keep the policy's decision (see `plugins`).
 //! * **anti-cheat guard** – every 2 s (when `anticheat.mode = pause`):
 //!   process snapshot; while a listed process runs the engine is *paused*
 //!   (all WinDivert handles closed; with `unload-driver` the `WinDivert`
@@ -89,6 +94,7 @@ mod guard;
 mod initials;
 mod passive;
 mod pipeline;
+mod plugins;
 mod reasm;
 mod runtime;
 
@@ -201,6 +207,14 @@ pub struct Stats {
     /// Desynced TLS connections that went quiet below `auto.success-bytes`.
     #[serde(default)]
     pub stalls: u64,
+    /// First flights judged without plugins because the plugins were busy
+    /// with another call for longer than a worker waits.
+    #[serde(default)]
+    pub plugin_busy: u64,
+    /// Outcomes not reported to `on_result` because the plugins had fallen
+    /// too far behind.
+    #[serde(default)]
+    pub plugin_results_dropped: u64,
     pub tracked_flows: u64,
     pub learned_hosts: u64,
 }

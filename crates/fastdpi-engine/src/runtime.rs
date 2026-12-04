@@ -3,6 +3,7 @@
 use crate::dns::{DnsRedirector, route_exists};
 use crate::guard::{Guard, GuardAction};
 use crate::pipeline::{Action, Held, Out, Pipeline};
+use crate::plugins::Plugins;
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender};
@@ -94,7 +95,7 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
-fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Mutex<PluginHost>>>, EngineError> {
+fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Plugins>>, EngineError> {
     if profile.plugins.enabled.is_empty() {
         return Ok(None);
     }
@@ -102,7 +103,7 @@ fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Mutex<Plu
     let settings = |name: &str| profile.plugins.settings.get(name).and_then(|v| serde_json::to_value(v).ok());
     host.load_named(&paths.plugins_dir(), &profile.plugins.enabled, &settings)
         .map_err(|e| EngineError::Plugin(e.to_string()))?;
-    Ok(Some(Arc::new(Mutex::new(host))))
+    Ok(Some(Arc::new(Plugins::new(host))))
 }
 
 fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
@@ -455,8 +456,7 @@ impl Inner {
         stats.stalls = policy.stalls;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
-        let plugins =
-            self.pipeline.plugins.load_full().map(|p| p.lock().plugins().into_iter().map(|i| i.name).collect());
+        let plugins = self.pipeline.plugins.load_full().map(|p| p.names().to_vec());
         EngineStatus {
             state: self.state(),
             profile: self.profile.load().name.clone(),

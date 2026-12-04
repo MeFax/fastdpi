@@ -243,7 +243,10 @@ policy has decided. A first flight is one of these:
 
 A retransmitted first flight is judged again, so the hook can run more than once
 for a connection. The call happens on the packet path while the packet waits, so
-keep it short.
+keep it short. If the plugins are still busy with another call after 2 ms (a long
+`on_connection` for another packet, or an `on_result`), the engine does not wait
+longer: the packet gets the policy's decision without the plugins, and the
+`plugin_busy` counter of `fastdpi status` goes up.
 
 | Field | Type | Value |
 |---|---|---|
@@ -291,7 +294,10 @@ Plugin answers have side effects worth knowing:
   looks up the sending process for every judged packet, even when the profile
   does not need it.
 - **One call at a time.** All plugins share one Lua state behind a lock, so calls
-  from the engine's worker threads run one after another.
+  from the engine's worker threads and its plugin thread run one after another.
+  A packet waits for the lock at most 2 ms (see above). Packets that no plugin
+  hook applies to, for example every packet when no plugin has `on_connection`,
+  never wait for it.
 
 ### on_result(ev)
 
@@ -314,6 +320,14 @@ successes and failures arrive. For hosts it only observes for
 `targets.auto-hostlist`, only failures arrive, with `strategy` nil. QUIC and voice
 connections never produce results. Every plugin with `on_result` is called, in
 `enabled` order. Return values are ignored.
+
+`on_result` never delays traffic: outcomes wait in a queue for a plugin thread
+of their own, which calls the hook in the same Lua state as `on_connection`, so
+plugins can remember what it reports. A call therefore comes a little after the
+outcome, and the `success`/`failure` event may be logged first. When 256
+outcomes are already waiting, further ones are not reported to plugins (they
+are still logged as events) and the `plugin_results_dropped` counter of
+`fastdpi status` goes up.
 
 | Field | Type | Value |
 |---|---|---|
