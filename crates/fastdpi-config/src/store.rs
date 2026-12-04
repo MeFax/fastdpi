@@ -6,7 +6,7 @@
 //! would let whoever made it choose what it loads.
 
 use crate::fsutil::{io_error, read_optional, write_atomic};
-use crate::{ConfigError, Paths, Profile, builtin, is_valid_name, merge, parse_error, template};
+use crate::{ConfigError, Paths, Profile, builtin, from_table, is_valid_name, merge, parse_error, template};
 use std::path::PathBuf;
 
 /// Longest `extends` chain followed before giving up; real chains are one or
@@ -267,11 +267,12 @@ impl ProfileStore {
         Ok(merged)
     }
 
-    /// Deserializes a resolved table and fixes up the identity fields.
+    /// Deserializes a resolved table (onto the `default` profile, like a
+    /// base) and fixes up the identity fields.
     fn finish(&self, mut table: toml::Table, name: &str, origin: &str) -> Result<Profile, ConfigError> {
         table.remove("extends");
         table.insert("name".into(), toml::Value::String(name.to_string()));
-        let mut profile: Profile = table.try_into().map_err(|e: toml::de::Error| parse_error(origin, e))?;
+        let mut profile = from_table(table, origin)?;
         profile.name = name.to_string();
         profile.extends = None;
         profile.validate()?;

@@ -197,9 +197,28 @@ impl Profile {
     }
 }
 
-/// Parses one profile document without resolving `extends`.
+/// Parses one profile document without resolving `extends`. Every key it
+/// leaves out, also inside a table it sets only in part, has the value of
+/// the `default` profile (see [`from_table`]).
 pub fn parse_profile(toml_text: &str, origin: &str) -> Result<Profile, ConfigError> {
-    toml::from_str(toml_text).map_err(|e| parse_error(origin, e))
+    // Deserialized as written first, so that an error points into the text.
+    toml::from_str::<Profile>(toml_text).map_err(|e| parse_error(origin, e))?;
+    let table: toml::Table = toml::from_str(toml_text).map_err(|e| parse_error(origin, e))?;
+    from_table(table, origin)
+}
+
+/// Deserializes a profile's TOML table merged onto the `default` profile,
+/// the way `extends` merges a profile onto its base.
+///
+/// serde's defaults alone are not enough: a table such as `[http]` that is
+/// present but partial is filled from its type's `Default`, which for
+/// [`TcpRule`] are the TLS defaults. `[http] strategy = "split(2)"` would
+/// then move HTTP to port 443.
+pub(crate) fn from_table(table: toml::Table, origin: &str) -> Result<Profile, ConfigError> {
+    // Plain strings, numbers, booleans, arrays and tables: cannot fail.
+    let mut full = toml::Table::try_from(Profile::default()).expect("the default profile serializes to TOML");
+    merge::merge(&mut full, table);
+    full.try_into().map_err(|e: toml::de::Error| parse_error(origin, e))
 }
 
 /// One-line error text: toml's messages include a multi-line source excerpt

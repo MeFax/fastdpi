@@ -132,12 +132,69 @@ fn user_file_overrides_builtin() {
     let minimal = store.load("minimal").unwrap();
     assert_eq!(minimal.description, "mine");
     assert_eq!(minimal.tls.strategy.as_str(), "split(3)");
-    // No `extends`: everything else comes from struct defaults.
+    // No `extends`: everything else comes from the default profile.
     assert_eq!(minimal.quic.action, QuicAction::Block);
+    assert_eq!(minimal.tls.fallback, TcpRule::default().fallback);
     let entry = store.list().into_iter().find(|e| e.name == "minimal").unwrap();
     assert!(matches!(entry.source, ProfileSource::UserOverride(_)));
     store.delete("minimal").unwrap();
     assert_eq!(store.load("minimal").unwrap().tls.strategy.as_str(), "split(1)");
+}
+
+#[test]
+fn partial_tables_without_extends_get_the_default_profile() {
+    let defaults = Profile::default();
+    // An HTTP strategy alone keeps HTTP on port 80, with the HTTP chain:
+    // filling the rest of [http] from the TLS defaults moved it to 443.
+    let http = parse_profile(
+        "[http]
+strategy = \"split(2)\"
+",
+        "http.toml",
+    )
+    .unwrap();
+    assert_eq!(http.http.strategy.as_str(), "split(2)");
+    assert_eq!(http.http.ports, defaults.http.ports);
+    assert_eq!(http.http.fallback, defaults.http.fallback);
+    assert_eq!(http.tls, defaults.tls);
+    assert_eq!(http.validate().unwrap(), Vec::<String>::new());
+    // Any partial table: [targets] keeps the default profile's lists.
+    let targets = parse_profile(
+        "[targets]
+domains = [\"a.example\"]
+",
+        "targets.toml",
+    )
+    .unwrap();
+    assert_eq!(targets.targets.lists, defaults.targets.lists);
+    assert_eq!(targets.targets.domains, ["a.example"]);
+
+    // The same for a user file loaded from the store.
+    let root = TempRoot::new("partial");
+    root.write_profile(
+        "mine",
+        "[http]
+strategy = \"split(2)\"
+[advanced]
+workers = 4
+",
+    );
+    let mine = root.store().load("mine").unwrap();
+    assert_eq!(mine.http.ports, defaults.http.ports);
+    assert_eq!(mine.http.fallback, defaults.http.fallback);
+    assert_eq!(mine.advanced.workers, 4);
+    assert_eq!(mine.advanced.queue_length, defaults.advanced.queue_length);
+
+    // Errors still point into the text.
+    let err = parse_profile(
+        "[http]
+strategyy = \"split(2)\"
+",
+        "typo.toml",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("strategyy") && err.contains("at byte"), "{err}");
 }
 
 #[test]
@@ -327,6 +384,15 @@ fn validation_rules() {
     })
     .unwrap();
     assert!(!warnings.iter().any(|w| w.contains("no targets")), "an IP set is a target");
+
+    let warnings = check(&|p| p.http.ports = "80, 443-444".parse().unwrap()).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("tls.ports and http.ports share 443")), "{warnings:?}");
+    let warnings = check(&|p| {
+        p.http.ports = "443".parse().unwrap();
+        p.http.enabled = false;
+    })
+    .unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("share")), "a disabled rule diverts nothing: {warnings:?}");
 }
 
 #[test]
