@@ -3,9 +3,15 @@
 //! Nothing here needs administrator rights or the network: every command
 //! runs with `FASTDPI_HOME` pointing at a temporary directory and
 //! `FASTDPI_PIPE` at a pipe name no daemon uses.
+//!
+//! Run as administrator (as on GitHub's Windows runners) the binary is
+//! elevated too and refuses a data directory other accounts could swap,
+//! such as one in the build folder. The directories then go under
+//! `%ProgramData%`, where the elevated binary locks them down like its real
+//! data directory, so those runs cover that path as well.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,7 +24,7 @@ impl Home {
     fn new(tag: &str) -> Home {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fastdpi-it-{tag}-{}-{n}", std::process::id()));
+        let dir = temp_base().join(format!("fastdpi-it-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Home { dir, pipe: format!("fastdpi-it-{}-{n}", std::process::id()) }
@@ -57,6 +63,18 @@ impl Drop for Home {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Where the test data directories go: the build's temp folder, or when
+/// the tests run as administrator `%ProgramData%\fastdpi-tests` (see the
+/// module docs).
+fn temp_base() -> PathBuf {
+    if fastdpi_sys::admin::is_elevated() {
+        let base = fastdpi_sys::install::program_data().expect("locate ProgramData").join("fastdpi-tests");
+        std::fs::create_dir_all(&base).unwrap();
+        return base;
+    }
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
 }
 
 #[derive(Debug)]
@@ -191,11 +209,14 @@ fn profile_lifecycle() {
     assert!(run.stdout.contains("is valid"), "{run:#?}");
     let report = home.run(&["profile", "validate", "mine", "--json"]).ok().json();
     assert_eq!(report["valid"], true);
-    let bad = home.path("bad.toml");
+    // Outside the data directory: an elevated run refuses a data
+    // directory holding files that are not its own.
+    let files = Home::new("profile-files");
+    let bad = files.path("bad.toml");
     std::fs::write(&bad, "[tls]\nstrategy = \"frobnicate(1)\"\n").unwrap();
     let run = home.run(&["profile", "validate", bad.to_str().unwrap()]).code(1);
     assert!(run.stderr.contains("invalid"), "{run:#?}");
-    let good = home.path("good.toml");
+    let good = files.path("good.toml");
     std::fs::write(&good, "extends = \"minimal\"\n").unwrap();
     home.run(&["profile", "validate", good.to_str().unwrap()]).ok();
     home.run(&["profile", "validate", "no-such-profile"]).code(1);
@@ -437,7 +458,10 @@ fn doctor_runs() {
     }
     assert!(run.stdout.contains("not running"), "{run:#?}");
     let findings = home.run(&["doctor", "--json"]).json();
-    assert_eq!(findings.as_array().unwrap().len(), 10);
+    // Elevated, doctor also reports on the data directory's security.
+    let elevated = fastdpi_sys::admin::is_elevated();
+    assert_eq!(findings.as_array().unwrap().len(), 10 + usize::from(elevated), "{findings:#}");
+    assert_eq!(findings.as_array().unwrap().iter().any(|f| f["check"] == "data security"), elevated, "{findings:#}");
     // The test binary is built into the user's own target folder.
     let location = findings.as_array().unwrap().iter().find(|f| f["check"] == "install location").unwrap();
     assert_eq!(location["level"], "warn", "{location}");
