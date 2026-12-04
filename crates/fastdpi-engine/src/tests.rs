@@ -1230,8 +1230,7 @@ fn decay_events_are_published() {
         DecayEvent::Deescalated { host: "discord.com#discord".into(), from: 1, to: 0 },
         DecayEvent::Unlisted { host: "cdn.example#rules[2]".into() },
     ]);
-    let got: Vec<(EventKind, Option<String>, String)> =
-        events.try_iter().map(|e| (e.kind, e.host, e.detail)).collect();
+    let got: Vec<(EventKind, Option<String>, String)> = events.try_iter().map(|e| (e.kind, e.host, e.detail)).collect();
     assert_eq!(
         got,
         [
