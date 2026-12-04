@@ -13,3 +13,6 @@ thiserror.workspace = true
 serde.workspace = true
 fastdpi-packet.workspace = true
 fastdpi-proto.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

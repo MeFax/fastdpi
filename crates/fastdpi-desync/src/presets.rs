@@ -1,5 +1,10 @@
 //! Curated strategy candidates for the auto-tuner, ordered from the least
 //! invasive / most compatible to the most aggressive. Every entry must parse.
+//!
+//! The order matters: the tuner stops at the first candidate that works, so
+//! cheap, side-effect-free tricks (plain segmentation) come before fakes,
+//! fakes with harmless fooling come before ones that depend on the path
+//! (TTL), and IP fragmentation, which some networks drop outright, is last.
 
 use crate::Strategy;
 
@@ -8,15 +13,90 @@ use crate::Strategy;
 /// 3..8 and auto; badsum / badseq / md5sig / datanoack fakes; faked splits;
 /// and ipfrag variants. 25-40 entries.
 pub fn tls_candidates() -> Vec<Strategy> {
-    todo!("fastdpi-desync: presets::tls_candidates")
+    parse_all(&[
+        // Segmentation only: no fakes, works against stateless DPI.
+        "split(1)",
+        "split(2)",
+        "split(sni+1)",
+        "split(midsni)",
+        "split(1, midsni)",
+        "disorder(1)",
+        "disorder(2)",
+        "disorder(sni+1)",
+        "disorder(midsni)",
+        "disorder(1, midsni)",
+        // Fakes the server rejects regardless of the path.
+        "fake(fooling=badseq) split(1)",
+        "fake(fooling=badseq) disorder(1)",
+        "fake(fooling=badsum) split(1)",
+        "fake(fooling=md5sig) split(1)",
+        "fake(fooling=datanoack) disorder(1)",
+        "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
+        "fake(fooling=badseq|md5sig, payload=sni:www.google.com) disorder(sni+1)",
+        // Fakes that must expire between the DPI box and the server.
+        "fake disorder(1)",
+        "fake split(midsni)",
+        "fake(ttl=3) disorder(1)",
+        "fake(ttl=4) disorder(1)",
+        "fake(ttl=5) disorder(1)",
+        "fake(ttl=6) disorder(1)",
+        "fake(ttl=7) disorder(1)",
+        "fake(ttl=8) disorder(1)",
+        "fake(fooling=ttl|badsum, repeat=2) disorder(midsni)",
+        // Every real segment shadowed by a fake one.
+        "fakedsplit(1, fooling=badseq)",
+        "fakedsplit(midsni, fooling=md5sig)",
+        "fakeddisorder(1, fooling=badseq)",
+        "fakeddisorder(midsni)",
+        "fake(fooling=badseq, repeat=6) fakeddisorder(sni+1, fooling=badseq)",
+        // IP fragmentation: very effective where it is not filtered.
+        "ipfrag(8)",
+        "ipfrag(sni)",
+        "fake(fooling=badseq) ipfrag(24)",
+        "fake(repeat=3) split(1) ipfrag(sni)",
+    ])
 }
 
 /// Plain HTTP candidates (host tampering + splits + fakes).
 pub fn http_candidates() -> Vec<Strategy> {
-    todo!("fastdpi-desync: presets::http_candidates")
+    parse_all(&[
+        "hostcase",
+        "hostspace",
+        "hostmixcase",
+        "split(host+1)",
+        "split(method+2)",
+        "hostcase split(host+1)",
+        "hostcase hostspace split(midhost)",
+        "disorder(host+1)",
+        "disorder(method+2, midhost)",
+        "fake(fooling=badseq) split(host+1)",
+        "fake(fooling=md5sig) disorder(midhost)",
+        "fake split(host+1)",
+        "fakedsplit(midhost, fooling=badseq)",
+        "hostmixcase fake(fooling=badseq, repeat=3) fakeddisorder(host+1, fooling=badseq)",
+        "ipfrag(host)",
+    ])
 }
 
 /// QUIC candidates (fakes with repeats, ipfrag, drop as last resort).
 pub fn quic_candidates() -> Vec<Strategy> {
-    todo!("fastdpi-desync: presets::quic_candidates")
+    parse_all(&[
+        "fake(fooling=badsum)",
+        "fake(fooling=badsum, repeat=4)",
+        "fake",
+        "fake(repeat=3)",
+        "fake(repeat=6)",
+        "fake(ttl=4, repeat=6)",
+        "fake(fooling=ttl|badsum, repeat=6)",
+        "fake(payload=random, repeat=4)",
+        "ipfrag(8)",
+        "fake(repeat=4) ipfrag(8)",
+        // Blocking QUIC makes browsers fall back to TLS over TCP, where the
+        // TCP strategies take over.
+        "drop",
+    ])
+}
+
+fn parse_all(texts: &[&str]) -> Vec<Strategy> {
+    texts.iter().map(|t| t.parse().unwrap_or_else(|e| panic!("built-in strategy '{t}' does not parse: {e}"))).collect()
 }

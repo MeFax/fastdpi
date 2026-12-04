@@ -34,21 +34,74 @@ impl Pos {
     }
 }
 
+impl Marker {
+    /// Every named marker with its text form (`Abs` has none).
+    const NAMED: [(Marker, &'static str); 8] = [
+        (Marker::Sni, "sni"),
+        (Marker::MidSni, "midsni"),
+        (Marker::EndSni, "endsni"),
+        (Marker::SniExt, "sniext"),
+        (Marker::Host, "host"),
+        (Marker::MidHost, "midhost"),
+        (Marker::EndHost, "endhost"),
+        (Marker::Method, "method"),
+    ];
+
+    /// Text form; empty for [`Marker::Abs`].
+    pub fn as_str(&self) -> &'static str {
+        Self::NAMED.iter().find(|(m, _)| m == self).map_or("", |(_, name)| name)
+    }
+
+    fn from_name(name: &str) -> Option<Marker> {
+        Self::NAMED.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(m, _)| *m)
+    }
+}
+
 /// Text forms: `2`, `-5`, `sni`, `sni+1`, `midsni-2`, `endhost`, `method+2`.
 impl FromStr for Pos {
     type Err = StrategyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        todo!("fastdpi-desync: Pos::from_str")
+        parse_pos(s).map_err(|msg| StrategyError::new(0, msg))
     }
 }
 
 /// Canonical text (`sni+1`, `midsni`, `2`, `-5`).
 impl fmt::Display for Pos {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!("fastdpi-desync: Pos::fmt")
+        match (self.marker, self.offset) {
+            (Marker::Abs, n) => write!(f, "{n}"),
+            (m, 0) => f.write_str(m.as_str()),
+            (m, n) if n > 0 => write!(f, "{}+{n}", m.as_str()),
+            (m, n) => write!(f, "{}{n}", m.as_str()),
+        }
     }
+}
+
+fn parse_pos(s: &str) -> Result<Pos, String> {
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let number = |t: &str| t.parse::<i32>().map_err(|_| format!("position offset '{t}' is out of range"));
+
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if digits(unsigned) {
+        return Ok(Pos::abs(number(s)?));
+    }
+    let (name, offset) = match s.find(['+', '-']) {
+        Some(i) => {
+            let (name, rest) = s.split_at(i);
+            if !digits(&rest[1..]) {
+                return Err(format!("invalid position '{s}': expected a number after '{}'", &rest[..1]));
+            }
+            // `rest` keeps its sign; i32 parsing accepts the leading '+'.
+            (name, number(rest)?)
+        }
+        None => (s, 0),
+    };
+    let marker = Marker::from_name(name).ok_or_else(|| {
+        format!(
+            "unknown position '{s}' (expected a number or sni, midsni, endsni, sniext, host, midhost, endhost, method)"
+        )
+    })?;
+    Ok(Pos::marker(marker, offset))
 }
 
 /// How a fake packet is made unacceptable to the real server while still
@@ -68,6 +121,13 @@ pub enum Fooling {
 }
 
 impl Fooling {
+    pub const ALL: [Fooling; 5] = [Fooling::Ttl, Fooling::BadSum, Fooling::BadSeq, Fooling::Md5Sig, Fooling::DataNoAck];
+
+    /// True for methods that only exist in TCP (ignored for UDP fakes).
+    pub fn tcp_only(&self) -> bool {
+        matches!(self, Fooling::BadSeq | Fooling::Md5Sig | Fooling::DataNoAck)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Fooling::Ttl => "ttl",
@@ -92,14 +152,59 @@ pub enum TtlSpec {
 
 impl TtlSpec {
     pub const AUTO: TtlSpec = TtlSpec::Auto { delta: -1, min: 3, max: 20 };
+
+    fn validate(&self) -> Result<(), String> {
+        match *self {
+            TtlSpec::Fixed(0) => Err("ttl must be between 1 and 255".into()),
+            TtlSpec::Auto { min: 0, .. } => Err("auto ttl minimum must be at least 1".into()),
+            TtlSpec::Auto { min, max, .. } if min > max => {
+                Err(format!("auto ttl minimum {min} is larger than the maximum {max}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for TtlSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            TtlSpec::AUTO => f.write_str("auto"),
+            TtlSpec::Auto { delta, min, max } => write!(f, "auto:{delta}:{min}:{max}"),
+            TtlSpec::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl FromStr for TtlSpec {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let spec = if s.eq_ignore_ascii_case("auto") {
+            TtlSpec::AUTO
+        } else if let Some(rest) = s.strip_prefix("auto:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let [delta, min, max] = parts.as_slice() else {
+                return Err(format!("invalid ttl '{s}': expected auto:<delta>:<min>:<max>"));
+            };
+            TtlSpec::Auto {
+                delta: delta.parse().map_err(|_| format!("invalid auto ttl delta '{delta}' (-128..=127)"))?,
+                min: min.parse().map_err(|_| format!("invalid auto ttl minimum '{min}' (1..=255)"))?,
+                max: max.parse().map_err(|_| format!("invalid auto ttl maximum '{max}' (1..=255)"))?,
+            }
+        } else {
+            TtlSpec::Fixed(s.parse().map_err(|_| format!("invalid ttl '{s}': expected auto or 1..=255"))?)
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
 }
 
 /// Payload of a fake packet.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum FakePayload {
     /// TLS: realistic ClientHello for `www.google.com` (same length class as
     /// the real one); HTTP: GET for `www.google.com`; QUIC: random Initial of
     /// the same size; anything else: zeros of the same size.
+    #[default]
     Auto,
     /// Like `Auto` but with this SNI / Host.
     Sni(String),
@@ -109,6 +214,66 @@ pub enum FakePayload {
     Zero,
     /// Literal bytes (`hex:1603...`).
     Hex(Vec<u8>),
+}
+
+/// Upper bound for `payload=hex:` fakes: they must fit one packet on any
+/// path (1500-byte MTU minus the largest IP + TCP headers fastdpi builds).
+pub const MAX_HEX_PAYLOAD: usize = 1400;
+
+impl fmt::Display for FakePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FakePayload::Auto => f.write_str("auto"),
+            FakePayload::Sni(host) => write!(f, "sni:{host}"),
+            FakePayload::Random => f.write_str("random"),
+            FakePayload::Zero => f.write_str("zero"),
+            FakePayload::Hex(bytes) => {
+                f.write_str("hex:")?;
+                bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+        }
+    }
+}
+
+impl FromStr for FakePayload {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(host) = s.strip_prefix("sni:") {
+            let valid = !host.is_empty()
+                && host.len() <= 253
+                && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if !valid {
+                return Err(format!("invalid fake sni '{host}': expected a host name"));
+            }
+            return Ok(FakePayload::Sni(host.to_ascii_lowercase()));
+        }
+        if let Some(hex) = s.strip_prefix("hex:") {
+            return decode_hex(hex).map(FakePayload::Hex);
+        }
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(FakePayload::Auto),
+            "random" => Ok(FakePayload::Random),
+            "zero" => Ok(FakePayload::Zero),
+            _ => Err(format!("invalid fake payload '{s}' (expected auto, random, zero, sni:<host> or hex:<bytes>)")),
+        }
+    }
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return Err("hex payload needs an even, non-zero number of digits".into());
+    }
+    if hex.len() / 2 > MAX_HEX_PAYLOAD {
+        return Err(format!("hex payload is longer than {MAX_HEX_PAYLOAD} bytes"));
+    }
+    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    hex.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => Ok(hi << 4 | lo),
+            _ => Err(format!("invalid hex digits '{}'", String::from_utf8_lossy(pair))),
+        })
+        .collect()
 }
 
 /// Options shared by `fake`, `fakedsplit` and `fakeddisorder`.
@@ -126,6 +291,114 @@ impl Default for FakeOpts {
     /// `ttl=auto, fooling=ttl, repeat=1, payload=auto`
     fn default() -> Self {
         Self { ttl: Some(TtlSpec::AUTO), fooling: vec![Fooling::Ttl], repeat: 1, payload: FakePayload::Auto }
+    }
+}
+
+impl FakeOpts {
+    /// Allowed `repeat` values.
+    pub const REPEAT: std::ops::RangeInclusive<u8> = 1..=20;
+
+    pub fn has(&self, fooling: Fooling) -> bool {
+        self.fooling.contains(&fooling)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.fooling.is_empty() {
+            // An unfooled fake would be accepted by the server and corrupt
+            // the stream.
+            return Err("fake needs at least one fooling method".into());
+        }
+        if self.has(Fooling::Ttl) != self.ttl.is_some() {
+            return Err("ttl must be set exactly when fooling contains ttl".into());
+        }
+        if let Some(ttl) = &self.ttl {
+            ttl.validate()?;
+        }
+        if !Self::REPEAT.contains(&self.repeat) {
+            return Err(format!("repeat must be between 1 and 20, got {}", self.repeat));
+        }
+        if let FakePayload::Hex(bytes) = &self.payload
+            && (bytes.is_empty() || bytes.len() > MAX_HEX_PAYLOAD)
+        {
+            return Err(format!("hex payload must be 1..={MAX_HEX_PAYLOAD} bytes"));
+        }
+        Ok(())
+    }
+
+    /// Canonical `key=value` items: only what differs from the defaults,
+    /// in a fixed order, so printing is stable and re-parses to `self`.
+    fn items(&self) -> Vec<String> {
+        let mut items = Vec::new();
+        if let Some(ttl) = self.ttl
+            && ttl != TtlSpec::AUTO
+        {
+            items.push(format!("ttl={ttl}"));
+        }
+        if self.fooling != [Fooling::Ttl] {
+            let names: Vec<&str> = self.fooling.iter().map(Fooling::as_str).collect();
+            items.push(format!("fooling={}", names.join("|")));
+        }
+        if self.repeat != 1 {
+            items.push(format!("repeat={}", self.repeat));
+        }
+        if self.payload != FakePayload::Auto {
+            items.push(format!("payload={}", self.payload));
+        }
+        items
+    }
+}
+
+/// Collects `ttl=`, `fooling=`, `repeat=` and `payload=` while parsing and
+/// resolves how they interact.
+#[derive(Default)]
+struct FakeOptsBuilder {
+    ttl: Option<TtlSpec>,
+    fooling: Option<Vec<Fooling>>,
+    repeat: Option<u8>,
+    payload: Option<FakePayload>,
+}
+
+impl FakeOptsBuilder {
+    /// Handles one `key=value`. Returns false for keys it does not know.
+    fn set(&mut self, key: &str, value: &str) -> Result<bool, String> {
+        match key {
+            "ttl" => self.ttl = Some(value.parse()?),
+            "fooling" => {
+                let mut list = Vec::new();
+                for name in value.split('|') {
+                    let fooling =
+                        Fooling::ALL.into_iter().find(|f| f.as_str().eq_ignore_ascii_case(name.trim())).ok_or_else(
+                            || format!("unknown fooling '{name}' (expected ttl, badsum, badseq, md5sig or datanoack)"),
+                        )?;
+                    list.push(fooling);
+                }
+                self.fooling = Some(list);
+            }
+            "repeat" => {
+                let n: u8 = value.parse().map_err(|_| format!("invalid repeat '{value}' (1..=20)"))?;
+                self.repeat = Some(n);
+            }
+            "payload" => self.payload = Some(value.parse()?),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// An explicit `ttl=` implies ttl fooling; ttl fooling without `ttl=`
+    /// means `ttl=auto`. The fooling list is sorted and deduplicated so equal
+    /// strategies compare equal.
+    fn build(self) -> Result<FakeOpts, String> {
+        let mut fooling = self.fooling.unwrap_or_else(|| vec![Fooling::Ttl]);
+        if self.ttl.is_some() && !fooling.contains(&Fooling::Ttl) {
+            fooling.push(Fooling::Ttl);
+        }
+        fooling.sort_by_key(|f| Fooling::ALL.iter().position(|a| a == f));
+        fooling.dedup();
+        let ttl = if fooling.contains(&Fooling::Ttl) { Some(self.ttl.unwrap_or(TtlSpec::AUTO)) } else { None };
+        let opts =
+            FakeOpts { ttl, fooling, repeat: self.repeat.unwrap_or(1), payload: self.payload.unwrap_or_default() };
+        opts.validate()?;
+        Ok(opts)
     }
 }
 
@@ -163,23 +436,241 @@ impl Strategy {
     }
     /// Structural rules (single segmentation action, drop/pass alone,
     /// repeat range, ttl range). `from_str` already enforces these.
+    ///
+    /// The error column is the index of the offending action, since a
+    /// strategy built in code has no source text.
     pub fn validate(&self) -> Result<(), StrategyError> {
-        todo!("fastdpi-desync: Strategy::validate")
+        self.actions.iter().enumerate().try_for_each(|(i, action)| check_action(&self.actions, i, action))
+    }
+
+    /// The segmentation action, if any (`split`, `disorder`, `fakedsplit`,
+    /// `fakeddisorder`).
+    pub fn segmentation(&self) -> Option<&Action> {
+        self.actions.iter().find(|a| a.is_segmentation())
+    }
+
+    /// True when the strategy sends any fake packet.
+    pub fn uses_fakes(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| matches!(a, Action::Fake(_) | Action::FakedSplit { .. } | Action::FakedDisorder { .. }))
+    }
+}
+
+impl Action {
+    /// Keyword of the action in the strategy language.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Split(_) => "split",
+            Action::Disorder(_) => "disorder",
+            Action::FakedSplit { .. } => "fakedsplit",
+            Action::FakedDisorder { .. } => "fakeddisorder",
+            Action::Fake(_) => "fake",
+            Action::IpFrag(_) => "ipfrag",
+            Action::HostCase => "hostcase",
+            Action::HostMixCase => "hostmixcase",
+            Action::HostRemoveSpace => "hostspace",
+            Action::Drop => "drop",
+            Action::Pass => "pass",
+        }
+    }
+
+    pub fn is_segmentation(&self) -> bool {
+        matches!(
+            self,
+            Action::Split(_) | Action::Disorder(_) | Action::FakedSplit { .. } | Action::FakedDisorder { .. }
+        )
+    }
+}
+
+/// Rules that involve one action and, for exclusivity, its neighbours.
+fn check_action(all: &[Action], index: usize, action: &Action) -> Result<(), StrategyError> {
+    let err = |msg: String| Err(StrategyError::new(index, msg));
+    match action {
+        Action::Drop | Action::Pass if all.len() > 1 => {
+            return err(format!("'{}' must be the only action", action.name()));
+        }
+        Action::Split(at) | Action::Disorder(at) | Action::FakedSplit { at, .. } | Action::FakedDisorder { at, .. }
+            if at.is_empty() =>
+        {
+            return err(format!("'{}' needs at least one position", action.name()));
+        }
+        _ => {}
+    }
+    if action.is_segmentation() && all[..index].iter().any(Action::is_segmentation) {
+        return err("only one of split, disorder, fakedsplit and fakeddisorder is allowed".into());
+    }
+    if matches!(action, Action::IpFrag(_)) && all[..index].iter().any(|a| matches!(a, Action::IpFrag(_))) {
+        return err("only one ipfrag is allowed".into());
+    }
+    match action {
+        Action::Fake(opts) | Action::FakedSplit { fake: opts, .. } | Action::FakedDisorder { fake: opts, .. } => {
+            opts.validate().or_else(err)
+        }
+        _ => Ok(()),
     }
 }
 
 impl FromStr for Strategy {
     type Err = StrategyError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let _ = s;
-        todo!("fastdpi-desync: Strategy::from_str")
+        let mut actions = Vec::new();
+        let mut starts = Vec::new();
+        let mut rest = s;
+        loop {
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                break;
+            }
+            // `parse_action` guarantees whitespace (or the end) follows an
+            // action, so actions are always separated.
+            let start = s.len() - trimmed.len();
+            let (action, consumed) = parse_action(trimmed, start)?;
+            actions.push(action);
+            starts.push(start);
+            rest = &trimmed[consumed..];
+        }
+        let strategy = Strategy { actions };
+        // Structural errors point at the action that broke the rule.
+        strategy.validate().map_err(|e| StrategyError::new(starts.get(e.column).copied().unwrap_or(0), e.msg))?;
+        Ok(strategy)
     }
 }
 
 impl fmt::Display for Strategy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        todo!("fastdpi-desync: Strategy::fmt")
+        for (i, action) in self.actions.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{action}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let positions = |at: &[Pos]| at.iter().map(Pos::to_string).collect::<Vec<_>>();
+        let args: Vec<String> = match self {
+            Action::Split(at) | Action::Disorder(at) => positions(at),
+            Action::FakedSplit { at, fake } | Action::FakedDisorder { at, fake } => {
+                let mut args = positions(at);
+                args.extend(fake.items());
+                args
+            }
+            Action::Fake(opts) => opts.items(),
+            Action::IpFrag(pos) => vec![pos.to_string()],
+            _ => Vec::new(),
+        };
+        f.write_str(self.name())?;
+        if !args.is_empty() {
+            write!(f, "({})", args.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses one action at the start of `text` (which begins at byte `base` of
+/// the whole source). Returns the action and the bytes consumed.
+fn parse_action(text: &str, base: usize) -> Result<(Action, usize), StrategyError> {
+    let name_len = text.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(text.len());
+    let name = &text[..name_len];
+    if name.is_empty() {
+        return Err(StrategyError::new(base, format!("expected an action name, found '{}'", first_char(text))));
+    }
+
+    let mut args: Vec<(usize, &str)> = Vec::new();
+    let mut consumed = name_len;
+    if text[name_len..].starts_with('(') {
+        let open = name_len;
+        let close =
+            text[open..].find(')').map(|i| open + i).ok_or_else(|| StrategyError::new(base + open, "missing ')'"))?;
+        let inner = &text[open + 1..close];
+        if !inner.trim().is_empty() {
+            let mut offset = open + 1;
+            for raw in inner.split(',') {
+                let arg = raw.trim();
+                let lead = raw.len() - raw.trim_start().len();
+                if arg.is_empty() {
+                    return Err(StrategyError::new(base + offset, "empty argument"));
+                }
+                args.push((base + offset + lead, arg));
+                offset += raw.len() + 1;
+            }
+        }
+        consumed = close + 1;
+    }
+    if let Some(c) = text[consumed..].chars().next()
+        && !c.is_whitespace()
+    {
+        return Err(StrategyError::new(base + consumed, format!("unexpected '{c}' after '{name}'")));
+    }
+
+    let action = build_action(&name.to_ascii_lowercase(), base, &args)?;
+    Ok((action, consumed))
+}
+
+fn first_char(text: &str) -> char {
+    text.chars().next().unwrap_or(' ')
+}
+
+/// Turns a name and its raw arguments into an [`Action`].
+fn build_action(name: &str, at: usize, args: &[(usize, &str)]) -> Result<Action, StrategyError> {
+    let mut positions = Vec::new();
+    let mut fake = FakeOptsBuilder::default();
+    for &(column, arg) in args {
+        if let Some((key, value)) = arg.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            let known = fake.set(&key, value.trim()).map_err(|msg| StrategyError::new(column, msg))?;
+            if !known {
+                return Err(StrategyError::new(column, format!("unknown option '{key}'")));
+            }
+        } else {
+            positions.push(parse_pos(arg).map_err(|msg| StrategyError::new(column, msg))?);
+        }
+    }
+
+    let no_args = |action: Action| {
+        if args.is_empty() {
+            Ok(action)
+        } else {
+            Err(StrategyError::new(args[0].0, format!("'{name}' takes no arguments")))
+        }
+    };
+    let positions_only = || match args.iter().find(|(_, a)| a.contains('=')) {
+        Some(&(column, _)) => Err(StrategyError::new(column, format!("'{name}' takes only positions"))),
+        None => Ok(positions.clone()),
+    };
+    let fake_opts = |fake: FakeOptsBuilder| fake.build().map_err(|msg| StrategyError::new(at, msg));
+
+    match name {
+        "split" => Ok(Action::Split(positions_only()?)),
+        "disorder" => Ok(Action::Disorder(positions_only()?)),
+        "fakedsplit" => Ok(Action::FakedSplit { at: positions, fake: fake_opts(fake)? }),
+        "fakeddisorder" => Ok(Action::FakedDisorder { at: positions, fake: fake_opts(fake)? }),
+        "fake" => {
+            if let Some(&(column, _)) = args.iter().find(|(_, a)| !a.contains('=')) {
+                return Err(StrategyError::new(column, "'fake' takes only key=value options"));
+            }
+            Ok(Action::Fake(fake_opts(fake)?))
+        }
+        "ipfrag" => match positions_only()?.as_slice() {
+            [pos] => Ok(Action::IpFrag(*pos)),
+            _ => Err(StrategyError::new(at, "'ipfrag' needs exactly one position")),
+        },
+        "hostcase" => no_args(Action::HostCase),
+        "hostmixcase" => no_args(Action::HostMixCase),
+        "hostspace" => no_args(Action::HostRemoveSpace),
+        "drop" => no_args(Action::Drop),
+        "pass" => no_args(Action::Pass),
+        _ => Err(StrategyError::new(
+            at,
+            format!(
+                "unknown action '{name}' (expected split, disorder, fake, fakedsplit, fakeddisorder, ipfrag, \
+                 hostcase, hostmixcase, hostspace, drop or pass)"
+            ),
+        )),
     }
 }
 
