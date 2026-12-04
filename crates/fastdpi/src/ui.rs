@@ -269,8 +269,11 @@ pub fn clock(ts_ms: u64) -> String {
 /// The local UTC offset in seconds, determined once.
 ///
 /// The standard library has no time-zone support and this crate does not
-/// use `unsafe`, so the offset is read from the system: the current bias
-/// in the registry on Windows (locale-independent), `date +%z` elsewhere.
+/// use `unsafe`, so the offset comes from the system: on Windows from
+/// `GetTimeZoneInformation` ([`fastdpi_sys::localtime`]), never from a
+/// program located through the environment, which a user's own settings
+/// reach in the elevated `run` and `logs`; `date +%z` elsewhere, where
+/// nothing runs elevated.
 fn utc_offset_secs() -> Option<i64> {
     static OFFSET: OnceLock<Option<i64>> = OnceLock::new();
     *OFFSET.get_or_init(read_utc_offset)
@@ -278,16 +281,7 @@ fn utc_offset_secs() -> Option<i64> {
 
 #[cfg(windows)]
 fn read_utc_offset() -> Option<i64> {
-    let reg = std::env::var_os("SystemRoot")
-        .map(|root| std::path::PathBuf::from(root).join("System32").join("reg.exe"))
-        .unwrap_or_else(|| r"C:\Windows\System32\reg.exe".into());
-    let output = std::process::Command::new(reg)
-        .args(["query", r"HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation", "/v", "ActiveTimeBias"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    parse_active_time_bias(&String::from_utf8_lossy(&output.stdout))
+    fastdpi_sys::localtime::utc_offset_secs()
 }
 
 #[cfg(not(windows))]
@@ -306,16 +300,6 @@ fn read_utc_offset() -> Option<i64> {
     let hours: i64 = digits[..2].parse().ok()?;
     let minutes: i64 = digits[2..].parse().ok()?;
     Some(sign * (hours * 3600 + minutes * 60))
-}
-
-/// Parses `ActiveTimeBias    REG_DWORD    0xffffff4c` (minutes, UTC = local
-/// + bias) into an offset in seconds.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_active_time_bias(text: &str) -> Option<i64> {
-    let line = text.lines().find(|l| l.contains("ActiveTimeBias"))?;
-    let hex = line.split_whitespace().last()?.strip_prefix("0x")?;
-    let bias = u32::from_str_radix(hex, 16).ok()? as i32;
-    Some(-i64::from(bias) * 60)
 }
 
 /// Engine state as a short coloured label.
@@ -441,12 +425,13 @@ mod tests {
         assert_eq!(ago_from(Some(1), 1 + 3 * 86_400), "3d ago");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn registry_bias() {
-        let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    ActiveTimeBias    REG_DWORD    0xffffff4c\r\n\r\n";
-        assert_eq!(parse_active_time_bias(text), Some(3 * 3600));
-        assert_eq!(parse_active_time_bias("    ActiveTimeBias    REG_DWORD    0x12c"), Some(-5 * 3600));
-        assert_eq!(parse_active_time_bias("nothing"), None);
+    fn clock_times_are_local_without_starting_a_program() {
+        // The offset comes from the system API, so clock lines carry no `Z`.
+        assert!(utc_offset_secs().is_some());
+        let line = clock(0);
+        assert!(line.len() == 8 && !line.ends_with('Z'), "{line}");
     }
 
     #[test]
