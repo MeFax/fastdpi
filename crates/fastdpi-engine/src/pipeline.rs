@@ -1,8 +1,8 @@
 //! Per-packet processing, independent of WinDivert I/O so it can be tested
 //! with synthetic packets. The runtime feeds it diverted packets and sends
 //! what it returns; packets of an incomplete first flight are held in the
-//! reassembly table ([`crate::reasm`]) and come back out of a later call,
-//! of [`Pipeline::expire`] or of [`Pipeline::flush`].
+//! reassembly tables ([`crate::reasm`], [`crate::initials`]) and come back
+//! out of a later call, of [`Pipeline::expire`] or of [`Pipeline::flush`].
 //!
 //! Every path ends in the original bytes being sent unchanged unless a
 //! decision says otherwise, so the engine never black-holes a connection.
@@ -10,6 +10,7 @@
 use crate::dns::DnsRedirector;
 use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
+use crate::initials::{Datagram, InitialStep, Initials, Outcome};
 use crate::reasm::{Flight, Flights, Kind, Segment, Step};
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
@@ -17,6 +18,7 @@ use fastdpi_desync::{DesyncContext, Strategy, Verdict};
 use fastdpi_packet::{FlowKey, PROTO_TCP, PROTO_UDP, Packet, PacketInfo, TcpFlags, TcpHeader, Transport};
 use fastdpi_plugin::{ConnectionEvent, PluginHost, ResultEvent};
 use fastdpi_policy::{Decision, Outcome as PolicyOutcome, OutcomeKind, PacketMeta, PassReason, Policy, Signal};
+use fastdpi_proto::quic::QuicInitialInfo;
 use fastdpi_proto::{L7, Protocol};
 use fastdpi_windivert::Address;
 use parking_lot::Mutex;
@@ -150,6 +152,7 @@ pub(crate) struct Pipeline {
     pub counters: Counters,
     pub events: EventBus,
     pub flights: Flights,
+    pub initials: Initials,
 }
 
 impl Pipeline {
@@ -171,6 +174,7 @@ impl Pipeline {
             counters: Counters::default(),
             events: EventBus::default(),
             flights: Flights::default(),
+            initials: Initials::default(),
         }
     }
 
@@ -303,11 +307,81 @@ impl Pipeline {
     fn outbound_udp(&self, bytes: &[u8], info: &PacketInfo, addr: Address, now: Instant) -> Action {
         let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
         let l7 = fastdpi_proto::inspect(PROTO_UDP, info.dst_port, payload);
-        if let L7::Quic(_) = &l7 {
-            bump(&self.counters.quic);
+        if let L7::Quic(initial) = &l7 {
+            return self.quic_initial(bytes, info, initial, addr, now);
         }
         let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
         self.single(&packet, &l7, addr, now)
+    }
+
+    /// A client Initial: decided alone when its hello is whole, otherwise
+    /// held and decided together with the rest of its group.
+    fn quic_initial(
+        &self,
+        bytes: &[u8],
+        info: &PacketInfo,
+        initial: &QuicInitialInfo,
+        addr: Address,
+        now: Instant,
+    ) -> Action {
+        bump(&self.counters.quic);
+        let flow = FlowKey::from_info(info, true);
+        let range = info.payload_offset..info.payload_offset + info.payload_len;
+        let datagram = Datagram { bytes, payload: range, addr };
+        let decide_alone = |l7: L7| {
+            let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
+            let (outcome, action) = match self.judge(&packet, &l7, None, now) {
+                Judgement::Pass => (Outcome::Pass, Action::Reinject),
+                Judgement::Drop => (Outcome::Drop, Action::Drop),
+                Judgement::Desync(packets, desynced) => {
+                    self.report_desync(&l7, &desynced, &packets, &packet);
+                    (Outcome::Desync, Action::replace(packets, addr))
+                }
+            };
+            self.initials.record(flow, &initial.dcid, outcome, l7.host().map(str::to_string), now);
+            action
+        };
+        match self.initials.step(flow, initial, datagram, now) {
+            InitialStep::Alone => decide_alone(L7::Quic(initial.clone())),
+            InitialStep::Again { sni } => decide_alone(L7::Quic(QuicInitialInfo { sni, ..initial.clone() })),
+            InitialStep::Follow(Outcome::Drop) => {
+                bump(&self.counters.dropped);
+                Action::Drop
+            }
+            InitialStep::Follow(_) => Action::Reinject,
+            InitialStep::Held => Action::Hold,
+            InitialStep::Release(held) => Action::originals(held),
+            InitialStep::Complete { datagrams, info: group } => self.quic_group(flow, datagrams, group, now),
+        }
+    }
+
+    /// One decision for a group of Initials: drop them all, send fakes
+    /// before the first and the group after them, or send it unchanged.
+    fn quic_group(&self, flow: FlowKey, datagrams: Vec<Held>, info: QuicInitialInfo, now: Instant) -> Action {
+        let Some(first) = datagrams.first() else { return Action::Reinject };
+        let addr = first.addr;
+        let Ok(lead) = Packet::from_slice(&first.bytes) else { return Action::originals(datagrams) };
+        bump(&self.counters.reassembled);
+        let dcid = info.dcid.clone();
+        let l7 = L7::Quic(info);
+        let host = l7.host().map(str::to_string);
+        match self.judge(&lead, &l7, None, now) {
+            Judgement::Pass => {
+                self.initials.record(flow, &dcid, Outcome::Pass, host, now);
+                Action::originals(datagrams)
+            }
+            Judgement::Drop => {
+                self.initials.record(flow, &dcid, Outcome::Drop, host, now);
+                Action::Drop
+            }
+            Judgement::Desync(packets, desynced) => {
+                self.initials.record(flow, &dcid, Outcome::Desync, host, now);
+                self.report_desync(&l7, &desynced, &packets, &lead);
+                let mut out: Vec<Out> = packets.into_iter().map(|p| Out::Built(p, addr)).collect();
+                out.extend(datagrams.iter().skip(1).cloned().map(Out::Original));
+                Action::Emit { out, fallback: datagrams.into_iter().map(Out::Original).collect() }
+            }
+        }
     }
 
     /// Policy decision (with plugin override) and desync plan for one first
@@ -406,28 +480,32 @@ impl Pipeline {
     // Held packets.
     // ------------------------------------------------------------------
 
-    /// When the next held flight times out.
+    /// When the next held flight or group times out.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.flights.next_deadline()
+        match (self.flights.next_deadline(), self.initials.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Re-injects, unchanged and in order, whatever has been held longer
-    /// than its timeout. `emit` is called once per flight, while its flow
-    /// is locked, so later packets of the flow cannot overtake it.
+    /// than its timeout. `emit` is called once per flight or group, while
+    /// its flow is locked, so later packets of the flow cannot overtake it.
     pub(crate) fn expire(&self, now: Instant, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
-        let released = self.flights.expire(now, emit);
+        let released = self.flights.expire(now, emit) + self.initials.expire(now, emit);
         self.counters.hold_timeouts.fetch_add(released as u64, Ordering::Relaxed);
         released
     }
 
     /// Re-injects everything held (the handle is about to close).
     pub(crate) fn flush(&self, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
-        self.flights.flush(emit)
+        self.flights.flush(emit) + self.initials.flush(emit)
     }
 
     /// Forgets finished flows that went quiet (maintenance, ~1/s).
     pub(crate) fn expire_done(&self, now: Instant) {
         self.flights.expire_done(now);
+        self.initials.expire_done(now);
     }
 
     // ------------------------------------------------------------------

@@ -35,10 +35,11 @@
 //! # First flights across packets
 //!
 //! A post-quantum ClientHello (Chrome, Edge, Firefox) spans two TCP segments
-//! and its server_name may be in the second. The kernel diverts every
-//! outbound segment to the TLS/HTTP ports, and the engine holds the first
-//! part of an incomplete first flight until the rest arrives (`reasm`). It
-//! decides once on the whole
+//! and its server_name may be in the second; the same hello over QUIC spans
+//! two Initial datagrams. The kernel diverts every outbound segment to the
+//! TLS/HTTP ports, and the engine holds the first part of an incomplete
+//! first flight until the rest arrives (TCP: `reasm`; QUIC, grouped by
+//! Destination Connection ID: `initials`). It decides once on the whole
 //! flight, plans on a combined packet and cuts the plan back so no real
 //! segment is larger than the client's own. Passes, timeouts and errors
 //! re-inject the held originals unchanged and in order; repeats of held
@@ -73,6 +74,7 @@ pub mod dns;
 mod events;
 pub mod flows;
 mod guard;
+mod initials;
 mod passive;
 mod pipeline;
 mod reasm;
@@ -163,8 +165,8 @@ pub struct Stats {
     pub voice: u64,
     pub errors: u64,
     pub panics: u64,
-    /// First flights (TLS/HTTP) put together from several segments before
-    /// deciding.
+    /// First flights (TLS/HTTP) or QUIC Initial groups put together from
+    /// several packets before deciding.
     pub reassembled: u64,
     /// Held first flights re-injected unchanged because the rest did not
     /// arrive in time.

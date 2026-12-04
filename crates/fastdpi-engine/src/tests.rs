@@ -31,6 +31,8 @@ mod captures {
     pub const TLS_CHROME_DISCORD: &[u8] = capture!("tls_chrome_discord_com.bin");
     pub const QUIC_CHROME_GOOGLE_1: &[u8] = capture!("quic_chrome_www_google_com_1.bin");
     pub const QUIC_CHROME_GOOGLE_2: &[u8] = capture!("quic_chrome_www_google_com_2.bin");
+    pub const QUIC_EDGE_DISCORD_1: &[u8] = capture!("quic_edge_discord_com_1.bin");
+    pub const QUIC_EDGE_DISCORD_2: &[u8] = capture!("quic_edge_discord_com_2.bin");
 }
 use captures::*;
 
@@ -464,18 +466,19 @@ fn held_segments_are_reinjected_in_order_on_timeout() {
 
 #[test]
 fn flush_releases_everything_held() {
-    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let mut p = youtube("fake split(1)");
+    p.targets.domains = vec!["google.com".into()];
+    let pipeline = pipeline_with(p, None);
     let now = Instant::now();
-    let edge = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
-    let mut chrome = segments(TLS_CHROME_DISCORD, &[MSS], 1000, SERVER);
-    chrome[0].set_src(addr("10.0.0.2:50001")).unwrap();
-    assert!(matches!(run(&pipeline, &edge[0], now), Action::Hold));
-    assert!(matches!(run(&pipeline, &chrome[0], now), Action::Hold));
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let initial = quic(QUIC_CHROME_GOOGLE_1);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &initial, now), Action::Hold));
     let mut released = Vec::new();
     assert_eq!(pipeline.flush(&mut |held| released.extend(held_packets(held))), 2);
-    released.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-    let mut expected = vec![edge[0].clone(), chrome[0].clone()];
-    expected.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    released.sort_by_key(Packet::len);
+    let mut expected = vec![segs[0].clone(), initial];
+    expected.sort_by_key(Packet::len);
     assert_eq!(released, expected);
     assert_eq!(pipeline.next_deadline(), None);
 }
@@ -598,6 +601,78 @@ fn http_request_head_split_before_the_host_is_reassembled() {
     let next = segments(b"GET / HTTP/1.1\r\nHost: discord.com\r\n\r\n", &[], next_seq, "162.159.135.232:80");
     assert!(matches!(run(&pipeline, &next[0], now), Action::Emit { .. }));
     assert_eq!(pipeline.counters.snapshot().http, 2);
+}
+
+// ----------------------------------------------------------------------
+// QUIC Initials split across datagrams.
+// ----------------------------------------------------------------------
+
+#[test]
+fn chrome_quic_pair_is_blocked_as_a_group() {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["google.com".into()];
+    p.quic.action = QuicAction::Block;
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let (first, second) = (quic(QUIC_CHROME_GOOGLE_1), quic(QUIC_CHROME_GOOGLE_2));
+    assert_eq!(fastdpi_proto::quic::parse_initial(first.payload()).unwrap().sni, None);
+
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold), "no name in the first datagram");
+    assert!(matches!(run(&pipeline, &second, now), Action::Drop), "the group is dropped");
+    assert_eq!(pipeline.initials.held(), 0);
+    let drops = events_of(&events, EventKind::Drop);
+    assert_eq!(drops.len(), 1);
+    assert_eq!(drops[0].host.as_deref(), Some("www.google.com"));
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.quic, stats.dropped, stats.reassembled), (2, 1, 1));
+
+    // The browser tries again: both copies follow the group's fate.
+    let later = now + Duration::from_millis(300);
+    assert!(matches!(run(&pipeline, &first, later), Action::Drop));
+    assert!(matches!(run(&pipeline, &second, later), Action::Drop));
+}
+
+#[test]
+fn quic_pair_of_an_untargeted_host_goes_out_unchanged_in_order() {
+    let pipeline = pipeline_with(Profile::default(), None);
+    let now = Instant::now();
+    let (first, second) = (quic(QUIC_CHROME_GOOGLE_1), quic(QUIC_CHROME_GOOGLE_2));
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold));
+    assert_eq!(sends(run(&pipeline, &second, now), &second), vec![first, second]);
+}
+
+#[test]
+fn edge_quic_pair_gets_fakes_before_the_first_datagram() {
+    let mut p = Profile::default();
+    p.targets.lists = vec!["discord".into()];
+    p.quic.action = QuicAction::Desync;
+    p.quic.strategy = "fake(repeat=3)".into();
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let (first, second) = (quic(QUIC_EDGE_DISCORD_1), quic(QUIC_EDGE_DISCORD_2));
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold));
+    let out = sends(run(&pipeline, &second, now), &second);
+    assert_eq!(out.len(), 5, "three fakes, then the group");
+    assert!(out[..3].iter().all(|p| p.payload() != first.payload() && p.info().ttl != first.info().ttl));
+    assert_eq!(out[3..], [first, second]);
+    assert_eq!(events_of(&events, EventKind::Desync)[0].host.as_deref(), Some("discord.com"));
+}
+
+#[test]
+fn held_initial_is_reinjected_on_timeout() {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["google.com".into()];
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let first = quic(QUIC_CHROME_GOOGLE_1);
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold));
+    assert_eq!(pipeline.next_deadline(), Some(now + HOLD_TIMEOUT));
+    let mut released = Vec::new();
+    assert_eq!(pipeline.expire(now + HOLD_TIMEOUT, &mut |held| released.extend(held_packets(held))), 1);
+    assert_eq!(released, vec![first]);
+    assert_eq!(pipeline.initials.held(), 0);
 }
 
 // ----------------------------------------------------------------------
