@@ -155,8 +155,9 @@ split(1) seqovl(681)                             first segment starts 681 bytes 
 hostcase split(host+1)                           plain HTTP: "host:" header and a split inside the host name
 ```
 
-A TCP fake is only sent when the server is certain to reject it, and the
-real byte stream is never changed. The [strategy reference](docs/strategies.md)
+A TCP fake is only sent when the server is expected to reject it (with
+`md5sig`, servers on Windows are the exception, see the strategy reference),
+and the real byte stream is never changed. The [strategy reference](docs/strategies.md)
 and the [profile reference](docs/profiles.md) cover everything else.
 
 ## Building

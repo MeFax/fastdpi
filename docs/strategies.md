@@ -307,13 +307,17 @@ which answer with a session ID of their own.
 | `ttl` | low TTL / hop limit | it expires on the way, after the DPI and before the server | yes |
 | `badsum` | broken TCP/UDP checksum | the server's stack discards bad checksums | yes |
 | `badseq` | sequence number 10000 behind, acknowledgment 66000 behind | it lies outside the receive window | ignored |
-| `md5sig` | adds a TCP MD5 signature option (RFC 2385) | the server has no key for it | ignored |
+| `md5sig` | adds a TCP MD5 signature option (RFC 2385) | the server has no key for it; Linux and BSD stacks, which serve nearly all sites and CDNs, drop such segments, but Windows does not implement RFC 2385 and accepts them | ignored |
 | `datanoack` | clears the ACK flag | an established connection drops segments without ACK | ignored |
 | `ts` | TCP timestamp moved 600000 back | PAWS (RFC 7323) drops old timestamps; only when the connection uses timestamps, which Windows does not by default | ignored |
 
 **The safety rule.** A TCP fake that reaches the server and is accepted
 would corrupt the stream, so fastdpi sends a TCP fake only when the server
-is certain to reject it:
+is expected to reject it. The one gap is `md5sig` against a server on
+Windows: the fake is taken as data and that connection breaks. For TLS
+1.3 the [session ID check](#session-ids) reports it as `fake reached the
+server` and auto mode moves the host on; add `badseq` or a `ttl` to an
+`md5sig` fake where that matters. The rule:
 
 - A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
   not larger than the hop count. A packet with TTL `t` crosses `t - 1`
