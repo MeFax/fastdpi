@@ -38,6 +38,11 @@ fn connect(addr: SocketAddr, timeout: Duration) -> Result<TcpStream, ProbeOutcom
             Ok(stream)
         }
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => Err(ProbeOutcome::Refused),
+        // No route at all (typically an IPv6 address on an IPv4-only
+        // machine): a property of this host, not a block of the server.
+        Err(e) if e.kind() == ErrorKind::NetworkUnreachable => {
+            Err(ProbeOutcome::Other(format!("this machine has no route to {}: {e}", addr.ip())))
+        }
         Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
             Err(ProbeOutcome::ConnectFailed("connect timed out".into()))
         }

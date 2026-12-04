@@ -50,7 +50,9 @@ pub fn choose_address(dns: &DnsReport, prefer_ipv4: bool) -> Option<IpAddr> {
 /// DNS poisoning that is visible without any probe: the system resolver
 /// returns nothing useful while a trusted resolver has real addresses.
 pub fn obviously_poisoned(dns: &DnsReport) -> bool {
-    let trusted = dns.doh.addrs().iter().chain(dns.alt.addrs()).any(|ip| !is_bogon(*ip));
+    // Only IPv4 answers count: a machine without IPv6 connectivity
+    // legitimately gets "no such host" for a name that has only AAAA records.
+    let trusted = dns.doh.addrs().iter().chain(dns.alt.addrs()).any(|ip| ip.is_ipv4() && !is_bogon(*ip));
     if !trusted {
         return false;
     }
@@ -258,6 +260,8 @@ mod tests {
         assert!(!obviously_poisoned(&report(Resolution::Ok(vec![ip("162.159.137.232")]), doh())));
         assert!(!obviously_poisoned(&report(Resolution::NxDomain, Resolution::NxDomain)), "both agree");
         assert!(!obviously_poisoned(&report(Resolution::Failed("timeout".into()), doh())));
+        let v6_only = || Resolution::Ok(vec![ip("2a02:e00:ffec:4b8::1")]);
+        assert!(!obviously_poisoned(&report(Resolution::NxDomain, v6_only())), "IPv6-only name");
 
         assert!(disjoint(&report(Resolution::Ok(vec![ip("195.175.254.2")]), doh())));
         assert!(!disjoint(&report(Resolution::Ok(vec![ip("162.159.137.232"), ip("1.2.3.4")]), doh())));
@@ -276,6 +280,8 @@ mod tests {
         assert_eq!(classify_tls(&dns, ProbeOutcome::Refused), Blocking::Ip);
         assert_eq!(classify_tls(&dns, ProbeOutcome::ConnectFailed("x".into())), Blocking::Ip);
         assert_eq!(classify_tls(&dns, ProbeOutcome::Alert("x".into())), Blocking::Unknown);
+        let no_route = ProbeOutcome::Other("this machine has no route to 2a02::1".into());
+        assert_eq!(classify_tls(&dns, no_route), Blocking::Unknown, "not an IP block");
         let page = probe(ProbeOutcome::BlockPage("x".into()));
         assert_eq!(classify(&dns, Some(&ok), Some(&page)), Blocking::HttpBlockPage);
         assert_eq!(classify(&dns, Some(&probe(ProbeOutcome::Reset)), Some(&page)), Blocking::SniReset);
