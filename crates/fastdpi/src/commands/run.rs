@@ -4,6 +4,7 @@ use super::{ensure_driver, show_warnings};
 use crate::cli::RunArgs;
 use crate::client::Client;
 use crate::ctx::Ctx;
+use crate::datadir::EngineFiles;
 use crate::error::Failure;
 use crate::host::{EngineHost, HostOptions, ProfileOrigin};
 use crate::server::StopReason;
@@ -15,20 +16,19 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     // Validate everything that can be checked without rights first, so
     // mistakes are reported in this terminal rather than in a new window.
     let store = ctx.store();
-    let (origin, profile) = match &args.profile_file {
+    let origin = match &args.profile_file {
         Some(path) => {
-            let profile = store.load_file(path).map_err(|e| {
+            store.load_file(path).map_err(|e| {
                 Failure::new(format!("cannot load {}: {e}", path.display()))
                     .hint("check it with `fastdpi profile validate <file>`")
             })?;
-            let absolute = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-            (ProfileOrigin::File(absolute), profile)
+            ProfileOrigin::File(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
         }
         None => {
             let name = ctx.profile_or_default(args.profile.as_deref())?;
             super::require_profile(&store, &name)?;
-            let profile = store.load(&name)?;
-            (ProfileOrigin::Name(name), profile)
+            store.load(&name)?;
+            ProfileOrigin::Name(name)
         }
     };
     if let Some(strategy) = &args.strategy {
@@ -47,9 +47,15 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             .into());
     }
     ctx.prepare_data_dir()?;
+    // Loaded again from checked files: the load above, made before the data
+    // directory was secured, only reported mistakes early.
+    let files = EngineFiles::open(ctx)?;
+    crate::logging::attach_file(&files);
+    let profile = origin.load(&files.store()?)?;
+    files.check_profile(&profile)?;
     show_warnings(&profile.validate()?);
     ensure_driver(ctx)?;
-    let config = ctx.config()?;
+    let config = files.config()?;
 
     let host = EngineHost::start(
         ctx,
@@ -61,6 +67,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             hotkey: config.hotkey,
             require_pipe: false,
             controller: None,
+            files,
         },
     )?;
     let events = host.engine.subscribe();

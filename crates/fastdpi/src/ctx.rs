@@ -18,6 +18,8 @@ pub struct Ctx {
     pub home_explicit: bool,
     /// Control pipe name.
     pub pipe: String,
+    /// This process is the Windows service.
+    pub service: bool,
 }
 
 impl Ctx {
@@ -32,7 +34,7 @@ impl Ctx {
             .ok()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| fastdpi_sys::pipe::PIPE_NAME.to_string());
-        Ctx { global, paths, home_explicit, pipe }
+        Ctx { global, paths, home_explicit, pipe, service: false }
     }
 
     pub fn json(&self) -> bool {
@@ -53,6 +55,7 @@ impl Ctx {
 
     pub fn save_config(&self, config: &GeneralConfig) -> anyhow::Result<()> {
         let path = self.paths.config_file();
+        self.paths.check_no_links(&path)?;
         config.save(&path).with_context(|| format!("cannot save {}", path.display()))
     }
 
@@ -69,20 +72,54 @@ impl Ctx {
         }
     }
 
+    /// True when everything the engine loads from the data directory must
+    /// be changeable by administrators only: the default directory, which
+    /// [`prepare_data_dir`](Self::prepare_data_dir) locks down, and any
+    /// directory the service runs from.
+    pub fn protected_data(&self) -> bool {
+        !self.home_explicit || self.service
+    }
+
     /// Creates the data directory layout. When elevated and using the
-    /// default location (`%ProgramData%\fastdpi`), also applies the
-    /// protected DACL so standard users cannot plant profiles or plugins
-    /// that the elevated engine would load. A directory chosen with
-    /// `--home` is left as the user set it up.
+    /// default location (`%ProgramData%\fastdpi`), also locks it down
+    /// ([`fastdpi_sys::datadir::secure`]): links planted in it are removed,
+    /// only administrators may change anything, and only they may read the
+    /// learned state and the logs. Failing that, nothing elevated may use
+    /// it. A directory chosen with `--home` is left as the user set it up,
+    /// apart from links, which are refused everywhere.
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
-        self.paths
-            .ensure()
-            .with_context(|| format!("cannot create the data directory {}", self.paths.root.display()))?;
-        if fastdpi_sys::admin::is_elevated()
-            && !self.home_explicit
-            && let Err(e) = fastdpi_sys::fsacl::secure_dir(&self.paths.root)
-        {
-            tracing::warn!("cannot secure {}: {e}", self.paths.root.display());
+        let root = &self.paths.root;
+        if !fastdpi_sys::admin::is_elevated() || self.home_explicit {
+            return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
+        }
+        // Only the root itself is created here: everything below it is
+        // created, or repaired, after the root has been taken over. Whatever
+        // is there already (a link, say) is for `secure` to judge.
+        if std::fs::symlink_metadata(root).is_err() {
+            std::fs::create_dir_all(root)
+                .with_context(|| format!("cannot create the data directory {}", root.display()))?;
+        }
+        let secured = fastdpi_sys::datadir::secure(root, &crate::datadir::LAYOUT).map_err(|e| {
+            Failure::new(format!("cannot secure the data directory {}: {e}", root.display())).hint(
+                "fastdpi runs with administrator rights and does not use a data directory that other accounts \
+                 could have changed; fix what is named above (`fastdpi doctor` lists it)",
+            )
+        })?;
+        for link in &secured.removed_links {
+            crate::ui::warning(format!(
+                "removed {} from the data directory: it was a link to somewhere else (what it pointed to was \
+                 not touched)",
+                link.display()
+            ));
+        }
+        for link in &secured.removed_hard_links {
+            crate::ui::warning(format!(
+                "removed {} from the data directory: it was a second name of a file elsewhere",
+                link.display()
+            ));
+        }
+        if secured.changed {
+            tracing::info!("secured the data directory {} ({} files rewritten)", root.display(), secured.refreshed);
         }
         Ok(())
     }

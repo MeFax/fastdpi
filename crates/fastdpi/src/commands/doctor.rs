@@ -104,6 +104,30 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         )
     });
 
+    // What the next elevated start would have to repair (or refuse).
+    if elevated && !ctx.home_explicit && root.is_dir() {
+        findings.push(match fastdpi_sys::datadir::audit(root, &crate::datadir::LAYOUT) {
+            Ok(problems) if problems.is_empty() => finding(
+                "data security",
+                Level::Ok,
+                "only administrators can change the data directory; state and logs are private to them",
+                None,
+            ),
+            Ok(problems) => finding(
+                "data security",
+                Level::Warn,
+                match problems.len() {
+                    1 => problems[0].to_string(),
+                    n => format!("{} (and {} more)", problems[0], n - 1),
+                },
+                Some(
+                    "the next elevated start (`fastdpi on`, `run`, `service install`) repairs it, or refuses to start",
+                ),
+            ),
+            Err(e) => finding("data security", Level::Fail, format!("cannot check {}: {e}", root.display()), None),
+        });
+    }
+
     let config_path = ctx.paths.config_file();
     let config = GeneralConfig::load(&config_path);
     findings.push(match &config {

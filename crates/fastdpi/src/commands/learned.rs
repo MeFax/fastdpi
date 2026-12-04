@@ -55,6 +55,12 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     // No engine (or another profile): the state file.
     let profile = ctx.profile_or_default(args.profile.as_deref())?;
     let path = ctx.paths.learned_file();
+    if fastdpi_sys::admin::is_elevated() {
+        // Read and maybe rewritten with administrator rights: only once
+        // the data directory is secured and the file checked.
+        ctx.prepare_data_dir()?;
+        crate::datadir::EngineFiles::open(ctx)?.check_state()?;
+    }
     let mut store = LearnedStore::load(&path, &profile).map_err(|e| {
         let private = std::fs::File::open(&path).is_err_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
         let failure = Failure::new(e.to_string());

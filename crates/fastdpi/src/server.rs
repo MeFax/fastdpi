@@ -584,6 +584,7 @@ pub mod tests {
             paths: fastdpi_config::Paths::with_root(home),
             home_explicit: true,
             pipe: pipe.to_string(),
+            service: false,
         }
     }
 

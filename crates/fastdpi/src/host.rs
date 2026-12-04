@@ -2,6 +2,7 @@
 //! `run` and `service-run` have in common.
 
 use crate::ctx::Ctx;
+use crate::datadir::EngineFiles;
 use crate::error::Failure;
 use crate::server::{AccessPolicy, Backend, ControlServer, ServerOptions, StopReason};
 use anyhow::Context as _;
@@ -33,17 +34,24 @@ impl ProfileOrigin {
 /// The real engine behind the control protocol.
 pub struct EngineBackend {
     engine: Engine,
-    store: ProfileStore,
+    files: EngineFiles,
     origin: Mutex<ProfileOrigin>,
 }
 
 impl EngineBackend {
-    pub fn new(engine: Engine, store: ProfileStore, origin: ProfileOrigin) -> Self {
-        Self { engine, store, origin: Mutex::new(origin) }
+    pub fn new(engine: Engine, files: EngineFiles, origin: ProfileOrigin) -> Self {
+        Self { engine, files, origin: Mutex::new(origin) }
     }
 
     fn origin(&self) -> ProfileOrigin {
         self.origin.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Loads a profile from checked files, and checks what it will load.
+    fn checked_profile(&self, origin: &ProfileOrigin) -> anyhow::Result<Profile> {
+        let profile = origin.load(&self.files.store()?)?;
+        self.files.check_profile(&profile)?;
+        Ok(profile)
     }
 }
 
@@ -61,14 +69,15 @@ impl Backend for EngineBackend {
         Ok(self.engine.unload_driver()?)
     }
     fn use_profile(&self, name: &str) -> anyhow::Result<()> {
-        let profile = self.store.load(name)?;
+        let origin = ProfileOrigin::Name(name.to_string());
+        let profile = self.checked_profile(&origin)?;
         self.engine.reload(profile)?;
-        *self.origin.lock().unwrap_or_else(PoisonError::into_inner) = ProfileOrigin::Name(name.to_string());
+        *self.origin.lock().unwrap_or_else(PoisonError::into_inner) = origin;
         tracing::info!("switched to profile {name}");
         Ok(())
     }
     fn reload(&self) -> anyhow::Result<()> {
-        let profile = self.origin().load(&self.store)?;
+        let profile = self.checked_profile(&self.origin())?;
         self.engine.reload(profile)?;
         tracing::info!("profile reloaded");
         Ok(())
@@ -163,6 +172,9 @@ pub struct HostOptions {
     /// install`): besides this process's own account and elevated clients,
     /// the only one allowed to change it through the pipe.
     pub controller: Option<String>,
+    /// The checked data directory (`profile` came from it); reloads go
+    /// through the same checks.
+    pub files: EngineFiles,
 }
 
 pub struct EngineHost {
@@ -218,7 +230,7 @@ impl EngineHost {
                 return Err(anyhow::Error::from(e).context("cannot start the engine"));
             }
         };
-        late.set(Arc::new(EngineBackend::new(engine.clone(), ctx.store(), opts.origin)));
+        late.set(Arc::new(EngineBackend::new(engine.clone(), opts.files, opts.origin)));
 
         let mut hotkey_guard = None;
         let mut hotkey_text = None;
@@ -279,20 +291,45 @@ impl EngineHost {
 }
 
 /// Records why a background engine failed to start, for the `fastdpi on`
-/// that is waiting for it (the daemon has no console).
-pub fn record_start_failure(state_dir: &Path, message: &str) {
+/// that is waiting for it (the daemon has no console). It goes into the
+/// data directory's root, which the user who ran `fastdpi on` may read (the
+/// `state` folder is for administrators only).
+///
+/// This may run elevated right after the data directory was refused, so the
+/// record is only written into a root that is no link and reached through
+/// none, and never through a link in place of the file.
+pub fn record_start_failure(root: &Path, message: &str) {
+    let plain = |path: &Path| fastdpi_sys::fsacl::is_reparse_point(path).is_ok_and(|link| !link);
+    if !plain(root) || !matches!(fastdpi_sys::fsacl::link_above(root), Ok(None)) {
+        return;
+    }
+    let path = root.join(START_ERROR_FILE);
+    match fastdpi_sys::fsacl::is_reparse_point(&path) {
+        Ok(false) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return,
+    }
     let record = serde_json::json!({
         "ts_ms": now_ms(),
         "pid": std::process::id(),
         "error": message,
     });
-    let _ = std::fs::create_dir_all(state_dir);
-    let _ = std::fs::write(state_dir.join(START_ERROR_FILE), record.to_string());
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    if let Ok(mut file) = options.open(&path) {
+        let _ = std::io::Write::write_all(&mut file, record.to_string().as_bytes());
+    }
 }
 
 /// The start failure recorded at or after `since_ms`, if any.
-pub fn read_start_failure(state_dir: &Path, since_ms: u64) -> Option<String> {
-    let text = std::fs::read_to_string(state_dir.join(START_ERROR_FILE)).ok()?;
+pub fn read_start_failure(root: &Path, since_ms: u64) -> Option<String> {
+    let text = std::fs::read_to_string(root.join(START_ERROR_FILE)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let ts = value.get("ts_ms")?.as_u64()?;
     (ts >= since_ms).then(|| value.get("error")?.as_str().map(str::to_string)).flatten()
@@ -315,10 +352,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fastdpi-host-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let before = now_ms();
+        record_start_failure(&dir, "no data directory yet");
+        assert_eq!(read_start_failure(&dir, before), None, "nothing is created");
+        std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(read_start_failure(&dir, before), None);
         record_start_failure(&dir, "driver missing");
         assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
         assert_eq!(read_start_failure(&dir, now_ms() + 60_000), None, "older than the spawn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_failures_are_never_written_through_links() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-host-link-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let root = dir.join("fastdpi");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&root)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        record_start_failure(&root, "planted");
+        assert!(!target.join(START_ERROR_FILE).exists(), "written through the junction");
+        let _ = std::fs::remove_dir(&root);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

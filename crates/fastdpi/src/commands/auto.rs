@@ -24,7 +24,7 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
     let domains = target_domains(&args.domains)?;
     let store = ctx.store();
     require_profile(&store, &args.base)?;
-    let base = store.load(&args.base)?;
+    store.load(&args.base)?;
     if !args.dry_run {
         check_save_name(&args.save_as)?;
     }
@@ -36,6 +36,10 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
         return crate::elevate::relaunch_and_wait(ctx, "`fastdpi auto`");
     }
     ctx.prepare_data_dir()?;
+    // Again from checked files: the engine compiles its lists.
+    let files = crate::datadir::EngineFiles::open(ctx)?;
+    let base = files.store()?.load(&args.base)?;
+    files.check_profile(&base)?;
     ensure_driver(ctx)?;
 
     // A running engine would interfere with the measurements.

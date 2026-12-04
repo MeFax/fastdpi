@@ -33,7 +33,10 @@
 //! * Requests that *change* the engine ([`Request::changes_state`]:
 //!   enable, disable, unload, toggle, use, reload, forget, shutdown) are
 //!   refused with [`DENIED`] unless the client is authorized.
-
+//!
+//! The same detail on disk is out of other accounts' reach as well: the
+//! default data directory keeps `state` (learned hosts) and `logs` readable
+//! by SYSTEM and administrators only (see [`crate::datadir`]).
 //!
 //! # Limits
 //!

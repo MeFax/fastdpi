@@ -8,6 +8,7 @@ mod cli_tests;
 mod client;
 mod commands;
 mod ctx;
+mod datadir;
 mod elevate;
 mod error;
 mod host;
@@ -115,8 +116,10 @@ fn init_logging(ctx: &ctx::Ctx, command: &Command) {
         Command::Run(_) => fastdpi_sys::admin::is_elevated(),
         _ => false,
     };
-    let file = if engine_process {
-        ctx.config().ok().filter(|c| c.log_to_file).map(|c| (ctx.logs_dir(), c.log_level))
+    // Only the level is read here: the file is opened once the data
+    // directory has been checked (`logging::attach_file`).
+    let file_level = if engine_process && ctx.paths.check_no_links(&ctx.paths.config_file()).is_ok() {
+        ctx.config().ok().filter(|c| c.log_to_file).map(|c| c.log_level)
     } else {
         None
     };
@@ -125,5 +128,10 @@ fn init_logging(ctx: &ctx::Ctx, command: &Command) {
         Command::Plugin(cli::PluginCommand::Test { .. }) => Some("fastdpi::plugin=info"),
         _ => None,
     };
-    logging::init(logging::LogOptions { verbose: ctx.global.verbose, quiet: ctx.global.quiet, console_extra, file });
+    logging::init(logging::LogOptions {
+        verbose: ctx.global.verbose,
+        quiet: ctx.global.quiet,
+        console_extra,
+        file_level,
+    });
 }

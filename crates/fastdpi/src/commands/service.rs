@@ -74,25 +74,11 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
             .into());
     }
     ctx.prepare_data_dir()?;
-    if ctx.home_explicit {
-        // SYSTEM would load profiles and plugins from it.
-        match fastdpi_sys::fsacl::writable_by_non_admins(&ctx.paths.root) {
-            Ok(None) => {}
-            Ok(Some(exposure)) => {
-                return Err(Failure::new(format!(
-                    "the data directory {} can be changed by other accounts: {exposure}",
-                    ctx.paths.root.display()
-                ))
-                .hint("the service loads profiles and plugins from it as SYSTEM: use the default data directory, or one only administrators can change")
-                .into());
-            }
-            Err(e) => {
-                return Err(
-                    anyhow::Error::from(e).context(format!("cannot check who can change {}", ctx.paths.root.display()))
-                );
-            }
-        }
-    }
+    // SYSTEM loads the profile, its plugins and lists from the data
+    // directory: check them the way the service will, before it is
+    // registered. A `--home` directory must be limited to administrators.
+    let files = crate::datadir::EngineFiles::open_at(&ctx.paths, true)?;
+    files.check_profile(&files.store()?.load(&name)?)?;
     super::ensure_driver(ctx)?;
 
     let dir = install::prepare_install_dir()?;
@@ -305,7 +291,10 @@ mod imp {
 
     fn service_main() {
         let Some(config) = CONFIG.get() else { return };
-        let ctx = Ctx::new(config.global.clone());
+        let mut ctx = Ctx::new(config.global.clone());
+        // Whatever directory it runs from, SYSTEM only uses files that
+        // administrators alone can change.
+        ctx.service = true;
         let (control_tx, control_rx) = crossbeam_channel::bounded::<()>(4);
         let handler = move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {

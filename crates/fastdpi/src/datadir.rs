@@ -1,0 +1,270 @@
+//! The data directory as the elevated engine uses it.
+//!
+//! [`Ctx::prepare_data_dir`](crate::ctx::Ctx::prepare_data_dir) locks the
+//! default data directory down ([`fastdpi_sys::datadir::secure`]): links
+//! planted in it are removed, other accounts may only read its public part,
+//! and `state` and `logs` (which name the hosts users connect to) are
+//! readable by SYSTEM and administrators only.
+//!
+//! [`EngineFiles`] then checks every file before the engine gets it: the
+//! configuration, every user profile, the plugins and host lists the
+//! profile names, the learned state and the folders for logs and the driver.
+//! Nothing may be reached through a link or another reparse point; for the
+//! default directory, and for the service, nothing may be changeable by
+//! other accounts either. A directory chosen with `--home` is the user's
+//! choice: its permissions only produce a warning
+//! ([`crate::install::elevated_location_warnings`]), unless the service
+//! runs from it.
+
+use crate::ctx::Ctx;
+use crate::error::Failure;
+use fastdpi_config::{GeneralConfig, Paths, Profile, ProfileStore};
+use fastdpi_sys::datadir::{DataRoot, Layout};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The data directory's subdirectories, and those only administrators may
+/// read.
+pub const LAYOUT: Layout<'static> =
+    Layout { dirs: &["profiles", "plugins", "lists", "state", "logs", "driver"], private: &["state", "logs"] };
+
+/// Checked access to what the engine loads from the data directory.
+#[derive(Debug, Clone)]
+pub struct EngineFiles {
+    data: Arc<DataRoot>,
+    paths: Paths,
+}
+
+impl EngineFiles {
+    /// Checks the data root of `ctx`: no link on its path, and, when
+    /// [`Ctx::protected_data`], limited to administrators.
+    pub fn open(ctx: &Ctx) -> anyhow::Result<EngineFiles> {
+        Self::open_at(&ctx.paths, ctx.protected_data())
+    }
+
+    pub fn open_at(paths: &Paths, protected: bool) -> anyhow::Result<EngineFiles> {
+        let data = DataRoot::open(&paths.root, LAYOUT.private, protected).map_err(|e| unusable(&paths.root, &e))?;
+        Ok(EngineFiles { data: Arc::new(data), paths: paths.clone() })
+    }
+
+    /// `config.toml`, checked (defaults when it does not exist).
+    pub fn config(&self) -> anyhow::Result<GeneralConfig> {
+        let path = self.paths.config_file();
+        match self.data.read(&path).map_err(|e| unusable(&path, &e))? {
+            None => Ok(GeneralConfig::default()),
+            Some(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| Failure::new(format!("{} is not UTF-8 text", path.display())))?;
+                toml::from_str(&text).map_err(|e| {
+                    Failure::new(format!("invalid TOML in {}: {}", path.display(), e.message()))
+                        .hint(format!("fix or delete {} to use the defaults", path.display()))
+                        .into()
+                })
+            }
+        }
+    }
+
+    /// The profile store, after checking the profiles folder and every
+    /// profile in it (any of them may be a base of the one loaded).
+    pub fn store(&self) -> anyhow::Result<ProfileStore> {
+        let dir = self.paths.profiles_dir();
+        if self.data.check_dir(&dir).map_err(|e| unusable(&dir, &e))? {
+            let entries = std::fs::read_dir(&dir).map_err(|e| unusable(&dir, &e))?;
+            for entry in entries {
+                let path = entry.map_err(|e| unusable(&dir, &e))?.path();
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")) {
+                    self.check_file(&path)?;
+                }
+            }
+        }
+        Ok(ProfileStore::new(self.paths.clone()))
+    }
+
+    /// Checks what `profile` makes the engine read or write: its plugins,
+    /// host and IP list files, the learned state and the driver folder.
+    pub fn check_profile(&self, profile: &Profile) -> anyhow::Result<()> {
+        self.check_state()?;
+        self.check_dir(&self.paths.driver_dir())?;
+        if !profile.plugins.enabled.is_empty() {
+            self.check_dir(&self.paths.plugins_dir())?;
+            for name in &profile.plugins.enabled {
+                if fastdpi_config::is_valid_name(name) {
+                    self.check_file(&self.paths.plugin_file(name))?;
+                }
+            }
+        }
+        let lists = profile.targets.lists.iter().filter(|name| fastdpi_hostlist::builtin::get(name).is_none());
+        for name in lists.chain(&profile.targets.ip_lists) {
+            self.check_list(&self.paths.resolve_list(name))?;
+        }
+        Ok(())
+    }
+
+    /// The state folder and the learned state, which the engine reads and
+    /// rewrites.
+    pub fn check_state(&self) -> anyhow::Result<()> {
+        self.check_dir(&self.paths.state_dir())?;
+        self.check_file(&self.paths.learned_file())?;
+        Ok(())
+    }
+
+    /// The logs folder, checked.
+    pub fn logs_dir(&self) -> anyhow::Result<PathBuf> {
+        let dir = self.paths.logs_dir();
+        self.check_dir(&dir)?;
+        Ok(dir)
+    }
+
+    fn check_file(&self, path: &Path) -> anyhow::Result<bool> {
+        self.data.check_file(path).map_err(|e| unusable(path, &e))
+    }
+
+    fn check_dir(&self, path: &Path) -> anyhow::Result<bool> {
+        self.data.check_dir(path).map_err(|e| unusable(path, &e))
+    }
+
+    /// A list file: inside the data directory like any other file; outside
+    /// it (an absolute path in the profile), only administrators may be
+    /// able to change it when the data directory is protected.
+    fn check_list(&self, path: &Path) -> anyhow::Result<()> {
+        if self.data.relative(path).is_some() {
+            self.check_file(path)?;
+            return Ok(());
+        }
+        if !self.data.protected() || !path.exists() {
+            return Ok(());
+        }
+        match fastdpi_sys::fsacl::writable_by_non_admins(path) {
+            Ok(None) => Ok(()),
+            Ok(Some(exposure)) => {
+                Err(Failure::new(format!("the list {} can be changed by other accounts: {exposure}", path.display()))
+                    .hint("move it into the lists folder of the data directory, or limit it to administrators")
+                    .into())
+            }
+            Err(e) => Err(unusable(path, &e)),
+        }
+    }
+}
+
+/// Why a path of the data directory is not used.
+fn unusable(path: &Path, error: &std::io::Error) -> anyhow::Error {
+    // The error names the path already when it comes from the checks.
+    let message = if error.to_string().contains(&path.display().to_string()) {
+        error.to_string()
+    } else {
+        format!("{}: {error}", path.display())
+    };
+    Failure::new(format!("refusing to use the data directory: {message}"))
+        .hint(
+            "fastdpi runs with administrator rights and only uses files that other accounts cannot change or \
+             redirect; remove the link or fix the permissions (`fastdpi doctor`)",
+        )
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::temp_home;
+
+    #[test]
+    fn the_layout_matches_the_paths() {
+        let paths = Paths::with_root("root");
+        let dirs = [
+            paths.profiles_dir(),
+            paths.plugins_dir(),
+            paths.lists_dir(),
+            paths.state_dir(),
+            paths.logs_dir(),
+            paths.driver_dir(),
+        ];
+        let names: Vec<String> =
+            dirs.iter().map(|d| d.strip_prefix("root").unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, LAYOUT.dirs);
+        assert!(LAYOUT.private.iter().all(|p| LAYOUT.dirs.contains(p)));
+        assert_eq!(paths.learned_file().parent(), Some(paths.state_dir().as_path()));
+    }
+
+    #[test]
+    fn plain_directories_pass() {
+        let home = temp_home("engine-files");
+        let paths = Paths::with_root(&home);
+        paths.ensure().unwrap();
+        std::fs::write(paths.config_file(), "default-profile = \"minimal\"\n").unwrap();
+        std::fs::write(paths.profile_file("mine"), "extends = \"minimal\"\n").unwrap();
+        std::fs::write(paths.lists_dir().join("mine.txt"), "example.com\n").unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        assert_eq!(files.config().unwrap().default_profile, "minimal");
+        let mut profile = files.store().unwrap().load("mine").unwrap();
+        profile.targets.lists.push("mine".into());
+        files.check_profile(&profile).unwrap();
+        assert_eq!(files.logs_dir().unwrap(), paths.logs_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn planted_junctions_are_refused_wherever_they_are() {
+        let home = temp_home("engine-junctions");
+        let attacker = home.join("attacker");
+        std::fs::create_dir_all(&attacker).unwrap();
+        std::fs::write(attacker.join("default.toml"), "[dns]\nmode = \"redirect\"\n").unwrap();
+        std::fs::write(attacker.join("evil.lua"), "-- planted").unwrap();
+        std::fs::write(attacker.join("mine.txt"), "*\n").unwrap();
+        let root = home.join("fastdpi");
+        let paths = Paths::with_root(&root);
+        paths.ensure().unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let refused = |result: anyhow::Result<()>| {
+            let report = crate::error::report(&result.expect_err("a junction was followed"));
+            assert!(report.message.contains("junction"), "{}", report.message);
+        };
+
+        for (dir, check) in [("profiles", 0), ("plugins", 1), ("lists", 2), ("state", 3), ("logs", 4), ("driver", 5)] {
+            let path = root.join(dir);
+            std::fs::remove_dir(&path).unwrap();
+            junction(&path, &attacker);
+            let mut profile = ProfileStore::new(Paths::with_root(home.join("none"))).load("minimal").unwrap();
+            match check {
+                0 => refused(files.store().map(drop)),
+                1 => {
+                    profile.plugins.enabled = vec!["evil".into()];
+                    refused(files.check_profile(&profile));
+                }
+                2 => {
+                    profile.targets.lists = vec!["mine".into()];
+                    refused(files.check_profile(&profile));
+                }
+                4 => refused(files.logs_dir().map(drop)),
+                _ => refused(files.check_profile(&profile)),
+            }
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_directories_must_be_limited_to_administrators() {
+        // The temp folder belongs to the user running the tests.
+        let home = temp_home("engine-protected");
+        let err = EngineFiles::open_at(&Paths::with_root(&home), true).unwrap_err();
+        let report = crate::error::report(&err);
+        assert!(report.message.contains("not limited to administrators"), "{}", report.message);
+        assert!(report.hint.unwrap().contains("administrator rights"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

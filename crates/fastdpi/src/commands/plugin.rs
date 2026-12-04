@@ -135,6 +135,7 @@ fn new(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     check_name(name)?;
     let path = ctx.paths.plugin_file(name);
     let dir = ctx.paths.plugins_dir();
+    ctx.paths.check_no_links(&path)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let write = || -> std::io::Result<()> {
         use std::io::Write;

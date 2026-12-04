@@ -175,6 +175,8 @@ fn edit(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
         return Err(Failure::usage(format!("invalid profile name '{name}'")).into());
     }
     let path = ctx.paths.profile_file(name);
+    // The editor would follow a link wherever it points.
+    ctx.paths.check_no_links(&path)?;
     if !path.is_file() {
         if builtin::get(name).is_some() {
             return Err(Failure::new(format!("'{name}' is a built-in profile and cannot be edited"))

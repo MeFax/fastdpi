@@ -184,6 +184,7 @@ fn unload(ctx: &Ctx) -> anyhow::Result<u8> {
 
 fn remove(ctx: &Ctx) -> anyhow::Result<u8> {
     require_admin("remove the WinDivert driver")?;
+    ctx.prepare_data_dir()?;
     let dir = ctx.paths.driver_dir();
     if !dir.join(driver::DLL_NAME).exists() && !dir.join(driver::SYS_NAME).exists() {
         ui::note(format!("no driver files in {}", dir.display()));
