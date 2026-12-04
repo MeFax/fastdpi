@@ -236,3 +236,82 @@ fn writing_to_a_closed_peer_fails() {
     let mut buf = [0u8; 8];
     assert_eq!(server.read(&mut buf).unwrap(), 0);
 }
+
+#[test]
+fn reads_time_out_without_losing_later_data() {
+    let name = unique_name();
+    let listener = PipeListener::bind(&name).unwrap();
+    let mut client = PipeStream::connect(&name, TIMEOUT).unwrap();
+    let mut server = listener.accept().unwrap();
+    server.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+
+    let started = Instant::now();
+    let mut buf = [0u8; 8];
+    let err = server.read(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() >= Duration::from_millis(100), "{:?}", started.elapsed());
+    assert!(started.elapsed() < TIMEOUT);
+
+    // The cancelled read consumed nothing.
+    client.write_all(b"late").unwrap();
+    server.read_exact(&mut buf[..4]).unwrap();
+    assert_eq!(&buf[..4], b"late");
+
+    server.set_read_timeout(None).unwrap();
+    assert_eq!(server.set_read_timeout(Some(Duration::ZERO)).unwrap_err().kind(), ErrorKind::InvalidInput);
+    drop(client);
+    assert_eq!(server.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
+fn writes_to_a_peer_that_never_reads_time_out() {
+    let name = unique_name();
+    let listener = PipeListener::bind(&name).unwrap();
+    let _client = PipeStream::connect(&name, TIMEOUT).unwrap();
+    let mut server = listener.accept().unwrap();
+    server.set_write_timeout(Some(Duration::from_millis(200))).unwrap();
+
+    // More than the 64 KiB pipe buffer: the write cannot complete.
+    let started = Instant::now();
+    let err = server.write_all(&vec![7u8; 1024 * 1024]).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
+}
+
+#[test]
+fn available_reports_data_and_departure_without_blocking() {
+    let name = unique_name();
+    let listener = PipeListener::bind(&name).unwrap();
+    let mut client = PipeStream::connect(&name, TIMEOUT).unwrap();
+    let server = listener.accept().unwrap();
+    assert_eq!(server.available().unwrap(), 0);
+    client.write_all(b"abc").unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while server.available().unwrap() < 3 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(client);
+    let mut server = server;
+    let mut buf = [0u8; 3];
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(server.available().unwrap_err().kind(), ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn server_identifies_the_client_account() {
+    let name = unique_name();
+    let listener = PipeListener::bind(&name).unwrap();
+    let mut client = PipeStream::connect(&name, TIMEOUT).unwrap();
+    let mut server = listener.accept().unwrap();
+    client.write_all(b"x").unwrap();
+    let mut buf = [0u8; 1];
+    server.read_exact(&mut buf).unwrap();
+
+    let token = server.peer_token().unwrap();
+    assert_eq!(token.user_sid, fastdpi_sys::admin::current_user_sid().unwrap());
+    assert_eq!(token.elevated, fastdpi_sys::admin::is_elevated());
+    // Calling it again works: the thread went back to its own identity.
+    assert_eq!(server.peer_token().unwrap(), token);
+    assert_eq!(client.peer_token().unwrap_err().kind(), ErrorKind::Unsupported);
+}

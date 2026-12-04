@@ -10,12 +10,15 @@
 //! `GW` would include), so a standard user cannot add a rogue server
 //! instance to the daemon's pipe; the pipe's owner keeps full access so a
 //! non-elevated server (tests) can still create its own instances. Clients
-//! connect with identification-level impersonation only.
+//! connect with identification-level impersonation only: enough for the
+//! server to read who the client is ([`PipeStream::peer_token`]), not to act
+//! as the client.
 //!
 //! All handles use overlapped I/O internally, which is what lets one thread
 //! block in `read` while another writes through a [`PipeStream::try_clone`]
 //! handle (synchronous I/O on a shared file object is serialized). Every
-//! call still blocks the calling thread like a regular stream.
+//! call still blocks the calling thread like a regular stream, at most for
+//! the timeout set on that handle.
 //!
 //! Names may be given in full (`\\.\pipe\fastdpi`) or bare (`fastdpi`).
 
@@ -24,6 +27,16 @@ use std::time::Duration;
 
 /// Default control pipe name.
 pub const PIPE_NAME: &str = r"\\.\pipe\fastdpi";
+
+/// The security context a client connected with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerToken {
+    /// SID of the client's account (`S-1-5-21-…`).
+    pub user_sid: String,
+    /// The client's token is elevated (TokenElevation): an administrator
+    /// in an elevated process, SYSTEM, or an administrator without UAC.
+    pub elevated: bool,
+}
 
 /// Listening side. Each `accept` creates a fresh pipe instance and waits for
 /// one client (ConnectNamedPipe), so a server can loop over `accept` and
@@ -73,15 +86,67 @@ impl PipeStream {
 
     /// PID of the process on the other end (GetNamedPipeClientProcessId /
     /// ServerProcessId).
+    ///
+    /// Fine for logging, not for access decisions: the client may exit and
+    /// its PID be reused by another process. Use [`peer_token`] for those.
+    ///
+    /// [`peer_token`]: Self::peer_token
     pub fn peer_pid(&self) -> Option<u32> {
         self.inner.peer_pid()
     }
 
+    /// Who the client is: the account and elevation of the token it opened
+    /// the pipe with, captured by the system at connect time (so, unlike
+    /// [`peer_pid`](Self::peer_pid), not fooled by PID reuse). Server side
+    /// only (`Unsupported` on a client's stream).
+    ///
+    /// Windows only lets the server identify the client once something has
+    /// been read from the pipe (`ERROR_CANNOT_IMPERSONATE` before). The
+    /// calling thread impersonates the client at identification level for
+    /// the duration of the call; if it cannot revert, the process aborts
+    /// rather than continue under the client's identity.
+    pub fn peer_token(&self) -> io::Result<PeerToken> {
+        self.inner.peer_token()
+    }
+
+    /// Bytes that can be read right away without blocking (PeekNamedPipe).
+    /// Fails with `BrokenPipe` once the other end has disconnected and no
+    /// data is left. Never blocks.
+    pub fn available(&self) -> io::Result<usize> {
+        self.inner.available()
+    }
+
+    /// Limits how long one `read` on this handle may block; it then fails
+    /// with `TimedOut` (nothing is consumed). `None` waits forever (the
+    /// default). Applies to this handle only, not to clones.
+    /// `InvalidInput` for a zero duration.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_read_timeout(check_timeout(timeout)?);
+        Ok(())
+    }
+
+    /// Limits how long one `write` on this handle may block (the pipe's
+    /// buffer is full because the peer does not read); it then fails with
+    /// `TimedOut`, and part of the data may have been sent: the connection
+    /// should be dropped. `None` waits forever (the default). Applies to
+    /// this handle only. `InvalidInput` for a zero duration.
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.inner.set_write_timeout(check_timeout(timeout)?);
+        Ok(())
+    }
+
     /// Independent handle to the same pipe (DuplicateHandle), for a
-    /// reader/writer thread split.
+    /// reader/writer thread split. Starts without timeouts.
     pub fn try_clone(&self) -> io::Result<PipeStream> {
         Ok(PipeStream { inner: self.inner.try_clone()? })
     }
+}
+
+fn check_timeout(timeout: Option<Duration>) -> io::Result<Option<Duration>> {
+    if timeout == Some(Duration::ZERO) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a zero timeout is not allowed"));
+    }
+    Ok(timeout)
 }
 
 impl io::Read for PipeStream {
@@ -105,18 +170,22 @@ fn full_name(name: &str) -> String {
 
 #[cfg(windows)]
 mod imp {
-    use crate::win::{SecurityDescriptor, event, last_error, os_error, owned_handle, wide};
+    use super::PeerToken;
+    use crate::win::{
+        SecurityDescriptor, event, last_error, os_error, owned_handle, token_elevated, token_user_sid, wide,
+    };
     use std::io;
-    use std::os::windows::io::{AsRawHandle, OwnedHandle};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, FALSE, GENERIC_READ, HANDLE, TRUE,
-        WAIT_OBJECT_0,
+        ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
+        FALSE, GENERIC_READ, HANDLE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_WRITE_DATA,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
@@ -124,10 +193,12 @@ mod imp {
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
-        NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
-        PIPE_WAIT, WaitNamedPipeW,
+        ImpersonateNamedPipeClient, NMPWAIT_WAIT_FOREVER, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
     };
-    use windows_sys::Win32::System::Threading::{INFINITE, SetEvent, WaitForMultipleObjects};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, INFINITE, OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    };
 
     /// `0x12019b` = FILE_GENERIC_READ | FILE_GENERIC_WRITE without
     /// FILE_CREATE_PIPE_INSTANCE (see the module docs).
@@ -196,7 +267,7 @@ mod imp {
                 return Err(closed_error());
             }
             self.prepare_next();
-            Ok(Stream { pipe, io_event, server: true })
+            Ok(Stream { pipe, io_event, server: true, read_timeout: None, write_timeout: None })
         }
 
         pub(crate) fn close(&self) {
@@ -308,9 +379,15 @@ mod imp {
         /// enough: `&mut self` serializes reads and writes on one `Stream`.
         io_event: OwnedHandle,
         server: bool,
+        read_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
     }
 
     impl Stream {
+        fn new(pipe: OwnedHandle, server: bool) -> io::Result<Self> {
+            Ok(Self { pipe, io_event: event(true)?, server, read_timeout: None, write_timeout: None })
+        }
+
         pub(crate) fn connect(name: &str, timeout: Duration) -> io::Result<Self> {
             let wide_name = wide(name);
             let deadline = Instant::now().checked_add(timeout);
@@ -330,7 +407,7 @@ mod imp {
                     ))
                 };
                 let code = match pipe {
-                    Ok(pipe) => return Ok(Self { pipe, io_event: event(true)?, server: false }),
+                    Ok(pipe) => return Self::new(pipe, false),
                     Err(err) => err.raw_os_error().unwrap_or(0) as u32,
                 };
                 match code {
@@ -375,8 +452,71 @@ mod imp {
             (ok != 0).then_some(pid)
         }
 
+        pub(crate) fn peer_token(&self) -> io::Result<PeerToken> {
+            if !self.server {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "only the server can identify its peer"));
+            }
+            // SAFETY: valid server-side pipe handle. The thread runs with the
+            // client's identification-level token until RevertToSelf below.
+            if unsafe { ImpersonateNamedPipeClient(self.pipe.as_raw_handle()) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut token: HANDLE = ptr::null_mut();
+            // SAFETY: pseudo-handle of the current thread and a valid
+            // out-pointer. OpenAsSelf: the access check uses the process's
+            // own token, since an identification-level token cannot open
+            // objects itself.
+            let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &mut token) };
+            let open_error = io::Error::last_os_error();
+            // SAFETY: plain call; ends the impersonation started above.
+            if unsafe { RevertToSelf() } == 0 {
+                // Going on would run server code under the client's identity.
+                std::process::abort();
+            }
+            if opened == 0 {
+                return Err(open_error);
+            }
+            // SAFETY: OpenThreadToken succeeded, so `token` is a valid handle
+            // that only we hold.
+            let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            Ok(PeerToken { user_sid: token_user_sid(&token)?, elevated: token_elevated(&token)? })
+        }
+
+        pub(crate) fn available(&self) -> io::Result<usize> {
+            let mut available = 0u32;
+            // SAFETY: valid pipe handle; without a buffer only the byte count
+            // is written. PeekNamedPipe never blocks.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.pipe.as_raw_handle(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                return Ok(available as usize);
+            }
+            match last_error() {
+                ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => {
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, "the other end closed the pipe"))
+                }
+                code => Err(os_error(code)),
+            }
+        }
+
+        pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.read_timeout = timeout;
+        }
+
+        pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) {
+            self.write_timeout = timeout;
+        }
+
         pub(crate) fn try_clone(&self) -> io::Result<Self> {
-            Ok(Self { pipe: self.pipe.try_clone()?, io_event: event(true)?, server: self.server })
+            Self::new(self.pipe.try_clone()?, self.server)
         }
 
         pub(crate) fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -384,8 +524,15 @@ mod imp {
                 return Ok(0);
             }
             let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // Zero-length messages restart the read; they do not extend the
+            // time it may take.
+            let deadline = self.read_timeout.and_then(|timeout| Instant::now().checked_add(timeout));
             loop {
-                let result = self.overlapped(|handle, overlapped| {
+                let timeout = match deadline {
+                    Some(deadline) => Some(remaining(deadline)?),
+                    None => None,
+                };
+                let result = self.overlapped(timeout, |handle, overlapped| {
                     // SAFETY: `buf` has room for `len` bytes and stays
                     // borrowed until `overlapped` has waited for completion.
                     unsafe { ReadFile(handle, buf.as_mut_ptr(), len, ptr::null_mut(), overlapped) }
@@ -414,7 +561,7 @@ mod imp {
                 return Ok(0);
             }
             let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-            self.overlapped(|handle, overlapped| {
+            self.overlapped(self.write_timeout, |handle, overlapped| {
                 // SAFETY: `buf` holds `len` bytes and stays borrowed until
                 // `overlapped` has waited for completion.
                 unsafe { WriteFile(handle, buf.as_ptr(), len, ptr::null_mut(), overlapped) }
@@ -422,14 +569,44 @@ mod imp {
         }
 
         /// Starts an overlapped operation with `start` and blocks until it
-        /// completes. Returns the number of bytes transferred.
-        fn overlapped(&self, start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32) -> io::Result<usize> {
+        /// completes, or for at most `timeout`: then the operation is
+        /// cancelled and `TimedOut` returned. Returns the number of bytes
+        /// transferred.
+        fn overlapped(
+            &self,
+            timeout: Option<Duration>,
+            start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
+        ) -> io::Result<usize> {
             let handle = self.pipe.as_raw_handle();
             let mut overlapped = OVERLAPPED { hEvent: self.io_event.as_raw_handle(), ..Default::default() };
             if start(handle, &mut overlapped) == 0 {
                 let code = last_error();
                 if code != ERROR_IO_PENDING {
                     return Err(os_error(code));
+                }
+                if let Some(timeout) = timeout {
+                    // SAFETY: valid event handle, set when the operation ends.
+                    let woke = unsafe { WaitForSingleObject(self.io_event.as_raw_handle(), wait_millis(timeout)) };
+                    if woke != WAIT_OBJECT_0 {
+                        let wait_error = io::Error::last_os_error();
+                        // SAFETY: cancels the operation started above; the
+                        // wait below returns once it has finished, so nothing
+                        // references `overlapped` (or the buffer) afterwards.
+                        unsafe { CancelIoEx(handle, &overlapped) };
+                        let mut transferred = 0;
+                        // SAFETY: see above.
+                        if unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, TRUE) } != 0 {
+                            // It completed before the cancellation took hold.
+                            return Ok(transferred as usize);
+                        }
+                        return Err(match last_error() {
+                            ERROR_OPERATION_ABORTED if woke == WAIT_TIMEOUT => {
+                                io::Error::new(io::ErrorKind::TimedOut, "pipe operation timed out")
+                            }
+                            ERROR_OPERATION_ABORTED => wait_error,
+                            code => os_error(code),
+                        });
+                    }
                 }
             }
             let mut transferred = 0;
@@ -441,6 +618,20 @@ mod imp {
             }
             Ok(transferred as usize)
         }
+    }
+
+    /// Time left until `deadline`, or `TimedOut` once it has passed.
+    fn remaining(deadline: Instant) -> io::Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe operation timed out"));
+        }
+        Ok(left)
+    }
+
+    /// A non-zero wait in milliseconds, below INFINITE.
+    fn wait_millis(timeout: Duration) -> u32 {
+        timeout.as_millis().clamp(1, u128::from(INFINITE - 1)) as u32
     }
 
     fn not_running(name: &str) -> io::Error {
@@ -500,6 +691,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::PeerToken;
     use std::io;
     use std::time::Duration;
 
@@ -525,6 +717,18 @@ mod imp {
             Err(crate::unsupported())
         }
         pub(crate) fn peer_pid(&self) -> Option<u32> {
+            match *self {}
+        }
+        pub(crate) fn peer_token(&self) -> io::Result<PeerToken> {
+            match *self {}
+        }
+        pub(crate) fn available(&self) -> io::Result<usize> {
+            match *self {}
+        }
+        pub(crate) fn set_read_timeout(&mut self, _: Option<Duration>) {
+            match *self {}
+        }
+        pub(crate) fn set_write_timeout(&mut self, _: Option<Duration>) {
             match *self {}
         }
         pub(crate) fn try_clone(&self) -> io::Result<Self> {
