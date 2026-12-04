@@ -1,0 +1,595 @@
+//! Threads and WinDivert handle lifecycle behind [`crate::Engine`].
+
+use crate::dns::DnsRedirector;
+use crate::guard::{Guard, GuardAction};
+use crate::pipeline::{Action, Pipeline};
+use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use fastdpi_config::{DnsMode, Paths, Profile};
+use fastdpi_plugin::{PluginHost, PluginLimits};
+use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, Policy, PolicyOptions};
+use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, WinDivert};
+use parking_lot::{Condvar, Mutex};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+const DNS_ENTRY_TTL: Duration = Duration::from_secs(10);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+const GUARD_EVERY: Duration = Duration::from_secs(2);
+const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The open WinDivert handles; replaced as a whole on toggle / reload.
+struct Handles {
+    divert: Handle,
+    sniff: Option<Handle>,
+    socket: Option<Handle>,
+}
+
+impl Handles {
+    fn close(&self) {
+        for handle in [Some(&self.divert), self.sniff.as_ref(), self.socket.as_ref()].into_iter().flatten() {
+            if let Err(e) = handle.close() {
+                tracing::warn!("closing WinDivert handle: {e}");
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    user_enabled: bool,
+    paused: Option<String>,
+    failed: Option<String>,
+    stopped: bool,
+}
+
+pub(crate) struct Inner {
+    windivert: Arc<WinDivert>,
+    pipeline: Arc<Pipeline>,
+    profile: ArcSwap<Profile>,
+    filters: ArcSwap<KernelFilters>,
+    paths: Paths,
+    plugins_enabled: bool,
+    tuner: bool,
+    workers: usize,
+    event_buffer: usize,
+    started: Instant,
+    handles: ArcSwapOption<Handles>,
+    /// Serializes state changes (open/close/reload).
+    control: Mutex<Control>,
+    /// Wakes threads waiting for handles or for shutdown.
+    wake_lock: Mutex<()>,
+    wake: Condvar,
+    stop: AtomicBool,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Mutex<PluginHost>>>, EngineError> {
+    if profile.plugins.enabled.is_empty() {
+        return Ok(None);
+    }
+    let mut host = PluginHost::new(PluginLimits::default());
+    let settings = |name: &str| profile.plugins.settings.get(name).and_then(|v| serde_json::to_value(v).ok());
+    host.load_named(&paths.plugins_dir(), &profile.plugins.enabled, &settings)
+        .map_err(|e| EngineError::Plugin(e.to_string()))?;
+    Ok(Some(Arc::new(Mutex::new(host))))
+}
+
+fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
+    let dns = &profile.dns;
+    (dns.mode == DnsMode::Redirect).then(|| Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL)))
+}
+
+impl Inner {
+    pub(crate) fn start(opts: EngineOptions) -> Result<Arc<Inner>, EngineError> {
+        #[cfg(windows)]
+        if !fastdpi_sys::admin::is_elevated() {
+            return Err(EngineError::NotElevated);
+        }
+        let windivert = WinDivert::load(Some(&opts.paths.driver_dir()))?;
+        let profile = opts.profile;
+        let compiled = CompiledProfile::compile(&profile, &opts.paths)?;
+        let filters = compiled.filters();
+        check_filters(&windivert, &filters)?;
+
+        let tuner = opts.pid_scope.is_some();
+        let learned = if tuner {
+            LearnedStore::in_memory(&profile.name)
+        } else {
+            LearnedStore::load(&opts.paths.learned_file(), &profile.name)?
+        };
+        let policy_options = PolicyOptions { max_flows: profile.advanced.max_flows, ..PolicyOptions::default() };
+        let policy = Arc::new(Policy::new(compiled, learned, policy_options));
+        policy.set_pid_scope(opts.pid_scope);
+        if let Some(text) = &opts.strategy_override {
+            policy.set_override(Some(parse_strategy(text)?));
+        }
+
+        let plugins = if opts.plugins { load_plugins(&profile, &opts.paths)? } else { None };
+        let pipeline = Arc::new(Pipeline {
+            policy,
+            plugins: ArcSwapOption::new(plugins),
+            dns: ArcSwapOption::new(dns_redirector(&profile)),
+            owners: crate::flows::OwnerTable::new(65_536, Duration::from_secs(600)),
+            names: fastdpi_sys::process::NameCache::new(Duration::from_secs(30), 4096),
+            track_pid: AtomicBool::new(tuner),
+            counters: Default::default(),
+            events: Default::default(),
+        });
+
+        let inner = Arc::new(Inner {
+            windivert,
+            pipeline,
+            workers: profile.advanced.workers.clamp(1, 16),
+            profile: ArcSwap::from_pointee(profile),
+            filters: ArcSwap::from_pointee(filters),
+            paths: opts.paths,
+            plugins_enabled: opts.plugins,
+            tuner,
+            event_buffer: opts.event_buffer,
+            started: Instant::now(),
+            handles: ArcSwapOption::empty(),
+            control: Mutex::new(Control { user_enabled: opts.enabled, ..Control::default() }),
+            wake_lock: Mutex::new(()),
+            wake: Condvar::new(),
+            stop: AtomicBool::new(false),
+            threads: Mutex::new(Vec::new()),
+        });
+
+        {
+            let mut control = inner.control.lock();
+            inner.apply(&mut control)?;
+        }
+        inner.spawn_threads();
+        Ok(inner)
+    }
+
+    fn spawn_threads(self: &Arc<Self>) {
+        let mut threads = self.threads.lock();
+        let mut spawn = |name: String, body: fn(Arc<Inner>)| {
+            let inner = self.clone();
+            match std::thread::Builder::new().name(name.clone()).spawn(move || body(inner)) {
+                Ok(handle) => threads.push(handle),
+                Err(e) => tracing::error!("cannot start thread {name}: {e}"),
+            }
+        };
+        for i in 0..self.workers {
+            spawn(format!("fastdpi-worker-{i}"), Inner::worker_loop);
+        }
+        spawn("fastdpi-sniffer".into(), Inner::sniffer_loop);
+        spawn("fastdpi-sockets".into(), Inner::socket_loop);
+        spawn("fastdpi-maintenance".into(), Inner::maintenance_loop);
+        if !self.tuner {
+            spawn("fastdpi-guard".into(), Inner::guard_loop);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // State.
+    // ------------------------------------------------------------------
+
+    /// Opens or closes the handles to match `control`.
+    fn apply(&self, control: &mut Control) -> Result<(), EngineError> {
+        let want_open = control.user_enabled && control.paused.is_none() && !control.stopped;
+        let is_open = self.handles.load().is_some();
+        if want_open && !is_open {
+            match self.open_handles() {
+                Ok(handles) => {
+                    control.failed = None;
+                    self.handles.store(Some(Arc::new(handles)));
+                    self.notify();
+                }
+                Err(e) => {
+                    control.failed = Some(e.to_string());
+                    self.pipeline.events.notice(EventKind::Error, e.to_string());
+                    return Err(e);
+                }
+            }
+        } else if !want_open && is_open {
+            self.close_handles();
+        }
+        Ok(())
+    }
+
+    fn open_handles(&self) -> Result<Handles, EngineError> {
+        let filters = self.filters.load();
+        let advanced = &self.profile.load().advanced;
+        let divert = self.windivert.open(&filters.divert, Layer::Network, advanced.priority, OpenFlags::NONE)?;
+        divert.set_param(Param::QueueLength, advanced.queue_length)?;
+        divert.set_param(Param::QueueTime, advanced.queue_time)?;
+        let passive = OpenFlags::SNIFF | OpenFlags::RECV_ONLY;
+        let sniff = match &filters.sniff {
+            Some(filter) => Some(self.windivert.open(filter, Layer::Network, advanced.priority, passive)?),
+            None => None,
+        };
+        let socket = match &filters.socket {
+            Some(filter) => Some(self.windivert.open(filter, Layer::Socket, advanced.priority, passive)?),
+            None => None,
+        };
+        Ok(Handles { divert, sniff, socket })
+    }
+
+    /// Takes the handles away and closes them; `close` waits until no
+    /// thread is inside a WinDivert call, so interception is off on return.
+    fn close_handles(&self) {
+        if let Some(handles) = self.handles.swap(None) {
+            handles.close();
+        }
+        self.notify();
+    }
+
+    fn notify(&self) {
+        let _guard = self.wake_lock.lock();
+        self.wake.notify_all();
+    }
+
+    /// Sleeps up to `timeout` unless woken (handles changed or stop).
+    fn wait(&self, timeout: Duration) {
+        let mut guard = self.wake_lock.lock();
+        if !self.stop.load(Ordering::Acquire) {
+            self.wake.wait_for(&mut guard, timeout);
+        }
+    }
+
+    /// Current handles, waiting while there are none. None on shutdown.
+    fn wait_for_handles(&self) -> Option<Arc<Handles>> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(handles) = self.handles.load_full() {
+                return Some(handles);
+            }
+            self.wait(Duration::from_millis(500));
+        }
+    }
+
+    pub(crate) fn state(&self) -> EngineState {
+        let control = self.control.lock();
+        if control.stopped {
+            EngineState::Stopped
+        } else if let Some(error) = &control.failed {
+            EngineState::Failed { error: error.clone() }
+        } else if let Some(reason) = &control.paused {
+            EngineState::Paused { reason: reason.clone() }
+        } else if !control.user_enabled {
+            EngineState::Disabled
+        } else {
+            EngineState::Running
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        let control = self.control.lock();
+        control.user_enabled && !control.stopped
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
+        let mut control = self.control.lock();
+        if control.stopped {
+            return Err(EngineError::Stopped);
+        }
+        if control.user_enabled == enabled && control.failed.is_none() {
+            return Ok(());
+        }
+        control.user_enabled = enabled;
+        self.apply(&mut control)?;
+        let kind = if enabled { EventKind::Enabled } else { EventKind::Disabled };
+        self.pipeline.events.notice(kind, if enabled { "interception on" } else { "interception off" });
+        Ok(())
+    }
+
+    pub(crate) fn reload(&self, profile: Profile) -> Result<(), EngineError> {
+        let mut control = self.control.lock();
+        if control.stopped {
+            return Err(EngineError::Stopped);
+        }
+        let compiled = CompiledProfile::compile(&profile, &self.paths)?;
+        let filters = compiled.filters();
+        check_filters(&self.windivert, &filters)?;
+        let old = self.profile.load_full();
+        // Plugin files may have changed on disk even when the settings did not:
+        // a reload always loads them afresh.
+        if self.plugins_enabled {
+            self.pipeline.plugins.store(load_plugins(&profile, &self.paths)?);
+        }
+        if old.dns != profile.dns {
+            self.pipeline.dns.store(dns_redirector(&profile));
+        }
+        let name = profile.name.clone();
+        self.pipeline.policy.swap_profile(compiled);
+        let reopen = **self.filters.load() != filters || old.advanced != profile.advanced;
+        self.profile.store(Arc::new(profile));
+        self.filters.store(Arc::new(filters));
+        if reopen && self.handles.load().is_some() {
+            self.close_handles();
+        }
+        self.apply(&mut control)?;
+        self.pipeline.events.notice(EventKind::Reloaded, format!("profile '{name}'"));
+        Ok(())
+    }
+
+    pub(crate) fn set_strategy_override(&self, strategy: Option<&str>) -> Result<(), EngineError> {
+        let parsed = strategy.map(parse_strategy).transpose()?;
+        self.pipeline.policy.set_override(parsed);
+        Ok(())
+    }
+
+    pub(crate) fn subscribe(&self) -> crossbeam_channel::Receiver<EngineEvent> {
+        self.pipeline.events.subscribe(self.event_buffer)
+    }
+
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.pipeline.policy
+    }
+
+    pub(crate) fn unload_driver(&self) -> Result<bool, EngineError> {
+        self.set_enabled(false)?;
+        fastdpi_sys::service::stop(fastdpi_sys::service::WINDIVERT_SERVICE, DRIVER_STOP_TIMEOUT)
+            .map_err(|e| EngineError::Other(format!("stopping the WinDivert driver: {e}")))
+    }
+
+    pub(crate) fn shutdown(&self) -> Result<(), EngineError> {
+        {
+            let mut control = self.control.lock();
+            if control.stopped {
+                return Ok(());
+            }
+            control.stopped = true;
+            self.stop.store(true, Ordering::Release);
+            self.close_handles();
+        }
+        let me = std::thread::current().id();
+        let threads = std::mem::take(&mut *self.threads.lock());
+        for thread in threads {
+            if thread.thread().id() != me {
+                let _ = thread.join();
+            }
+        }
+        if !self.tuner {
+            self.pipeline.policy.save_learned()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status(&self) -> EngineStatus {
+        let mut stats = self.pipeline.counters.snapshot();
+        let policy = self.pipeline.policy.stats();
+        stats.successes = policy.successes;
+        stats.failures = policy.failures;
+        stats.escalations = policy.escalations;
+        stats.tracked_flows = policy.tracked_flows as u64;
+        stats.learned_hosts = policy.learned_hosts as u64;
+        let plugins =
+            self.pipeline.plugins.load_full().map(|p| p.lock().plugins().into_iter().map(|i| i.name).collect());
+        EngineStatus {
+            state: self.state(),
+            profile: self.profile.load().name.clone(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            stats,
+            windivert: Some(self.windivert.path().display().to_string()),
+            plugins: plugins.unwrap_or_default(),
+            workers: self.workers,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Threads.
+    // ------------------------------------------------------------------
+
+    fn worker_loop(self: Arc<Self>) {
+        let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
+        while let Some(handles) = self.wait_for_handles() {
+            match handles.divert.recv(&mut buf) {
+                Ok((n, addr)) => self.handle_packet(&handles.divert, &buf[..n], addr),
+                Err(fastdpi_windivert::Error::Shutdown) => {}
+                Err(e) => self.io_error("recv", &e),
+            }
+        }
+    }
+
+    fn handle_packet(&self, handle: &Handle, bytes: &[u8], addr: Address) {
+        let counters = &self.pipeline.counters;
+        let action = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.pipeline.process(bytes, addr.outbound(), Instant::now())
+        }))
+        .unwrap_or_else(|_| {
+            counters.panics.fetch_add(1, Ordering::Relaxed);
+            Action::Reinject
+        });
+        match action {
+            Action::Reinject => {
+                if let Err(e) = handle.send(bytes, &addr) {
+                    self.io_error("send", &e);
+                }
+            }
+            Action::Drop => {}
+            Action::Send(packets) => {
+                let mut out = addr;
+                // Checksums were computed (or broken on purpose) in software;
+                // offload must not touch them.
+                out.set_checksums_valid();
+                let mut sent = 0u64;
+                for packet in &packets {
+                    match handle.send(packet.as_bytes(), &out) {
+                        Ok(_) => sent += 1,
+                        Err(e) => {
+                            self.io_error("send", &e);
+                            break;
+                        }
+                    }
+                }
+                if sent == 0 {
+                    // Never black-hole a connection because injection failed.
+                    let _ = handle.send(bytes, &addr);
+                }
+                counters.injected.fetch_add(sent, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn io_error(&self, op: &str, e: &fastdpi_windivert::Error) {
+        if matches!(e, fastdpi_windivert::Error::Shutdown) {
+            return;
+        }
+        self.pipeline.counters.errors.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!("WinDivert {op}: {e}");
+        // Avoid spinning on a persistent error.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    fn sniffer_loop(self: Arc<Self>) {
+        let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
+        while let Some(handles) = self.wait_for_handles() {
+            let Some(sniff) = &handles.sniff else {
+                self.wait(Duration::from_millis(500));
+                continue;
+            };
+            match sniff.recv(&mut buf) {
+                Ok((n, _)) => {
+                    let pipeline = &self.pipeline;
+                    let r =
+                        std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.on_sniffed(&buf[..n], Instant::now())));
+                    if r.is_err() {
+                        pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(fastdpi_windivert::Error::Shutdown) => {}
+                Err(e) => self.io_error("recv (sniff)", &e),
+            }
+        }
+    }
+
+    fn socket_loop(self: Arc<Self>) {
+        let mut buf = [0u8; 64];
+        while let Some(handles) = self.wait_for_handles() {
+            let Some(socket) = &handles.socket else {
+                self.wait(Duration::from_millis(500));
+                continue;
+            };
+            match socket.recv(&mut buf) {
+                Ok((_, addr)) => {
+                    if let Some(data) = addr.socket() {
+                        self.pipeline.on_socket(addr.event(), &data, Instant::now());
+                    }
+                }
+                Err(fastdpi_windivert::Error::Shutdown) => {}
+                Err(e) => self.io_error("recv (socket)", &e),
+            }
+        }
+    }
+
+    fn maintenance_loop(self: Arc<Self>) {
+        let mut last_save = Instant::now();
+        while !self.stop.load(Ordering::Acquire) {
+            self.wait(Duration::from_secs(1));
+            if self.stop.load(Ordering::Acquire) {
+                break;
+            }
+            let now = Instant::now();
+            let pipeline = &self.pipeline;
+            let tick = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let outcomes = pipeline.policy.tick(now);
+                pipeline.report(outcomes);
+                if let Some(dns) = pipeline.dns.load().as_ref() {
+                    dns.expire(now);
+                }
+                pipeline.owners.expire(now);
+            }));
+            if tick.is_err() {
+                pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+            }
+            if !self.tuner && now.duration_since(last_save) >= SAVE_EVERY {
+                last_save = now;
+                if let Err(e) = pipeline.policy.save_learned() {
+                    tracing::warn!("saving learned state: {e}");
+                }
+            }
+        }
+    }
+
+    fn guard_loop(self: Arc<Self>) {
+        let mut guard: Option<(Vec<String>, u64, Guard)> = None;
+        while !self.stop.load(Ordering::Acquire) {
+            let profile = self.profile.load_full();
+            let config = &profile.anticheat;
+            if config.mode != fastdpi_config::AntiCheatMode::Pause {
+                if guard.take().is_some_and(|(_, _, g)| g.is_paused()) {
+                    self.resume_after_guard();
+                }
+                self.wait(GUARD_EVERY);
+                continue;
+            }
+            // Rebuild the matcher when a reload changed the settings.
+            let stale = guard.as_ref().is_none_or(|(p, d, _)| *p != config.processes || *d != config.resume_delay);
+            if stale {
+                let was_paused = guard.as_ref().is_some_and(|(_, _, g)| g.is_paused());
+                let fresh = Guard::new(&config.processes, Duration::from_secs(config.resume_delay));
+                guard = Some((config.processes.clone(), config.resume_delay, fresh));
+                if was_paused {
+                    self.resume_after_guard();
+                }
+            }
+            let (_, _, g) = guard.as_mut().expect("guard initialised above");
+            let processes = fastdpi_sys::process::list();
+            let found = g.find(processes.iter().map(|p| p.name.as_str()));
+            match g.update(found, Instant::now()) {
+                Some(GuardAction::Pause { process }) => self.pause_for(&process, config.unload_driver),
+                Some(GuardAction::Resume) => self.resume_after_guard(),
+                None => {}
+            }
+            self.wait(GUARD_EVERY);
+        }
+    }
+
+    fn pause_for(&self, process: &str, unload_driver: bool) {
+        let reason = format!("anti-cheat: {process} is running");
+        {
+            let mut control = self.control.lock();
+            control.paused = Some(reason.clone());
+            let _ = self.apply(&mut control);
+        }
+        if unload_driver
+            && let Err(e) = fastdpi_sys::service::stop(fastdpi_sys::service::WINDIVERT_SERVICE, DRIVER_STOP_TIMEOUT)
+        {
+            tracing::warn!("could not unload the WinDivert driver: {e}");
+        }
+        tracing::info!("{reason}; interception paused");
+        self.pipeline.events.notice(EventKind::Paused, reason);
+    }
+
+    fn resume_after_guard(&self) {
+        let mut control = self.control.lock();
+        if control.paused.take().is_none() {
+            return;
+        }
+        // Re-opening the handle also starts the driver service again.
+        let result = self.apply(&mut control);
+        drop(control);
+        match result {
+            Ok(()) => {
+                self.pipeline.events.notice(EventKind::Resumed, "anti-cheat process exited; interception resumed")
+            }
+            Err(e) => tracing::error!("resuming after anti-cheat pause: {e}"),
+        }
+    }
+}
+
+fn parse_strategy(text: &str) -> Result<fastdpi_desync::Strategy, EngineError> {
+    text.parse().map_err(|e| EngineError::Other(format!("invalid strategy '{text}': {e}")))
+}
+
+/// Rejects filters WinDivert would not compile, before any handle changes.
+fn check_filters(windivert: &WinDivert, filters: &KernelFilters) -> Result<(), EngineError> {
+    windivert.check_filter(&filters.divert, Layer::Network)?;
+    if let Some(sniff) = &filters.sniff {
+        windivert.check_filter(sniff, Layer::Network)?;
+    }
+    if let Some(socket) = &filters.socket {
+        windivert.check_filter(socket, Layer::Socket)?;
+    }
+    Ok(())
+}

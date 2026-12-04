@@ -44,7 +44,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub mod dns;
+mod events;
 pub mod flows;
+mod guard;
+mod pipeline;
+mod runtime;
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]
@@ -84,7 +88,15 @@ pub struct EngineOptions {
 
 impl EngineOptions {
     pub fn new(profile: Profile, paths: Paths) -> Self {
-        Self { profile, paths, plugins: true, pid_scope: None, strategy_override: None, enabled: true, event_buffer: 1024 }
+        Self {
+            profile,
+            paths,
+            plugins: true,
+            pid_scope: None,
+            strategy_override: None,
+            enabled: true,
+            event_buffer: 1024,
+        }
     }
 }
 
@@ -97,9 +109,13 @@ pub enum EngineState {
     /// Turned off by the user (handles closed).
     Disabled,
     /// Paused automatically (anti-cheat guard).
-    Paused { reason: String },
+    Paused {
+        reason: String,
+    },
     /// Fatal error; handles closed.
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     Stopped,
 }
 
@@ -176,8 +192,7 @@ pub enum EventKind {
 /// Handle to a running engine. Cheap to clone; all methods are thread-safe.
 #[derive(Clone)]
 pub struct Engine {
-    // implementation-defined: Arc<Inner>
-    _inner: Arc<()>,
+    inner: Arc<runtime::Inner>,
 }
 
 impl Engine {
@@ -186,58 +201,57 @@ impl Engine {
     /// policy, loads plugins, validates the filters, opens handles (when
     /// `enabled`) and spawns the threads.
     pub fn start(opts: EngineOptions) -> Result<Engine, EngineError> {
-        let _ = opts;
-        todo!("fastdpi-engine: Engine::start")
+        runtime::Inner::start(opts).map(|inner| Engine { inner })
     }
 
     pub fn status(&self) -> EngineStatus {
-        todo!("fastdpi-engine: Engine::status")
+        self.inner.status()
     }
 
     pub fn is_enabled(&self) -> bool {
-        todo!("fastdpi-engine: Engine::is_enabled")
+        self.inner.is_enabled()
     }
 
     /// Instant on/off (see crate docs). Idempotent.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), EngineError> {
-        let _ = enabled;
-        todo!("fastdpi-engine: Engine::set_enabled")
+        self.inner.set_enabled(enabled)
     }
 
-    /// Switches to another profile without dropping traffic.
+    /// Switches to another profile without dropping traffic. Plugins are
+    /// loaded again from disk.
     pub fn reload(&self, profile: Profile) -> Result<(), EngineError> {
-        let _ = profile;
-        todo!("fastdpi-engine: Engine::reload")
+        self.inner.reload(profile)
     }
 
     /// Forces a strategy for in-scope TLS/HTTP (tuner); None clears it.
     pub fn set_strategy_override(&self, strategy: Option<&str>) -> Result<(), EngineError> {
-        let _ = strategy;
-        todo!("fastdpi-engine: Engine::set_strategy_override")
+        self.inner.set_strategy_override(strategy)
     }
 
     /// New event subscriber (bounded, lossy: slow consumers miss events).
     pub fn subscribe(&self) -> crossbeam_channel::Receiver<EngineEvent> {
-        todo!("fastdpi-engine: Engine::subscribe")
+        self.inner.subscribe()
     }
 
     pub fn learned(&self) -> Vec<LearnedEntry> {
-        todo!("fastdpi-engine: Engine::learned")
+        self.inner.policy().learned()
     }
 
     pub fn forget(&self, host: Option<&str>) -> usize {
-        let _ = host;
-        todo!("fastdpi-engine: Engine::forget")
+        self.inner.policy().forget(host)
     }
 
     /// Disables the engine and stops the WinDivert driver service.
     pub fn unload_driver(&self) -> Result<bool, EngineError> {
-        todo!("fastdpi-engine: Engine::unload_driver")
+        self.inner.unload_driver()
     }
 
     /// Stops all threads, closes handles, saves learned state. Idempotent;
     /// other clones observe `EngineState::Stopped`.
     pub fn shutdown(&self) -> Result<(), EngineError> {
-        todo!("fastdpi-engine: Engine::shutdown")
+        self.inner.shutdown()
     }
 }
+
+#[cfg(test)]
+mod tests;
