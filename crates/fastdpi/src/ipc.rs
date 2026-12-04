@@ -185,6 +185,10 @@ mod tests {
             last_success: Some(1_700_000_000),
             last_failure: None,
             updated: 1_700_000_000,
+            strategy: Some(fastdpi_policy::LearnedStrategy {
+                chain: fastdpi_policy::RuleKind::Tls,
+                text: "fake(ttl=auto) disorder(2)".into(),
+            }),
         }
     }
 

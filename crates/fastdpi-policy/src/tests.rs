@@ -109,6 +109,10 @@ fn strategy_of(d: &Decision) -> String {
     }
 }
 
+fn tls_strategy(text: &str) -> LearnedStrategy {
+    LearnedStrategy { chain: RuleKind::Tls, text: text.into() }
+}
+
 fn pass_reason(d: &Decision) -> PassReason {
     match d {
         Decision::Pass(r) => *r,
@@ -375,6 +379,7 @@ fn levels_decay_and_one_failure_goes_straight_back() {
     assert_eq!(policy.take_decay_events(), [DecayEvent::Deescalated { host: "discord.com".into(), from: 2, to: 1 }]);
     assert!(policy.take_decay_events().is_empty(), "handed out once");
     assert_eq!(policy.stats().deescalations, 1);
+    assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("disorder(1)")), "the lower level's strategy");
     let d = succeeding_connection(&policy, 20, "discord.com", t + MINUTES);
     assert_eq!((level_of(&d), strategy_of(&d).as_str()), (Some(1), "disorder(1)"));
 
@@ -1313,6 +1318,7 @@ fn a_host_whose_whole_chain_fails_starts_over_ever_more_slowly() {
     let out = two_failures(&policy, 8, host, t + 40 * SECOND);
     assert_eq!(escalations(&out), [(2, 0)]);
     assert_eq!((policy.learned()[0].level, restarts()), (0, 1));
+    assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("split(1)")));
     let d = policy.decide(&meta(flow(10, "203.0.113.5:443"), 1, t + 46 * SECOND), &tls(host));
     assert_eq!(strategy_of(&d), "split(1)");
     // Decay keeps the entry at level 0: it remembers the restart.
@@ -1376,6 +1382,7 @@ fn learned(host: &str, level: usize) -> LearnedEntry {
         last_success: Some(1),
         last_failure: None,
         updated: 1,
+        strategy: None,
     }
 }
 
@@ -1403,4 +1410,114 @@ fn a_shorter_http_chain_never_restarts_the_tls_level_above_it() {
     store.upsert(learned("discord.com", 7));
     let policy = policy_with_store(base_profile(), store);
     assert_eq!(escalations(&two_failures(&policy, 1, "discord.com", t)), [(2, 0)]);
+}
+
+#[test]
+fn escalating_records_the_strategy_of_the_level() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    two_failures(&policy, 1, "discord.com", t);
+    assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("disorder(1)")));
+    two_failures(&policy, 3, "discord.com", t + 10 * SECOND);
+    assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("fake disorder(2)")));
+
+    // HTTP levels name the HTTP chain.
+    let mut p = base_profile();
+    p.http.fallback = vec!["hostcase split(2)".into()];
+    let policy = policy_with(p);
+    for (i, port) in [1u16, 2].into_iter().enumerate() {
+        let f = flow(port, "203.0.113.5:80");
+        policy.decide(&meta(f, 1, t + SECOND * i as u32), &http("discord.com"));
+        policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, t + SECOND * i as u32);
+    }
+    let pin = LearnedStrategy { chain: RuleKind::Http, text: "hostcase split(2)".into() };
+    assert_eq!(policy.learned()[0].strategy, Some(pin));
+}
+
+fn level_and_strategy(policy: &Policy, port: u16, host: &str) -> (Option<usize>, String) {
+    let d = policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, Instant::now()), &tls(host));
+    (level_of(&d), strategy_of(&d))
+}
+
+/// A learned entry with the strategy its level stands for.
+fn pinned(host: &str, level: usize, strategy: LearnedStrategy) -> LearnedEntry {
+    LearnedEntry { strategy: Some(strategy), ..learned(host, level) }
+}
+
+#[test]
+fn learned_levels_follow_their_strategy_when_the_chain_changes() {
+    let mut store = LearnedStore::in_memory("default");
+    store.upsert(pinned("discord.com", 1, tls_strategy("disorder(1)")));
+    store.upsert(pinned("blocked.test", 2, tls_strategy("fake disorder(2)")));
+    // From before levels kept their strategy: a bare position.
+    store.upsert(learned("old.blocked.test", 2));
+    let compiled = CompiledProfile::compile(&base_profile(), &paths()).unwrap();
+    let policy = Policy::new(compiled, store, PolicyOptions::default());
+    assert_eq!(level_and_strategy(&policy, 1, "discord.com"), (Some(1), "disorder(1)".into()));
+
+    // The chain is reordered: each level follows its strategy.
+    let mut p = base_profile();
+    p.tls.fallback = vec!["fake disorder(2)".into(), "disorder(1)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(level_and_strategy(&policy, 2, "discord.com"), (Some(2), "disorder(1)".into()));
+    assert_eq!(level_and_strategy(&policy, 3, "blocked.test"), (Some(1), "fake disorder(2)".into()));
+    assert_eq!(level_and_strategy(&policy, 4, "old.blocked.test"), (Some(2), "disorder(1)".into()), "as before");
+    assert!(policy.save_learned().is_ok());
+
+    // A strategy that left the chain: back to level 0.
+    p.tls.fallback = vec!["disorder(1)".into(), "disorder(3)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(level_and_strategy(&policy, 5, "discord.com"), (Some(1), "disorder(1)".into()));
+    assert_eq!(level_and_strategy(&policy, 6, "blocked.test"), (Some(0), "split(1)".into()));
+    let entry = policy.learned().into_iter().find(|e| e.host == "blocked.test").unwrap();
+    assert_eq!(entry.strategy, Some(tls_strategy("split(1)")));
+    // Cosmetic edits do not move anything: strategies compare as fastdpi
+    // writes them.
+    p.tls.fallback = vec!["disorder( 1 )".into(), "disorder(3)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(level_and_strategy(&policy, 7, "discord.com"), (Some(1), "disorder(1)".into()));
+}
+
+#[test]
+fn levels_follow_their_strategy_when_the_engine_starts() {
+    // The turkey chains were reordered (December 2026): a host learned at
+    // the low-TTL fake, then level 0, finds it at level 1 now.
+    let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();
+    let ttl = displayed(&turkey.tls.fallback[0]);
+    let mut store = LearnedStore::in_memory("turkey");
+    store.upsert(pinned("www.wattpad.com", 0, tls_strategy(&ttl)));
+    let compiled = CompiledProfile::compile(&turkey, &paths()).unwrap();
+    let policy = Policy::new(compiled, store, PolicyOptions::default());
+    assert_eq!(level_and_strategy(&policy, 1, "www.wattpad.com"), (Some(1), ttl));
+}
+
+fn displayed(spec: &StrategySpec) -> String {
+    spec.parse().unwrap().to_string()
+}
+
+#[test]
+fn http_levels_follow_the_http_chain() {
+    let mut p = base_profile();
+    p.http.strategy = "split(2)".into();
+    p.http.fallback = vec!["hostcase split(2)".into(), "disorder(1)".into()];
+    let mut store = LearnedStore::in_memory("default");
+    let pin = LearnedStrategy { chain: RuleKind::Http, text: "hostcase split(2)".into() };
+    store.upsert(pinned("discord.com", 1, pin));
+    let policy = policy_with_store(p.clone(), store);
+    // Only the HTTP chain has it; the TLS chain would have reset the level.
+    p.http.fallback = vec!["disorder(1)".into(), "hostcase split(2)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(policy.learned()[0].level, 2);
+    let d = policy.decide(&meta(flow(1, "203.0.113.5:80"), 1, Instant::now()), &http("discord.com"));
+    assert_eq!(strategy_of(&d), "hostcase split(2)");
+}
+
+#[test]
+fn a_success_teaches_an_old_entry_its_strategy() {
+    let mut store = LearnedStore::in_memory("default");
+    store.upsert(learned("discord.com", 1));
+    let policy = policy_with_store(base_profile(), store);
+    let now = Instant::now();
+    succeeding_connection(&policy, 1, "discord.com", now);
+    assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("disorder(1)")));
 }

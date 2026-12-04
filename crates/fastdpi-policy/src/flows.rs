@@ -4,15 +4,27 @@ use fastdpi_desync::{FakeHello, Strategy};
 use fastdpi_packet::FlowKey;
 use fastdpi_proto::Protocol;
 use fastdpi_proto::tls::SessionId;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Which chain a flow's level indexes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RuleKind {
+/// Which chain a level indexes: a rule's (or the profile's) `tls` or
+/// `http` chain. Serialized as `"tls"` and `"http"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleKind {
     Tls,
     Http,
+}
+
+impl RuleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleKind::Tls => "tls",
+            RuleKind::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

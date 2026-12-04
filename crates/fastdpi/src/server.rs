@@ -487,6 +487,7 @@ pub mod tests {
                 last_success: Some(1),
                 last_failure: None,
                 updated: 1,
+                strategy: None,
             };
             Arc::new(FakeBackend {
                 enabled: AtomicBool::new(true),

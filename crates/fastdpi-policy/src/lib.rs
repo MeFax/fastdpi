@@ -48,7 +48,9 @@
 //! that keeps failing. A non-targeted host that fails while
 //! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
 //! and stalls alone never auto-list a host. Successes reset the failure
-//! counter. Learned state persists in a [`LearnedStore`].
+//! counter. Learned state persists in a [`LearnedStore`], each level with
+//! the strategy it stands for: when a profile's chain is reordered or
+//! edited, a level follows its strategy (see [`Policy::swap_profile`]).
 //!
 //! Learning decays ([`decay`]): a quiet period with successes lowers a level
 //! by one (a failure right after returns to it at once), auto-listed hosts
@@ -66,7 +68,7 @@ use fastdpi_hostlist::{HostFilter, HostList};
 use fastdpi_packet::FlowKey;
 use fastdpi_proto::tls::SessionId;
 use fastdpi_proto::{L7, Protocol};
-use flows::{Confirm, FlowState, FlowTable, MAX_FAKES, RuleKind};
+use flows::{Confirm, FlowState, FlowTable, MAX_FAKES};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -89,8 +91,9 @@ pub mod rules;
 
 pub use decay::{DecayEvent, DecayRules, DecayState};
 pub use filter::KernelFilters;
+pub use flows::RuleKind;
 pub use ipset::IpSet;
-pub use learned::{LearnedEntry, LearnedStore};
+pub use learned::{LearnedEntry, LearnedStore, LearnedStrategy};
 
 /// Errors from compiling a profile or persisting state.
 #[derive(Debug, thiserror::Error)]
@@ -552,9 +555,12 @@ fn strategy_decision(strategy: Arc<Strategy>, level: usize, host: Option<Arc<str
 }
 
 impl Policy {
+    /// Learned levels follow their strategies into `profile`'s chains, as
+    /// in [`Policy::swap_profile`].
     pub fn new(profile: CompiledProfile, learned: LearnedStore, options: PolicyOptions) -> Policy {
         let mut learned = learned;
         learned.switch_profile(profile.name());
+        rebase(&profile, &mut learned, unix_now());
         Policy {
             profile: ArcSwap::from_pointee(profile),
             flows: Mutex::new(FlowTable::new(options.max_flows)),
@@ -588,9 +594,14 @@ impl Policy {
     }
 
     /// Atomically replaces the profile. Tracked flows are kept; learned
-    /// state is switched to the new profile's namespace. The chains may have
-    /// changed, so failures of flows already in flight no longer count: they
-    /// tested the old chains.
+    /// state is switched to the new profile's namespace.
+    ///
+    /// The chains may have changed (a reordered or edited profile), so every
+    /// learned level follows the strategy it stands for: it stays when the
+    /// chain still has that strategy at that level, moves with it when it
+    /// moved, and starts again at level 0 when it is gone. Entries written
+    /// before levels kept their strategy stay as they are. Failures of flows
+    /// already in flight no longer count: they tested the old chains.
     pub fn swap_profile(&self, profile: CompiledProfile) {
         let name = profile.name().to_string();
         let mut learning = self.learning.lock();
@@ -598,6 +609,7 @@ impl Policy {
         if learning.store.profile() != name {
             learning.store.switch_profile(&name);
         }
+        rebase(&self.profile.load(), &mut learning.store, self.unix_now());
         learning.windows.clear();
         learning.all_changed();
     }
@@ -850,6 +862,15 @@ impl Policy {
                 DecayEvent::Deescalated { host, from, to } => {
                     self.deescalations.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(host = %host, from, to, "quiet period without failures: level lowered");
+                    // The lower level stands for the strategy there now.
+                    if let Some(mut entry) = learning.store.get(host).cloned()
+                        && let Some(chain) = entry.strategy.as_ref().map(|s| s.chain)
+                    {
+                        let strategy = profile.learned_chain(chain, host).and_then(|c| c.get(*to));
+                        entry.strategy = strategy.map(|s| LearnedStrategy::new(chain, s));
+                        let decay = learning.store.decay(host).copied().unwrap_or_default();
+                        learning.store.upsert_with(entry, decay);
+                    }
                 }
                 DecayEvent::Unlisted { host } => {
                     self.unlisted.fetch_add(1, Ordering::Relaxed);
@@ -1195,6 +1216,7 @@ impl Policy {
             return Vec::new();
         }
         self.successes.fetch_add(1, Ordering::Relaxed);
+        let fresh = state.epoch == learning.epoch_of(host);
         if let Some(mut entry) = learning.store.get(host).cloned() {
             let mut decay = learning.store.decay(host).copied().unwrap_or_default();
             let now = self.unix_now();
@@ -1208,6 +1230,15 @@ impl Policy {
                 decay.streak = decay.streak.saturating_add(1);
                 // Something works: the next climb need not be slower.
                 decay.restarts = 0;
+            }
+            // An entry written before levels kept their strategy learns it
+            // from a connection that started at its level.
+            if entry.strategy.is_none()
+                && fresh
+                && state.level == Some(entry.level)
+                && let Some(strategy) = &state.strategy
+            {
+                entry.strategy = Some(LearnedStrategy::new(state.rule, strategy));
             }
             learning.store.upsert_with(entry, decay);
         }
@@ -1266,7 +1297,9 @@ impl Policy {
             return outcomes;
         }
 
-        let chain_len = profile.chain_for(state.rule, host).len().max(1);
+        let chain = profile.chain_for(state.rule, host);
+        let chain_len = chain.len().max(1);
+        let pin = |level: usize| chain.get(level).map(|s| LearnedStrategy::new(state.rule, s));
         let entry = learning.store.get(host).cloned();
         let mut decay = learning.store.decay(host).copied().unwrap_or_default();
         let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
@@ -1282,6 +1315,7 @@ impl Policy {
             learning.windows.remove(host);
             learning.level_changed(host, now, true);
             entry.level = to;
+            entry.strategy = pin(to);
             entry.failures = 0;
             entry.last_failure = Some(unix);
             entry.updated = unix;
@@ -1337,6 +1371,7 @@ impl Policy {
                         last_success: entry.as_ref().and_then(|e| e.last_success),
                         last_failure: Some(unix),
                         updated: unix,
+                        strategy: entry.as_ref().and_then(|e| e.strategy.clone()),
                     },
                     decay,
                 );
@@ -1371,6 +1406,7 @@ impl Policy {
             last_success: None,
             last_failure: None,
             updated: unix,
+            strategy: None,
         });
         entry.failures = count;
         entry.last_failure = Some(unix);
@@ -1381,6 +1417,7 @@ impl Policy {
             learning.windows.remove(host);
             learning.level_changed(host, now, true);
             entry.level = to;
+            entry.strategy = pin(to);
             entry.failures = 0;
             decay.proven = None;
             decay.restart(unix);
@@ -1398,6 +1435,44 @@ impl Policy {
         learning.store.upsert_with(entry, decay);
         outcomes
     }
+}
+
+/// Moves every learned level to where its strategy is in `profile`'s
+/// chains: it stays when the chain still has the strategy at that level,
+/// follows it when it moved, and starts again at level 0 when it is gone.
+/// A moved or reset level forgets its proven level, which indexed the old
+/// chain. Entries without a strategy (written before levels kept one) and
+/// entries of rules the profile does not have are left alone.
+fn rebase(profile: &CompiledProfile, store: &mut LearnedStore, unix: u64) {
+    // Chains as text, by rule label and kind.
+    let mut texts: HashMap<(Option<String>, RuleKind), Vec<String>> = HashMap::new();
+    store.update_each(|entry, decay| {
+        let Some(pin) = entry.strategy.clone() else { return false };
+        let Some(chain) = profile.learned_chain(pin.chain, &entry.host) else { return false };
+        let label = rules::rule_of(&entry.host).map(str::to_string);
+        let texts = texts.entry((label, pin.chain)).or_insert_with(|| chain.iter().map(ToString::to_string).collect());
+        if texts.get(entry.level) == Some(&pin.text) {
+            return false;
+        }
+        let (host, from) = (entry.host.as_str(), entry.level);
+        match texts.iter().position(|t| *t == pin.text) {
+            Some(to) => {
+                tracing::info!(host, from, to, strategy = %pin.text, "the learned strategy moved in its chain: the level follows it");
+                entry.level = to;
+            }
+            None => {
+                tracing::info!(host, from, strategy = %pin.text, "the learned strategy left its chain: back to level 0");
+                entry.level = 0;
+                entry.strategy = chain.first().map(|s| LearnedStrategy::new(pin.chain, s));
+                decay.restart(unix);
+                decay.restarts = 0;
+            }
+        }
+        decay.proven = None;
+        entry.failures = 0;
+        entry.updated = unix;
+        true
+    });
 }
 
 /// Convenience: compile + learned store from disk in one call.

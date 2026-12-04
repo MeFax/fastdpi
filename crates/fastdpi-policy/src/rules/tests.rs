@@ -235,6 +235,7 @@ fn old_learned_entries_keep_working() {
         last_success: Some(1),
         last_failure: None,
         updated: 1,
+        strategy: None,
     };
     learned.upsert(entry("blocked.test", 2));
     learned.upsert(entry("discord.com", 2));
@@ -386,4 +387,31 @@ fn turkey_routes_discord_and_roblox_to_their_rules() {
     assert_eq!(strategy("gateway.discord.gg"), primary(0));
     assert_eq!(strategy("www.roblox.com"), primary(1));
     assert_eq!(strategy("www.wattpad.com"), turkey.tls.strategy.parse().unwrap().to_string());
+}
+
+#[test]
+fn rule_levels_follow_their_strategy_in_the_rule_chain() {
+    let pin = |text: &str| Some(crate::LearnedStrategy { chain: RuleKind::Tls, text: text.into() });
+    let entry = |key: &str, level, strategy| LearnedEntry {
+        host: key.into(),
+        level,
+        auto_listed: false,
+        successes: 1,
+        failures: 0,
+        last_success: Some(1),
+        last_failure: None,
+        updated: 1,
+        strategy,
+    };
+    let mut learned = LearnedStore::in_memory("rules-test");
+    learned.upsert(entry("discord.com#discord", 1, pin("disorder(1, midsld)")));
+    // A rule this profile does not have: nothing to follow, left alone.
+    learned.upsert(entry("x.test#gone", 1, pin("nowhere(1)")));
+    let mut p = profile();
+    p.rules[0].tls = chain("disorder(1, midsld)", &["split(2)"]);
+    let policy = policy_with(p, learned);
+    assert_eq!(level_of(&policy, "discord.com#discord"), Some(0));
+    let d = decide_tls(&policy, 1000, "203.0.113.5:443", "discord.com", Instant::now());
+    assert_eq!(desync(&d), ("disorder(1, midsld)".into(), 0));
+    assert_eq!(level_of(&policy, "x.test#gone"), Some(1));
 }

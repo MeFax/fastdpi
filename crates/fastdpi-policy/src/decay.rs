@@ -222,6 +222,7 @@ mod tests {
             last_success: Some(T0),
             last_failure: Some(T0),
             updated: T0,
+            strategy: None,
         }
     }
 

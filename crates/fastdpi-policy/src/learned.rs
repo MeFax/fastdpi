@@ -7,21 +7,28 @@
 //! { "version": 1,
 //!   "profiles": {
 //!     "turkey": {
-//!       "discord.com": { "level": 1, "auto_listed": false, "successes": 12,
-//!                        "failures": 0, "last_success": 1764300000,
-//!                        "last_failure": 1764200000, "updated": 1764300000,
-//!                        "since": 1764250000, "streak": 4, "proven": 2,
-//!                        "was_listed": false, "backoff": 1, "restarts": 1 }
+//!       "blocked.example": { "level": 1, "auto_listed": false, "successes": 12,
+//!                            "failures": 0, "last_success": 1764300000,
+//!                            "last_failure": 1764200000, "updated": 1764300000,
+//!                            "strategy": { "chain": "tls",
+//!                                          "text": "fake(ttl=auto) disorder(2)" },
+//!                            "since": 1764250000, "streak": 4, "proven": 2,
+//!                            "was_listed": false, "backoff": 1, "restarts": 1 }
 //!     } } }
 //! ```
 //!
-//! `since`, `streak`, `proven`, `was_listed`, `backoff` and `restarts` are
-//! the [`DecayState`] (see [`crate::decay`]). They are optional: files
-//! written before they existed load with defaults, and older readers ignore
-//! them.
+//! `strategy` is what the level stood for when it was set: the chain it
+//! indexes and the strategy there, as fastdpi writes it. When a profile's
+//! chain is reordered or edited the level follows its strategy to its new
+//! place, or starts again at 0 when the strategy is gone (see
+//! [`crate::Policy::swap_profile`]). `since`, `streak`, `proven`,
+//! `was_listed`, `backoff` and `restarts` are the [`DecayState`] (see
+//! [`crate::decay`]). All of them are optional: files written before they
+//! existed load with defaults (an entry without `strategy` keeps its bare
+//! level), and older readers ignore them.
 
-use crate::PolicyError;
 use crate::decay::{self, DecayEvent, DecayRules, DecayState};
+use crate::{PolicyError, RuleKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -43,6 +50,27 @@ pub struct LearnedEntry {
     pub last_success: Option<u64>,
     pub last_failure: Option<u64>,
     pub updated: u64,
+    /// The strategy `level` selected when it was set. None for entries
+    /// written before fastdpi kept it, until a connection at their level
+    /// succeeds or the level changes.
+    #[serde(default)]
+    pub strategy: Option<LearnedStrategy>,
+}
+
+/// What a learned level stands for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LearnedStrategy {
+    /// The chain the level indexes: the rule's (or the profile's) `tls` or
+    /// `http` one.
+    pub chain: RuleKind,
+    /// The strategy at that level, as fastdpi writes it.
+    pub text: String,
+}
+
+impl LearnedStrategy {
+    pub fn new(chain: RuleKind, strategy: &fastdpi_desync::Strategy) -> Self {
+        Self { chain, text: strategy.to_string() }
+    }
 }
 
 /// On-disk form of an entry: the host is the map key.
@@ -61,6 +89,8 @@ struct StoredEntry {
     last_failure: Option<u64>,
     #[serde(default)]
     updated: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strategy: Option<LearnedStrategy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since: Option<u64>,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -91,6 +121,7 @@ impl StoredEntry {
                 last_success: self.last_success,
                 last_failure: self.last_failure,
                 updated: self.updated,
+                strategy: self.strategy,
             },
             decay: DecayState {
                 since: self.since,
@@ -113,6 +144,7 @@ impl StoredEntry {
             last_success: e.last_success,
             last_failure: e.last_failure,
             updated: e.updated,
+            strategy: e.strategy.clone(),
             since: d.since,
             streak: d.streak,
             proven: d.proven,
@@ -241,6 +273,14 @@ impl LearnedStore {
         }
         events.sort_by(|a, b| a.host().cmp(b.host()));
         events
+    }
+
+    /// Lets `change` edit every entry with its decay state; it returns
+    /// whether it changed anything (which marks the store dirty).
+    pub fn update_each(&mut self, mut change: impl FnMut(&mut LearnedEntry, &mut DecayState) -> bool) {
+        for record in self.entries.values_mut() {
+            self.dirty |= change(&mut record.entry, &mut record.decay);
+        }
     }
 
     pub fn remove(&mut self, host: &str) -> bool {
@@ -384,6 +424,7 @@ mod tests {
             last_success: Some(10),
             last_failure: None,
             updated: 10,
+            strategy: None,
         }
     }
 
@@ -488,6 +529,39 @@ mod tests {
         assert_eq!(store.decay("b.com"), Some(&DecayState::default()));
         assert_eq!(store.detailed().iter().map(|(e, _)| e.host.as_str()).collect::<Vec<_>>(), ["a.com", "b.com"]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn strategies_round_trip() {
+        let path = temp_file("strategy");
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        let strategy = LearnedStrategy { chain: RuleKind::Http, text: "hostcase split(2)".into() };
+        store.upsert(LearnedEntry { strategy: Some(strategy.clone()), ..entry("a.com", 1) });
+        store.upsert(entry("b.com", 1));
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"chain\": \"http\"") && text.contains("\"text\": \"hostcase split(2)\""), "{text}");
+        assert_eq!(text.matches("\"strategy\"").count(), 1, "none written for b.com: {text}");
+        let store = LearnedStore::load(&path, "default").unwrap();
+        assert_eq!(store.get("a.com").unwrap().strategy, Some(strategy));
+        assert_eq!(store.get("b.com").unwrap().strategy, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn update_each_marks_dirty_only_on_change() {
+        let mut store = LearnedStore::in_memory("p");
+        store.upsert(entry("a.com", 1));
+        store.upsert(entry("b.com", 2));
+        store.save().unwrap();
+        store.update_each(|_, _| false);
+        assert!(!store.is_dirty());
+        store.update_each(|e, _| {
+            e.level += 1;
+            e.host == "a.com"
+        });
+        assert!(store.is_dirty());
+        assert_eq!(store.entries().iter().map(|e| e.level).collect::<Vec<_>>(), [2, 3]);
     }
 
     #[test]

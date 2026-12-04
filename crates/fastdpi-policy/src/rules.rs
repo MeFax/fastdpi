@@ -232,6 +232,18 @@ impl CompiledProfile {
         self.chain_for(RuleKind::Tls, key).len().max(self.chain_for(RuleKind::Http, key).len())
     }
 
+    /// Like [`CompiledProfile::chain_for`], but None when the key names a
+    /// rule this profile does not have: its levels index nothing here.
+    pub(crate) fn learned_chain(&self, kind: RuleKind, key: &str) -> Option<&[Arc<Strategy>]> {
+        match rule_of(key) {
+            Some(label) => {
+                let rule = self.rules.get(label)?;
+                Some(rule.chain(kind).unwrap_or(&self.rule(kind).chain))
+            }
+            None => Some(&self.rule(kind).chain),
+        }
+    }
+
     /// QUIC action and desync strategy for a connection under `rule`.
     pub(crate) fn quic_for(&self, rule: Option<&CompiledHostRule>) -> (QuicAction, Arc<Strategy>) {
         let action = rule.and_then(|r| r.quic_action).unwrap_or(self.profile.quic.action);

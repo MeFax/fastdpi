@@ -205,6 +205,7 @@ mod tests {
             last_success: Some(1),
             last_failure: None,
             updated: 1,
+            strategy: None,
         }
     }
 
@@ -280,6 +281,7 @@ mod tests {
                 last_success: Some(1),
                 last_failure: None,
                 updated: 1,
+                strategy: None,
             });
         }
         store.save().unwrap();
