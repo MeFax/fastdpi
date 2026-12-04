@@ -326,3 +326,15 @@ fn compile_errors_name_the_rule_field() {
     p.rules[0].lists.push("no-such-list-file".into());
     assert!(matches!(CompiledProfile::compile(&p, &paths()), Err(PolicyError::HostList { .. })));
 }
+
+#[test]
+fn turkey_routes_discord_and_roblox_to_their_rules() {
+    let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();
+    let policy = policy_with(turkey.clone(), LearnedStore::in_memory("turkey"));
+    let now = Instant::now();
+    let strategy = |host: &str| desync(&decide_tls(&policy, 1000, "203.0.113.5:443", host, now)).0;
+    let primary = |i: usize| turkey.rules[i].tls.as_ref().unwrap().strategy.parse().unwrap().to_string();
+    assert_eq!(strategy("gateway.discord.gg"), primary(0));
+    assert_eq!(strategy("www.roblox.com"), primary(1));
+    assert_eq!(strategy("www.wattpad.com"), turkey.tls.strategy.parse().unwrap().to_string());
+}

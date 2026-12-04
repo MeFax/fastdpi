@@ -8,7 +8,8 @@
 //!   targets, DNS off, auto on, anti-cheat pause on.
 //! * `turkey`     – tuned for Turkish ISPs: DNS redirect to 77.88.8.8:1253,
 //!   `tr-blocked` + `discord` + `roblox` lists, Turkish-proven chain
-//!   (GoodbyeDPI `-5`/`-9` equivalents first).
+//!   (GoodbyeDPI `-5`/`-9` equivalents first), and `[[rules]]` that give
+//!   Discord and Roblox chains of their own.
 //! * `discord`    – apps scope (Discord*.exe + browsers), discord list,
 //!   voice enabled.
 //! * `browsers`   – apps scope limited to common browsers, all targets with

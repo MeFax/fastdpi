@@ -1,7 +1,8 @@
 # Built-in profile "turkey": tuned for Turkish ISPs (Turk Telekom,
 # Superonline, Vodafone, TurkNet, ...). They combine DNS hijacking with
 # SNI-based DPI, so DNS is sent to a resolver on a non-standard port and the
-# TLS chain starts with the GoodbyeDPI modes known to work there.
+# TLS chain starts with the GoodbyeDPI modes known to work there. Discord
+# and Roblox have chains of their own (see [[rules]] below).
 
 name = "turkey"
 description = "Turkish ISPs: DNS redirect plus GoodbyeDPI -5/-9 style strategies"
@@ -36,3 +37,34 @@ upstream-v6 = "[2a02:6b8::feed:ff]:1253"
 # Hijacked DNS answers point at the ISP's block page, so the connection never
 # reaches a DPI that auto mode could detect: redirect every query.
 only-targets = false
+
+# Discord and Roblox get chains of their own, checked before the profile-level
+# [tls] above. Auto mode learns their levels apart from the rest of
+# tr-blocked (shown as "discord.com#discord" in `fastdpi learned`), so one
+# service escalating does not drag the other sites up with it. Their chains
+# start with zapret-style cuts inside the registered name (midsld) and keep
+# the GoodbyeDPI modes as fallbacks. HTTP and QUIC come from the profile.
+# Both lists stay in [targets] too: removing these rules in a profile that
+# extends this one (`rules = []`) leaves the services on the [tls] chain.
+
+[[rules]]
+name = "discord"
+lists = ["discord"]
+tls.strategy = "fake(fooling=badseq) disorder(1, midsld)"
+tls.fallback = [
+    "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)",
+]
+
+[[rules]]
+name = "roblox"
+lists = ["roblox"]
+tls.strategy = "fake(ttl=auto) disorder(1, midsld)"
+tls.fallback = [
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, repeat=3) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
+]

@@ -193,3 +193,23 @@ fn rules_inherit_as_a_whole() {
     let replaced = store.load("replaces").unwrap().rules;
     assert_eq!(replaced.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["mine"]);
 }
+
+#[test]
+fn turkey_gives_discord_and_roblox_their_own_chains() {
+    let root = TempRoot::new("turkey");
+    let turkey = root.store().load("turkey").unwrap();
+    assert_eq!(turkey.validate().unwrap(), Vec::<String>::new());
+    let names: Vec<&str> = turkey.rules.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, ["discord", "roblox"]);
+    for rule in &turkey.rules {
+        assert_eq!(rule.lists, [rule.name.clone()]);
+        let tls = rule.tls.as_ref().unwrap();
+        assert!(tls.strategy.as_str().contains("midsld"), "{}", tls.strategy.as_str());
+        assert!(tls.fallback.len() >= 3);
+        assert_ne!(tls.strategy, turkey.tls.strategy);
+        assert!(rule.http.is_none() && rule.quic.is_none(), "HTTP and QUIC come from the profile");
+    }
+    // The top-level keys are unchanged.
+    assert_eq!(turkey.targets.lists, ["tr-blocked", "discord", "roblox"]);
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto) disorder(2)");
+}
