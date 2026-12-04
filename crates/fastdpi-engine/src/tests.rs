@@ -515,6 +515,55 @@ fn retransmitted_first_segment_is_completed_from_memory() {
 }
 
 #[test]
+fn cutoff_limits_which_flights_of_a_connection_are_desynced() {
+    // The first flight is data packets 1 and 2; its retransmission is 3.
+    for (cutoff, again) in [("cutoff(d3)", false), ("cutoff(d4)", true), ("cutoff(s2000)", true)] {
+        let pipeline = pipeline_with(youtube(&format!("fake(fooling=badseq) disorder(1, midsni) {cutoff}")), None);
+        let now = Instant::now();
+        let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+        assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+        assert!(matches!(run(&pipeline, &segs[1], now), Action::Emit { .. }), "{cutoff}: the first flight");
+        let later = now + Duration::from_secs(1);
+        let packets = sends(run(&pipeline, &segs[0], later), &segs[0]);
+        if again {
+            assert!(packets.len() > 1, "{cutoff}: the retransmission is desynced again");
+        } else {
+            assert_eq!(packets, [segs[0].clone()], "{cutoff}: past the cutoff, unchanged");
+        }
+        assert_eq!(pipeline.counters.snapshot().desynced, 1 + u64::from(again), "{cutoff}");
+    }
+}
+
+#[test]
+fn cutoff_counts_requests_on_a_kept_alive_connection() {
+    let mut p = profile();
+    p.targets.domains = vec!["blocked.test".into()];
+    let request = b"GET /a HTTP/1.1
+Host: blocked.test
+
+"
+    .to_vec();
+    let len = request.len() as u32;
+    for (strategy, desynced) in [
+        ("split(host+1) cutoff(d2)", [true, false, false]),
+        ("split(host+1) cutoff(s60)", [true, true, false]),
+        ("split(host+1)", [true, true, true]),
+    ] {
+        let mut profile = p.clone();
+        profile.http.strategy = strategy.into();
+        let pipeline = pipeline_with(profile, None);
+        let now = Instant::now();
+        for (i, expected) in desynced.into_iter().enumerate() {
+            // Three 39-byte requests in a row: at bytes 1, 40 and 79.
+            let seq = 7000 + i as u32 * len;
+            let packet = &segments(&request, &[], seq, "203.0.113.9:80")[0];
+            let action = run(&pipeline, packet, now);
+            assert_eq!(matches!(action, Action::Emit { .. }), expected, "{strategy}: request {}", i + 1);
+        }
+    }
+}
+
+#[test]
 fn finished_flows_are_cut_off() {
     let pipeline = pipeline_with(youtube("fake split(1)"), None);
     let now = Instant::now();

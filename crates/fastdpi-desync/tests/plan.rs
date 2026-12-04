@@ -1,6 +1,6 @@
 use fastdpi_desync::{
-    DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, Marker, Pos, Strategy, TtlSpec, Verdict, apply, auto_ttl,
-    effective_ttl, fake_payload, fake_ttl, plan_packet, presets, resolve_pos,
+    DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, FlowPosition, Marker, Pos, Strategy, TtlSpec, Verdict,
+    apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, plan_packet, presets, resolve_pos,
 };
 use fastdpi_packet::{Packet, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
@@ -36,7 +36,7 @@ fn tls_case() -> (Packet, L7) {
 }
 
 fn plan(strategy: &str, packet: &Packet, l7: &L7) -> Vec<Packet> {
-    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 99 };
+    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 99, ..DesyncContext::default() };
     match apply(&strategy.parse().unwrap(), packet, l7, &ctx) {
         Verdict::Replace(packets) => packets,
         other => panic!("{strategy}: expected Replace, got {other:?}"),
@@ -257,7 +257,7 @@ fn every_tls_preset_preserves_the_stream() {
     let (packet, l7) = tls_case();
     for hops in [None, Some(1), Some(2), Some(5), Some(12), Some(30)] {
         for strategy in presets::tls_candidates() {
-            let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 7 };
+            let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 7, ..DesyncContext::default() };
             let parts = match apply(&strategy, &packet, &l7, &ctx) {
                 Verdict::Replace(parts) => parts,
                 other => panic!("{strategy}: {other:?}"),
@@ -448,15 +448,19 @@ fn every_preset_plans_without_panicking() {
     for strategy in &all {
         for (packet, l7) in [(&tls_packet, &tls_l7), (&http_packet, &http_l7), (&tls_packet, &L7::Unknown)] {
             for seed in 0..4 {
-                let _ =
-                    apply(strategy, packet, l7, &DesyncContext { hops: Some(seed as u8 * 9), fallback_ttl: 5, seed });
+                let _ = apply(
+                    strategy,
+                    packet,
+                    l7,
+                    &DesyncContext { hops: Some(seed as u8 * 9), fallback_ttl: 5, seed, ..DesyncContext::default() },
+                );
             }
         }
     }
 }
 
 fn plan_with(strategy: &str, packet: &Packet, l7: &L7, hops: Option<u8>) -> Vec<Packet> {
-    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99 };
+    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99, ..DesyncContext::default() };
     match apply(&strategy.parse().unwrap(), packet, l7, &ctx) {
         Verdict::Replace(packets) => packets,
         other => panic!("{strategy}: expected Replace, got {other:?}"),
@@ -610,7 +614,7 @@ fn session_id_of(payload: &[u8]) -> tls::SessionId {
 }
 
 fn planned(strategy: &str, packet: &Packet, l7: &L7, hops: Option<u8>) -> (Vec<Packet>, Vec<FakeHello>) {
-    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99 };
+    let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99, ..DesyncContext::default() };
     let strategy: Strategy = strategy.parse().unwrap();
     let plan = plan_packet(&strategy, packet, l7, &ctx);
     assert_eq!(plan.verdict, apply(&strategy, packet, l7, &ctx), "apply is the verdict of plan_packet");
@@ -661,7 +665,7 @@ fn tls_fakes_get_a_fresh_session_id_and_are_reported() {
     assert_eq!(fakes, [FakeHello { session_id: tls::SessionId::new(&stream[44..76]).unwrap(), ttl_only: Some(8) }]);
 
     // A different seed, a different id: fakes differ across connections.
-    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 100 };
+    let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 100, ..DesyncContext::default() };
     let other = plan_packet(&"fake disorder(1)".parse().unwrap(), &packet, &l7, &ctx).fakes;
     assert_ne!(other[0].session_id, fake);
 }
@@ -696,4 +700,24 @@ fn fakes_the_echo_cannot_tell_apart_are_not_reported() {
     let request = http::build_request(HOST, "/");
     let http_l7 = L7::Http(http::parse_request(&request).unwrap());
     assert!(planned("fake disorder(1)", &tcp(&request), &http_l7, Some(12)).1.is_empty());
+}
+
+#[test]
+fn cutoff_passes_flights_past_the_limit() {
+    let (packet, l7) = tls_case();
+    let strategy: Strategy = "fake(fooling=badseq) split(1) cutoff(d2)".parse().unwrap();
+    let at = |data_packet, rel_seq| Some(FlowPosition { data_packet, rel_seq });
+    let ctx = |position| DesyncContext { hops: Some(12), position, ..DesyncContext::default() };
+    assert!(matches!(apply(&strategy, &packet, &l7, &ctx(at(1, 1))), Verdict::Replace(_)));
+    assert_eq!(apply(&strategy, &packet, &l7, &ctx(at(2, 1))), Verdict::Pass);
+    assert!(plan_packet(&strategy, &packet, &l7, &ctx(at(2, 1))).fakes.is_empty());
+    // Without a position (UDP) the cutoff does not limit anything.
+    assert!(matches!(apply(&strategy, &packet, &l7, &ctx(None)), Verdict::Replace(_)));
+
+    let strategy: Strategy = "split(1) cutoff(s600)".parse().unwrap();
+    assert!(matches!(apply(&strategy, &packet, &l7, &ctx(at(5, 599))), Verdict::Replace(_)));
+    assert_eq!(apply(&strategy, &packet, &l7, &ctx(at(1, 600))), Verdict::Pass);
+    // A cutoff alone changes nothing.
+    let alone: Strategy = "cutoff(d9)".parse().unwrap();
+    assert_eq!(apply(&alone, &packet, &l7, &ctx(at(1, 1))), Verdict::Pass);
 }

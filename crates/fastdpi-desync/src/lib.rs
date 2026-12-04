@@ -36,6 +36,7 @@
 //! | `ipfrag(p)` | IP-level fragmentation of the (first) real packet at payload offset p |
 //! | `seqovl(n)` | with `split`: the first segment starts n bytes early, with decoy bytes the server discards |
 //! | `hostcase` / `hostmixcase` / `hostspace` | length-preserving HTTP Host tampering |
+//! | `cutoff(d<n>)` / `cutoff(s<n>)` | apply the strategy only to flights starting at a data packet number (or client byte) below n, as zapret's `--dpi-desync-cutoff` (TCP only) |
 //! | `drop` | drop the packet (e.g. block QUIC) |
 //! | `pass` | do nothing |
 //!
@@ -58,7 +59,8 @@
 //! ServerHello that echoes one of them proves the fake reached the server.
 //!
 //! At most one segmentation action (`split`/`disorder`/`fakedsplit`/
-//! `fakeddisorder`) is allowed per strategy; `drop`/`pass` must be alone.
+//! `fakeddisorder`) and one `cutoff` are allowed per strategy; `drop`/`pass`
+//! must be alone.
 //!
 //! # Planner
 //!
@@ -88,7 +90,8 @@ pub use plan::{
     plan_packet, resolve_pos,
 };
 pub use strategy::{
-    Action, FakeOpts, FakePayload, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError, TlsMod, TtlSpec,
+    Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError,
+    TlsMod, TtlSpec,
 };
 
 #[doc(hidden)]

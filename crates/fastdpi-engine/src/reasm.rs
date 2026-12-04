@@ -31,6 +31,10 @@
 //! keep-alive connection, or a hello far away in sequence space (the port
 //! was reused) start a new flight.
 //!
+//! **Position.** Every flow the table knows counts the client's data
+//! segments and remembers where its first flight started, so each flight
+//! comes with its [`FlowPosition`] for a strategy's `cutoff`.
+//!
 //! **Retransmissions.** The bytes of a finished flight are kept for a while.
 //! When the client retransmits the first segment alone (the usual RTO
 //! retransmission) the flight is completed from memory, so the policy sees
@@ -38,6 +42,7 @@
 //! whole hello again, as on the first attempt.
 
 use crate::pipeline::Held;
+use fastdpi_desync::FlowPosition;
 use fastdpi_packet::{FlowKey, Packet};
 use fastdpi_windivert::Address;
 use parking_lot::Mutex;
@@ -117,6 +122,8 @@ pub(crate) struct Flight {
     pub originals: Vec<Held>,
     /// Completed from memory for a retransmitted first segment.
     pub retransmission: bool,
+    /// Where the flight starts in its connection.
+    pub position: FlowPosition,
 }
 
 /// What [`Flights::step`] made of a segment.
@@ -124,8 +131,9 @@ pub(crate) struct Flight {
 pub(crate) enum Step {
     /// Not part of a first flight (or past the cutoff): send it unchanged.
     Pass,
-    /// Starts a first flight that is whole in this segment.
-    Whole,
+    /// Starts a first flight that is whole in this segment, at this
+    /// position in its connection.
+    Whole(FlowPosition),
     /// Held until the flight completes; nothing to send now.
     Held,
     /// Repeats bytes that are held; the held copy goes out with the flight.
@@ -173,10 +181,32 @@ fn names_http_version(stream: &[u8]) -> bool {
     line.rsplit(|&b| b == b' ').next().is_some_and(|version| version.starts_with(b"HTTP/"))
 }
 
+/// The client's progress on a connection, for [`FlowPosition`].
+#[derive(Debug, Clone, Copy)]
+struct Count {
+    /// Sequence number of the first data byte seen on the connection.
+    origin: u32,
+    /// Data segments seen on the connection.
+    packets: u32,
+}
+
+impl Count {
+    fn position(&self, seq: u32, packet: u32) -> FlowPosition {
+        FlowPosition { data_packet: packet, rel_seq: seq.wrapping_sub(self.origin).wrapping_add(1) }
+    }
+
+    fn bump(&mut self) {
+        self.packets = self.packets.saturating_add(1);
+    }
+}
+
 /// A flight being collected.
 struct Hold {
     kind: Kind,
     start_seq: u32,
+    count: Count,
+    /// Number of the flight's first segment among the connection's.
+    first_packet: u32,
     stream: Vec<u8>,
     bounds: Vec<usize>,
     segments: Vec<Held>,
@@ -195,6 +225,7 @@ struct Done {
     kind: Kind,
     start_seq: u32,
     len: usize,
+    count: Count,
     last_seen: Instant,
     memory: Option<Memory>,
 }
@@ -243,11 +274,16 @@ impl Flights {
         let Some(kind) = start else {
             if let Some(done) = shard.done.get_mut(&key) {
                 done.last_seen = now;
+                done.count.bump();
             }
             return Step::Pass;
         };
+        let mut count = Count { origin: seg.seq, packets: 0 };
         if let Some(done) = shard.done.get_mut(&key) {
             done.last_seen = now;
+            done.count.bump();
+            count = done.count;
+            count.packets -= 1;
             let off = seg.seq.wrapping_sub(done.start_seq) as usize;
             if off == 0 {
                 if let Some(flight) = done.complete_from_memory(kind, seg) {
@@ -267,7 +303,7 @@ impl Flights {
             }
             shard.forget(&key);
         }
-        shard.start(key, kind, seg, now)
+        shard.start(key, kind, seg, count, now)
     }
 
     /// The earliest deadline of a held flight.
@@ -294,7 +330,8 @@ impl Flights {
             let keys: Vec<FlowKey> = shard.holds.iter().filter(|(_, h)| due(h)).map(|(k, _)| *k).collect();
             for key in keys {
                 if let Some(hold) = shard.holds.remove(&key) {
-                    shard.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, hold.deadline);
+                    let (len, count) = (hold.stream.len(), hold.count);
+                    shard.mark_done(key, hold.kind, hold.start_seq, len, count, None, hold.deadline);
                     released += 1;
                     emit(hold.release());
                 }
@@ -346,28 +383,34 @@ impl Done {
             max_len: memory.max_len.max(seg.bytes.len()),
             originals: vec![seg.held()],
             retransmission: true,
+            position: self.count.position(seg.seq, self.count.packets),
         })
     }
 }
 
 impl Shard {
-    /// A segment that starts a first flight on a flow with nothing held.
-    fn start(&mut self, key: FlowKey, kind: Kind, seg: Segment<'_>, now: Instant) -> Step {
+    /// A segment that starts a first flight on a flow with nothing held;
+    /// `count` is what the flow saw before it.
+    fn start(&mut self, key: FlowKey, kind: Kind, seg: Segment<'_>, mut count: Count, now: Instant) -> Step {
+        count.bump();
+        let position = count.position(seg.seq, count.packets);
         match progress(kind, seg.payload) {
             Progress::Complete => {
-                self.mark_done(key, kind, seg.seq, seg.payload.len(), None, now);
-                Step::Whole
+                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                Step::Whole(position)
             }
             // Not what it looked like; nothing to hold or decide.
             Progress::Invalid => Step::Pass,
             Progress::Incomplete if self.holds.len() >= MAX_HOLDS => {
-                self.mark_done(key, kind, seg.seq, seg.payload.len(), None, now);
-                Step::Whole
+                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                Step::Whole(position)
             }
             Progress::Incomplete => {
                 let hold = Hold {
                     kind,
                     start_seq: seg.seq,
+                    count,
+                    first_packet: count.packets,
                     stream: seg.payload.to_vec(),
                     bounds: vec![seg.payload.len()],
                     segments: vec![seg.held()],
@@ -383,6 +426,7 @@ impl Shard {
     /// A segment of a flow whose flight is being held.
     fn extend(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
         let Some(hold) = self.holds.get_mut(&key) else { return Step::Pass };
+        hold.count.bump();
         // Offsets relative to the flight start, in sequence space: a segment
         // before the start has a negative offset.
         let start = i64::from(seg.seq.wrapping_sub(hold.start_seq) as i32);
@@ -411,15 +455,17 @@ impl Shard {
             Progress::Incomplete => Step::Held,
             Progress::Invalid => {
                 let hold = self.holds.remove(&key).expect("held above");
-                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, now);
+                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
                 Step::Release(hold.release())
             }
             Progress::Complete => {
                 let hold = self.holds.remove(&key).expect("held above");
                 let memory =
                     Memory { stream: hold.stream.clone(), bounds: hold.bounds.clone(), max_len: hold.max_len, at: now };
-                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), Some(memory), now);
+                let len = hold.stream.len();
+                self.mark_done(key, hold.kind, hold.start_seq, len, hold.count, Some(memory), now);
                 Step::Complete(Flight {
+                    position: hold.count.position(hold.start_seq, hold.first_packet),
                     start_seq: hold.start_seq,
                     stream: hold.stream,
                     bounds: hold.bounds,
@@ -433,7 +479,7 @@ impl Shard {
 
     fn give_up(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
         let Some(hold) = self.holds.remove(&key) else { return Step::Pass };
-        self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), None, now);
+        self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
         let mut originals = hold.release();
         originals.push(seg.held());
         Step::Release(originals)
@@ -446,12 +492,14 @@ impl Shard {
     }
 
     /// Marks `key` finished (the cutoff), keeping `memory` within budget.
+    #[allow(clippy::too_many_arguments)]
     fn mark_done(
         &mut self,
         key: FlowKey,
         kind: Kind,
         start_seq: u32,
         len: usize,
+        count: Count,
         memory: Option<Memory>,
         now: Instant,
     ) {
@@ -462,7 +510,7 @@ impl Shard {
         if let Some(memory) = &memory {
             self.memory_bytes += memory.stream.len();
         }
-        self.done.insert(key, Done { kind, start_seq, len, last_seen: now, memory });
+        self.done.insert(key, Done { kind, start_seq, len, count, last_seen: now, memory });
         while self.memory_bytes > MEMORY_BUDGET {
             // Oldest remembered flight first.
             let oldest = self

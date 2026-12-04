@@ -296,7 +296,12 @@ fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
         let Decision::Desync { strategy, .. } = decide(&policy, &p, now) else { panic!("targeted") };
         // Plan as the engine does, on the whole hello.
         let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote).seq(1000).ack(1).ttl(128).payload(hello).build();
-        let ctx = DesyncContext { hops: policy.hops(remote.ip()), fallback_ttl: 5, seed: 7 + i as u64 };
+        let ctx = DesyncContext {
+            hops: policy.hops(remote.ip()),
+            fallback_ttl: 5,
+            seed: 7 + i as u64,
+            ..DesyncContext::default()
+        };
         let plan = fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx);
         let Verdict::Replace(packets) = &plan.verdict else { panic!("desynced") };
         assert_eq!(plan.fakes.len(), 1, "{strategy}");
@@ -316,7 +321,7 @@ fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
     }
     // With the lower estimate the next fake gets TTL 5 (9 hops, margin 4).
     let remote = SocketAddr::from(([128, 116, 13, 3], 443));
-    let ctx = DesyncContext { hops: policy.hops(remote.ip()), fallback_ttl: 5, seed: 1 };
+    let ctx = DesyncContext { hops: policy.hops(remote.ip()), fallback_ttl: 5, seed: 1, ..DesyncContext::default() };
     let p = packet(TCP, 50110, &remote.to_string(), TLS_CHROME_DISCORD);
     let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote).seq(1).payload(TLS_CHROME_DISCORD).build();
     let strategy: fastdpi_desync::Strategy = Profile::default().tls.strategy.parse().unwrap();

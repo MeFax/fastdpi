@@ -1,5 +1,5 @@
 use fastdpi_desync::presets;
-use fastdpi_desync::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, TtlSpec};
+use fastdpi_desync::{Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, Strategy, TtlSpec};
 
 fn parse(s: &str) -> Strategy {
     s.parse().unwrap_or_else(|e| panic!("'{s}': {e}"))
@@ -253,4 +253,43 @@ fn serde_uses_the_text_form() {
     assert_eq!(json, "\"fake(fooling=badseq) disorder(1, midsni)\"");
     assert_eq!(serde_json::from_str::<Strategy>(&json).unwrap(), strategy);
     assert!(serde_json::from_str::<Strategy>("\"split(\"").is_err());
+}
+
+#[test]
+fn cutoff_parses_prints_and_validates() {
+    let strategy = parse("fake split(1) cutoff(d3)");
+    assert_eq!(strategy.cutoff(), Some(Cutoff::Data(3)));
+    assert_eq!(strategy.to_string(), "fake split(1) cutoff(d3)");
+    assert_eq!(parse("cutoff(3) split(1)").to_string(), "cutoff(d3) split(1)", "a bare number counts data packets");
+    assert_eq!(parse("split(1) CUTOFF(S1000)").cutoff(), Some(Cutoff::Seq(1000)));
+    assert_eq!(parse("split(1) cutoff(s1000)").to_string(), "split(1) cutoff(s1000)");
+    assert_eq!(parse("split(1)").cutoff(), None);
+    assert!(parse("cutoff(d5)").is_noop(), "nothing to limit");
+
+    for (text, needle) in [
+        ("split(1) cutoff(n3)", "not supported"),
+        ("split(1) cutoff(d1)", "never applies"),
+        ("split(1) cutoff(s0)", "never applies"),
+        ("split(1) cutoff()", "exactly one limit"),
+        ("split(1) cutoff(d3, s9)", "exactly one limit"),
+        ("split(1) cutoff(x3)", "invalid cutoff"),
+        ("split(1) cutoff(d99999999999)", "invalid cutoff"),
+        ("split(1) cutoff(d3) cutoff(d4)", "only one cutoff"),
+        ("drop cutoff(d3)", "only action"),
+    ] {
+        let err = text.parse::<Strategy>().unwrap_err();
+        assert!(err.msg.contains(needle), "{text}: {err}");
+    }
+    let err = "split(1) cutoff(d1)".parse::<Strategy>().unwrap_err();
+    assert_eq!(err.column, "split(1) cutoff(".len(), "points at the limit");
+}
+
+#[test]
+fn cutoff_counts_like_zapret() {
+    let at = |data_packet, rel_seq| FlowPosition { data_packet, rel_seq };
+    // "less than N", counted from 1.
+    assert!(Cutoff::Data(2).allows(at(1, 1)));
+    assert!(!Cutoff::Data(2).allows(at(2, 1)));
+    assert!(Cutoff::Seq(1000).allows(at(9, 999)));
+    assert!(!Cutoff::Seq(1000).allows(at(1, 1000)));
 }

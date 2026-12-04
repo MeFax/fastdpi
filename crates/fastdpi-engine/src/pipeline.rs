@@ -14,7 +14,7 @@ use crate::initials::{Datagram, InitialStep, Initials, Outcome};
 use crate::reasm::{Flight, Flights, Kind, Segment, Step};
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
-use fastdpi_desync::{DesyncContext, Strategy, Verdict};
+use fastdpi_desync::{DesyncContext, FlowPosition, Strategy, Verdict};
 use fastdpi_packet::{FlowKey, PROTO_TCP, PROTO_UDP, Packet, PacketInfo, TcpFlags, TcpHeader, Transport};
 use fastdpi_plugin::{ConnectionEvent, PluginHost, ResultEvent};
 use fastdpi_policy::{Decision, Outcome as PolicyOutcome, OutcomeKind, PacketMeta, PassReason, Policy, Signal};
@@ -244,15 +244,16 @@ impl Pipeline {
     fn outbound_tcp(&self, bytes: &[u8], info: &PacketInfo, tcp: &TcpHeader, addr: Address, now: Instant) -> Action {
         let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
         let kind = self.flight_kind(payload, info.dst_port);
-        let decide_alone = || {
+        let decide_alone = |position| {
             let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
             let l7 = fastdpi_proto::inspect(PROTO_TCP, info.dst_port, payload);
-            self.single(&packet, &l7, addr, now)
+            self.single(&packet, &l7, addr, Some(position), now)
         };
         if tcp.flags.syn() {
             // Data on a SYN (TCP Fast Open): the rest cannot follow before
             // the handshake completes, so holding it would only stall.
-            return if kind.is_some() { decide_alone() } else { Action::Reinject };
+            let first = FlowPosition { data_packet: 1, rel_seq: 1 };
+            return if kind.is_some() { decide_alone(first) } else { Action::Reinject };
         }
         let key = FlowKey::from_info(info, true);
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };
@@ -261,7 +262,7 @@ impl Pipeline {
             Step::Held | Step::Duplicate => Action::Hold,
             Step::Release(held) => Action::originals(held),
             Step::Complete(flight) => self.flight(flight, now),
-            Step::Whole => decide_alone(),
+            Step::Whole(position) => decide_alone(position),
         }
     }
 
@@ -286,7 +287,7 @@ impl Pipeline {
             bump(&self.counters.reassembled);
         }
         let l7 = fastdpi_proto::inspect(PROTO_TCP, combined.info().dst_port, &flight.stream);
-        match self.judge(&combined, &l7, Some(flight.start_seq), now) {
+        match self.judge(&combined, &l7, Some(flight.start_seq), Some(flight.position), now) {
             Judgement::Pass => Action::originals(flight.originals),
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
@@ -300,9 +301,10 @@ impl Pipeline {
         }
     }
 
-    /// A first flight that fits one packet.
-    fn single(&self, packet: &Packet, l7: &L7, addr: Address, now: Instant) -> Action {
-        match self.judge(packet, l7, packet.tcp().map(|t| t.seq), now) {
+    /// A first flight that fits one packet; `position` is where it starts in
+    /// its TCP connection.
+    fn single(&self, packet: &Packet, l7: &L7, addr: Address, position: Option<FlowPosition>, now: Instant) -> Action {
+        match self.judge(packet, l7, packet.tcp().map(|t| t.seq), position, now) {
             Judgement::Pass => Action::Reinject,
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
@@ -319,7 +321,7 @@ impl Pipeline {
             return self.quic_initial(bytes, info, initial, addr, now);
         }
         let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-        self.single(&packet, &l7, addr, now)
+        self.single(&packet, &l7, addr, None, now)
     }
 
     /// A client Initial: decided alone when its hello is whole, otherwise
@@ -338,7 +340,7 @@ impl Pipeline {
         let datagram = Datagram { bytes, payload: range, addr };
         let decide_alone = |l7: L7| {
             let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-            let (outcome, action) = match self.judge(&packet, &l7, None, now) {
+            let (outcome, action) = match self.judge(&packet, &l7, None, None, now) {
                 Judgement::Pass => (Outcome::Pass, Action::Reinject),
                 Judgement::Drop => (Outcome::Drop, Action::Drop),
                 Judgement::Desync(packets, desynced) => {
@@ -373,7 +375,7 @@ impl Pipeline {
         let dcid = info.dcid.clone();
         let l7 = L7::Quic(info);
         let host = l7.host().map(str::to_string);
-        match self.judge(&lead, &l7, None, now) {
+        match self.judge(&lead, &l7, None, None, now) {
             Judgement::Pass => {
                 self.initials.record(flow, &dcid, Outcome::Pass, host, now);
                 Action::originals(datagrams)
@@ -393,8 +395,16 @@ impl Pipeline {
     }
 
     /// Policy decision (with plugin override) and desync plan for one first
-    /// flight carried by `packet`.
-    fn judge(&self, packet: &Packet, l7: &L7, tcp_seq: Option<u32>, now: Instant) -> Judgement {
+    /// flight carried by `packet`, which starts at `position` in its TCP
+    /// connection (for `cutoff`).
+    fn judge(
+        &self,
+        packet: &Packet,
+        l7: &L7,
+        tcp_seq: Option<u32>,
+        position: Option<FlowPosition>,
+        now: Instant,
+    ) -> Judgement {
         let info = packet.info();
         match l7.protocol() {
             Protocol::Tls => bump(&self.counters.tls),
@@ -435,6 +445,7 @@ impl Pipeline {
                     hops: self.policy.hops(info.dst),
                     fallback_ttl: profile.profile.advanced.fallback_ttl,
                     seed: fastdpi_packet::random_u64(),
+                    position,
                 };
                 // With checksum offload, a captured outbound packet carries a
                 // placeholder checksum that the NIC fills in later. Everything

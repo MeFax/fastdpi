@@ -552,6 +552,85 @@ impl FakeOptsBuilder {
 /// Allowed `seqovl(N)` values.
 pub const SEQOVL_RANGE: std::ops::RangeInclusive<u16> = 1..=1000;
 
+/// zapret's `--dpi-desync-cutoff`: the strategy applies only to the first
+/// flights of a TCP connection. Counted as zapret counts, "less than N":
+///
+/// * `cutoff(d<N>)` (or `cutoff(<N>)`): flights that start with one of the
+///   connection's first N-1 data packets the client sent;
+/// * `cutoff(s<N>)`: flights that start before byte N of the client's
+///   stream (relative sequence number, the first byte being 1).
+///
+/// The engine re-plans a connection's first flight when it is sent again,
+/// and plans every new HTTP request on a kept-alive connection; past the
+/// cutoff those go out unchanged. zapret's `n` (every packet) is not
+/// offered: the engine does not see the client's bare ACKs. UDP datagrams
+/// have no position and are not limited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cutoff {
+    /// Data packet number less than N.
+    Data(u32),
+    /// Relative sequence number less than N.
+    Seq(u32),
+}
+
+/// Where a first flight starts in its TCP connection (see [`Cutoff`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlowPosition {
+    /// Number of its first packet among the data packets the client sent
+    /// on the connection, from 1.
+    pub data_packet: u32,
+    /// Bytes the client sent before it, plus one.
+    pub rel_seq: u32,
+}
+
+impl Cutoff {
+    /// Whether a flight at `pos` is still within the cutoff.
+    pub fn allows(&self, pos: FlowPosition) -> bool {
+        match *self {
+            Cutoff::Data(n) => pos.data_packet < n,
+            Cutoff::Seq(n) => pos.rel_seq < n,
+        }
+    }
+}
+
+impl fmt::Display for Cutoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cutoff::Data(n) => write!(f, "d{n}"),
+            Cutoff::Seq(n) => write!(f, "s{n}"),
+        }
+    }
+}
+
+impl FromStr for Cutoff {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let lower = s.to_ascii_lowercase();
+        let (unit, digits): (fn(u32) -> Cutoff, &str) = match lower.as_bytes().first() {
+            Some(b'd') => (Cutoff::Data, &lower[1..]),
+            Some(b's') => (Cutoff::Seq, &lower[1..]),
+            Some(b'n') => {
+                return Err("cutoff 'n' (every packet) is not supported: fastdpi sees only data packets; use d".into());
+            }
+            _ => (Cutoff::Data, lower.as_str()),
+        };
+        let n: u32 = digits.parse().map_err(|_| format!("invalid cutoff '{s}': expected d<N>, s<N> or <N>"))?;
+        let cutoff = unit(n);
+        cutoff.validate()?;
+        Ok(cutoff)
+    }
+}
+
+impl Cutoff {
+    fn validate(&self) -> Result<(), String> {
+        let (Cutoff::Data(n) | Cutoff::Seq(n)) = *self;
+        if n < 2 {
+            return Err(format!("cutoff {self} never applies: it counts packets (or bytes) less than {n}, from 1"));
+        }
+        Ok(())
+    }
+}
+
 /// One step of a strategy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -574,6 +653,8 @@ pub enum Action {
     HostCase,
     HostMixCase,
     HostRemoveSpace,
+    /// Applies the strategy only near the start of the connection.
+    Cutoff(Cutoff),
     Drop,
     Pass,
 }
@@ -586,9 +667,9 @@ pub struct Strategy {
 }
 
 impl Strategy {
-    /// No actions, or only `pass`.
+    /// No actions, or only `pass` (or a `cutoff` with nothing to limit).
     pub fn is_noop(&self) -> bool {
-        self.actions.iter().all(|a| matches!(a, Action::Pass))
+        self.actions.iter().all(|a| matches!(a, Action::Pass | Action::Cutoff(_)))
     }
     /// Exactly `drop`.
     pub fn is_drop(&self) -> bool {
@@ -607,6 +688,14 @@ impl Strategy {
     /// `fakeddisorder`).
     pub fn segmentation(&self) -> Option<&Action> {
         self.actions.iter().find(|a| a.is_segmentation())
+    }
+
+    /// The `cutoff`, if any.
+    pub fn cutoff(&self) -> Option<Cutoff> {
+        self.actions.iter().find_map(|a| match a {
+            Action::Cutoff(c) => Some(*c),
+            _ => None,
+        })
     }
 
     /// True when the strategy sends any fake packet.
@@ -631,6 +720,7 @@ impl Action {
             Action::HostCase => "hostcase",
             Action::HostMixCase => "hostmixcase",
             Action::HostRemoveSpace => "hostspace",
+            Action::Cutoff(_) => "cutoff",
             Action::Drop => "drop",
             Action::Pass => "pass",
         }
@@ -663,6 +753,12 @@ fn check_action(all: &[Action], index: usize, action: &Action) -> Result<(), Str
     }
     if matches!(action, Action::IpFrag(_)) && all[..index].iter().any(|a| matches!(a, Action::IpFrag(_))) {
         return err("only one ipfrag is allowed".into());
+    }
+    if let Action::Cutoff(cutoff) = action {
+        if all[..index].iter().any(|a| matches!(a, Action::Cutoff(_))) {
+            return err("only one cutoff is allowed".into());
+        }
+        cutoff.validate().or_else(err)?;
     }
     if let Action::SeqOvl(n) = action {
         if all[..index].iter().any(|a| matches!(a, Action::SeqOvl(_))) {
@@ -737,6 +833,7 @@ impl fmt::Display for Action {
             Action::Fake(opts) => opts.items(),
             Action::IpFrag(pos) => vec![pos.to_string()],
             Action::SeqOvl(n) => vec![n.to_string()],
+            Action::Cutoff(cutoff) => vec![cutoff.to_string()],
             _ => Vec::new(),
         };
         f.write_str(self.name())?;
@@ -793,6 +890,15 @@ fn first_char(text: &str) -> char {
 
 /// Turns a name and its raw arguments into an [`Action`].
 fn build_action(name: &str, at: usize, args: &[(usize, &str)]) -> Result<Action, StrategyError> {
+    // A count, not a position: handled before position parsing.
+    if name == "cutoff" {
+        return match args {
+            [(column, value)] => {
+                value.parse::<Cutoff>().map(Action::Cutoff).map_err(|msg| StrategyError::new(*column, msg))
+            }
+            _ => Err(StrategyError::new(at, "'cutoff' needs exactly one limit, such as d3 or s1000")),
+        };
+    }
     // A byte count, not a position: handled before position parsing.
     if name == "seqovl" {
         return match args {
@@ -854,7 +960,7 @@ fn build_action(name: &str, at: usize, args: &[(usize, &str)]) -> Result<Action,
             at,
             format!(
                 "unknown action '{name}' (expected split, disorder, fake, fakedsplit, fakeddisorder, ipfrag, \
-                 seqovl, hostcase, hostmixcase, hostspace, drop or pass)"
+                 seqovl, hostcase, hostmixcase, hostspace, cutoff, drop or pass)"
             ),
         )),
     }

@@ -1,6 +1,6 @@
 //! Turning a strategy + captured packet into packets to send.
 
-use crate::strategy::{Action, FakeOpts, FakePayload, Fooling, Marker, Pos, Strategy, TtlSpec};
+use crate::strategy::{Action, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, Strategy, TtlSpec};
 use crate::tlsfake;
 use fastdpi_packet::{Packet, SplitMix64, TcpFlags};
 use fastdpi_proto::tls::{FakeClientHelloOptions, SessionId};
@@ -16,11 +16,14 @@ pub struct DesyncContext {
     pub fallback_ttl: u8,
     /// Seed for fake payload randomness (unique per packet).
     pub seed: u64,
+    /// Where the packet starts in its TCP connection, for `cutoff`; None
+    /// when unknown (UDP), which `cutoff` does not limit.
+    pub position: Option<FlowPosition>,
 }
 
 impl Default for DesyncContext {
     fn default() -> Self {
-        Self { hops: None, fallback_ttl: 5, seed: 0 }
+        Self { hops: None, fallback_ttl: 5, seed: 0, position: None }
     }
 }
 
@@ -79,6 +82,8 @@ const BADSEQ_ACK_DELTA: u32 = 66_000;
 /// * Split positions are resolved, deduplicated, sorted and constrained to
 ///   `1..payload_len`; segmentation of a UDP packet is ignored.
 /// * `ipfrag` applies to the first real packet only.
+/// * Past the strategy's `cutoff` (see [`DesyncContext::position`]) →
+///   `Verdict::Pass`.
 /// * If the plan ends up identical to the original, return `Verdict::Pass`.
 ///
 /// Packets without payload, IP fragments and non-TCP/UDP packets always
@@ -92,6 +97,11 @@ pub fn apply(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext)
 /// [`apply`], also reporting the fake TLS hellos it sends (see [`Plan`]).
 pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncContext) -> Plan {
     let verdict = |verdict| Plan { verdict, fakes: Vec::new() };
+    if let (Some(cutoff), Some(position)) = (strategy.cutoff(), ctx.position)
+        && !cutoff.allows(position)
+    {
+        return verdict(Verdict::Pass);
+    }
     if strategy.is_drop() {
         return verdict(Verdict::Drop);
     }
