@@ -25,3 +25,5 @@ fastdpi-config.workspace = true
 # A real TLS server, to answer captured hellos and the fakes built from them.
 rustls.workspace = true
 ring.workspace = true
+# Header decoding of the fuzz targets replayed by tests/fuzz_targets.rs.
+arbitrary = { version = "1", features = ["derive"] }

@@ -498,6 +498,7 @@ dependencies = [
 name = "fastdpi-policy"
 version = "0.1.0"
 dependencies = [
+ "arbitrary",
  "arc-swap",
  "fastdpi-config",
  "fastdpi-desync",
