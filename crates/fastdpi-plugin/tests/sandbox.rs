@@ -263,6 +263,22 @@ fn c_library_loops_are_bounded() {
     ] {
         assert_call_fails_quickly(body);
     }
+    // A __len that answers small the first time and huge the second: the
+    // length is read once, and the loop runs over what was read.
+    let lying = "local n = 0 local t = setmetatable({}, { __len = function() n = n + 1 \
+                 if n == 1 then return 1 end return math.maxinteger - 1 end, __index = type, __newindex = rawequal })";
+    for call in [
+        "table.insert(t, 1, 'x')",
+        "return table.remove(t, 1)",
+        "return table.concat(t)",
+        "return table.unpack(t)",
+        "table.sort(t, rawequal)",
+    ] {
+        let body = format!("{lying} {call}");
+        let mut host = host();
+        load(&mut host, &probe_source(&body));
+        timed(QUICK, &body, || host.on_connection(&event(None)));
+    }
     // Degenerate but legal: no work to do, so no error either.
     assert_eq!(probe("return #string.rep('', math.maxinteger)").as_deref(), Some("0"));
     assert_eq!(probe("return #string.rep('', math.maxinteger, '')").as_deref(), Some("0"));
@@ -274,6 +290,122 @@ fn c_library_loops_are_bounded() {
     assert_eq!(probe("local t = {1, 2, 3} table.remove(t, 1) return table.concat(t, ',')").as_deref(), Some("2,3"));
     assert_eq!(probe("return table.concat(table.move({1, 2, 3}, 1, 3, 2), ',')").as_deref(), Some("1,1,2,3"));
     assert_eq!(probe("local t = {3, 1, 2} table.sort(t) return table.concat(t)").as_deref(), Some("123"));
+}
+
+/// Each body would run far past the 200 ms limit if the C library work it
+/// asks for went unpaid: one call, or a loop of them between two checks of
+/// the VM hook. It must fail well before that.
+#[test]
+fn library_work_is_paid_for_before_it_runs() {
+    let prompt = Duration::from_secs(1);
+    // 8 MB built with the concatenation operator, which nothing charges.
+    let big = "local a = string.rep('x', 1000000) local s = a..a..a..a..a..a..a..a";
+    let bytes = "local t = {string.byte(string.rep('x', 999000), 1, -1)}";
+    for body in [
+        // C comparators, and the default comparison, are not instructions.
+        format!("{bytes} table.sort(t, math.ult)"),
+        format!("{bytes} table.sort(t, rawequal)"),
+        "local t = {string.byte(string.rep('x', 150000), 1, -1)} while true do table.sort(t) end".to_owned(),
+        // Each call is a handful of instructions and megabytes of work.
+        "while true do local s = string.rep('x', 15000000) end".to_owned(),
+        format!("{bytes} while true do table.insert(t, 1, 0) end"),
+        format!("{bytes} while true do table.remove(t, 1) end"),
+        format!("{bytes} while true do local s = table.concat(t, ',') end"),
+        format!("{bytes} while true do local n = select('#', table.unpack(t)) end"),
+        format!("{bytes} while true do table.move(t, 1, #t, 2) end"),
+        "local s = string.rep('x', 999000) while true do local a = {s:byte(1, -1)} end".to_owned(),
+        format!("{big} while true do local u = s:upper() end"),
+        format!("{big} while true do local u = s:lower() end"),
+        format!("{big} while true do local u = s:reverse() end"),
+        format!("{big} while true do local u = s:sub(2) end"),
+        format!("{big} while true do local n = utf8.len(s) end"),
+        format!("{big} while true do local n = utf8.offset(s, -1) end"),
+        format!("{big} while true do local n = select('#', utf8.codepoint(s, 1, -1)) end"),
+        format!("{big} while true do print(s) end"),
+        format!("{big} while true do fastdpi.log('info', s) end"),
+        format!("{big} while true do fastdpi.match_host(s, 'example.com') end"),
+        "local f = string.rep('i1', 500000) local s = string.rep('x', 500000) \
+         while true do local n = select('#', string.unpack(f, s)) end"
+            .to_owned(),
+        "local f = string.rep('x', 15000000) while true do local p = string.pack(f) end".to_owned(),
+    ] {
+        let mut host = host();
+        load(&mut host, &probe_source(&body));
+        let decision = timed(prompt, &body, || host.on_connection(&event(None)));
+        assert_eq!(decision, Decision::Default, "{body}");
+    }
+}
+
+/// The wrappers that make the library pay for its work behave like the
+/// library: same results, same errors, and ordinary amounts of work fit
+/// in a call.
+#[test]
+fn paid_library_functions_keep_their_behaviour() {
+    for (body, expected) in [
+        ("local t = {1, 2, 3} table.insert(t, 2, 9) return table.concat(t, ',')", "1,9,2,3"),
+        ("local t = {1, 2, 3} table.insert(t, 4, 9) return table.concat(t, ',')", "1,2,3,9"),
+        ("local t = {1, 2, 3} table.insert(t, 2.0, 9) return table.concat(t, ',')", "1,9,2,3"),
+        ("local t = {1, 2, 3} table.insert(t, '1', 9) return table.concat(t, ',')", "9,1,2,3"),
+        ("local t = {1, 2, 3} table.insert(t, 9) return table.concat(t, ',')", "1,2,3,9"),
+        ("local t = {1, 2, 3} local r = table.remove(t, 1) return r .. ':' .. table.concat(t, ',')", "1:2,3"),
+        ("local t = {1, 2, 3} local r = table.remove(t, 2) return r .. ':' .. table.concat(t, ',')", "2:1,3"),
+        ("local t = {1, 2, 3} local r = table.remove(t) return r .. ':' .. table.concat(t, ',')", "3:1,2"),
+        ("local t = {1, 2, 3} return tostring(table.remove(t, 4)) .. ':' .. #t", "nil:3"),
+        ("local t = {} return tostring(table.remove(t, 0)) .. ':' .. tostring(table.remove(t))", "nil:nil"),
+        // Through metamethods, as the C functions go.
+        (
+            "local log = {} local t = setmetatable({}, { __len = function() return 2 end, \
+             __index = function(_, k) return 'v' .. k end, __newindex = function(_, k, v) log[#log + 1] = k .. '=' .. tostring(v) end }) \
+             table.insert(t, 1, 'x') return table.concat(log, ' ')",
+            "3=v2 2=v1 1=x",
+        ),
+        ("local t = {3, 1, 2} table.sort(t) return table.concat(t)", "123"),
+        ("local t = {'b', 'c', 'a'} table.sort(t) return table.concat(t)", "abc"),
+        ("local t = {3, 1, 2} table.sort(t, function(a, b) return a > b end) return table.concat(t)", "321"),
+        ("local t = {} for i = 1, 1000 do t[i] = (i * 7919) % 1000 end table.sort(t) return t[1] .. t[1000]", "0999"),
+        ("return table.concat({1, 2, 3, 4}, '-', 2, 3)", "2-3"),
+        ("return select('#', table.unpack({1, 2, 3}))", "3"),
+        ("return table.unpack({1, 2, 3}, 2, 3)", "2"),
+        ("return select('#', table.unpack('abc'))", "3"),
+        ("return table.concat(table.move({1, 2, 3}, 2, 3, 1), ',')", "2,3,3"),
+        ("return table.concat({string.byte('abc', 1, -1)}, ',')", "97,98,99"),
+        ("return ('abc'):byte(-1)", "99"),
+        ("return ('hello'):sub(2, -2) .. ('hello'):sub(-3)", "ellllo"),
+        ("return ('aBc'):upper() .. ('aBc'):lower() .. ('abc'):reverse()", "ABCabccba"),
+        ("return #string.rep('ab', 3, ',') .. #string.rep(7, 3) .. #string.rep('y', 8000000)", "838000000"),
+        (
+            "return utf8.len('h\u{e9}llo') .. ':' .. utf8.codepoint('\u{e9}') .. ':' .. utf8.offset('h\u{e9}llo', 3)",
+            "5:233:4",
+        ),
+        ("return string.unpack('<i2', string.pack('<i2', 258))", "258"),
+    ] {
+        assert_eq!(probe(body).as_deref(), Some(expected), "{body}");
+    }
+    for (body, message) in [
+        ("table.insert({1}, 5, 0)", "bad argument #2 to 'insert' (position out of bounds)"),
+        ("table.insert({1}, 0, 0)", "bad argument #2 to 'insert' (position out of bounds)"),
+        ("table.insert({1}, 1, 2, 3)", "wrong number of arguments to 'insert'"),
+        ("table.insert({1}, 'x', 0)", "bad argument #2 to 'insert' (number expected, got string)"),
+        ("table.insert({1}, 1.5, 0)", "number has no integer representation"),
+        ("table.insert('s', 1, 0)", "bad argument #1 to 'insert' (table expected, got string)"),
+        ("table.remove({1, 2, 3}, 7)", "bad argument #2 to 'remove' (position out of bounds)"),
+        ("table.remove({1, 2, 3}, false)", "bad argument #2 to 'remove' (number expected, got boolean)"),
+        (
+            "table.insert(setmetatable({}, { __len = function() return 'x' end }), 1, 0)",
+            "object length is not an integer",
+        ),
+        ("table.sort({1, 2}, 5)", "bad argument #2 to 'sort' (function expected, got number)"),
+        ("table.sort({1, {}})", "attempt to compare"),
+        ("string.rep()", "bad argument #1 to 'rep'"),
+        ("string.byte()", "bad argument #1 to 'byte'"),
+        ("string.sub('x')", "bad argument #2 to 'sub'"),
+        ("string.upper()", "bad argument #1 to 'upper'"),
+        ("utf8.len('x', 5)", "bad argument #2 to 'len' (initial position out of bounds)"),
+        ("table.unpack({}, 1, 1e8)", "too many results to unpack"),
+    ] {
+        let caught = probe(&format!("return select(2, pcall(function() {body} end))"));
+        assert!(caught.as_deref().is_some_and(|e| e.contains(message)), "{body}: {caught:?}");
+    }
 }
 
 #[test]
@@ -355,15 +487,18 @@ fn huge_strategy_strings_are_rejected() {
 fn time_limit_catches_slow_library_calls() {
     // Each iteration is a few instructions but compares 8 MB in C, without
     // allocating; the instruction budget alone would allow a minute of this.
-    let mut host = host();
-    load(
-        &mut host,
-        &probe_source(
-            "local s, t = string.rep('x', 8000000), string.rep('x', 8000000) while true do if s == t then end end",
-        ),
-    );
-    let decision = timed(Duration::from_secs(5), "copy loop", || host.on_connection(&event(None)));
-    assert_eq!(decision, Decision::Default);
+    // The strings are joined with `..`, which nothing charges for.
+    for op in ["==", "<"] {
+        let body = format!(
+            "local a, b = string.rep('x', 1000000), string.rep('x', 1000000) \
+             local s, t = a..a..a..a..a..a..a..a, b..b..b..b..b..b..b..b \
+             while true do if s {op} t then end end"
+        );
+        let mut host = host();
+        load(&mut host, &probe_source(&body));
+        let decision = timed(Duration::from_secs(1), &body, || host.on_connection(&event(None)));
+        assert_eq!(decision, Decision::Default);
+    }
 }
 
 #[test]

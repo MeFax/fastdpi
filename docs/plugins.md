@@ -373,10 +373,25 @@ Some functions behave differently from standard Lua:
 - `string.find`, `match`, `gmatch` and `gsub` use a port of the Lua 5.4 matcher
   with the same semantics and error messages. It charges every matching step to
   the call's budget, so a pathological pattern fails instead of hanging.
-- `table.insert`, `remove`, `move`, `concat` and `sort` refuse tables or ranges of
-  more than 2,097,152 elements (the memory limit divided by 16), and
-  `string.rep` of an empty string returns at once. Otherwise these C loops could
-  run without the budget seeing them.
+- Library functions written in C run without executing VM instructions, so the
+  ones whose work an argument decides pay for it from the instruction budget
+  before they start, and check the time limit: about one instruction per
+  element for `table.insert` and `remove` (the elements they shift), `move`,
+  `concat` and `unpack` (the range), `string.byte` and `utf8.codepoint` (the
+  values returned), `string.pack` and `string.unpack` (per format character);
+  one per 16 bytes for `string.upper`, `lower`, `reverse`, `utf8.len` and
+  `utf8.offset`; one per 64 bytes for `string.rep` (of its result) and
+  `string.sub`. Small amounts are free. Building an 8 MB string with
+  `string.rep` costs 125,000 of the 200,000 instructions, for example.
+- `table.sort` compares in Lua code, through the comparator you pass or `<`,
+  so each comparison costs a few instructions: sorting 1,000 elements costs
+  about 50,000. A comparison error carries the position `fastdpi-sandbox:<line>`.
+- `table.insert`, `remove`, `move`, `concat`, `unpack` and `sort` refuse tables
+  or ranges of more than 2,097,152 elements (the memory limit divided by 16).
+  They read a table's length (`__len`) once and work over exactly that range.
+  `string.rep` of an empty string returns at once.
+- `print` and `fastdpi.log` read at most the first 1,028 bytes of a string, and
+  nothing of a line that is suppressed.
 
 ### Limits
 
@@ -385,7 +400,7 @@ The limits are built in. Profiles cannot change them.
 | Limit | Value | When exceeded |
 |---|---|---|
 | Instructions | 200,000 Lua VM instructions per call. Loading the file, `on_load` and every hook call each get a fresh budget | `exceeded its budget of 200000 instructions` |
-| Time | 1 µs per budgeted instruction, at least 50 ms: 200 ms per call, checked every 256 instructions | `ran past its time limit` |
+| Time | 1 µs per budgeted instruction, at least 50 ms: 200 ms per call, checked every 64 instructions and before every library call that pays for its work | `ran past its time limit` |
 | Memory | 32 MiB for the one Lua state that all plugins of the engine share | `ran out of memory (plugins share 33554432 bytes)` |
 | Consecutive failed calls | 5 | The plugin is disabled until plugins are reloaded |
 | Log output | 64 lines per call, 1024 bytes per line | Extra lines dropped, long lines cut |

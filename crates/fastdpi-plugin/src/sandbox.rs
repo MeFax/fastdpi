@@ -64,6 +64,8 @@ impl Sandbox {
 
         let check_budget = Arc::clone(&budget);
         let check = lua.create_function(move |_, ()| check_budget.check())?;
+        let charge_budget = Arc::clone(&budget);
+        let charge = lua.create_function(move |_, units: f64| charge_budget.charge_lua(units))?;
         let normalize = lua.create_function(|lua, value: Value| {
             Ok(match value {
                 Value::Error(err) => Value::String(lua.create_string(describe(&err))?),
@@ -74,6 +76,7 @@ impl Sandbox {
             check,
             normalize,
             max_elements(limits.memory_bytes),
+            charge,
         ))?;
 
         let base = lua.create_table()?;
@@ -200,8 +203,13 @@ fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Re
             (Some(message), None) => (LogLevel::Info, message),
             (Some(level), Some(message)) => (LogLevel::parse(level), message),
         };
+        // A line that is dropped anyway is not worth converting.
+        let permit = budget.log_line();
+        if matches!(permit, LogPermit::Suppressed) {
+            return Ok(());
+        }
         let text = display(lua, &budget, message)?;
-        emit(&label, &budget, level, &text);
+        emit(&label, permit, level, &text);
         Ok(())
     })
 }
@@ -211,16 +219,27 @@ fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Re
 fn print_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Result<Function> {
     let (label, budget) = (Arc::clone(label), Arc::clone(budget));
     lua.create_function(move |lua, args: MultiValue| {
+        let permit = budget.log_line();
+        if matches!(permit, LogPermit::Suppressed) {
+            return Ok(());
+        }
         let parts = args.iter().map(|value| display(lua, &budget, value)).collect::<mlua::Result<Vec<_>>>()?;
-        emit(&label, &budget, LogLevel::Info, &parts.join("\t"));
+        emit(&label, permit, LogLevel::Info, &parts.join("\t"));
         Ok(())
     })
 }
 
 /// `tostring` semantics, including `__tostring`, which runs plugin code.
+/// Only the start of a long string is read: the line is cut at
+/// [`MAX_LOG_LEN`] bytes anyway, and converting megabytes on every call
+/// would take time that no budget check sees.
 fn display(lua: &Lua, budget: &Budget, value: &Value) -> mlua::Result<String> {
     Ok(match value {
-        Value::String(s) => s.to_string_lossy(),
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            // A little past the cut, so a long string is still marked as cut.
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LOG_LEN + 4)]).into_owned()
+        }
         Value::Nil => "nil".to_owned(),
         Value::Boolean(b) => b.to_string(),
         Value::Integer(_) | Value::Number(_) => {
@@ -241,11 +260,7 @@ fn display(lua: &Lua, budget: &Budget, value: &Value) -> mlua::Result<String> {
     })
 }
 
-fn emit(label: &Label, budget: &Budget, level: LogLevel, text: &str) {
-    let permit = budget.log_line();
-    if matches!(permit, LogPermit::Suppressed) {
-        return;
-    }
+fn emit(label: &Label, permit: LogPermit, level: LogLevel, text: &str) {
     let text = sanitize(text);
     match level {
         LogLevel::Error => tracing::error!(target: LOG_TARGET, plugin = %label, "{text}"),
@@ -287,6 +302,11 @@ fn match_host((host, pattern): (Value, Value)) -> mlua::Result<bool> {
         Value::String(s) => s,
         other => return Err(bad_argument(1, "match_host", &format!("string expected, got {}", type_name(other)))),
     };
+    // No name this long canonicalizes (four bytes per character at most,
+    // and a trailing dot); refusing it here spares checking megabytes.
+    if host.as_bytes().len() > 4 * hostname::MAX_NAME_LEN + 1 {
+        return Ok(false);
+    }
     let Ok(host) = host.to_str() else { return Ok(false) };
     let Some(name) = hostname::canonicalize(&host) else { return Ok(false) };
     Ok(host_matches(name.as_bytes(), kind, domain.as_bytes()))

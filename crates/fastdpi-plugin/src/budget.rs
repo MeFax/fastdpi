@@ -8,14 +8,18 @@
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-/// The VM hook fires every this many instructions. Lua C functions cannot
-/// be interrupted, so this also bounds how many expensive C calls (copying
-/// strings near the memory cap, say) can run between two deadline checks.
+/// The VM hook fires every this many instructions. Lua C functions and
+/// operators cannot be interrupted, so this also bounds how many expensive
+/// ones (comparing or joining strings near the memory cap, say) can run
+/// between two deadline checks: a loop around one spends a few instructions
+/// per round, so a dozen rounds at most. The library functions whose cost
+/// an argument chooses pay for it, and check the deadline, before they run
+/// (see `prelude.lua`).
 ///
 /// A small step is cheap: an installed count hook already routes every
 /// instruction through `luaG_traceexec` (about 2x on tight loops, whatever
 /// the step), and each firing adds well under 0.1 µs on top.
-pub(crate) const HOOK_STEP: u32 = 256;
+pub(crate) const HOOK_STEP: u32 = 64;
 
 /// Wall-clock allowance per budgeted instruction. Lua executes tens to
 /// hundreds of instructions per microsecond, so honest code never gets
@@ -95,15 +99,13 @@ impl Budget {
 
     /// Called by the VM hook every `step` instructions.
     pub(crate) fn on_hook(&self, step: u32) -> mlua::Result<()> {
-        self.charge(u64::from(step))?;
-        if self.elapsed_nanos() > self.deadline.load(Relaxed) {
-            self.exhausted.store(2, Relaxed);
-            return Err(self.error());
-        }
-        Ok(())
+        self.charge(u64::from(step))
     }
 
-    /// Spends `units` of instruction budget on work done outside the VM.
+    /// Spends `units` of instruction budget on work done outside the VM,
+    /// then checks the deadline. Host functions and the library wrappers
+    /// call this before (or while) doing work the VM hook cannot see, so
+    /// the time limit holds inside them too, not only between instructions.
     pub(crate) fn charge(&self, units: u64) -> mlua::Result<()> {
         self.check()?;
         let units = i64::try_from(units).unwrap_or(i64::MAX);
@@ -112,7 +114,19 @@ impl Budget {
             self.exhausted.store(1, Relaxed);
             return Err(self.error());
         }
+        if self.elapsed_nanos() > self.deadline.load(Relaxed) {
+            self.exhausted.store(2, Relaxed);
+            return Err(self.error());
+        }
         Ok(())
+    }
+
+    /// [`Budget::charge`] for an amount computed in Lua: fractions are
+    /// dropped, and anything that is not a positive number costs nothing.
+    pub(crate) fn charge_lua(&self, units: f64) -> mlua::Result<()> {
+        // `as` saturates: infinity and amounts past u64::MAX become u64::MAX.
+        let units = if units > 0.0 { units as u64 } else { 0 };
+        self.charge(units)
     }
 
     /// Fails if the budget has run out.
@@ -179,13 +193,18 @@ impl Drop for NestingGuard<'_> {
 pub(crate) struct Meter<'a> {
     budget: &'a Budget,
     pending: u64,
+    /// Bytes not yet worth a unit; they add up across calls of
+    /// [`Meter::bytes`], so many short copies are paid for too.
+    bytes: u64,
 }
 
 const METER_FLUSH: u64 = 256;
+/// Bytes copied or scanned per unit: memcpy-speed work is cheap per byte.
+const BYTES_PER_UNIT: u64 = 64;
 
 impl<'a> Meter<'a> {
     pub(crate) fn new(budget: &'a Budget) -> Self {
-        Meter { budget, pending: 0 }
+        Meter { budget, pending: 0, bytes: 0 }
     }
 
     /// One unit of matching work (about as costly as a VM instruction).
@@ -195,9 +214,11 @@ impl<'a> Meter<'a> {
         if self.pending >= METER_FLUSH { self.flush() } else { Ok(()) }
     }
 
-    /// Copying or scanning `n` bytes; memcpy-speed work is cheap per byte.
+    /// Copying or scanning `n` bytes.
     pub(crate) fn bytes(&mut self, n: usize) -> mlua::Result<()> {
-        self.pending += (n / 64) as u64;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        self.pending += self.bytes / BYTES_PER_UNIT;
+        self.bytes %= BYTES_PER_UNIT;
         if self.pending >= METER_FLUSH { self.flush() } else { Ok(()) }
     }
 
@@ -240,6 +261,37 @@ mod tests {
         budget.deadline.store(0, Relaxed);
         assert!(budget.on_hook(HOOK_STEP).is_err());
         assert_eq!(budget.exhaustion(), Some(Exhaustion::Time));
+    }
+
+    #[test]
+    fn deadline_trips_charges_from_host_functions() {
+        let budget = Budget::new();
+        budget.arm(u32::MAX);
+        budget.deadline.store(0, Relaxed);
+        assert!(budget.charge(0).is_err());
+        assert_eq!(budget.exhaustion(), Some(Exhaustion::Time));
+    }
+
+    #[test]
+    fn lua_amounts_are_clamped() {
+        let budget = Budget::new();
+        budget.arm(1000);
+        for free in [0.0, -5.0, f64::NAN, 0.9] {
+            budget.charge_lua(free).expect("costs nothing");
+        }
+        budget.charge_lua(998.5).expect("998 units");
+        assert!(budget.charge_lua(f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn short_copies_add_up() {
+        let budget = Budget::new();
+        budget.arm(1000);
+        let mut meter = Meter::new(&budget);
+        // 64 000 one-byte copies are 1000 units, however they are cut.
+        let result = (0..64_000).try_for_each(|_| meter.bytes(1)).and_then(|()| meter.flush());
+        assert!(result.is_err());
+        assert_eq!(budget.exhaustion(), Some(Exhaustion::Instructions));
     }
 
     #[test]

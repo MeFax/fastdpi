@@ -59,7 +59,10 @@
 //!   wall-clock deadline of 1 µs per instruction (at least 50 ms) for time
 //!   spent inside library functions. Pattern matching (`find`, `match`,
 //!   `gmatch`, `gsub`) is charged against the same budget, so pathological
-//!   patterns fail instead of hanging. `pcall` cannot catch running out.
+//!   patterns fail instead of hanging, and so are the C library functions
+//!   whose work an argument decides (`string.rep`, `table.insert`, ...),
+//!   before they run; `table.sort` compares in Lua code. `pcall` cannot
+//!   catch running out.
 //! * A plugin may log at most 64 lines per call.
 //! * `fastdpi.match_host(host, pattern)` matches like a one-pattern host
 //!   list: case-insensitive, trailing dot ignored, punycode-aware, `*.` and
