@@ -59,10 +59,15 @@ pub const EDNS_UDP_SIZE: u16 = 1232;
 type Pending = HashMap<(SocketAddr, u16), Sent>;
 
 /// A query on its way to the upstream.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Sent {
     /// The server the client asked.
     server: SocketAddr,
+    /// The upstream it went to: only that address and port can answer.
+    upstream: SocketAddr,
+    /// Its first question (name, type, class), which the answer echoes;
+    /// None when it had none that parses.
+    question: Option<(Box<str>, u16, u16)>,
     /// When the query left.
     at: Instant,
     /// The query had an OPT record (EDNS).
@@ -97,8 +102,10 @@ pub struct DnsRedirector {
     scope: Scope,
 }
 
-fn txid(payload: &[u8]) -> Option<u16> {
-    payload.get(..2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+/// The first question of a DNS message: name (lowercased), type, class.
+fn question_of(payload: &[u8]) -> Option<(Box<str>, u16, u16)> {
+    let q = fastdpi_proto::dns::parse_question(payload).ok()?;
+    Some((q.qname.into_boxed_str(), q.qtype, q.qclass))
 }
 
 /// Whether this machine can send to `upstream`: a UDP socket can be
@@ -200,6 +207,7 @@ impl DnsRedirector {
         if is_response {
             return None;
         }
+        let question = question_of(packet.payload());
         let mut redirected = packet.clone();
         // The checksums are fixed by set_dst below. A query whose records do
         // not parse goes as it is.
@@ -211,21 +219,39 @@ impl DnsRedirector {
         if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
             self.make_room(&mut pending, now);
         }
-        pending.insert(key, Sent { server: packet.dst(), at: now, edns });
+        pending.insert(key, Sent { server: packet.dst(), upstream, question, at: now, edns });
         Some(redirected)
     }
 
     /// Inbound reply from the upstream → rewritten packet, or None if no
     /// matching query is known (the packet is then passed unchanged).
+    ///
+    /// A reply matches a query when it comes from the upstream the query
+    /// went to, to the client's address and port, is a response with the
+    /// query's id and echoes its question. Only then is the query taken off
+    /// the table: a packet that fails any of these, spoofed or stray, is
+    /// passed on and the query still waits for its answer.
     pub fn restore_reply(&self, packet: &Packet, now: Instant) -> Option<Packet> {
         if !self.is_upstream_reply(packet) {
             return None;
         }
-        let id = txid(packet.payload())?;
-        let sent = self.pending.lock().remove(&(packet.dst(), id))?;
-        if now.saturating_duration_since(sent.at) > self.ttl {
-            return None;
-        }
+        let (id, is_response, _) = fastdpi_proto::dns::parse_header(packet.payload())?;
+        let sent = {
+            let mut pending = self.pending.lock();
+            let key = (packet.dst(), id);
+            let sent = pending.get(&key)?;
+            if now.saturating_duration_since(sent.at) > self.ttl {
+                pending.remove(&key);
+                return None;
+            }
+            let answers = is_response
+                && packet.src() == sent.upstream
+                && (sent.question.is_none() || question_of(packet.payload()) == sent.question);
+            if !answers {
+                return None;
+            }
+            pending.remove(&key)?
+        };
         if sent.server.is_ipv6() {
             self.v6_unanswered.store(0, Ordering::Relaxed);
         }
@@ -410,6 +436,41 @@ mod tests {
         assert!(!restored(0), "the oldest went");
         assert!(restored(MAX_PENDING - 1), "the newest stayed");
         assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.9.9.9:1", 1), at(MAX_PENDING)).is_some());
+    }
+
+    /// A packet from the upstream that does not answer the query (another
+    /// question, or no response at all) is passed on as it is and leaves
+    /// the query waiting for its answer: a spoofed packet cannot use it up.
+    #[test]
+    fn only_the_answer_to_the_query_takes_it() {
+        let dns = redirector();
+        let now = Instant::now();
+        dns.redirect_query(&query("10.0.0.2:5000", "192.168.1.1:53", 7), now).unwrap();
+        let from_upstream = |payload: Vec<u8>| {
+            UdpPacketBuilder::new("77.88.8.8:1253".parse().unwrap(), "10.0.0.2:5000".parse().unwrap())
+                .payload(payload)
+                .build()
+        };
+        let answer = |name: &str, qtype: u16| {
+            let mut answer = fastdpi_proto::dns::build_query(7, name, qtype);
+            answer[2] |= 0x80;
+            answer
+        };
+        let spoofed = [
+            answer("b.example", 1),
+            answer("a.example", 28),
+            fastdpi_proto::dns::build_query(7, "a.example", 1),
+            answer("a.example", 1)[..12].to_vec(),
+            vec![0, 7],
+        ];
+        for payload in spoofed {
+            assert!(dns.restore_reply(&from_upstream(payload.clone()), now).is_none(), "{payload:02x?}");
+            assert_eq!(dns.pending(), 1, "{payload:02x?}");
+        }
+        // The real answer, in the case the upstream chose, still comes back.
+        let back = dns.restore_reply(&from_upstream(answer("A.Example", 1)), now).unwrap();
+        assert_eq!(back.src(), "192.168.1.1:53".parse().unwrap());
+        assert_eq!(dns.pending(), 0);
     }
 
     #[test]

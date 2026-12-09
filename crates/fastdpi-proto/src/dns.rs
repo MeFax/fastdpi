@@ -149,10 +149,17 @@ pub fn truncated_response(head: &[u8], udp_size: Option<u16>) -> Result<Vec<u8>,
 /// written in zone-file escape form (`\DDD`, `\.`), so distinct wire names
 /// never collapse into the same string.
 pub fn parse_query(payload: &[u8]) -> Result<DnsQuestion, ProtoError> {
-    let header = Header::parse(payload)?;
-    if header.is_response() {
+    if Header::parse(payload)?.is_response() {
         return Err(ProtoError::NotMatching("DNS query"));
     }
+    parse_question(payload)
+}
+
+/// The first question of a DNS query or response, read as
+/// [`parse_query`] reads it: a response echoes the question of the query
+/// it answers (RFC 1035 §4.1.2), so the two can be compared.
+pub fn parse_question(payload: &[u8]) -> Result<DnsQuestion, ProtoError> {
+    let header = Header::parse(payload)?;
     if header.qdcount == 0 {
         return Err(ProtoError::Malformed("DNS query without question"));
     }

@@ -2,7 +2,9 @@ mod common;
 
 use common::hex;
 use fastdpi_proto::ProtoError;
-use fastdpi_proto::dns::{TYPE_A, TYPE_AAAA, TYPE_HTTPS, build_query, parse_header, parse_query, parse_response_addrs};
+use fastdpi_proto::dns::{
+    TYPE_A, TYPE_AAAA, TYPE_HTTPS, build_query, parse_header, parse_query, parse_question, parse_response_addrs,
+};
 use std::net::IpAddr;
 
 /// A response in the shape resolvers send: question for www.example.com,
@@ -122,4 +124,19 @@ fn overlong_names_are_rejected() {
     }
     q.extend_from_slice(&[0, 0, 1, 0, 1]);
     assert_eq!(parse_query(&q), Err(ProtoError::Malformed("DNS name too long")));
+}
+
+/// A response echoes the question of its query; parse_question reads it
+/// from both, where parse_query takes queries only.
+#[test]
+fn questions_of_queries_and_responses() {
+    let query = build_query(0x1a2b, "WWW.Example.com", TYPE_AAAA);
+    let response = sample_response();
+    let asked = parse_question(&query).unwrap();
+    assert_eq!(parse_query(&query).unwrap(), asked);
+    assert_eq!((asked.qname.as_str(), asked.qtype, asked.qclass), ("www.example.com", TYPE_AAAA, 1));
+    let answered = parse_question(&response).unwrap();
+    assert_eq!((answered.qname.as_str(), answered.qtype), ("www.example.com", TYPE_A));
+    assert!(matches!(parse_query(&response), Err(ProtoError::NotMatching(_))));
+    assert_eq!(parse_question(&response[..12]), Err(ProtoError::Truncated));
 }
