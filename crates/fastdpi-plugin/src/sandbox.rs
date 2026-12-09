@@ -1,11 +1,12 @@
 //! The Lua state shared by the plugins of one host, and the isolated global
 //! environment each plugin gets inside it.
 
+use std::ffi::{c_int, c_void};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
+use mlua::{ChunkMode, Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, ffi};
 
 use crate::args::{bad_argument, describe, located, lossy_head, runtime, truncate, truncate_lua, type_name};
 use crate::budget::{Budget, HOOK_STEP, LogPermit};
@@ -59,10 +60,7 @@ impl Sandbox {
             0 => HOOK_STEP,
             n => n.min(HOOK_STEP),
         };
-        let hook_budget = Arc::clone(&budget);
-        lua.set_global_hook(HookTriggers::new().every_nth_instruction(step), move |_, _| {
-            hook_budget.on_hook(step).map(|()| VmState::Continue)
-        })?;
+        install_hook(&lua, &budget, step)?;
 
         let globals = lua.globals();
         let string: Table = globals.raw_get("string")?;
@@ -130,6 +128,85 @@ impl Sandbox {
         env.raw_set("_G", env.clone())?;
         Ok(env)
     }
+}
+
+/// What the instruction hook needs, kept in a userdata in the registry so
+/// it lives exactly as long as the Lua state.
+struct HookData {
+    budget: Arc<Budget>,
+    step: u32,
+}
+
+/// Registry key of the [`HookData`] userdata (its address is the key).
+static HOOK_DATA: u8 = 0;
+
+/// Installs the hook that charges `step` instructions to `budget` every
+/// `step` instructions and stops the call once it has run out.
+///
+/// This is not mlua's hook API. When an mlua hook returns an error, mlua
+/// truncates the stack of the interrupted Lua function before raising it,
+/// and Lua 5.4 runs the `__close` handlers of the to-be-closed values it
+/// cuts off right there: inside the hook, where Lua calls no hooks, so a
+/// looping handler would never be stopped. This hook only pushes its
+/// message and raises it, so pending handlers run while the error unwinds,
+/// with hooks enabled; the budget stays exhausted, so each of them is
+/// stopped within `step` instructions too.
+fn install_hook(lua: &Lua, budget: &Arc<Budget>, step: u32) -> mlua::Result<()> {
+    let data = HookData { budget: Arc::clone(budget), step };
+    let count = c_int::try_from(step).unwrap_or(c_int::MAX);
+    // SAFETY: the closure runs as a protected C function on the state that
+    // runs every plugin call. The userdata is sized and aligned for
+    // `HookData` (Lua aligns userdata for any type), written once before
+    // anything can read it, and dropped by its `__gc` exactly once. If an
+    // allocation fails, Lua raises before `data` is written or before the
+    // metatable is set, and the `HookData` is leaked rather than freed twice.
+    unsafe {
+        lua.exec_raw::<()>((), move |state| {
+            let slot = ffi::lua_newuserdatauv(state, size_of::<HookData>(), 0).cast::<HookData>();
+            slot.write(data);
+            ffi::lua_createtable(state, 0, 1);
+            ffi::lua_pushcfunction(state, drop_hook_data);
+            ffi::lua_setfield(state, -2, c"__gc".as_ptr());
+            ffi::lua_setmetatable(state, -2);
+            ffi::lua_rawsetp(state, ffi::LUA_REGISTRYINDEX, hook_data_key());
+            ffi::lua_sethook(state, Some(instruction_hook), ffi::LUA_MASKCOUNT, count);
+        })
+    }
+}
+
+fn hook_data_key() -> *const c_void {
+    (&raw const HOOK_DATA).cast()
+}
+
+unsafe extern "C-unwind" fn instruction_hook(state: *mut ffi::lua_State, _: *mut ffi::lua_Debug) {
+    // SAFETY: Lua calls this with room for LUA_MINSTACK more values. The
+    // registry keeps the userdata alive and in place, so the pointer stays
+    // valid after the pop. Nothing here needs dropping when `lua_error`
+    // jumps out, and nothing is popped below the hook's own pushes, so no
+    // to-be-closed value of the interrupted function is closed here.
+    unsafe {
+        ffi::lua_rawgetp(state, ffi::LUA_REGISTRYINDEX, hook_data_key());
+        let data = ffi::lua_touserdata(state, -1).cast::<HookData>().cast_const();
+        ffi::lua_pop(state, 1);
+        let Some(data) = data.as_ref() else { return };
+        if data.budget.on_hook(data.step).is_err() {
+            let message = data.budget.message();
+            ffi::lua_pushlstring(state, message.as_ptr().cast(), message.len());
+            ffi::lua_error(state);
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn drop_hook_data(state: *mut ffi::lua_State) -> c_int {
+    // SAFETY: only the `HookData` userdata has this metatable, which plugins
+    // cannot reach, and Lua runs its `__gc` once.
+    unsafe {
+        let data = ffi::lua_touserdata(state, 1).cast::<HookData>();
+        if !data.is_null() {
+            data.drop_in_place();
+        }
+    }
+    0
 }
 
 fn copy_into(from: &Table, to: &Table) -> mlua::Result<()> {

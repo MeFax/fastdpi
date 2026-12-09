@@ -3,6 +3,8 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use fastdpi_plugin::{ConnectionEvent, Decision, PluginHost, PluginInfo, PluginLimits, ResultEvent};
@@ -64,6 +66,21 @@ pub fn timed<T>(limit: Duration, what: &str, f: impl FnOnce() -> T) -> T {
     let elapsed = started.elapsed();
     assert!(elapsed < limit, "{what} took {elapsed:?}");
     value
+}
+
+/// Runs `f` on a thread of its own and returns its value, failing if it
+/// takes longer than `limit`. Unlike [`timed`], a call that never returns
+/// fails the test instead of hanging it (its thread is left behind).
+pub fn bounded<T: Send + 'static>(limit: Duration, what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(RecvTimeoutError::Timeout) => panic!("{what} did not finish within {limit:?}"),
+        Err(RecvTimeoutError::Disconnected) => panic!("{what} panicked"),
+    }
 }
 
 pub fn repo_root() -> PathBuf {

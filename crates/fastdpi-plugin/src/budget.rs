@@ -150,11 +150,15 @@ impl Budget {
     }
 
     fn error(&self) -> mlua::Error {
-        let what = match self.exhaustion() {
-            Some(Exhaustion::Time) => "time",
-            _ => "instruction",
-        };
-        mlua::Error::runtime(format!("plugin exceeded its {what} budget"))
+        mlua::Error::runtime(self.message())
+    }
+
+    /// The text of the error raised when the budget has run out.
+    pub(crate) fn message(&self) -> &'static str {
+        match self.exhaustion() {
+            Some(Exhaustion::Time) => "plugin exceeded its time budget",
+            _ => "plugin exceeded its instruction budget",
+        }
     }
 
     pub(crate) fn log_line(&self) -> LogPermit {

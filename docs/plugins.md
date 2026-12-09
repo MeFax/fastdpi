@@ -390,7 +390,8 @@ Some functions behave differently from standard Lua:
   metatable with `__gc`.
 - `pcall` and `xpcall` cannot catch a call running out of budget. An `xpcall`
   handler runs after the failed call has unwound. Errors raised by host functions
-  arrive as strings.
+  arrive as strings. `__close` handlers that run while a call unwinds, including
+  one that ran out of budget, are held to the same budget.
 - `string.find`, `match`, `gmatch` and `gsub` use a port of the Lua 5.4 matcher
   with the same semantics and error messages. It charges every matching step to
   the call's budget, so a pathological pattern fails instead of hanging.

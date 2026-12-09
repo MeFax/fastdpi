@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{event, host, load, probe, probe_source, timed};
+use common::{bounded, event, host, load, probe, probe_source, timed};
 use fastdpi_plugin::{Decision, PluginError, PluginHost, PluginLimits};
 
 const QUICK: Duration = Duration::from_secs(3);
@@ -226,6 +226,51 @@ fn runaway_hooks_are_stopped() {
         "return string.gsub('aaa', 'a', function() while true do end end)",
     ] {
         assert_call_fails_quickly(body);
+    }
+}
+
+/// Lua runs the `__close` handlers of pending to-be-closed values while the
+/// error that stopped a call unwinds. They are plugin code like any other,
+/// so they must stop when the budget does, wherever the call started.
+#[test]
+fn close_handlers_cannot_outlive_the_budget() {
+    let looping = "setmetatable({}, { __close = function() while true do end end })";
+    let bodies = [
+        format!("local x <close> = {looping} while true do end"),
+        format!("local x <close> = {looping} local y <close> = {looping} while true do end"),
+        format!("local x <close> = {looping} error('boom')"),
+        format!("local x <close> = {looping} return 1"),
+        format!("while true do pcall(function() local x <close> = {looping} while true do end end) end"),
+        // A metatable can gain a handler after setmetatable has seen it.
+        "local mt = { __close = function() end }\n\
+         local x <close> = setmetatable({}, mt)\n\
+         mt.__close = function() while true do end end\n\
+         while true do end"
+            .to_owned(),
+        // The fourth value of a generic `for` is closed like a local.
+        format!("for _ in function() return true end, nil, nil, {looping} do end"),
+        // Every frame of a deep recursion has a handler to run.
+        format!("local c = {looping} local function f() local x <close> = c return f() end return f()"),
+    ];
+    for body in bodies {
+        let what = body.clone();
+        let (decision, active) = bounded(QUICK, &what, move || {
+            let mut host = host();
+            load(&mut host, &probe_source(&body));
+            let decision = host.on_connection(&event(None));
+            (decision, host.plugins()[0].active)
+        });
+        assert_eq!(decision, Decision::Default, "{what}");
+        assert!(active, "{what}");
+    }
+
+    for source in [
+        format!("local x <close> = {looping} while true do end"),
+        format!("return {{ name = 'x', on_load = function() local x <close> = {looping} while true do end end }}"),
+    ] {
+        let what = source.clone();
+        let err = bounded(QUICK, &what, move || host().load_source("bad.lua", &source, None).map(|_| ()));
+        assert!(err.is_err_and(|e| e.to_string().contains("budget")), "{what}");
     }
 }
 
