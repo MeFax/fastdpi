@@ -6,8 +6,9 @@
 //! second. Decided one by one, neither datagram has a name, so "block QUIC
 //! for targeted hosts" would never fire.
 //!
-//! [`Initials::step`] therefore holds an Initial whose hello is incomplete,
-//! adds the next Initials of the same flow and DCID, and runs
+//! [`Initials::step`] therefore holds an Initial whose hello is incomplete
+//! (or that carries a later piece of the hello and arrived before its
+//! start), adds the next Initials of the same flow and DCID, and runs
 //! [`fastdpi_proto::quic::parse_initials`] over the group until the
 //! server_name (or the end of the hello) shows up. The engine then decides
 //! once for the whole group: drop all, send fakes before the first and the
@@ -184,7 +185,14 @@ impl Initials {
                 InitialStep::Follow(decided.outcome)
             };
         }
-        let incomplete = info.sni.is_none() && info.client_hello.as_ref().is_some_and(|h| !h.complete);
+        let incomplete = info.sni.is_none()
+            && match &info.client_hello {
+                Some(hello) => !hello.complete,
+                // A later piece of the hello, ahead of its start (Chrome
+                // shuffles its Initials): decided alone it would have no
+                // name, and the decision would stick for the DCID.
+                None => dgram.bytes.get(dgram.payload.clone()).is_some_and(quic::is_hello_continuation),
+            };
         let room = tables.groups.len() < MAX_HOLDS && size <= MAX_GROUP_BYTES && held_bytes + size <= MAX_HELD_BYTES;
         if !incomplete || !room {
             return InitialStep::Alone;
@@ -288,6 +296,27 @@ mod tests {
         let mut bytes = vec![0xC3; len];
         bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn a_later_piece_of_the_hello_waits_for_its_start() {
+        let one: &[u8] = include_bytes!("../../fastdpi-proto/tests/data/captures/quic_chrome_www_google_com_1.bin");
+        let two: &[u8] = include_bytes!("../../fastdpi-proto/tests/data/captures/quic_chrome_www_google_com_2.bin");
+        let (first, second) = (quic::parse_initial(one).unwrap(), quic::parse_initial(two).unwrap());
+        assert_eq!((second.sni.as_deref(), second.client_hello.as_ref()), (None, None));
+        let initials = Initials::default();
+        let now = Instant::now();
+        assert!(matches!(step(&initials, &second, two, now), InitialStep::Held));
+        let InitialStep::Complete { datagrams, info } = step(&initials, &first, one, now) else {
+            panic!("the start of the hello completes the group")
+        };
+        assert_eq!(info.sni.as_deref(), Some("www.google.com"));
+        let order: Vec<&[u8]> = datagrams.iter().map(|d| d.bytes.as_slice()).collect();
+        assert_eq!(order, [two, one], "in the order they came");
+        // Without a hello and without CRYPTO data that decrypts, nothing to wait for.
+        let ack_like = QuicInitialInfo { client_hello: None, ..incomplete(2) };
+        assert!(matches!(step(&initials, &ack_like, &datagram(0, 1200), now), InitialStep::Alone));
+        assert_eq!(initials.held(), 0);
     }
 
     #[test]

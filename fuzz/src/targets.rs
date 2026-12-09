@@ -326,6 +326,10 @@ pub fn quic_initial(data: &[u8]) {
             }
             Err(_) => assert!(quic::parse_initials(&[d]).is_err()),
         }
+        if quic::is_hello_continuation(d) {
+            let info = quic::parse_initial(d).expect("a continuation decrypts");
+            assert_eq!(info.client_hello, None, "a continuation carries the start of the hello");
+        }
     }
     if let Ok(info) = quic::parse_initials(&datagrams) {
         check_initial(&info);

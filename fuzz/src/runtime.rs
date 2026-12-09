@@ -620,7 +620,8 @@ type GroupKey = (u8, Vec<u8>);
 ///
 /// Checked: every datagram is decided on at once, swallowed as a copy of a
 /// held one, or held and later released once, unchanged and in order (or
-/// decided on with its group); only an incomplete hello starts a group; a
+/// decided on with its group); only an incomplete hello (or a later piece
+/// of one, ahead of its start) starts a group; a
 /// complete group's hello has a name or is whole and is what the group's
 /// datagrams make together; later Initials follow the group's decision;
 /// holds end on their deadline.
@@ -688,7 +689,12 @@ pub fn engine_initials(data: &[u8]) {
         fates.push(Fate::Sent);
         let Some((info, step)) = initials.step(&packet, now) else { continue };
         let key: GroupKey = (flow, info.dcid.clone());
-        let incomplete = info.sni.is_none() && info.client_hello.as_ref().is_some_and(|h| !h.complete);
+        // An incomplete hello, or a later piece of one ahead of its start.
+        let incomplete = info.sni.is_none()
+            && match &info.client_hello {
+                Some(hello) => !hello.complete,
+                None => quic::is_hello_continuation(packet.payload()),
+            };
         match step {
             InitialStep::Alone => {
                 assert!(!groups.contains_key(&key), "decided alone while its group is held");

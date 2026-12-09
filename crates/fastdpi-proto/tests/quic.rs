@@ -3,7 +3,8 @@ mod common;
 use common::*;
 use fastdpi_proto::ProtoError;
 use fastdpi_proto::quic::{
-    FakeInitialOptions, QUIC_V1, QUIC_V2, build_fake_initial, build_initial, is_initial, parse_initial, parse_initials,
+    FakeInitialOptions, QUIC_V1, QUIC_V2, build_fake_initial, build_initial, is_hello_continuation, is_initial,
+    parse_initial, parse_initials,
 };
 use fastdpi_proto::tls::{ClientHelloInfo, SniInfo, parse_client_hello_handshake};
 
@@ -107,6 +108,23 @@ fn kyber_hello_across_two_datagrams() {
         let sni = sni_info(&info.client_hello);
         assert_eq!((sni.offset, sni.len, sni.ext_offset), (1421, 14, 1412));
     }
+}
+
+/// Initials with a later piece of a hello and no CRYPTO data at offset 0,
+/// which a grouping holds for the start of the hello when they come first.
+#[test]
+fn hello_continuations() {
+    assert!(is_hello_continuation(QUIC_CHROME_GOOGLE_2));
+    assert!(is_hello_continuation(QUIC_EDGE_DISCORD_2));
+    for start in [QUIC_CHROME_GOOGLE_1, QUIC_EDGE_DISCORD_1, RFC9001_INITIAL, RFC9369_INITIAL] {
+        assert!(!is_hello_continuation(start), "carries the start of the hello");
+    }
+    assert!(!is_hello_continuation(&build_fake_initial(1250, 1)), "does not decrypt");
+    assert!(!is_hello_continuation(QUIC_SHORT_HEADER));
+    assert!(!is_hello_continuation(&[]));
+    let mut tampered = QUIC_CHROME_GOOGLE_2.to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(!is_hello_continuation(&tampered));
 }
 
 /// Chrome "chaos protection": CRYPTO frames shuffled and interleaved with

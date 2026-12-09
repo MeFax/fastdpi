@@ -425,6 +425,15 @@ skipped.
 | `quic.strategy`, `rules[].quic.strategy` | UDP, QUIC Initial (`action = "desync"`) | `fake`, `ipfrag`, `drop`, `pass`; segmentation, `seqovl` and `cutoff` are ignored |
 | `voice.strategy` | UDP, Discord IP discovery or STUN | as for QUIC; fakes carry zeros unless `payload=` says otherwise |
 
+A QUIC ClientHello too large for one Initial (Chrome's and Edge's
+post-quantum hellos) comes in several Initials with the same connection
+ID. They are held and decided on together, once the server name (or the
+end of the hello) is in: the strategy runs on the first of them, the
+others follow unchanged. Initials can arrive in any order; one that
+carries only a later piece of the hello waits for the start too, so the
+decision always sees the name. A group still incomplete after 150 ms goes
+out unchanged.
+
 ## Examples
 
 ```text

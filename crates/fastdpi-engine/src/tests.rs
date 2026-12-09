@@ -1276,6 +1276,58 @@ fn chrome_quic_pair_is_blocked_as_a_group() {
     assert!(matches!(run(&pipeline, &second, later), Action::Drop));
 }
 
+/// Initials can arrive out of order: one with a later piece of the hello
+/// and no CRYPTO data at offset 0 is held for the start of the hello, not
+/// decided alone without the name (which would then stick for its
+/// connection ID).
+#[test]
+fn reordered_quic_pair_is_decided_with_the_name() {
+    for (one, two, host) in [
+        (QUIC_CHROME_GOOGLE_1, QUIC_CHROME_GOOGLE_2, "www.google.com"),
+        (QUIC_EDGE_DISCORD_1, QUIC_EDGE_DISCORD_2, "discord.com"),
+    ] {
+        let mut p = Profile::default();
+        p.targets.domains = vec!["google.com".into(), "discord.com".into()];
+        p.quic.action = QuicAction::Block;
+        let pipeline = pipeline_with(p, None);
+        let events = pipeline.events.subscribe(16);
+        let now = Instant::now();
+        let (first, second) = (quic(one), quic(two));
+        assert_eq!(fastdpi_proto::quic::parse_initial(second.payload()).unwrap().client_hello, None);
+
+        assert!(matches!(run(&pipeline, &second, now), Action::Hold), "{host}: held for the start of the hello");
+        assert!(matches!(run(&pipeline, &first, now), Action::Drop), "{host}: the group is dropped");
+        assert_eq!(pipeline.initials.held(), 0);
+        let drops = events_of(&events, EventKind::Drop);
+        assert_eq!(drops.len(), 1, "{host}");
+        assert_eq!(drops[0].host.as_deref(), Some(host));
+        // Later copies follow the group's fate.
+        let later = now + Duration::from_millis(300);
+        assert!(matches!(run(&pipeline, &second, later), Action::Drop), "{host}");
+        assert!(matches!(run(&pipeline, &first, later), Action::Drop), "{host}");
+    }
+}
+
+/// The start of the hello never comes: the held Initial goes out unchanged
+/// on the timeout, and no decision is remembered for it.
+#[test]
+fn a_held_later_piece_of_a_quic_hello_goes_out_on_timeout() {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["google.com".into()];
+    p.quic.action = QuicAction::Block;
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let second = quic(QUIC_CHROME_GOOGLE_2);
+    assert!(matches!(run(&pipeline, &second, now), Action::Hold));
+    let mut released = Vec::new();
+    assert_eq!(pipeline.expire(now + HOLD_TIMEOUT, &mut |held| released.extend(held_packets(held))), 1);
+    assert_eq!(released, vec![second]);
+    // The pair, sent again in order, is still decided with the name.
+    let later = now + Duration::from_millis(300);
+    assert!(matches!(run(&pipeline, &quic(QUIC_CHROME_GOOGLE_1), later), Action::Hold));
+    assert!(matches!(run(&pipeline, &quic(QUIC_CHROME_GOOGLE_2), later), Action::Drop));
+}
+
 #[test]
 fn quic_pair_of_an_untargeted_host_goes_out_unchanged_in_order() {
     let pipeline = pipeline_with(Profile::default(), None);

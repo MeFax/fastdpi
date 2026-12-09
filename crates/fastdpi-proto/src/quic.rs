@@ -79,6 +79,20 @@ pub fn parse_initial(payload: &[u8]) -> Result<QuicInitialInfo, ProtoError> {
     Ok(packet.ids.info(&reassemble(&fragments)))
 }
 
+/// Whether the first packet of `payload` is a client Initial that carries
+/// CRYPTO data, none of it at stream offset 0: a later piece of a
+/// ClientHello spread over several Initials, which can arrive before the
+/// piece with the start of the hello ([`parse_initial`] reports no
+/// `client_hello` for it). False for an Initial without CRYPTO data (one
+/// that only acknowledges) and for one that does not decrypt.
+pub fn is_hello_continuation(payload: &[u8]) -> bool {
+    let Ok(plaintext) = Packet::parse(payload).and_then(|packet| packet.decrypt()) else { return false };
+    let mut fragments = Vec::new();
+    crypto_frames(&plaintext, &mut fragments);
+    fragments.iter().any(|(_, data)| !data.is_empty())
+        && !fragments.iter().any(|&(offset, data)| offset == 0 && !data.is_empty())
+}
+
 /// Like [`parse_initial`], but reassembles the CRYPTO stream from the first
 /// packet of each datagram, in any order. All of them must be client
 /// Initials of one connection (same version and DCID) and must decrypt;
