@@ -93,6 +93,10 @@ pub(crate) struct Confirm {
     asked: Option<(Instant, u32)>,
 }
 
+/// Bytes a server's first flight (ServerHello to the end of its
+/// handshake messages, certificates included) stays below.
+pub(crate) const HANDSHAKE_FLIGHT: u32 = 16 * 1024;
+
 impl Confirm {
     pub(crate) fn new(now: Instant) -> Self {
         Self { base: None, progress: 0, since: now, progress_at: now, write_end: false, asked: None }
@@ -141,6 +145,17 @@ impl Confirm {
     /// back. It is idle when the server finished a write and owes the
     /// client nothing: an HTTP/2 or WebSocket connection with a small
     /// answer, kept open for later.
+    /// The server stopped in the middle of a write while still sending its
+    /// first flight (the handshake: under [`HANDSHAKE_FLIGHT`] bytes) and
+    /// the client has not sent anything yet. Nothing a client does holds
+    /// such a write up, so it is judged as soon as a missing ServerHello
+    /// is: a fake that reached a firewall in front of the server can make
+    /// it drop the rest of the flight (a Turkish government site in the
+    /// field).
+    pub(crate) fn stuck_in_handshake(&self) -> bool {
+        !self.write_end && self.asked.is_none() && self.progress < HANDSHAKE_FLIGHT
+    }
+
     pub(crate) fn stall_clock(&self) -> Option<Instant> {
         match self.asked {
             _ if !self.write_end => Some(self.progress_at),

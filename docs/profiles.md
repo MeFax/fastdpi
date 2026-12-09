@@ -506,7 +506,12 @@ and freezes the connection after about 16 KB. Failures are:
   client's first data after the answer (the end of its handshake, its
   first request) got nothing back. A server that closes the connection
   right after that data, without a byte in reply, fails the same way
-  (`closed after N bytes without an answer`).
+  (`closed after N bytes without an answer`). A server that stops in the
+  middle of its first flight (under 16 KB, before the client could send
+  anything) is judged after 5 seconds instead of 15: nothing on the
+  client's side holds such a write up, and in the field a firewall in
+  front of a government site dropped the rest of the flight after a fake
+  reached it.
 
 A connection that is merely *idle* below `success-bytes` is not stuck: the
 server finished its last write and owes the client nothing, as an HTTP/2

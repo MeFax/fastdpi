@@ -1003,6 +1003,8 @@ fn a_connection_that_freezes_after_the_handshake_is_a_failure() {
         policy.decide(&meta(f, 1, t), &tls("discord.com"));
         policy.on_signal(&f, HELLO, t);
         policy.on_signal(&f, data(100, 1400), t);
+        // The handshake is done: the client sent its Finished and request.
+        policy.on_signal(&f, Signal::ClientData, t);
         policy.on_signal(&f, data(100 + 14_000, 1400), t + SECOND);
         assert!(policy.tick(t + stall).is_empty(), "quiet for less than the stall timeout");
         let out = policy.tick(t + SECOND + stall);
@@ -1090,6 +1092,38 @@ fn a_connection_stuck_mid_write_or_unanswered_stalls() {
     assert_eq!(failure_reason(&out), "stalled after 3400 bytes");
     assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
     assert_eq!(policy.stats().stalls, 2);
+}
+
+#[test]
+fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
+    // Field: a Turkish government site's firewall let 3544 bytes of the
+    // server's first flight through after a fake reached it, then nothing.
+    // The client cannot send before the flight is complete, so waiting the
+    // whole stall timeout only delays the escalation.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    policy.on_signal(&f, HELLO, now);
+    policy.on_signal(&f, data(0, 3544), now);
+    assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
+    let out = policy.tick(now + policy.options.handshake_timeout);
+    assert_eq!(failure_reason(&out), "stalled after 3544 bytes");
+
+    // Past the handshake flight, or once the client has sent data, the
+    // ordinary stall timeout applies.
+    let g = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(g, 1, now), &tls("discord.com"));
+    policy.on_signal(&g, HELLO, now);
+    policy.on_signal(&g, data(0, 20_000), now);
+    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty());
+    let h = flow(3, "203.0.113.5:443");
+    policy.decide(&meta(h, 1, now), &tls("discord.com"));
+    policy.on_signal(&h, HELLO, now);
+    policy.on_signal(&h, data(0, 3000), now);
+    policy.on_signal(&h, Signal::ClientData, now);
+    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty());
+    assert_eq!(failure_reason(&policy.tick(now + policy.options.stall_timeout)), "stalled after 3000 bytes");
 }
 
 #[test]

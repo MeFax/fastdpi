@@ -426,7 +426,9 @@ pub struct PolicyOptions {
     /// and that has been stuck for this long, has stalled: the server's
     /// stream stopped in the middle of a write, or the client's first data
     /// after the answer got nothing back. A merely idle one (the server
-    /// finished its last write) has not.
+    /// finished its last write) has not. A server stopped in the middle of
+    /// its handshake flight before the client sent anything is judged
+    /// after `handshake_timeout` instead.
     pub stall_timeout: Duration,
     /// Such a connection that keeps receiving but stays below
     /// `auto.success-bytes` this long after the answer is let go without a
@@ -943,7 +945,16 @@ impl Policy {
                 None if since(state.hello_at) >= self.options.handshake_timeout => {
                     Some(("no answer (timeout)".to_string(), Evidence::Strong))
                 }
-                Some(c) if c.stall_clock().is_some_and(|at| since(at) >= self.options.stall_timeout) => {
+                Some(c)
+                    if c.stall_clock().is_some_and(|at| {
+                        let limit = if c.stuck_in_handshake() {
+                            self.options.handshake_timeout
+                        } else {
+                            self.options.stall_timeout
+                        };
+                        since(at) >= limit
+                    }) =>
+                {
                     Some((format!("stalled after {} bytes", c.progress), Evidence::Stall))
                 }
                 Some(c) if since(c.since) >= self.options.confirm_timeout => {
