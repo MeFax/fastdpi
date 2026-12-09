@@ -347,6 +347,19 @@ pub fn quic_initial(data: &[u8]) {
     if let Ok(info) = quic::parse_initials(&datagrams) {
         check_initial(&info);
     }
+    // Decrypted once, the datagrams read the same.
+    let decrypted: Result<Vec<quic::InitialCrypto>, _> =
+        datagrams.iter().map(|d| quic::InitialCrypto::decrypt(d)).collect();
+    match decrypted {
+        Ok(decrypted) => {
+            let refs: Vec<&quic::InitialCrypto> = decrypted.iter().collect();
+            assert_eq!(quic::parse_crypto(&refs), quic::parse_initials(&datagrams), "decrypted once, read otherwise");
+            for (d, c) in datagrams.iter().zip(&decrypted) {
+                assert_eq!(c.is_hello_continuation(), quic::is_hello_continuation(d));
+            }
+        }
+        Err(_) => assert!(quic::parse_initials(&datagrams).is_err(), "parse_initials read what does not decrypt"),
+    }
     let reversed: Vec<&[u8]> = datagrams.iter().rev().copied().collect();
     if let Ok(info) = quic::parse_initials(&reversed) {
         check_initial(&info);

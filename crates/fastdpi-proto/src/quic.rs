@@ -118,6 +118,85 @@ pub fn parse_initials(datagrams: &[&[u8]]) -> Result<QuicInitialInfo, ProtoError
     Ok(lead.ids.info(&reassemble(&fragments)))
 }
 
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static DECRYPTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many Initials this thread has tried to decrypt (key derivation,
+/// header protection and AEAD each time). Tests only (`test-hooks`).
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn decryptions() -> u64 {
+    DECRYPTIONS.with(std::cell::Cell::get)
+}
+
+/// The CRYPTO frames of one client Initial, decrypted: what
+/// [`parse_initials`] reads from each datagram, kept so that a growing
+/// group of Initials can be read again without decrypting every datagram
+/// anew ([`parse_crypto`]). Holds at most the datagram's size in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialCrypto {
+    version: u32,
+    dcid: Vec<u8>,
+    scid: Vec<u8>,
+    /// The data of the CRYPTO frames, back to back, in packet order.
+    data: Vec<u8>,
+    /// Stream offset and length of each frame's data in `data`.
+    frames: Vec<(u64, usize)>,
+}
+
+impl InitialCrypto {
+    /// Decrypts the first packet of `payload` (a client Initial, as for
+    /// [`parse_initial`]) and keeps its CRYPTO frames.
+    pub fn decrypt(payload: &[u8]) -> Result<Self, ProtoError> {
+        let packet = Packet::parse(payload)?;
+        let plaintext = packet.decrypt()?;
+        let mut fragments = Vec::new();
+        crypto_frames(&plaintext, &mut fragments);
+        let mut data = Vec::with_capacity(fragments.iter().map(|(_, d)| d.len()).sum());
+        let frames = fragments
+            .iter()
+            .map(|&(offset, bytes)| {
+                data.extend_from_slice(bytes);
+                (offset, bytes.len())
+            })
+            .collect();
+        let ids = &packet.ids;
+        Ok(Self { version: ids.version, dcid: ids.dcid.to_vec(), scid: ids.scid.to_vec(), data, frames })
+    }
+
+    /// The frames as `(stream offset, data)`.
+    fn fragments(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        let mut at = 0;
+        self.frames.iter().map(move |&(offset, len)| {
+            let data = self.data.get(at..at + len).unwrap_or_default();
+            at += len;
+            (offset, data)
+        })
+    }
+
+    /// [`is_hello_continuation`] of the datagram this came from: CRYPTO
+    /// data, none of it at stream offset 0.
+    pub fn is_hello_continuation(&self) -> bool {
+        self.fragments().any(|(_, data)| !data.is_empty())
+            && !self.fragments().any(|(offset, data)| offset == 0 && !data.is_empty())
+    }
+}
+
+/// [`parse_initials`] over Initials decrypted already: the same result for
+/// the same datagrams, without decrypting any of them again. All must be of
+/// one connection (the version and DCID of the first); `scid` is taken from
+/// the first.
+pub fn parse_crypto(initials: &[&InitialCrypto]) -> Result<QuicInitialInfo, ProtoError> {
+    let (lead, rest) = initials.split_first().ok_or(ProtoError::Truncated)?;
+    if rest.iter().any(|i| i.version != lead.version || i.dcid != lead.dcid) {
+        return Err(ProtoError::Malformed("QUIC Initials of different connections"));
+    }
+    let fragments: Vec<(u64, &[u8])> = initials.iter().flat_map(|i| i.fragments()).collect();
+    Ok(initial_info(lead.version, &lead.dcid, &lead.scid, &reassemble(&fragments)))
+}
+
 /// Builds a datagram of exactly `len` bytes (min 1200 is typical) that looks
 /// like a QUIC v1 Initial (long header, random DCID/SCID, plausible length
 /// field) but carries random, undecryptable payload. Used as a fake.
@@ -233,15 +312,19 @@ impl<'a> Ids<'a> {
     }
 
     fn info(&self, crypto_stream: &[u8]) -> QuicInitialInfo {
-        let client_hello =
-            if crypto_stream.is_empty() { None } else { tls::parse_client_hello_handshake(crypto_stream).ok() };
-        QuicInitialInfo {
-            version: self.version,
-            dcid: self.dcid.to_vec(),
-            scid: self.scid.to_vec(),
-            sni: client_hello.as_ref().and_then(|ch| ch.sni.as_ref()).map(|s| s.host.clone()),
-            client_hello,
-        }
+        initial_info(self.version, self.dcid, self.scid, crypto_stream)
+    }
+}
+
+fn initial_info(version: u32, dcid: &[u8], scid: &[u8], crypto_stream: &[u8]) -> QuicInitialInfo {
+    let client_hello =
+        if crypto_stream.is_empty() { None } else { tls::parse_client_hello_handshake(crypto_stream).ok() };
+    QuicInitialInfo {
+        version,
+        dcid: dcid.to_vec(),
+        scid: scid.to_vec(),
+        sni: client_hello.as_ref().and_then(|ch| ch.sni.as_ref()).map(|s| s.host.clone()),
+        client_hello,
     }
 }
 
@@ -290,6 +373,8 @@ impl<'a> Packet<'a> {
 
     /// Removes header protection and returns the decrypted frames.
     fn decrypt(&self) -> Result<Vec<u8>, ProtoError> {
+        #[cfg(feature = "test-hooks")]
+        DECRYPTIONS.with(|n| n.set(n.get() + 1));
         let keys = Keys::client(self.ids.version, self.ids.dcid)?;
         let sample_at = self.pn_offset + PN_SAMPLE_OFFSET;
         let sample = self.bytes.get(sample_at..sample_at + SAMPLE_LEN).ok_or(ProtoError::Truncated)?;

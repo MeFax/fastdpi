@@ -25,3 +25,7 @@ fastdpi-plugin.workspace = true
 fastdpi-policy.workspace = true
 fastdpi-windivert.workspace = true
 fastdpi-sys.workspace = true
+
+[dev-dependencies]
+# Counts QUIC Initial decryptions (the grouping's tests bound them).
+fastdpi-proto = { workspace = true, features = ["test-hooks"] }

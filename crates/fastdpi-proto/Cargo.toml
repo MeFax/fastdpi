@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Counts Initial decryptions per thread (`quic::decryptions`), for tests
+# that bound how often a packet path decrypts. Off in builds that ship.
+test-hooks = []
+
 [dependencies]
 thiserror.workspace = true
 ring.workspace = true

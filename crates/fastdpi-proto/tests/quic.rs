@@ -3,8 +3,8 @@ mod common;
 use common::*;
 use fastdpi_proto::ProtoError;
 use fastdpi_proto::quic::{
-    FakeInitialOptions, QUIC_V1, QUIC_V2, build_fake_initial, build_initial, is_hello_continuation, is_initial,
-    parse_initial, parse_initials,
+    FakeInitialOptions, InitialCrypto, QUIC_V1, QUIC_V2, build_fake_initial, build_initial, is_hello_continuation,
+    is_initial, parse_crypto, parse_initial, parse_initials,
 };
 use fastdpi_proto::tls::{ClientHelloInfo, SniInfo, parse_client_hello_handshake};
 
@@ -153,6 +153,38 @@ fn parse_initials_rejects_mixed_connections() {
         Err(ProtoError::Malformed("QUIC Initials of different connections"))
     );
     assert_eq!(parse_initials(&[QUIC_SYNTH_LONG_CIDS]).unwrap(), parse_initial(QUIC_SYNTH_LONG_CIDS).unwrap());
+}
+
+/// Initials decrypted once read as [`parse_initials`] reads the datagrams,
+/// in any order and combination.
+#[test]
+fn decrypted_initials_read_like_the_datagrams() {
+    let all = [
+        QUIC_CHROME_GOOGLE_1,
+        QUIC_CHROME_GOOGLE_2,
+        QUIC_EDGE_DISCORD_1,
+        QUIC_EDGE_DISCORD_2,
+        RFC9001_INITIAL,
+        RFC9369_INITIAL,
+        QUIC_SYNTH_LONG_CIDS,
+    ];
+    let decrypted: Vec<InitialCrypto> = all.iter().map(|d| InitialCrypto::decrypt(d).unwrap()).collect();
+    for (d, c) in all.iter().zip(&decrypted) {
+        assert_eq!(c.is_hello_continuation(), is_hello_continuation(d));
+        assert_eq!(parse_crypto(&[c]), parse_initials(&[d]));
+        for (e, f) in all.iter().zip(&decrypted) {
+            assert_eq!(parse_crypto(&[c, f]), parse_initials(&[d, e]));
+            for (g, h) in all.iter().zip(&decrypted).take(4) {
+                assert_eq!(parse_crypto(&[h, c, f]), parse_initials(&[g, d, e]));
+            }
+        }
+    }
+    assert_eq!(parse_crypto(&[]), parse_initials(&[]));
+    let mut tampered = QUIC_CHROME_GOOGLE_2.to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    for bad in [&tampered[..], &build_fake_initial(1250, 1), QUIC_SHORT_HEADER, &[]] {
+        assert!(InitialCrypto::decrypt(bad).is_err());
+    }
 }
 
 #[test]

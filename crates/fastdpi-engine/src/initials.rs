@@ -8,17 +8,21 @@
 //!
 //! [`Initials::step`] therefore holds an Initial whose hello is incomplete
 //! (or that carries a later piece of the hello and arrived before its
-//! start), adds the next Initials of the same flow and DCID, and runs
-//! [`fastdpi_proto::quic::parse_initials`] over the group until the
-//! server_name (or the end of the hello) shows up. The engine then decides
+//! start), adds the next Initials of the same flow and DCID, and reads the
+//! group's CRYPTO stream ([`fastdpi_proto::quic::parse_crypto`], which
+//! reads like [`fastdpi_proto::quic::parse_initials`]) until the
+//! server_name (or the end of the hello) shows up. Each datagram of a group
+//! is decrypted once, when it comes, outside the table's locks; the group
+//! keeps its CRYPTO frames (at most its size again), so a growing group is
+//! read again without decrypting anything. The engine then decides
 //! once for the whole group: drop all, send fakes before the first and the
 //! group after them, or send the group unchanged. A timeout, a cap or a
 //! datagram that cannot be added releases the group unchanged, in order.
 //!
 //! Memory is bounded like the TCP reassembly's ([`crate::reasm`]): a group
 //! holds at most [`MAX_DATAGRAMS`] datagrams and [`MAX_GROUP_BYTES`] bytes,
-//! and all groups together at most [`MAX_HOLDS`] groups and
-//! [`MAX_HELD_BYTES`] bytes. A datagram that would pass a group's limit
+//! and all groups together (over all [`SHARDS`] of the table) at most
+//! [`MAX_HOLDS`] groups and [`MAX_HELD_BYTES`] bytes. A datagram that would pass a group's limit
 //! releases the group with it; a new group past the table's limits, or a
 //! datagram larger than a group may be, is decided alone.
 //!
@@ -29,10 +33,13 @@
 use crate::pipeline::Held;
 use crate::reasm::{HOLD_TIMEOUT, SHARD_HELD_BUDGET};
 use fastdpi_packet::FlowKey;
+use fastdpi_proto::quic::InitialCrypto;
 use fastdpi_proto::quic::{self, QuicInitialInfo};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Most Initials in one group (a 16 KB hello fits in 14).
@@ -50,6 +57,10 @@ const MAX_HOLDS: usize = 256;
 const MAX_HELD_BYTES: usize = SHARD_HELD_BUDGET;
 /// Most decided groups remembered.
 const MAX_DONE: usize = 4096;
+/// Shards of the table (by flow and DCID), to keep worker contention low.
+const SHARDS: usize = 16;
+/// Most decided groups remembered per shard ([`MAX_DONE`] in all).
+const SHARD_DONE: usize = MAX_DONE / SHARDS;
 /// A decided group is forgotten after this long without an Initial.
 const DONE_IDLE: Duration = Duration::from_secs(30);
 
@@ -83,24 +94,32 @@ pub(crate) enum InitialStep {
 
 type Key = (FlowKey, Vec<u8>);
 
+/// What a datagram's CRYPTO frames are once it has been decrypted: `None`
+/// when it does not decrypt (a corrupt or foreign packet that looks like an
+/// Initial).
+type Decrypted = Option<InitialCrypto>;
+
 struct Group {
     datagrams: Vec<Held>,
-    /// Where each datagram's UDP payload is in its bytes.
-    payloads: Vec<Range<usize>>,
+    /// Each datagram's CRYPTO frames, decrypted once when it came.
+    crypto: Vec<Decrypted>,
     /// Bytes of `datagrams`.
     bytes: usize,
     deadline: Instant,
 }
 
 impl Group {
+    /// What the datagrams make together, as
+    /// [`fastdpi_proto::quic::parse_initials`] reads them.
     fn parse(&self) -> Option<QuicInitialInfo> {
-        let all: Vec<&[u8]> = self.datagrams.iter().zip(&self.payloads).map(|(d, r)| &d.bytes[r.clone()]).collect();
-        quic::parse_initials(&all).ok().or_else(|| {
-            // One of them does not decrypt (a corrupt or foreign packet that
-            // looks like an Initial): read the stream from the others.
-            let good: Vec<&[u8]> = all.into_iter().filter(|p| quic::parse_initial(p).is_ok()).collect();
-            (!good.is_empty()).then(|| quic::parse_initials(&good).ok()).flatten()
-        })
+        let all: Option<Vec<&InitialCrypto>> = self.crypto.iter().map(Option::as_ref).collect();
+        if let Some(info) = all.and_then(|all| quic::parse_crypto(&all).ok()) {
+            return Some(info);
+        }
+        // One of them does not decrypt (a corrupt or foreign packet that
+        // looks like an Initial): read the stream from the others.
+        let good: Vec<&InitialCrypto> = self.crypto.iter().flatten().collect();
+        (!good.is_empty()).then(|| quic::parse_crypto(&good).ok()).flatten()
     }
 }
 
@@ -111,26 +130,48 @@ struct Decided {
 }
 
 #[derive(Default)]
-struct Tables {
+struct Shard {
     groups: HashMap<Key, Group>,
     decided: HashMap<Key, Decided>,
-    /// Bytes of every held group.
-    held_bytes: usize,
 }
 
-impl Tables {
-    fn remove_group(&mut self, key: &Key) -> Option<Group> {
-        let group = self.groups.remove(key)?;
-        self.held_bytes -= group.bytes;
-        Some(group)
+/// The group table, in shards by flow and DCID so that workers deciding on
+/// other connections do not wait for each other. The caps on held groups
+/// and bytes count over all shards together.
+pub(crate) struct Initials {
+    shards: Box<[Mutex<Shard>]>,
+    /// Keyed at random for each table, so that nobody can aim the groups
+    /// of many connection IDs at one shard.
+    hasher: RandomState,
+    /// Groups held in all shards.
+    groups: AtomicUsize,
+    /// Bytes of every held group.
+    held_bytes: AtomicUsize,
+}
+
+impl Default for Initials {
+    fn default() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+            hasher: RandomState::new(),
+            groups: AtomicUsize::new(0),
+            held_bytes: AtomicUsize::new(0),
+        }
     }
 }
 
-/// The group table. QUIC Initials are a few per connection, so one lock
-/// is enough.
-#[derive(Default)]
-pub(crate) struct Initials {
-    tables: Mutex<Tables>,
+/// Takes `n` more of `held` if that stays within `cap`.
+fn reserve(held: &AtomicUsize, n: usize, cap: usize) -> bool {
+    // `fetch_update`, spelled out: it is deprecated for `try_update`, which
+    // the minimum supported Rust does not have yet.
+    let mut current = held.load(Ordering::Relaxed);
+    loop {
+        let Some(total) = current.checked_add(n).filter(|&total| total <= cap) else { return false };
+        match held.compare_exchange_weak(current, total, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => current = now,
+        }
+    }
 }
 
 /// One diverted Initial datagram.
@@ -140,50 +181,87 @@ pub(crate) struct Datagram<'a> {
     pub addr: fastdpi_windivert::Address,
 }
 
+impl Datagram<'_> {
+    fn decrypt(&self) -> Decrypted {
+        self.bytes.get(self.payload.clone()).and_then(|payload| InitialCrypto::decrypt(payload).ok())
+    }
+}
+
 impl Initials {
+    fn shard(&self, key: &Key) -> &Mutex<Shard> {
+        &self.shards[(self.hasher.hash_one(key) % SHARDS as u64) as usize]
+    }
+
     /// Classifies an outbound client Initial of `flow`; `info` is what the
     /// datagram alone yields.
+    ///
+    /// A datagram is decrypted (again: `info` came from decrypting it) only
+    /// when a group needs its CRYPTO frames, once, and not while its shard
+    /// is locked; the group keeps them, so reading the group as it grows
+    /// decrypts nothing.
     pub(crate) fn step(&self, flow: FlowKey, info: &QuicInitialInfo, dgram: Datagram<'_>, now: Instant) -> InitialStep {
         let key = (flow, info.dcid.clone());
+        let shard = self.shard(&key);
+        let mut crypto = None;
+        loop {
+            if let Some(step) = self.step_in(&mut shard.lock(), &key, info, &dgram, &mut crypto, now) {
+                return step;
+            }
+            // Asked for the CRYPTO frames, which only a missing `crypto`
+            // does: with them, the next round decides.
+            crypto = Some(dgram.decrypt());
+        }
+    }
+
+    /// [`Self::step`] with the shard locked. `None` when it needs the
+    /// datagram decrypted and `crypto` is not (it takes it when it is).
+    fn step_in(
+        &self,
+        shard: &mut Shard,
+        key: &Key,
+        info: &QuicInitialInfo,
+        dgram: &Datagram<'_>,
+        crypto: &mut Option<Decrypted>,
+        now: Instant,
+    ) -> Option<InitialStep> {
         let held = || Held { bytes: dgram.bytes.to_vec(), addr: dgram.addr };
         let size = dgram.bytes.len();
-        let mut tables = self.tables.lock();
-        let held_bytes = tables.held_bytes;
-        if let Some(group) = tables.groups.get_mut(&key) {
+        if let Some(group) = shard.groups.get(key) {
             if group.datagrams.iter().any(|d| d.bytes == dgram.bytes) {
                 // An exact copy of a held datagram: the held one goes out.
-                return InitialStep::Held;
+                return Some(InitialStep::Held);
             }
-            if group.bytes + size > MAX_GROUP_BYTES || held_bytes + size > MAX_HELD_BYTES {
-                let mut group = tables.remove_group(&key).expect("present above");
+            let crypto = crypto.take()?;
+            if group.bytes + size > MAX_GROUP_BYTES || !reserve(&self.held_bytes, size, MAX_HELD_BYTES) {
+                let mut group = self.take_group(shard, key).expect("present above");
                 group.datagrams.push(held());
-                return InitialStep::Release(group.datagrams);
+                return Some(InitialStep::Release(group.datagrams));
             }
+            let group = shard.groups.get_mut(key).expect("present above");
             group.datagrams.push(held());
-            group.payloads.push(dgram.payload.clone());
+            group.crypto.push(crypto);
             group.bytes += size;
             let parsed = group.parse();
             let full = group.datagrams.len() >= MAX_DATAGRAMS;
-            tables.held_bytes += size;
             let complete =
                 parsed.as_ref().is_some_and(|i| i.sni.is_some() || i.client_hello.as_ref().is_some_and(|h| h.complete));
             if let (true, Some(info)) = (complete, parsed) {
-                let group = tables.remove_group(&key).expect("present above");
-                return InitialStep::Complete { datagrams: group.datagrams, info: Box::new(info) };
+                let group = self.take_group(shard, key).expect("present above");
+                return Some(InitialStep::Complete { datagrams: group.datagrams, info: Box::new(info) });
             }
             if full {
-                let group = tables.remove_group(&key).expect("present above");
-                return InitialStep::Release(group.datagrams);
+                let group = self.take_group(shard, key).expect("present above");
+                return Some(InitialStep::Release(group.datagrams));
             }
-            return InitialStep::Held;
+            return Some(InitialStep::Held);
         }
-        if let Some(decided) = tables.decided.get_mut(&key) {
+        if let Some(decided) = shard.decided.get_mut(key) {
             decided.last_seen = now;
-            return if info.client_hello.is_some() {
+            return Some(if info.client_hello.is_some() {
                 InitialStep::Again { sni: info.sni.clone().or_else(|| decided.sni.clone()) }
             } else {
                 InitialStep::Follow(decided.outcome)
-            };
+            });
         }
         let incomplete = info.sni.is_none()
             && match &info.client_hello {
@@ -191,42 +269,60 @@ impl Initials {
                 // A later piece of the hello, ahead of its start (Chrome
                 // shuffles its Initials): decided alone it would have no
                 // name, and the decision would stick for the DCID.
-                None => dgram.bytes.get(dgram.payload.clone()).is_some_and(quic::is_hello_continuation),
+                None => crypto.as_ref()?.as_ref().is_some_and(InitialCrypto::is_hello_continuation),
             };
-        let room = tables.groups.len() < MAX_HOLDS && size <= MAX_GROUP_BYTES && held_bytes + size <= MAX_HELD_BYTES;
+        let room = size <= MAX_GROUP_BYTES
+            && self.groups.load(Ordering::Relaxed) < MAX_HOLDS
+            && self.held_bytes.load(Ordering::Relaxed) + size <= MAX_HELD_BYTES;
         if !incomplete || !room {
-            return InitialStep::Alone;
+            return Some(InitialStep::Alone);
         }
-        let group =
-            Group { datagrams: vec![held()], payloads: vec![dgram.payload], bytes: size, deadline: now + HOLD_TIMEOUT };
-        tables.groups.insert(key, group);
-        tables.held_bytes += size;
-        InitialStep::Held
+        let crypto = crypto.take()?;
+        if !reserve(&self.groups, 1, MAX_HOLDS) {
+            return Some(InitialStep::Alone);
+        }
+        if !reserve(&self.held_bytes, size, MAX_HELD_BYTES) {
+            self.groups.fetch_sub(1, Ordering::Relaxed);
+            return Some(InitialStep::Alone);
+        }
+        let group = Group { datagrams: vec![held()], crypto: vec![crypto], bytes: size, deadline: now + HOLD_TIMEOUT };
+        shard.groups.insert(key.clone(), group);
+        Some(InitialStep::Held)
+    }
+
+    /// Takes a group out of `shard` and off the totals.
+    fn take_group(&self, shard: &mut Shard, key: &Key) -> Option<Group> {
+        let group = shard.groups.remove(key)?;
+        self.groups.fetch_sub(1, Ordering::Relaxed);
+        self.held_bytes.fetch_sub(group.bytes, Ordering::Relaxed);
+        Some(group)
     }
 
     /// Remembers how the group of `flow`/`dcid` was decided.
     pub(crate) fn record(&self, flow: FlowKey, dcid: &[u8], outcome: Outcome, sni: Option<String>, now: Instant) {
-        let mut tables = self.tables.lock();
-        if tables.decided.len() >= MAX_DONE {
-            tables.decided.retain(|_, d| now.saturating_duration_since(d.last_seen) < DONE_IDLE);
-            if tables.decided.len() >= MAX_DONE {
+        let key = (flow, dcid.to_vec());
+        let mut shard = self.shard(&key).lock();
+        if shard.decided.len() >= SHARD_DONE {
+            shard.decided.retain(|_, d| now.saturating_duration_since(d.last_seen) < DONE_IDLE);
+            if shard.decided.len() >= SHARD_DONE {
                 let mut seen: Vec<(Instant, Key)> =
-                    tables.decided.iter().map(|(k, d)| (d.last_seen, k.clone())).collect();
+                    shard.decided.iter().map(|(k, d)| (d.last_seen, k.clone())).collect();
                 seen.sort_unstable_by_key(|(at, _)| *at);
-                for (_, key) in seen.into_iter().take(MAX_DONE / 8) {
-                    tables.decided.remove(&key);
+                for (_, key) in seen.into_iter().take(SHARD_DONE / 8) {
+                    shard.decided.remove(&key);
                 }
             }
         }
-        tables.decided.insert((flow, dcid.to_vec()), Decided { outcome, sni, last_seen: now });
+        shard.decided.insert(key, Decided { outcome, sni, last_seen: now });
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.tables.lock().groups.values().map(|g| g.deadline).min()
+        self.shards.iter().filter_map(|s| s.lock().groups.values().map(|g| g.deadline).min()).min()
     }
 
     /// Releases every group held past its deadline; `emit` runs under the
-    /// lock (see [`crate::reasm::Flights::expire`]). Returns how many.
+    /// group's shard lock (see [`crate::reasm::Flights::expire`]). Returns
+    /// how many.
     pub(crate) fn expire(&self, now: Instant, emit: &mut dyn FnMut(Vec<Held>)) -> usize {
         self.release_where(emit, |g| g.deadline <= now)
     }
@@ -237,32 +333,40 @@ impl Initials {
     }
 
     fn release_where(&self, emit: &mut dyn FnMut(Vec<Held>), due: impl Fn(&Group) -> bool) -> usize {
-        let mut tables = self.tables.lock();
-        let keys: Vec<Key> = tables.groups.iter().filter(|(_, g)| due(g)).map(|(k, _)| k.clone()).collect();
-        for key in &keys {
-            if let Some(group) = tables.remove_group(key) {
-                emit(group.datagrams);
+        let mut released = 0;
+        for shard in self.shards.iter() {
+            let mut shard = shard.lock();
+            let keys: Vec<Key> = shard.groups.iter().filter(|(_, g)| due(g)).map(|(k, _)| k.clone()).collect();
+            for key in &keys {
+                if let Some(group) = self.take_group(&mut shard, key) {
+                    emit(group.datagrams);
+                    released += 1;
+                }
             }
         }
-        keys.len()
+        released
     }
 
     pub(crate) fn expire_done(&self, now: Instant) {
-        self.tables.lock().decided.retain(|_, d| now.saturating_duration_since(d.last_seen) < DONE_IDLE);
+        for shard in self.shards.iter() {
+            shard.lock().decided.retain(|_, d| now.saturating_duration_since(d.last_seen) < DONE_IDLE);
+        }
     }
 
     /// Groups currently held (diagnostics and tests).
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.tables.lock().groups.len()
+        let held = self.shards.iter().map(|s| s.lock().groups.len()).sum();
+        debug_assert_eq!(held, self.groups.load(Ordering::Relaxed));
+        held
     }
 
     /// Bytes currently held (tests).
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
-        let tables = self.tables.lock();
-        debug_assert_eq!(tables.held_bytes, tables.groups.values().map(|g| g.bytes).sum::<usize>());
-        tables.held_bytes
+        let held = self.shards.iter().map(|s| s.lock().groups.values().map(|g| g.bytes).sum::<usize>()).sum();
+        debug_assert_eq!(held, self.held_bytes.load(Ordering::Relaxed));
+        held
     }
 }
 
@@ -317,6 +421,37 @@ mod tests {
         let ack_like = QuicInitialInfo { client_hello: None, ..incomplete(2) };
         assert!(matches!(step(&initials, &ack_like, &datagram(0, 1200), now), InitialStep::Alone));
         assert_eq!(initials.held(), 0);
+    }
+
+    /// A group of [`MAX_DATAGRAMS`] Initials with one connection ID: a
+    /// later piece of a hello, then corrupt copies that do not decrypt (the
+    /// worst case: each one failed the group's reading and made every
+    /// datagram be decrypted again, one by one). Each is decrypted once.
+    #[test]
+    fn each_initial_of_a_group_is_decrypted_once() {
+        let two: &[u8] = include_bytes!("../../fastdpi-proto/tests/data/captures/quic_chrome_www_google_com_2.bin");
+        let info = quic::parse_initial(two).unwrap();
+        let corrupt: Vec<Vec<u8>> = (1..MAX_DATAGRAMS)
+            .map(|i| {
+                let mut bytes = two.to_vec();
+                bytes[600 + i] ^= 0x55;
+                assert!(quic::parse_initial(&bytes).is_err(), "does not decrypt");
+                bytes
+            })
+            .collect();
+        let initials = Initials::default();
+        let now = Instant::now();
+        let before = quic::decryptions();
+        assert!(matches!(step(&initials, &info, two, now), InitialStep::Held));
+        for (i, bytes) in corrupt.iter().enumerate() {
+            match step(&initials, &info, bytes, now) {
+                InitialStep::Held => assert!(i + 2 < MAX_DATAGRAMS, "{i}"),
+                InitialStep::Release(held) => assert_eq!((i + 2, held.len()), (MAX_DATAGRAMS, MAX_DATAGRAMS)),
+                other => panic!("{i}: {other:?}"),
+            }
+        }
+        assert_eq!(initials.held(), 0);
+        assert_eq!(quic::decryptions() - before, MAX_DATAGRAMS as u64, "one decryption per datagram");
     }
 
     #[test]
