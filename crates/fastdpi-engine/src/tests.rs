@@ -622,7 +622,10 @@ fn busy_plugins_do_not_hold_up_packets() {
     let waited = started.elapsed();
     drop(busy);
     assert!(matches!(action, Action::Emit { .. }), "the policy's decision, without the plugin");
-    assert!(waited < Duration::from_millis(100), "waited {waited:?}");
+    // The lock stays held until `busy` is dropped: finishing at all shows
+    // the worker gave up after BUSY_WAIT (2 ms). The bound only has to stay
+    // clear of scheduling delays on a loaded machine, which reached 330 ms.
+    assert!(waited < Duration::from_secs(2), "waited {waited:?}");
     assert_eq!(pipeline.counters.snapshot().plugin_busy, 1);
     // Free again: the plugin decides.
     assert!(matches!(run(&pipeline, &hello_from("discord.com", 50002), Instant::now()), Action::Reinject));
