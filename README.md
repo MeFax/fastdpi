@@ -41,6 +41,7 @@ them).
 | [Plugins](docs/plugins.md) | the Lua plugin API, the sandbox and its limits, the example plugins |
 | [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
 | [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
+| [Field tests](docs/field-tests.md) | the measurements behind the `turkey` and `universal` profiles |
 
 ## Quick start
 

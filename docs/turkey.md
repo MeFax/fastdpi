@@ -97,6 +97,8 @@ Sites no rule matches, the ones auto mode lists on its own, use the
 
 ## Field notes
 
+The full measurements are in [field-tests.md](field-tests.md).
+
 From tests on a Türk Telekom line in December 2026, with this profile:
 
 - The DPI box sits about 8 hops out, near the international exit. TTL
