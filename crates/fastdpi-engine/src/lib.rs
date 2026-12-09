@@ -45,9 +45,10 @@
 //!   `on_connection` themselves, but wait at most 2 ms for the Lua state
 //!   and otherwise keep the policy's decision (see `plugins`).
 //! * **anti-cheat guard** – every 2 s (when `anticheat.mode = pause`):
-//!   process snapshot; while a listed process runs (a built-in name only
-//!   counts for an elevated or service process, or one whose image only
-//!   administrators can change; see `guard`) the engine is *paused*
+//!   process snapshot; while a listed process runs (a built-in anti-cheat
+//!   service name only counts for an elevated or service process, or one
+//!   whose image only administrators can change; see `guard`) the engine is
+//!   *paused*
 //!   (all WinDivert handles closed; with `unload-driver` the `WinDivert`
 //!   service is stopped so the kernel driver is unloaded). Resumes
 //!   `resume-delay` seconds after the last one exits.

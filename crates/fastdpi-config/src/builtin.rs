@@ -20,32 +20,61 @@
 //! * `game-safe`  – apps scope (browsers + Discord only), strict anti-cheat
 //!   pause with driver unload, never global.
 
-/// Executable names that trigger the anti-cheat pause by default.
+/// What a built-in anti-cheat entry names, which decides how the engine's
+/// anti-cheat guard matches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AntiCheatKind {
+    /// An anti-cheat service. It runs as SYSTEM (or elevated) from a folder
+    /// only administrators can change, so the guard only counts a process by
+    /// that name that does too: a copy renamed by a standard user does not
+    /// pause the engine.
+    Service,
+    /// A protected game's own executable. Game clients run unelevated from
+    /// folders standard users can change (`C:\Riot Games` inherits Modify
+    /// for Authenticated Users from `C:\`), so these match by name alone:
+    /// a false pause only stops the bypass for a while, a missed one can get
+    /// an account flagged.
+    Game,
+}
+
+/// Executables that trigger the anti-cheat pause by default, and their
+/// kind (see [`AntiCheatKind`]).
 ///
 /// Only processes that run *while a protected game is running* belong here
 /// (anti-cheat game services and game executables), never always-on
 /// services, otherwise fastdpi would be paused permanently on machines that
 /// merely have an anti-cheat installed.
-pub const ANTICHEAT_PROCESSES: &[&str] = &[
+pub const ANTICHEAT_ENTRIES: &[(&str, AntiCheatKind)] = &[
     // Easy Anti-Cheat (Fortnite, Apex Legends, Rust, Elden Ring, ...)
-    "EasyAntiCheat.exe",
-    "EasyAntiCheat_EOS.exe",
+    ("EasyAntiCheat.exe", AntiCheatKind::Service),
+    ("EasyAntiCheat_EOS.exe", AntiCheatKind::Service),
     // BattlEye (PUBG, Rainbow Six Siege, DayZ, Arma, ...)
-    "BEService.exe",
-    "BEService_x64.exe",
+    ("BEService.exe", AntiCheatKind::Service),
+    ("BEService_x64.exe", AntiCheatKind::Service),
     // EA Javelin anti-cheat (Battlefield, EA FC, ...)
-    "EAAntiCheat.GameService.exe",
+    ("EAAntiCheat.GameService.exe", AntiCheatKind::Service),
     // Riot Vanguard protected games (vgc itself may run permanently)
-    "VALORANT-Win64-Shipping.exe",
-    "League of Legends.exe",
+    ("VALORANT-Win64-Shipping.exe", AntiCheatKind::Game),
+    ("League of Legends.exe", AntiCheatKind::Game),
     // FACEIT anti-cheat client
-    "FACEIT.exe",
+    ("FACEIT.exe", AntiCheatKind::Game),
     // nProtect GameGuard / XIGNCODE3 / Tencent ACE
-    "GameMon.des",
-    "GameMon64.des",
-    "xxd-0.xem",
-    "SGuard64.exe",
+    ("GameMon.des", AntiCheatKind::Service),
+    ("GameMon64.des", AntiCheatKind::Service),
+    ("xxd-0.xem", AntiCheatKind::Service),
+    ("SGuard64.exe", AntiCheatKind::Service),
 ];
+
+/// The names of [`ANTICHEAT_ENTRIES`], in order: the default `processes`.
+pub fn anticheat_processes() -> impl Iterator<Item = &'static str> {
+    ANTICHEAT_ENTRIES.iter().map(|(name, _)| *name)
+}
+
+/// The kind of the built-in entry `name` is exactly (case-insensitive),
+/// if any. Patterns and other names are not built-in entries.
+pub fn anticheat_kind(name: &str) -> Option<AntiCheatKind> {
+    ANTICHEAT_ENTRIES.iter().find(|(entry, _)| entry.eq_ignore_ascii_case(name.trim())).map(|(_, kind)| *kind)
+}
 
 /// `(name, toml source)` of every built-in profile, sorted by name.
 pub fn profiles() -> &'static [(&'static str, &'static str)] {
@@ -64,4 +93,21 @@ pub fn profiles() -> &'static [(&'static str, &'static str)] {
 /// Built-in profile source by name.
 pub fn get(name: &str) -> Option<&'static str> {
     profiles().iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anticheat_kinds() {
+        assert_eq!(anticheat_kind("easyanticheat.EXE"), Some(AntiCheatKind::Service));
+        assert_eq!(anticheat_kind("SGuard64.exe"), Some(AntiCheatKind::Service));
+        assert_eq!(anticheat_kind("VALORANT-Win64-Shipping.exe"), Some(AntiCheatKind::Game));
+        assert_eq!(anticheat_kind("League of Legends.exe"), Some(AntiCheatKind::Game));
+        assert_eq!(anticheat_kind("FACEIT.exe"), Some(AntiCheatKind::Game));
+        assert_eq!(anticheat_kind("EasyAntiCheat*"), None, "patterns are not entries");
+        assert_eq!(anticheat_kind("chrome.exe"), None);
+        assert_eq!(anticheat_processes().count(), ANTICHEAT_ENTRIES.len());
+    }
 }

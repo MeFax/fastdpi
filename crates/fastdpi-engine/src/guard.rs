@@ -5,10 +5,14 @@
 //! Any program can be started under any file name, so a name alone would
 //! let every standard user (or anything running as one) pause interception
 //! and unload the driver by running a copy of some file renamed to
-//! `EasyAntiCheat.exe`. A running process whose name is exactly one of the
-//! built-in anti-cheat names ([`fastdpi_config::builtin::ANTICHEAT_PROCESSES`],
-//! case-insensitive) therefore counts only when it is *trusted*, which a
-//! standard user cannot arrange:
+//! `EasyAntiCheat.exe`. The built-in list
+//! ([`fastdpi_config::builtin::ANTICHEAT_ENTRIES`]) therefore marks each
+//! entry with its kind, and the guard matches the two kinds differently.
+//!
+//! **Anti-cheat services** ([`AntiCheatKind::Service`]: Easy Anti-Cheat,
+//! BattlEye, EA Javelin, GameGuard, XIGNCODE3, Tencent ACE). A running
+//! process whose name is exactly one of them (case-insensitive) counts only
+//! when it is *trusted*, which a standard user cannot arrange:
 //!
 //! * its token is elevated (an elevated administrator, SYSTEM, or an
 //!   administrator without UAC filtering), or it runs as a service account
@@ -20,16 +24,28 @@
 //!   `%ProgramFiles%`: no standard user can have put that file there.
 //!
 //! A process that cannot be queried is not trusted (a standard user can deny
-//! others access to its own processes). A built-in name running as a
-//! standard user from a folder standard users can change (a game in a Steam
-//! library, say) is ignored and logged once per process; the anti-cheat
-//! service that such games start is what pauses the engine.
+//! others access to its own processes). A service name running as a
+//! standard user from a folder standard users can change (a copy in
+//! Downloads, an installer stub in a Steam library) is ignored and logged
+//! once per process. Services run elevated from `%ProgramFiles%` wherever
+//! the game is installed, so this misses no real one.
 //!
-//! Every other entry of `processes`, including `*` prefix patterns and the
-//! built-in names written differently, matches by name alone, as before:
-//! profiles are files only administrators can change, so whoever added
-//! such an entry chose to let any program by that name pause the engine.
+//! **Game executables** ([`AntiCheatKind::Game`]: `VALORANT-Win64-Shipping.exe`,
+//! `League of Legends.exe`, `FACEIT.exe`) match by name alone. A game client
+//! runs unelevated from a folder standard users can change (`C:\Riot Games`
+//! inherits Modify for Authenticated Users from `C:\`), so the trust rule
+//! would miss every real one, and Riot Vanguard, the anti-cheat most likely
+//! to object to WinDivert, has no service that runs only while a game does.
+//! The costs are lopsided: a false pause, which any standard user can cause
+//! by running a program under such a name, only stops the bypass for a
+//! while; a missed pause can get the player's account flagged.
+//!
+//! Every other entry of `processes`, including `*` prefix patterns and
+//! names that are not built-in, matches by name alone as well: profiles are
+//! files only administrators can change, so whoever added such an entry
+//! chose to let any program by that name pause the engine.
 
+use fastdpi_config::builtin::AntiCheatKind;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -42,7 +58,7 @@ pub(crate) enum GuardAction {
 }
 
 /// What the guard needs to know about a running process whose name matched
-/// a built-in entry. Injectable so the trust rule is unit-tested.
+/// a built-in anti-cheat service entry. Injectable so the trust rule is unit-tested.
 pub(crate) trait ProcessSource {
     /// `(user SID, elevated)` of the process token, `None` when it cannot
     /// be queried.
@@ -97,7 +113,7 @@ pub(crate) fn trusted(source: &dyn ProcessSource, pid: u32) -> Result<(), String
 enum Match {
     /// By name alone.
     Name,
-    /// By name, and only for a trusted process (a built-in name).
+    /// By name, and only for a trusted process (a built-in service name).
     Trusted,
 }
 
@@ -114,20 +130,19 @@ pub(crate) struct Guard {
     paused_by: Option<String>,
     /// Last time a trigger process was seen while paused.
     last_seen: Option<Instant>,
-    /// PIDs of untrusted processes with a built-in name already reported,
+    /// PIDs of untrusted processes with a built-in service name already reported,
     /// so the log says so once per process.
     ignored: HashSet<u32>,
 }
 
 impl Guard {
     pub(crate) fn new(processes: &[String], resume_delay: Duration) -> Self {
-        let builtin = fastdpi_config::builtin::ANTICHEAT_PROCESSES;
         let patterns = processes
             .iter()
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .map(|p| {
-                let strict = builtin.iter().any(|b| b.eq_ignore_ascii_case(p));
+                let strict = fastdpi_config::builtin::anticheat_kind(p) == Some(AntiCheatKind::Service);
                 Pattern { text: p.to_ascii_lowercase(), kind: if strict { Match::Trusted } else { Match::Name } }
             })
             .collect();
@@ -135,7 +150,7 @@ impl Guard {
     }
 
     /// First running process `(pid, name)` that matches a pattern and, for
-    /// a built-in name, is trusted by `source`.
+    /// a built-in anti-cheat service name, is trusted by `source`.
     pub(crate) fn find<'a>(
         &mut self,
         running: impl IntoIterator<Item = (u32, &'a str)>,
@@ -158,7 +173,7 @@ impl Guard {
                             tracing::warn!(
                                 "anti-cheat guard: ignoring {name} (pid {pid}): {why}; only an elevated or \
                                  service process, or one started from a folder only administrators can \
-                                 change, may pause fastdpi under a built-in name"
+                                 change, may pause fastdpi under a built-in anti-cheat service name"
                             );
                         }
                     }
@@ -269,7 +284,7 @@ mod tests {
     }
 
     fn builtin_guard() -> Guard {
-        let list: Vec<String> = fastdpi_config::builtin::ANTICHEAT_PROCESSES.iter().map(|s| s.to_string()).collect();
+        let list: Vec<String> = fastdpi_config::builtin::anticheat_processes().map(str::to_string).collect();
         Guard::new(&list, Duration::from_secs(10))
     }
 
@@ -305,8 +320,30 @@ mod tests {
         let source = fake().process(12, Some((USER, true)), Some(r"D:\Games\GameMon.des"));
         assert_eq!(guard.find([(12, "GameMon.des")], &source).as_deref(), Some("GameMon.des"));
         // A standard-user process whose image only administrators can change.
-        let source = fake().process(13, Some((USER, false)), Some(r"C:\Program Files\FACEIT\FACEIT.exe"));
-        assert_eq!(guard.find([(13, "faceit.EXE")], &source).as_deref(), Some("faceit.EXE"));
+        let image = r"C:\Program Files\EA\AC\EAAntiCheat.GameService.exe";
+        let source = fake().process(13, Some((USER, false)), Some(image));
+        let found = guard.find([(13, "eaanticheat.gameservice.EXE")], &source);
+        assert_eq!(found.as_deref(), Some("eaanticheat.gameservice.EXE"));
+    }
+
+    /// Game clients run unelevated from folders standard users can change,
+    /// so the built-in game executables match by name alone: missing the
+    /// pause for Vanguard is worse than a false pause.
+    #[test]
+    fn builtin_game_executables_pause_by_name() {
+        let valorant = r"C:\Riot Games\VALORANT\live\ShooterGame\Binaries\Win64\VALORANT-Win64-Shipping.exe";
+        let source = fake().process(40, Some((USER, false)), Some(valorant)).process(
+            41,
+            Some((USER, false)),
+            Some(r"C:\Riot Games\League of Legends\Game\League of Legends.exe"),
+        );
+        let mut guard = builtin_guard();
+        let found = guard.find([(40, "VALORANT-Win64-Shipping.exe")], &source);
+        assert_eq!(found.as_deref(), Some("VALORANT-Win64-Shipping.exe"));
+        assert!(guard.ignored.is_empty(), "nothing to report");
+        assert_eq!(guard.find([(41, "League of Legends.exe")], &source).as_deref(), Some("League of Legends.exe"));
+        // Not even the process facts are needed.
+        assert_eq!(guard.find([(42, "faceit.exe")], &fake()).as_deref(), Some("faceit.exe"));
     }
 
     #[test]
@@ -349,13 +386,12 @@ mod tests {
     #[test]
     fn user_entries_match_by_name_alone() {
         let source = fake().process(30, Some((USER, false)), Some(r"D:\Games\mygame.exe"));
-        let processes = ["mygame.exe".to_string(), "VALORANT-Win64-Shipping*".into(), "EasyAntiCheat.exe".into()];
+        let processes = ["mygame.exe".to_string(), "BEService*".into(), "EasyAntiCheat.exe".into()];
         let mut guard = Guard::new(&processes, Duration::from_secs(10));
         assert_eq!(guard.find([(30, "MyGame.exe")], &source).as_deref(), Some("MyGame.exe"));
         // A prefix pattern is not a built-in name, even when it covers one.
-        let source = fake().process(31, Some((USER, false)), Some(r"C:\Riot Games\VALORANT-Win64-Shipping.exe"));
-        let found = guard.find([(31, "VALORANT-Win64-Shipping.exe")], &source);
-        assert_eq!(found.as_deref(), Some("VALORANT-Win64-Shipping.exe"));
+        let source = fake().process(31, Some((USER, false)), Some(r"C:\Users\bob\BEService.exe"));
+        assert_eq!(guard.find([(31, "BEService.exe")], &source).as_deref(), Some("BEService.exe"));
         // The built-in name in a user's own list keeps the trust rule.
         let source = fake().process(32, Some((USER, false)), Some(r"C:\Users\bob\EasyAntiCheat.exe"));
         assert_eq!(guard.find([(32, "EasyAntiCheat.exe")], &source), None);

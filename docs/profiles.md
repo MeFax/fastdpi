@@ -552,21 +552,32 @@ EA Javelin (`EAAntiCheat.GameService.exe`), Riot Vanguard protected games
 `processes` replaces the list; copy it from `fastdpi profile show default`
 to extend it.
 
-Any program can be started under any name, so a built-in name pauses
-fastdpi only for a process a standard user could not have started: one
-that runs elevated or as a service account (SYSTEM, LocalService,
-NetworkService), or whose executable and every folder above it only
-SYSTEM, Administrators and TrustedInstaller can change (as under
-`%ProgramFiles%`). Anti-cheat services such as Easy Anti-Cheat and BattlEye
-run as SYSTEM from `%ProgramFiles%`, so they qualify wherever the game
-itself is installed. A process with a built-in name that runs as a standard
-user from a folder standard users can change (a copy in Downloads, a game
-in a Steam library) is ignored, with a warning in the log. Every other
-entry, including `*` patterns, matches by name alone: if a protected game
-runs unelevated from such a folder (for example a Riot game whose
-`C:\Riot Games` folder standard users can change), add a pattern for it
-such as `"VALORANT-Win64-Shipping*"`, accepting that any program by that
-name can then pause fastdpi.
+Any program can be started under any name, so the built-in list has two
+kinds of entries, matched differently:
+
+- **Anti-cheat services** (`EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`,
+  `BEService.exe`, `BEService_x64.exe`, `EAAntiCheat.GameService.exe`,
+  `GameMon.des`, `GameMon64.des`, `xxd-0.xem`, `SGuard64.exe`) pause
+  fastdpi only for a process a standard user could not have started: one
+  that runs elevated or as a service account (SYSTEM, LocalService,
+  NetworkService), or whose executable and every folder above it only
+  SYSTEM, Administrators and TrustedInstaller can change (as under
+  `%ProgramFiles%`). These services run as SYSTEM from `%ProgramFiles%`
+  wherever the game itself is installed, so no real one is missed, while a
+  renamed copy in Downloads or a Steam library is ignored, with a warning
+  in the log.
+- **Game executables** (`VALORANT-Win64-Shipping.exe`,
+  `League of Legends.exe`, `FACEIT.exe`) match by name alone. A game client
+  runs unelevated from a folder standard users can change (`C:\Riot Games`
+  inherits Modify for Authenticated Users from `C:\`), and Riot Vanguard
+  has no service that runs only while a game does. A false pause, which
+  any program by such a name can cause, only stops the bypass for a while;
+  a missed pause can get an account flagged.
+
+Every entry you add that is not a built-in name, including `*` patterns,
+matches by name alone too: only administrators can change profiles, so
+adding it means accepting that any program by that name can pause
+fastdpi.
 
 ## `[plugins]`
 
