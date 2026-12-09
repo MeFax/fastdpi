@@ -100,6 +100,7 @@ pub(crate) struct Counters {
     pub passive_dropped: AtomicU64,
     pub plugin_busy: AtomicU64,
     pub plugin_results_dropped: AtomicU64,
+    pub queue_full: AtomicU64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -129,6 +130,7 @@ impl Counters {
             passive_dropped: get(&self.passive_dropped),
             plugin_busy: get(&self.plugin_busy),
             plugin_results_dropped: get(&self.plugin_results_dropped),
+            queue_full: get(&self.queue_full),
             ..Stats::default()
         }
     }

@@ -61,7 +61,7 @@ use fastdpi_packet::{FlowKey, Packet};
 use fastdpi_windivert::Address;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasher, RandomState};
 use std::time::{Duration, Instant};
 
 /// How long the first segment of an incomplete flight is held. The rest of
@@ -322,18 +322,20 @@ struct Shard {
 /// The flow table. `Send + Sync`; every method takes one shard lock.
 pub(crate) struct Flights {
     shards: Box<[Mutex<Shard>]>,
+    /// Keyed at random for each table, so that nobody can aim many flows
+    /// at one shard (and its budget).
+    hasher: RandomState,
 }
 
 impl Default for Flights {
     fn default() -> Self {
-        Self { shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect() }
+        Self { shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(), hasher: RandomState::new() }
     }
 }
 
 impl Flights {
     fn shard(&self, key: &FlowKey) -> &Mutex<Shard> {
-        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
-        &self.shards[(hash % SHARDS as u64) as usize]
+        &self.shards[(self.hasher.hash_one(key) % SHARDS as u64) as usize]
     }
 
     /// Classifies one outbound segment with payload of flow `key`. `start`

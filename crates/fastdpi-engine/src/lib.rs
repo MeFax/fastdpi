@@ -4,8 +4,10 @@
 //!
 //! * **receiver** – `recv` on the *divert* handle; hands each packet to the
 //!   worker of its flow (a hash of the 5-tuple, the same for both
-//!   directions), so packets of one flow are processed and sent in the order
-//!   the kernel diverted them.
+//!   directions, keyed at random when the engine starts), so packets of one
+//!   flow are processed and sent in the order the kernel diverted them. It
+//!   never waits for a worker: a packet whose worker's queue is full is sent
+//!   on unchanged and counted (`Stats::queue_full`).
 //! * **workers** (`advanced.workers`, default 2) – classify with
 //!   `fastdpi_proto::inspect`, resolve the sending process (only when the
 //!   profile needs it), ask the policy, let plugins override, plan with
@@ -251,6 +253,10 @@ pub struct Stats {
     /// too far behind.
     #[serde(default)]
     pub plugin_results_dropped: u64,
+    /// Packets sent on unchanged, without being looked at, because the
+    /// worker of their flow had fallen too far behind.
+    #[serde(default)]
+    pub queue_full: u64,
     pub tracked_flows: u64,
     pub learned_hosts: u64,
 }

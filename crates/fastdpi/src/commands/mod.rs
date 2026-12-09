@@ -219,6 +219,10 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
     if s.passive_dropped > 0 {
         traffic.push(format!("passive DPI dropped {}", c(s.passive_dropped)));
     }
+    if s.queue_full > 0 {
+        // The workers fell behind: packets went on without being looked at.
+        traffic.push(warn("unprocessed (workers behind)", s.queue_full));
+    }
     rows.push(("traffic", traffic.join(&dot)));
     // A fake that reached the server got past its TTL or its fooling.
     rows.push(("fakes", [format!("sent {}", c(s.fakes)), warn("reached the server", s.fakes_reached)].join(&dot)));
@@ -331,6 +335,7 @@ mod tests {
         assert!(quiet.contains("dns redirected 0 · dns skipped 0"), "{quiet}");
         assert!(!quiet.contains("reassembly") && !quiet.contains("passive") && !quiet.contains("errors"));
         assert!(!quiet.contains("dns:") && !quiet.contains("upstream"), "{quiet}");
+        assert!(!quiet.contains("unprocessed"), "{quiet}");
 
         let s = &mut status.stats;
         (s.fakes_reached, s.stalls, s.reassembled, s.hold_timeouts, s.passive_dropped) = (3, 4, 5, 6, 7);
@@ -364,6 +369,8 @@ mod tests {
         // `status --json` prints the status as it is: every counter, by name.
         status.stats.dns_skipped = 10;
         assert!(text(&status).contains("dns skipped 10"));
+        status.stats.queue_full = 11;
+        assert!(text(&status).contains("unprocessed (workers behind) 11"));
         let json = serde_json::to_value(&status).unwrap();
         for (key, value) in [
             ("fakes_reached", 3),
@@ -372,6 +379,7 @@ mod tests {
             ("deescalations", 0),
             ("dns_skipped", 10),
             ("dns_pauses", 1),
+            ("queue_full", 11),
         ] {
             assert_eq!(json["stats"][key], value, "{key}: {json}");
         }

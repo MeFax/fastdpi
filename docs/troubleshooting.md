@@ -243,7 +243,10 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
   TLS and HTTP connection (its TTL gives the distance for automatic fake
   TTLs; it goes on unchanged); first flights `desynced`, `passed` unchanged
   or `dropped` on purpose (QUIC blocking, plugins); packets `injected`;
-  and, once it happens, `passive DPI dropped` (`advanced.drop-passive-dpi`).
+  and, once it happens, `passive DPI dropped` (`advanced.drop-passive-dpi`)
+  and `unprocessed (workers behind)`: packets sent on unchanged, without
+  a bypass, because the worker of their flow had a full queue (a flood of
+  traffic; `queue_full` in `--json`). More `advanced.workers` can help.
 - `fakes`: fakes `sent`, and fakes that `reached the server` (a TLS 1.3
   server answered the fake instead of the real hello, see
   [strategies.md](strategies.md#session-ids)).

@@ -2,17 +2,17 @@
 
 use crate::dns::{DnsRedirector, Scope, route_exists};
 use crate::guard::{Guard, GuardAction, SystemProcesses};
-use crate::pipeline::{Action, Held, Out, Pipeline};
+use crate::pipeline::{Action, Counters, Held, Out, Pipeline};
 use crate::plugins::Plugins;
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind, Stats};
 use arc_swap::{ArcSwap, ArcSwapOption};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use fastdpi_config::{DnsMode, Paths, Profile};
 use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, Policy, PolicyOptions};
 use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, ShutdownHow, WinDivert};
 use parking_lot::{Condvar, Mutex};
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::hash::{BuildHasher, RandomState};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +30,8 @@ const GUARD_EVERY: Duration = Duration::from_secs(2);
 const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Diverted packets waiting for each worker.
 const JOB_QUEUE: usize = 1024;
+/// Least time between two warnings that packets passed a full worker queue.
+const QUEUE_FULL_LOG_EVERY: Duration = Duration::from_secs(10);
 /// Longest a close waits for queued and in-flight packets to go out.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest the hold timer sleeps while nothing is held.
@@ -56,13 +58,93 @@ struct Job {
 /// processed (and sent) in the order the kernel diverted them: held first
 /// segments and their continuations depend on it. Both directions of a
 /// flow map to the same worker.
-pub(crate) fn worker_for(bytes: &[u8], outbound: bool, workers: usize) -> usize {
-    if workers <= 1 {
-        return 0;
+///
+/// The flow hash is keyed at random once, when the engine starts, and kept
+/// for its lifetime: a flow keeps its worker, while no local program can
+/// pick flows that all land on one worker and fill its queue.
+pub(crate) struct Router {
+    hasher: RandomState,
+    workers: usize,
+}
+
+impl Router {
+    pub(crate) fn new(workers: usize) -> Self {
+        Self { hasher: RandomState::new(), workers: workers.max(1) }
     }
-    let Ok(info) = fastdpi_packet::parse(bytes) else { return 0 };
-    let key = fastdpi_packet::FlowKey::from_info(&info, outbound);
-    (BuildHasherDefault::<DefaultHasher>::default().hash_one(key) % workers as u64) as usize
+
+    pub(crate) fn worker(&self, bytes: &[u8], outbound: bool) -> usize {
+        if self.workers <= 1 {
+            return 0;
+        }
+        let Ok(info) = fastdpi_packet::parse(bytes) else { return 0 };
+        let key = fastdpi_packet::FlowKey::from_info(&info, outbound);
+        (self.hasher.hash_one(key) % self.workers as u64) as usize
+    }
+}
+
+/// What became of a packet handed to [`Dispatcher::dispatch`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Dispatch<T> {
+    /// In its worker's queue.
+    Queued,
+    /// Its worker's queue is full: the packet is the caller's to send on
+    /// unchanged (counted in `queue_full`), so that one worker that is
+    /// behind does not hold up the receiver, and every other flow, too.
+    Full(T),
+    /// Its worker is gone: the caller processes the packet itself.
+    Gone(T),
+}
+
+/// Hands diverted packets to the queues of the workers by flow, without
+/// ever waiting for a queue.
+pub(crate) struct Dispatcher<T> {
+    router: Arc<Router>,
+    queues: Vec<Sender<T>>,
+    /// Packets passed because a queue was full since the last warning, and
+    /// when that was.
+    unlogged: u64,
+    last_log: Option<Instant>,
+}
+
+impl<T> Dispatcher<T> {
+    /// One queue per worker of `router`.
+    pub(crate) fn new(router: Arc<Router>, queues: Vec<Sender<T>>) -> Self {
+        debug_assert_eq!(queues.len(), router.workers);
+        Self { router, queues, unlogged: 0, last_log: None }
+    }
+
+    /// Queues `job`, the diverted packet `bytes`, for the worker of its
+    /// flow. A full queue is counted in `counters.queue_full` and warned
+    /// about at most once per [`QUEUE_FULL_LOG_EVERY`].
+    pub(crate) fn dispatch(
+        &mut self,
+        bytes: &[u8],
+        outbound: bool,
+        job: T,
+        counters: &Counters,
+        now: Instant,
+    ) -> Dispatch<T> {
+        let worker = self.router.worker(bytes, outbound);
+        match self.queues[worker].try_send(job) {
+            Ok(()) => Dispatch::Queued,
+            Err(TrySendError::Full(job)) => {
+                counters.queue_full.fetch_add(1, Ordering::Relaxed);
+                self.unlogged += 1;
+                if self.last_log.is_none_or(|at| now.saturating_duration_since(at) >= QUEUE_FULL_LOG_EVERY) {
+                    self.last_log = Some(now);
+                    let passed = std::mem::take(&mut self.unlogged);
+                    tracing::warn!(
+                        "packet worker {worker} is behind: {passed} packet(s) sent on unchanged since the last warning"
+                    );
+                }
+                Dispatch::Full(job)
+            }
+            Err(TrySendError::Disconnected(job)) => {
+                tracing::error!("packet worker {worker} is gone");
+                Dispatch::Gone(job)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +164,8 @@ pub(crate) struct Inner {
     plugins_enabled: bool,
     tuner: bool,
     workers: usize,
+    /// Which worker each flow goes to, for the engine's lifetime.
+    router: Arc<Router>,
     event_buffer: usize,
     started: Instant,
     handles: ArcSwapOption<Handles>,
@@ -195,10 +279,12 @@ impl Inner {
             tuner,
         ));
 
+        let workers = profile.advanced.workers.clamp(1, 16);
         let inner = Arc::new(Inner {
             windivert,
             pipeline,
-            workers: profile.advanced.workers.clamp(1, 16),
+            workers,
+            router: Arc::new(Router::new(workers)),
             profile: ArcSwap::from_pointee(profile),
             filters: ArcSwap::from_pointee(filters),
             paths: opts.paths,
@@ -233,15 +319,15 @@ impl Inner {
                 Err(e) => tracing::error!("cannot start thread {name}: {e}"),
             }
         };
-        // One receiver hands packets to the workers by flow (see
-        // `worker_for`); a worker exits once the receiver is gone and its
-        // queue is empty.
+        // One receiver hands packets to the workers by flow (see `Router`);
+        // a worker exits once the receiver is gone and its queue is empty.
         let (queues, jobs): (Vec<Sender<Job>>, Vec<Receiver<Job>>) =
             (0..self.workers).map(|_| crossbeam_channel::bounded(JOB_QUEUE)).unzip();
         for (i, jobs) in jobs.into_iter().enumerate() {
             spawn(format!("fastdpi-worker-{i}"), Box::new(move |inner| inner.worker_loop(&jobs)));
         }
-        spawn("fastdpi-receiver".into(), Box::new(move |inner| inner.receiver_loop(&queues)));
+        let dispatcher = Dispatcher::new(self.router.clone(), queues);
+        spawn("fastdpi-receiver".into(), Box::new(move |inner| inner.receiver_loop(dispatcher)));
         spawn("fastdpi-holds".into(), Box::new(Inner::hold_loop));
         spawn("fastdpi-sniffer".into(), Box::new(Inner::sniffer_loop));
         spawn("fastdpi-sockets".into(), Box::new(Inner::socket_loop));
@@ -509,20 +595,26 @@ impl Inner {
     /// of its flow. A handle is drained until `recv` reports it shut down,
     /// so a close (or the engine stopping) loses none of the packets the
     /// kernel already queued. Exits on stop, which disconnects the workers.
-    fn receiver_loop(self: Arc<Self>, queues: &[Sender<Job>]) {
+    ///
+    /// The receiver never waits for a worker: a packet whose worker's queue
+    /// is full is sent on unchanged, as if the engine were off for it, and
+    /// counted. A flood of one flow (or of flows that share a worker) then
+    /// costs those flows their bypass, not every other flow its packets.
+    fn receiver_loop(self: Arc<Self>, mut dispatcher: Dispatcher<Job>) {
         let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
         while let Some(handles) = self.wait_for_handles() {
             loop {
                 match handles.divert.recv(&mut buf) {
                     Ok((n, addr)) => {
                         let bytes = buf[..n].to_vec();
-                        let worker = worker_for(&bytes, addr.outbound(), queues.len());
                         let job = Job { handles: handles.clone(), bytes, addr };
-                        if let Err(crossbeam_channel::SendError(job)) = queues[worker].send(job) {
+                        let counters = &self.pipeline.counters;
+                        match dispatcher.dispatch(&buf[..n], addr.outbound(), job, counters, Instant::now()) {
+                            Dispatch::Queued => {}
+                            Dispatch::Full(job) => self.send(&job.handles.divert, &job.bytes, &job.addr),
                             // Only if that worker died: do its work here
                             // rather than lose the packet.
-                            tracing::error!("packet worker {worker} is gone");
-                            self.handle_packet(&job.handles.divert, &job.bytes, job.addr);
+                            Dispatch::Gone(job) => self.handle_packet(&job.handles.divert, &job.bytes, job.addr),
                         }
                     }
                     Err(fastdpi_windivert::Error::Shutdown) => break,

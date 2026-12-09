@@ -2,9 +2,10 @@ use crate::dns::{DnsRedirector, Scope};
 use crate::events::EventBus;
 use crate::flows::OwnerTable;
 use crate::guard::{Guard, GuardAction};
-use crate::pipeline::{Action, Held, Out, Pipeline, is_real};
+use crate::pipeline::{Action, Counters, Held, Out, Pipeline, is_real};
 use crate::plugins::{Plugins, RESULT_QUEUE};
 use crate::reasm::HOLD_TIMEOUT;
+use crate::runtime::{Dispatch, Dispatcher, Router};
 use crate::{EngineEvent, EventKind};
 use fastdpi_config::{DnsMode, Paths, Profile, QuicAction};
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
@@ -1750,25 +1751,74 @@ fn fit_cuts_the_ip_fragments_of_a_seqovl_segment_at_segment_edges() {
 // Runtime helpers and the rest.
 // ----------------------------------------------------------------------
 
+fn flow_packet(port: u16) -> Packet {
+    TcpPacketBuilder::new(SocketAddr::new(addr(CLIENT).ip(), port), addr("1.1.1.1:443")).build()
+}
+
 #[test]
 fn both_directions_of_a_flow_go_to_the_same_worker() {
     let out = hello("discord.com");
     let back = TcpPacketBuilder::new(out.dst(), out.src()).build();
     for workers in [1, 2, 3, 8] {
-        let w = crate::runtime::worker_for(out.as_bytes(), true, workers);
+        let router = Router::new(workers);
+        let w = router.worker(out.as_bytes(), true);
         assert!(w < workers);
-        assert_eq!(crate::runtime::worker_for(back.as_bytes(), false, workers), w);
+        assert_eq!(router.worker(back.as_bytes(), false), w);
+        // The same worker for the router's lifetime.
+        for _ in 0..16 {
+            assert_eq!(router.worker(out.as_bytes(), true), w);
+        }
     }
-    assert_eq!(crate::runtime::worker_for(&[1, 2, 3], true, 4), 0);
-    let spread: std::collections::HashSet<usize> = (0..64u16)
-        .map(|port| {
-            let p = TcpPacketBuilder::new(addr("10.0.0.2:40000"), addr("1.1.1.1:443")).build();
-            let mut p = p;
-            p.set_src(SocketAddr::new(addr(CLIENT).ip(), 40000 + port)).unwrap();
-            crate::runtime::worker_for(p.as_bytes(), true, 4)
-        })
-        .collect();
+    assert_eq!(Router::new(4).worker(&[1, 2, 3], true), 0);
+    let router = Router::new(4);
+    let spread: std::collections::HashSet<usize> =
+        (0..64u16).map(|port| router.worker(flow_packet(40000 + port).as_bytes(), true)).collect();
     assert_eq!(spread.len(), 4, "flows spread over the workers");
+}
+
+/// The flow hash is keyed for each engine: which flows share a worker
+/// cannot be worked out ahead to aim a flood at one worker.
+#[test]
+fn workers_are_picked_with_a_key_of_the_engine() {
+    let (one, two) = (Router::new(4), Router::new(4));
+    let flows: Vec<Packet> = (0..64u16).map(|port| flow_packet(40000 + port)).collect();
+    let pick = |router: &Router| flows.iter().map(|p| router.worker(p.as_bytes(), true)).collect::<Vec<_>>();
+    // Two engines agreeing on 64 flows by chance: 4^-64.
+    assert_ne!(pick(&one), pick(&two), "the same workers under two keys");
+    assert_eq!(pick(&one), pick(&one));
+}
+
+/// A full worker queue never holds the receiver up: the packet comes back
+/// to be sent on unchanged and is counted, and flows of other workers are
+/// still queued.
+#[test]
+fn a_full_worker_queue_passes_its_packets_without_waiting() {
+    let router = Arc::new(Router::new(2));
+    let (queues, jobs): (Vec<_>, Vec<_>) = (0..2).map(|_| crossbeam_channel::bounded::<u32>(1)).unzip();
+    let mut dispatcher = Dispatcher::new(router.clone(), queues);
+    let counters = Counters::default();
+    let now = Instant::now();
+    let flood = flow_packet(40000);
+    let busy = router.worker(flood.as_bytes(), true);
+    let other = (40001..40100)
+        .map(flow_packet)
+        .find(|p| router.worker(p.as_bytes(), true) != busy)
+        .expect("a flow of the other worker");
+
+    assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, 1, &counters, now), Dispatch::Queued);
+    for job in 2..10 {
+        assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, job, &counters, now), Dispatch::Full(job));
+    }
+    assert_eq!(counters.snapshot().queue_full, 8);
+    assert_eq!(dispatcher.dispatch(other.as_bytes(), true, 10, &counters, now), Dispatch::Queued);
+    assert_eq!(jobs[busy].try_iter().collect::<Vec<_>>(), [1], "only what fitted is queued");
+    assert_eq!(jobs[1 - busy].try_iter().collect::<Vec<_>>(), [10]);
+    // Room again: queued again, in order with what follows.
+    assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, 11, &counters, now), Dispatch::Queued);
+    // A worker that is gone hands its packets back to be processed.
+    drop(jobs);
+    assert_eq!(dispatcher.dispatch(other.as_bytes(), true, 12, &counters, now), Dispatch::Gone(12));
+    assert_eq!(counters.snapshot().queue_full, 8);
 }
 
 /// A ServerHello record echoing `session` (RFC 8448's, with that
@@ -1850,9 +1900,10 @@ fn synacks_take_the_ordered_path_and_set_the_fake_ttl() {
     let reply = synack(&original, 111);
     assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
     assert_eq!(pipeline.policy.hops(server), None, "counted once the client answers it");
+    let router = Router::new(4);
     assert_eq!(
-        crate::runtime::worker_for(reply.as_bytes(), false, 4),
-        crate::runtime::worker_for(original.as_bytes(), true, 4),
+        router.worker(reply.as_bytes(), false),
+        router.worker(original.as_bytes(), true),
         "the SYN-ACK goes to the worker of its flow"
     );
     // The hello answers it, and is planned with the distance it gives.
