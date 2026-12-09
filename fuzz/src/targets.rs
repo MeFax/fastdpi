@@ -146,6 +146,19 @@ pub fn tls_client_hello(data: &[u8]) {
         let records = &data[..at];
         assert!(records.chunks(tls::CHANGE_CIPHER_SPEC_RECORD_LEN).all(tls::is_change_cipher_spec));
     }
+    // Where a hello starts or may start: the same, or the payload ends
+    // inside the first 6 bytes of a handshake record, which then parses as
+    // a hello cut short.
+    match (tls::client_hello_start(data), tls::client_hello_offset(data)) {
+        (start, Some(at)) => assert_eq!(start, Some(at), "a whole hello header is a start"),
+        (Some(at), None) => {
+            let rest = &data[at..];
+            assert!(!rest.is_empty() && rest.len() < 6, "{rest:02x?}");
+            assert_eq!(tls::parse_client_hello(rest), Err(ProtoError::Truncated), "{rest:02x?}");
+            assert!(data[..at].chunks(tls::CHANGE_CIPHER_SPEC_RECORD_LEN).all(tls::is_change_cipher_spec));
+        }
+        (None, None) => {}
+    }
 }
 
 fn check_hello_offsets(data: &[u8], info: &tls::ClientHelloInfo) {

@@ -1086,6 +1086,65 @@ fn a_second_hello_behind_its_change_cipher_spec_is_a_new_flight() {
     assert_eq!((stats.reassembled, stats.desynced), (2, 2));
 }
 
+/// A hello whose first segment is too short to show it is a hello (at most
+/// the 5-byte record header, or a ChangeCipherSpec and less than 6 bytes of
+/// the hello) is held and desynced like any other: tiny first segments do
+/// not get a hello past the desync.
+#[test]
+fn a_hello_starting_with_a_tiny_segment_is_held_and_desynced() {
+    for records in [&[][..], &CCS[..]] {
+        let payload = [records, TLS_EDGE_YOUTUBE].concat();
+        for first in 1..=5 {
+            let what = format!("{} bytes of the hello behind {} bytes of records", first, records.len());
+            let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(sni)"), None);
+            let events = pipeline.events.subscribe(16);
+            let now = Instant::now();
+            let cut = records.len() + first;
+            let segs = segments(&payload, &[cut, MSS], 1000, SERVER);
+            assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold), "{what}: the first segment is held");
+            assert!(matches!(run(&pipeline, &segs[1], now), Action::Hold), "{what}");
+            let packets = sends(run(&pipeline, &segs[2], now), &segs[2]);
+            assert_eq!(pipeline.flights.held(), 0, "{what}");
+            let hello = if records.is_empty() {
+                &packets[..]
+            } else {
+                assert_records_first(&packets, 1000);
+                &packets[1..]
+            };
+            let reference = combined(TLS_EDGE_YOUTUBE, 1000 + records.len() as u32, SERVER);
+            assert_eq!(stream_of(hello, &reference), TLS_EDGE_YOUTUBE, "{what}: byte stream");
+            for (offset, data) in real_pieces(hello, &reference) {
+                let end = offset + data.len();
+                for edge in [first, MSS - records.len()] {
+                    assert!(!(offset < edge && end > edge), "{what}: real data {offset}..{end} crosses {edge}");
+                }
+            }
+            let desync = events_of(&events, EventKind::Desync);
+            assert_eq!(desync.len(), 1, "{what}");
+            assert_eq!(desync[0].host.as_deref(), Some("www.youtube.com"), "{what}");
+        }
+    }
+}
+
+/// A tiny segment that only looks like the start of a hello is released
+/// unchanged as soon as the next one shows it is not.
+#[test]
+fn a_tiny_segment_that_is_no_hello_is_released_unchanged() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    let payload = [0x16, 0x03, 0x01, 0x00, 0x10, 0x02, 0x00, 0x00, 0x0c];
+    let segs = segments(&payload, &[2], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert_eq!(sends(run(&pipeline, &segs[1], now), &segs[1]), segs, "unchanged and in order");
+    assert_eq!(pipeline.flights.held(), 0);
+    // Not a handshake record at all: nothing is held.
+    for payload in [&[0x17, 0x03][..], &[0x16, 0x02], &[0x14, 0x03, 0x03]] {
+        let packet = &segments(payload, &[], 5000, SERVER)[0];
+        assert!(matches!(run(&pipeline, packet, now), Action::Reinject), "{payload:02x?}");
+    }
+    assert_eq!(pipeline.flights.held(), 0);
+}
+
 /// A segment with a ChangeCipherSpec and no hello behind it starts nothing.
 #[test]
 fn change_cipher_spec_records_alone_start_nothing() {

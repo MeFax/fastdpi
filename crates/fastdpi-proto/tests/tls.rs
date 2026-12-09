@@ -4,8 +4,8 @@ use common::*;
 use fastdpi_proto::ProtoError;
 use fastdpi_proto::tls::{
     ClientHelloInfo, FakeClientHelloOptions, SessionId, SniInfo, build_client_hello, client_hello_offset,
-    is_change_cipher_spec, is_client_hello, is_server_hello, parse_client_hello, parse_client_hello_handshake,
-    parse_server_hello, replace_sni, split_record,
+    client_hello_start, is_change_cipher_spec, is_client_hello, is_server_hello, parse_client_hello,
+    parse_client_hello_handshake, parse_server_hello, replace_sni, split_record,
 };
 
 struct Expected {
@@ -381,6 +381,38 @@ fn a_hello_is_found_behind_change_cipher_spec_records() {
     assert_eq!(client_hello_offset(&CCS[..4]), None);
     assert_eq!(client_hello_offset(&[CCS.as_slice(), &[0x17, 0x03, 0x03, 0x00, 0x10, 0x01]].concat()), None);
     assert_eq!(client_hello_offset(&[]), None);
+}
+
+/// A first segment too short for the cheap header test may still start a
+/// hello: as little as its first byte, alone or behind whole
+/// ChangeCipherSpec records.
+#[test]
+fn a_hello_may_start_in_a_tiny_segment() {
+    let hello = TLS_EDGE_YOUTUBE;
+    for records in 0..=4 {
+        let payload = [CCS.repeat(records).as_slice(), hello].concat();
+        let at = 6 * records;
+        assert_eq!(client_hello_start(&payload), Some(at));
+        for len in 1..6 {
+            let prefix = &payload[..at + len];
+            assert_eq!(client_hello_offset(prefix), None, "{prefix:02x?}");
+            assert_eq!(client_hello_start(prefix), Some(at), "{prefix:02x?}");
+        }
+    }
+    // Not a handshake record, or not a whole ChangeCipherSpec in front.
+    for payload in [
+        &[][..],
+        &[0x17],
+        &[0x16, 0x02],
+        &[0x16, 0x03, 0x01, 0x02, 0x00, 0x02],
+        &CCS,
+        &CCS[..4],
+        &[0x14, 0x03, 0x03, 0x00, 0x01, 0x02, 0x16],
+        &[0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00, 0x16, 0x03],
+    ] {
+        assert_eq!(client_hello_start(payload), None, "{payload:02x?}");
+    }
+    assert_eq!(client_hello_start(&[CCS.repeat(5).as_slice(), &hello[..3]].concat()), None, "too many records");
 }
 
 #[test]

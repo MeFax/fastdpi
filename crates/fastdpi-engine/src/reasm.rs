@@ -8,10 +8,11 @@
 //!
 //! * a segment that starts a first flight (ClientHello or HTTP request)
 //!   which is whole → [`Step::Whole`]: decided on its own;
-//! * one that starts a first flight which is not → **held**; the flow's next
-//!   segments are held behind it until the hello is complete (for HTTP: the
-//!   Host header or the end of the head is in), [`HOLD_TIMEOUT`] passes or a
-//!   cap is hit;
+//! * one that starts a first flight which is not → **held** (also a segment
+//!   with no more than the first 5 bytes of a hello, which cannot show it
+//!   is one yet, see [`kind_of`]); the flow's next segments are held
+//!   behind it until the hello is complete (for HTTP: the Host header or
+//!   the end of the head is in), [`HOLD_TIMEOUT`] passes or a cap is hit;
 //! * **caps**: a flight holds at most [`MAX_FLIGHT`] bytes of stream,
 //!   [`MAX_SEGMENTS`] segments and [`MAX_HELD_PER_FLIGHT`] bytes of
 //!   original packets (a first segment larger than that is not held at
@@ -181,9 +182,13 @@ enum Progress {
 
 /// The kind of first flight `payload` starts, by its bytes alone: a
 /// ClientHello (possibly behind ChangeCipherSpec records, see [`lead`]) or
-/// an HTTP request.
+/// an HTTP request. A segment too short to show a whole hello header (at
+/// most 5 bytes of a handshake record, possibly behind the records) counts
+/// as the start of a hello: a client sending its hello in tiny segments
+/// would otherwise get it past the desync. It is held like any incomplete
+/// flight, and released unchanged as soon as more bytes show it is not one.
 pub(crate) fn kind_of(payload: &[u8]) -> Option<Kind> {
-    if fastdpi_proto::tls::client_hello_offset(payload).is_some() {
+    if fastdpi_proto::tls::client_hello_start(payload).is_some() {
         Some(Kind::Tls)
     } else if fastdpi_proto::http::is_http_request(payload) {
         Some(Kind::Http)
@@ -199,7 +204,7 @@ pub(crate) fn kind_of(payload: &[u8]) -> Option<Kind> {
 /// sent with it, but the hello is decided and planned on alone.
 pub(crate) fn lead(kind: Kind, stream: &[u8]) -> usize {
     match kind {
-        Kind::Tls => fastdpi_proto::tls::client_hello_offset(stream).unwrap_or(0),
+        Kind::Tls => fastdpi_proto::tls::client_hello_start(stream).unwrap_or(0),
         Kind::Http => 0,
     }
 }

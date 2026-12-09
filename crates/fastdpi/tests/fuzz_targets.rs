@@ -267,6 +267,17 @@ mod seeds {
                 let stream = [&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], TLS_CHROME_DISCORD].concat();
                 flights(30, 0, true, &[segment(0, 1460), segment(1460, 2000), op(SegmentOp::AGAIN, 0)], &stream)
             }),
+            // A hello whose first segment is shorter than its record
+            // header, and one behind a ChangeCipherSpec with only 3 bytes
+            // of the hello in the first segment.
+            seed(
+                "hello_in_a_tiny_first_segment",
+                flights(6, 0, false, &[segment(0, 3), segment(3, 1457), segment(1460, chrome)], TLS_CHROME_DISCORD),
+            ),
+            seed("ccs_and_a_tiny_hello_prefix", {
+                let stream = [&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], TLS_EDGE_YOUTUBE].concat();
+                flights(3, 12, false, &[segment(0, 9), segment(9, 1451), segment(1460, 2000)], &stream)
+            }),
         ]
     }
 

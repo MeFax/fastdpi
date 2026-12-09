@@ -342,11 +342,11 @@ fn check_deadline(flights: &Flights, holds: &HashMap<u8, Hold>, start: Instant) 
 }
 
 /// Whether the reassembly takes `payload` for the start of a first flight:
-/// a ClientHello (possibly behind ChangeCipherSpec records) or an HTTP
-/// request.
+/// a ClientHello (possibly behind ChangeCipherSpec records, or as little as
+/// its first byte) or an HTTP request.
 fn starts_flight(payload: &[u8]) -> bool {
     let engine = fuzzing::starts_flight(payload);
-    assert_eq!(engine, tls::client_hello_offset(payload).is_some() || http::is_http_request(payload));
+    assert_eq!(engine, tls::client_hello_start(payload).is_some() || http::is_http_request(payload));
     engine
 }
 

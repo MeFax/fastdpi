@@ -226,10 +226,29 @@ pub fn is_change_cipher_spec(payload: &[u8]) -> bool {
 /// relative to that slice, so the hello's own positions count from its
 /// first byte, not from the payload's.
 pub fn client_hello_offset(payload: &[u8]) -> Option<usize> {
+    hello_behind_records(payload, is_client_hello)
+}
+
+/// Like [`client_hello_offset`], but also where a ClientHello may start
+/// once more bytes arrive: a payload that ends inside the first 6 bytes
+/// of a handshake record (type 0x16, then version major 3), possibly
+/// behind whole ChangeCipherSpec records. A client can send its hello in
+/// tiny segments, so such a first segment may still start a hello; at
+/// least one byte of the record must be there.
+pub fn client_hello_start(payload: &[u8]) -> Option<usize> {
+    hello_behind_records(payload, |rest| {
+        is_client_hello(rest)
+            || matches!(rest, [CONTENT_TYPE_HANDSHAKE] | [CONTENT_TYPE_HANDSHAKE, 3, ..] if rest.len() < 6)
+    })
+}
+
+/// Offset of the first record `hello` accepts, behind at most
+/// [`MAX_LEADING_RECORDS`] whole ChangeCipherSpec records.
+fn hello_behind_records(payload: &[u8], hello: impl Fn(&[u8]) -> bool) -> Option<usize> {
     let mut at = 0;
     for _ in 0..=MAX_LEADING_RECORDS {
         let rest = payload.get(at..)?;
-        if is_client_hello(rest) {
+        if hello(rest) {
             return Some(at);
         }
         if !is_change_cipher_spec(rest) {

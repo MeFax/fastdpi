@@ -108,7 +108,10 @@ largest original packet. A hello that came in one packet is cut the same
 way when its plan outgrows it (the 20-byte option of `md5sig`, a longer
 name in the fake, the `seqovl` decoy): nothing goes out longer than that
 packet, or than 1280 bytes when that is more, so a small hello keeps the
-shape of its plan.
+shape of its plan. A first segment too short to show a whole record header
+(1 to 5 bytes of a handshake record, possibly behind a ChangeCipherSpec)
+is held the same way, so a hello sent in tiny segments is desynced too; if
+the next bytes show it is not a hello, it goes out unchanged.
 
 A ClientHello can come behind a ChangeCipherSpec record in the same
 segment: a TLS 1.3 client in middlebox compatibility mode sends one right
