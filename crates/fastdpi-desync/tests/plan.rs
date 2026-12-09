@@ -540,6 +540,40 @@ fn ttl_fakes_that_could_reach_the_server_get_badseq() {
 }
 
 #[test]
+fn md5sig_is_no_backup_for_an_unproven_ttl() {
+    // A Windows server accepts segments with an MD5 option, so a TTL that
+    // is not proven to stop short still needs badseq behind it.
+    let (packet, l7) = tls_case();
+    let strategy = "fake(ttl=auto, fooling=md5sig) split(1)";
+    let signed = packet.tcp().unwrap().header_len + 20;
+    // Known, far server: the TTL is trusted, the MD5 option rides along.
+    let fake = &plan_with(strategy, &packet, &l7, Some(12))[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (8, SEQ));
+    assert_eq!(fake.tcp().unwrap().header_len, signed);
+    // Server two hops away: no TTL is trusted, so the fake keeps the real
+    // TTL and is moved out of the window as well.
+    let fake = &plan_with(strategy, &packet, &l7, Some(2))[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (TTL, SEQ - 10_000));
+    assert_eq!(fake.tcp().unwrap().header_len, signed);
+    // Unknown distance: the guessed TTL gets badseq too.
+    let fake = &plan_with(strategy, &packet, &l7, None)[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (5, SEQ - 10_000));
+    // The same for faked segments: every fake lies before the window.
+    let parts = plan_with("fakedsplit(1, ttl=auto, fooling=md5sig)", &packet, &l7, Some(2));
+    let fakes: Vec<_> = parts.iter().filter(|p| !is_real(p, &packet)).collect();
+    assert_eq!(fakes.len(), 2);
+    assert!(fakes.iter().all(|f| (f.tcp().unwrap().seq.wrapping_sub(SEQ) as i32) < 0));
+    // A fake too long for badseq is not sent at all.
+    let huge = tcp(&vec![b'x'; 12_000]);
+    let parts = plan_with("fake(ttl=auto, fooling=md5sig, payload=zero) split(1)", &huge, &L7::Unknown, None);
+    assert_eq!(parts.len(), 2, "only the real segments");
+    // An MD5-only fake asked for no TTL and stays as it is (the policy
+    // keeps it away from Windows servers).
+    let fake = &plan_with("fake(fooling=md5sig) split(1)", &packet, &l7, Some(2))[0];
+    assert_eq!((fake.info().ttl, fake.tcp().unwrap().seq), (TTL, SEQ));
+}
+
+#[test]
 fn a_neighbours_hop_count_is_a_better_guess_than_the_fallback() {
     let auto = TtlSpec::AUTO;
     assert_eq!(guessed_ttl(auto, Some(12), 5), 8);

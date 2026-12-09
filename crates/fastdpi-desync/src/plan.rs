@@ -365,7 +365,11 @@ fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &Desync
 /// any path (badseq, datanoack, md5sig, ts, badsum). A TTL that is only a
 /// guess (unknown hop count) or that would reach the server gets badseq as
 /// a backup; if nothing works the fake is not sent, because the server
-/// would accept it as stream data.
+/// would accept it as stream data. md5sig is no backup for such a TTL: a
+/// Windows server accepts segments with an MD5 option, and a fake that
+/// asked for a TTL limit must not reach it with only that option. An
+/// MD5-only fake (no `ttl`) is sent as asked; the policy keeps it away
+/// from servers that look like Windows.
 ///
 /// Returns the fooled fake and, when a safe TTL should keep it from the
 /// server (with or without other fooling), that TTL.
@@ -405,9 +409,9 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packe
         fake.set_tcp_flags(tcp.flags.with(TcpFlags::ACK, false));
         rejected = true;
     }
-    if opts.has(Fooling::Md5Sig) && fake.add_tcp_md5_option().is_ok() {
-        rejected = true;
-    }
+    // Dropped by Linux and BSD stacks but taken by Windows: enough on its
+    // own only where no TTL had to be trusted.
+    let signed = opts.has(Fooling::Md5Sig) && fake.add_tcp_md5_option().is_ok();
     if opts.has(Fooling::Ts)
         && let Some(ts) = fake.tcp_timestamp()
         && fake.set_tcp_timestamp(ts.wrapping_sub(TS_DELTA)).is_ok()
@@ -432,7 +436,7 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packe
     // anyway shows the TTL was too high, whatever else should have stopped
     // it (a Windows server accepts md5sig segments, for one).
     let ttl = ttl_safe.then(|| fake.info().ttl);
-    (rejected || ttl_safe).then_some((fake, ttl))
+    (rejected || ttl_safe || (signed && !needs_backup)).then_some((fake, ttl))
 }
 
 /// Distinct, deterministic seed per action so two fakes in one strategy do
