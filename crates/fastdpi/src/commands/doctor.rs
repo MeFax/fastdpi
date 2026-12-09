@@ -147,6 +147,11 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         });
     }
 
+    // What a rebuild quarantined stays until an administrator reviews it.
+    if let Some(warning) = crate::datadir::quarantine_warning(root) {
+        findings.push(finding("quarantine", Level::Warn, warning, Some(crate::datadir::QUARANTINE_ADVICE)));
+    }
+
     let config_path = ctx.paths.config_file();
     let config = GeneralConfig::load(&config_path);
     findings.push(match &config {

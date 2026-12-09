@@ -543,6 +543,15 @@ fn doctor_runs() {
     // ... and other commands explain the broken file.
     let run = home.run(&["profile", "list"]).code(1);
     assert!(run.stderr.contains("config.toml"), "{run:#?}");
+
+    // What a rebuild quarantined is pointed out until it is reviewed.
+    assert!(!findings.as_array().unwrap().iter().any(|f| f["check"] == "quarantine"));
+    std::fs::create_dir(home.path("quarantine-20261209-120000")).unwrap();
+    let findings = home.run(&["doctor", "--json"]).code(1).json();
+    let quarantine = findings.as_array().unwrap().iter().find(|f| f["check"] == "quarantine").unwrap();
+    assert_eq!(quarantine["level"], "warn", "{quarantine}");
+    assert!(quarantine["detail"].as_str().unwrap().contains("quarantine-20261209-120000"), "{quarantine}");
+    assert!(quarantine["hint"].as_str().unwrap().contains("copy back"), "{quarantine}");
 }
 
 #[test]

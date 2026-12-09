@@ -117,6 +117,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `data directory` | Warning: missing, or read-only for this user | Normal: `on`, `run` and `driver install` create it; only administrators change it |
 | `data directory` | Failure: not writable while elevated | Check the folder's permissions |
 | `data security` | Warning (elevated, default data directory only): a link, a reparse point, or permissions the next elevated start would have to repair; the first problem is named | `fastdpi on`, `run` or `service install` repairs it, or refuses to start (see [Links in the data directory](#links-in-the-data-directory)) |
+| `quarantine` | Warning: a `quarantine-<date>-<time>` folder holds files a rebuild of the data directory left out, because another account could have planted them | Review them from an elevated terminal, copy back only what you recognize, then delete the folder (see [Links in the data directory](#links-in-the-data-directory)) |
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
 | `engine` | Failure: the engine failed (its error follows); warning: stopped, not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on`; the engine log says why it failed |
@@ -583,16 +584,38 @@ reparse point inside it.
   program keeps the access it opened a folder with after its permissions
   change. That is the case when another account owns anything in it (it
   created the folder before the first elevated start, say), when a folder
-  in it lets other accounts change it, or when an entry cannot even be
-  checked. A new folder next to it, `.fastdpi.fastdpi-new-<pid>-<n>`,
-  that only administrators can open, gets new folders and copies of the
-  files (links and second names of hard-linked files are left out, as
-  above); the old folder is renamed to `.fastdpi.fastdpi-old-<pid>-<n>`,
-  the new one takes its name and the old one is deleted: `rebuilt the
-  data directory X from new folders and files: another account owned part
-  of it or could change it, and handles opened there before no longer
-  reach it`. Windows does not rename a folder while anything in it is
-  open, so that is also how fastdpi knows no such handle is left.
+  in it lets other accounts change it, when a file in it lets them change
+  what it holds, or when an entry cannot even be checked. A new folder
+  next to it, `.fastdpi.fastdpi-new-<pid>-<n>`, that only administrators
+  can open, gets new folders and copies of the files (links and second
+  names of hard-linked files are left out, as above); the old folder is
+  renamed to `.fastdpi.fastdpi-old-<pid>-<n>`, the new one takes its name
+  and the old one is deleted: `rebuilt the data directory X from new
+  folders and files: another account owned part of it or could change
+  it, and handles opened there before no longer reach it`. Windows does
+  not rename a folder while anything in it is open, so that is also how
+  fastdpi knows no such handle is left.
+- **Files that may have been planted are quarantined, not carried
+  over.** A standard user can create `%ProgramData%\fastdpi\profiles\default.toml`
+  (or `config.toml`, a plugin or a list) before the first elevated start;
+  the rebuilt directory would otherwise hand it to the engine with
+  administrator rights. So a rebuild only keeps the files that SYSTEM,
+  Administrators or TrustedInstaller own and that no other account could
+  write (their contents or their permissions). Every other file is copied
+  to the same place under `quarantine-<date>-<time>` at the top of the
+  data directory, a folder only SYSTEM and administrators can open and
+  that fastdpi never loads anything from: `quarantined X: PC\bob owns it,
+  so it may have been planted; fastdpi runs without it`, then `N file(s)
+  quarantined in Y ...`. Files your own account created without elevation
+  (in Explorer, say) are among them: an unelevated program of yours is
+  not allowed to decide what the elevated engine loads. The start goes
+  on without them. The background engine and the service have no
+  console, so the log has each one at error level, and `fastdpi status`,
+  `fastdpi on` and `fastdpi doctor` (`quarantine`) warn for as long as
+  the folder exists. To restore a file, read it first, then from an
+  elevated terminal copy it (`copy`, not `move`, so it takes the
+  permissions of its new folder) back to its place, and delete the
+  quarantine folder.
 - **That fails and nothing starts** when the data directory itself, or a
   folder above it, is a link; when an entry is another kind of reparse
   point, such as a cloud-storage placeholder (`... is a reparse point (a
@@ -646,7 +669,8 @@ content, from an elevated terminal. `fastdpi doctor`, run elevated, lists
 what the next elevated start would repair under `data security`. Leave
 owners and permissions to fastdpi: fixing them by hand (`takeown`,
 `icacls`) does not take back access that a program already has, and
-afterwards the directory looks secure, so it is not rebuilt.
+afterwards the directory looks secure, so it is not rebuilt and a file
+someone planted is trusted instead of quarantined.
 
 ### A profile or list does not load
 

@@ -115,12 +115,22 @@ rights, so keep it where only administrators can change it:
 - Any user can create that folder before fastdpi first runs elevated, and
   a program that opened it then keeps its access after the permissions
   change. So when another account owns something in it, or could change
-  one of its folders, the elevated start rebuilds it: new folders and
-  files with the same contents take its place, and the old ones are
-  deleted, so a handle opened earlier only reaches the deleted copy.
-  Windows does not let a folder be replaced while a program has something
-  in it open, so the start then fails until that program closes or
-  Windows restarts.
+  one of its folders or files, the elevated start rebuilds it: new folders
+  and files take its place, and the old ones are deleted, so a handle
+  opened earlier only reaches the deleted copy. Only files that SYSTEM,
+  Administrators or TrustedInstaller own, and that no other account could
+  have written, keep their place. Anything else may have been planted (a
+  `profiles\default.toml` that sends your DNS elsewhere, say) and goes to
+  a `quarantine-<date>-<time>` folder in the data directory that only
+  administrators can open and fastdpi never loads; the start goes on
+  without it, says so on the console and, at error level, in the log, and
+  `fastdpi status` and `fastdpi doctor` point at the folder until you
+  delete it. Files your own account made without elevation count as
+  another account's too: your unelevated programs must not decide what
+  the elevated engine loads. Review them and copy back (from an elevated
+  terminal) only what you recognize. Windows does not let a folder be
+  replaced while a program has something in it open, so the start then
+  fails until that program closes or Windows restarts.
 - The engine loads `WinDivert.dll` and `WinDivert64.sys` only
   if they match the pinned SHA-256 hashes and sit in a folder non-administrators
   cannot change; copies next to the executable in a user folder are ignored.

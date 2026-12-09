@@ -33,13 +33,50 @@ pub const LAYOUT: Layout<'static> =
     Layout { dirs: &["profiles", "plugins", "lists", "state", "logs", "driver"], private: &["state", "logs"] };
 
 /// True for a name that belongs at the top of a data directory: the
-/// [`LAYOUT`] folders, `config.toml`, the daemon's start-failure record, and
-/// the temporary files of a write that was interrupted (`.<name>.<…>.tmp`).
+/// [`LAYOUT`] folders, `config.toml`, the daemon's start-failure record,
+/// the quarantine folders of a rebuild ([`fastdpi_sys::datadir::is_quarantine`])
+/// and the temporary files of a write that was interrupted
+/// (`.<name>.<…>.tmp`).
 pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
-    let name = name.to_string_lossy();
+    let text = name.to_string_lossy();
     let known = LAYOUT.dirs.iter().copied().chain(["config.toml", crate::host::START_ERROR_FILE]);
-    known.into_iter().any(|known| name.eq_ignore_ascii_case(known))
-        || (name.starts_with('.') && name.to_ascii_lowercase().ends_with(".tmp"))
+    known.into_iter().any(|known| text.eq_ignore_ascii_case(known))
+        || fastdpi_sys::datadir::is_quarantine(name)
+        || (text.starts_with('.') && text.to_ascii_lowercase().ends_with(".tmp"))
+}
+
+/// What to do about a quarantine folder (see [`quarantine_folders`]).
+pub const QUARANTINE_ADVICE: &str = "Review what is in it from an elevated terminal; copy back (do not move) only \
+     files you recognize, then delete the folder";
+
+/// The quarantine folders at the top of `root`, sorted: what rebuilding
+/// the data directory left out because another account could have planted
+/// it ([`fastdpi_sys::datadir::Secured::quarantined`]). Listing the root
+/// needs no elevation; what is inside is for administrators only.
+pub fn quarantine_folders(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut folders: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| fastdpi_sys::datadir::is_quarantine(&e.file_name()) && e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// A warning about the quarantine folders of `root`, if there are any.
+pub fn quarantine_warning(root: &Path) -> Option<String> {
+    let folders = quarantine_folders(root);
+    let first = folders.first()?;
+    let more = match folders.len() {
+        1 => String::new(),
+        n => format!(" (and {} more)", n - 1),
+    };
+    Some(format!(
+        "{}{more} holds files that fastdpi quarantined when it rebuilt the data directory: another account \
+         could have planted them, and fastdpi does not use them",
+        first.display()
+    ))
 }
 
 /// The entries at the top of `root` that are not part of a data directory
@@ -276,7 +313,15 @@ mod tests {
 
     #[test]
     fn only_data_directory_entries_belong_at_the_top() {
-        for name in ["profiles", "Plugins", "state", "config.toml", "daemon-error.json", ".config.toml.0123.tmp"] {
+        for name in [
+            "profiles",
+            "Plugins",
+            "state",
+            "config.toml",
+            "daemon-error.json",
+            ".config.toml.0123.tmp",
+            "quarantine-20261209-120000",
+        ] {
             assert!(is_data_dir_entry(std::ffi::OsStr::new(name)), "{name}");
         }
         for name in ["notes.txt", "Documents", ".git", "config.toml.bak", "desktop.ini"] {
@@ -290,6 +335,22 @@ mod tests {
         std::fs::write(home.join("notes.txt"), "").unwrap();
         std::fs::create_dir(home.join("Photos")).unwrap();
         assert_eq!(foreign_entries(&home).unwrap(), ["Photos", "notes.txt"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn quarantine_folders_are_found_and_named_in_a_warning() {
+        let home = temp_home("quarantine-list");
+        assert_eq!(quarantine_warning(&home), None);
+        std::fs::create_dir(home.join("profiles")).unwrap();
+        std::fs::write(home.join("quarantine-20261209-120000"), "a file is not one").unwrap();
+        assert_eq!(quarantine_warning(&home), None);
+        std::fs::create_dir(home.join("quarantine-20261210-090000")).unwrap();
+        std::fs::create_dir(home.join("Quarantine-20261211-090000")).unwrap();
+        assert_eq!(quarantine_folders(&home).len(), 2);
+        let warning = quarantine_warning(&home).unwrap();
+        assert!(warning.contains("(and 1 more)"), "{warning}");
+        assert!(warning.contains("quarantined"), "{warning}");
         let _ = std::fs::remove_dir_all(&home);
     }
 

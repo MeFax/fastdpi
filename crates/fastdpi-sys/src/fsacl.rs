@@ -287,6 +287,10 @@ mod imp {
         Ancestor,
         /// The volume root: it cannot be deleted or renamed.
         Root,
+        /// A file judged only by who could have changed what it holds: its
+        /// data, or its permissions (which lets the holder grant itself
+        /// the data). Deleting or reading it does not count.
+        Contents,
     }
 
     /// Rights that let their holder read a file (or list a directory).
@@ -304,6 +308,7 @@ mod imp {
                 }
                 Role::Ancestor => PERMISSIONS | FILE_DELETE_CHILD | DELETE,
                 Role::Root => PERMISSIONS | FILE_DELETE_CHILD,
+                Role::Contents => return PERMISSIONS | FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE,
             };
             if private && matches!(self, Role::File | Role::Dir) { change | READ } else { change }
         }
@@ -326,11 +331,13 @@ mod imp {
     fn describe(mask: u32, role: Role) -> &'static str {
         if mask & (WRITE_DAC | WRITE_OWNER | GENERIC_ALL) != 0 {
             "can change the permissions of"
-        } else if role == Role::File && mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE) != 0 {
+        } else if matches!(role, Role::File | Role::Contents)
+            && mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE) != 0
+        {
             "can modify"
         } else if role == Role::Dir && mask & (FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE) != 0 {
             "can create files or folders in"
-        } else if role != Role::File && mask & FILE_DELETE_CHILD != 0 {
+        } else if !matches!(role, Role::File | Role::Contents) && mask & FILE_DELETE_CHILD != 0 {
             "can delete or rename what is in"
         } else if mask & (DELETE | FILE_DELETE_CHILD) != 0 {
             "can delete or rename"
@@ -663,6 +670,22 @@ mod imp {
 
             let permissions = "O:BAD:(A;;WD;;;WD)";
             assert_eq!(exposure(permissions, Role::Root), Some(("S-1-1-0".into(), "can change the permissions of")));
+
+            // What a file holds: writing it or its permissions, not deleting
+            // or reading it (even in a private folder).
+            assert_eq!(exposure(write, Role::Contents), Some(("S-1-5-32-545".into(), "can modify")));
+            assert_eq!(
+                exposure(permissions, Role::Contents),
+                Some(("S-1-1-0".into(), "can change the permissions of"))
+            );
+            let delete = "O:BAD:(A;;SD;;;BU)";
+            assert_eq!(exposure(delete, Role::File), Some(("S-1-5-32-545".into(), "can delete or rename")));
+            assert_eq!(exposure(delete, Role::Contents), None);
+            let read = "O:BAD:(A;;FR;;;BU)";
+            let private = Rules { private: true, ..Rules::default() };
+            assert_eq!(exposure_with(read, Role::Contents, private), None);
+            let user = "O:S-1-5-21-1-2-3-1001D:P(A;;FA;;;SY)";
+            assert_eq!(exposure(user, Role::Contents), Some(("S-1-5-21-1-2-3-1001".into(), "owns")));
         }
 
         #[test]

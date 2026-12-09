@@ -35,6 +35,18 @@
 //!   is audited again afterwards. A directory that is already secure is
 //!   left alone.
 //!
+//!   A rebuild only carries over files that SYSTEM, Administrators or
+//!   TrustedInstaller own and that no other account could have written
+//!   (their data or their permissions). The others were possibly planted:
+//!   a standard user may create `profiles\default.toml` before the first
+//!   elevated run, and the elevated engine must not adopt it. They are
+//!   copied into a quarantine folder at the top of the tree
+//!   (`quarantine-<date>-<time>`, [`is_quarantine`]) that only SYSTEM and
+//!   administrators may open, and that nothing loads, for an administrator
+//!   to review ([`Secured::quarantined`]). A file that other accounts could
+//!   write also makes the tree count as one to rebuild, so it never keeps
+//!   its contents through an in-place repair either.
+//!
 //!   Whether repaired or rebuilt, every entry is changed, deleted or read
 //!   only through a handle shown to be at its place in the tree, and the
 //!   folders being walked stay open (the root without sharing deletion), so
@@ -79,10 +91,45 @@ pub struct Layout<'a> {
 }
 
 impl Layout<'_> {
+    /// The private subdirectories of the layout, and the quarantine
+    /// folders ([`is_quarantine`]).
     #[cfg_attr(not(windows), allow(dead_code))]
     fn is_private(&self, name: &OsStr) -> bool {
-        self.private.iter().any(|p| name.eq_ignore_ascii_case(p))
+        self.private.iter().any(|p| name.eq_ignore_ascii_case(p)) || is_quarantine(name)
     }
+}
+
+/// How the folders that hold what a rebuild left out start
+/// (`quarantine-<date>-<time>`).
+pub const QUARANTINE_PREFIX: &str = "quarantine-";
+
+/// True for the name of a quarantine folder at the top of the data
+/// directory: what [`secure`] left out of a rebuilt tree because another
+/// account could have written it. Only SYSTEM and administrators may open
+/// them, and nothing in them is ever loaded.
+pub fn is_quarantine(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.len() > QUARANTINE_PREFIX.len()
+        && name.get(..QUARANTINE_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(QUARANTINE_PREFIX))
+}
+
+/// `quarantine-YYYYMMDD-HHMMSS` for the moment `secs` (seconds since the
+/// Unix epoch, already shifted to local time when known).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quarantine_name(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3_600, rest % 3_600 / 60, rest % 60);
+    format!("{QUARANTINE_PREFIX}{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
 }
 
 /// What [`secure`] did.
@@ -101,6 +148,24 @@ pub struct Secured {
     /// docs): another account owned part of it or could change a folder in
     /// it.
     pub rebuilt: bool,
+    /// Files a rebuild left out because another account owned them or could
+    /// change what they hold: copied, for review, into the quarantine
+    /// folder ([`quarantine`](Self::quarantine)) instead of their places.
+    pub quarantined: Vec<Quarantined>,
+    /// The quarantine folder those went to (`<root>\quarantine-<date>-<time>`),
+    /// when there are any.
+    pub quarantine: Option<PathBuf>,
+}
+
+/// A file that a rebuild did not carry over (see [`Secured::quarantined`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantined {
+    /// Where it was.
+    pub path: PathBuf,
+    /// Where its copy is now, in the quarantine folder.
+    pub moved_to: PathBuf,
+    /// Why, e.g. `PC\bob owns it` or `BUILTIN\Users can modify it`.
+    pub reason: String,
 }
 
 /// Something that keeps the data directory from being trusted.
@@ -122,6 +187,9 @@ impl fmt::Display for Finding {
 /// creating the missing `layout.dirs`. Requires elevation; returns quickly,
 /// changing nothing, when [`audit`] finds nothing. A rebuild renames the
 /// root within its parent, which must allow that.
+///
+/// Files another account owns or could have written are not carried over
+/// by a rebuild but quarantined ([`Secured::quarantined`]).
 ///
 /// Fails rather than leave a directory that may not be trusted: when the
 /// root or a folder above it is a link, when an entry is a reparse point
@@ -311,7 +379,9 @@ const TEMP_ATTEMPTS: usize = 16;
 
 #[cfg(windows)]
 mod imp {
-    use super::{DataRoot, Finding, Layout, Secured, TEMP_ATTEMPTS, Want, outside, temp_name};
+    use super::{
+        DataRoot, Finding, Layout, Quarantined, Secured, TEMP_ATTEMPTS, Want, outside, quarantine_name, temp_name,
+    };
     use crate::fsacl::{
         Exposure, Role, Rules, Security, evaluate_with, link_above, untrusted_owner, writable_by_non_admins,
     };
@@ -725,16 +795,18 @@ mod imp {
         let fresh = new_sibling(parent, name, "new", |path| create_dir_with(path, Node::Root.staged(), who))
             .map_err(|e| with_path(root, "cannot make a new folder next to", e))?;
         let mut copy = Secured::default();
-        let copied = copy_entries(root, &root_final, &fresh, Node::Root, layout, who, &mut copy).and_then(|()| {
-            for dir in layout.dirs {
-                let path = fresh.join(dir);
-                if fs::symlink_metadata(&path).is_err() {
-                    let node = Node::Root.child(OsStr::new(dir), true, layout);
-                    create_dir_with(&path, node.staged(), who).map_err(|e| with_path(&path, "cannot create", e))?;
+        let mut quarantine = Quarantine::new(root, &fresh);
+        let copied = copy_entries(root, &root_final, &fresh, Node::Root, layout, who, &mut copy, &mut quarantine)
+            .and_then(|()| {
+                for dir in layout.dirs {
+                    let path = fresh.join(dir);
+                    if fs::symlink_metadata(&path).is_err() {
+                        let node = Node::Root.child(OsStr::new(dir), true, layout);
+                        create_dir_with(&path, node.staged(), who).map_err(|e| with_path(&path, "cannot create", e))?;
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
         if let Err(e) = copied {
             let _ = fs::remove_dir_all(&fresh);
             return Err(e);
@@ -752,7 +824,91 @@ mod imp {
         report.removed_links.append(&mut copy.removed_links);
         report.removed_hard_links.append(&mut copy.removed_hard_links);
         report.refreshed += copy.refreshed;
+        if !quarantine.items.is_empty() {
+            report.quarantine = Some(root.join(&quarantine.name));
+            report.quarantined.append(&mut quarantine.items);
+        }
         Ok(())
+    }
+
+    /// Where a rebuild puts the files it does not carry over: the folder
+    /// `quarantine-<date>-<time>` of the new tree (private, see
+    /// [`Layout::is_private`]), created with the first of them, each file
+    /// below it at its old place relative to the root.
+    struct Quarantine {
+        /// The old root (the paths reported are where things are once the
+        /// new tree has its name).
+        root: PathBuf,
+        /// The folder in the new tree.
+        dir: PathBuf,
+        name: String,
+        created: bool,
+        items: Vec<Quarantined>,
+    }
+
+    impl Quarantine {
+        fn new(root: &Path, fresh: &Path) -> Quarantine {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let local = i64::try_from(now).unwrap_or(0) + crate::localtime::utc_offset_secs().unwrap_or(0);
+            let base = quarantine_name(local);
+            // A name the old tree does not use (it is copied next to it).
+            let name = (1..)
+                .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
+                .find(|name| fs::symlink_metadata(root.join(name)).is_err())
+                .unwrap_or(base);
+            Quarantine { root: root.to_path_buf(), dir: fresh.join(&name), name, created: false, items: Vec::new() }
+        }
+
+        /// Copies what is left to read of `src`, the file `relative` (to the
+        /// root) found at `path`, into the quarantine folder.
+        fn put(&mut self, src: File, path: &Path, relative: &Path, reason: String, who: &Principals) -> io::Result<()> {
+            if !self.created {
+                match create_dir_with(&self.dir, Node::PrivateTop, who) {
+                    // Copied from the old tree, which used the name meanwhile:
+                    // a folder of the new tree, like any other, so nobody but
+                    // administrators made it.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    result => result.map_err(|e| with_path(&self.dir, "cannot create", e))?,
+                }
+                self.created = true;
+            }
+            let mut target = self.dir.clone();
+            if let Some(folders) = relative.parent() {
+                for folder in folders {
+                    target.push(folder);
+                    if fs::symlink_metadata(&target).is_err() {
+                        create_dir_with(&target, Node::Dir { private: true }, who)
+                            .map_err(|e| with_path(&target, "cannot create", e))?;
+                    }
+                }
+            }
+            target.push(relative.file_name().unwrap_or_default());
+            copy_file(src, &target, Node::File { private: true }, who)
+                .map_err(|e| with_path(path, "cannot copy into the quarantine", e))?;
+            let moved_to = self.root.join(&self.name).join(relative);
+            tracing::warn!(
+                "left {} out of the rebuilt data directory ({reason}); it is in {}",
+                path.display(),
+                moved_to.display()
+            );
+            self.items.push(Quarantined { path: path.to_path_buf(), moved_to, reason });
+            Ok(())
+        }
+    }
+
+    /// Why what the file behind `file` holds may not be trusted: an account
+    /// other than SYSTEM, Administrators and TrustedInstaller owns it or
+    /// could change its data or its permissions (or that cannot be told).
+    fn untrusted_contents(file: &File, who: &Principals) -> Option<String> {
+        let security = match Security::of_handle(file.as_raw_handle()) {
+            Ok(security) => security,
+            Err(e) => return Some(format!("its permissions cannot be read ({e})")),
+        };
+        match evaluate_with(security.owner, security.dacl, Role::Contents, who.rules(false, false)) {
+            Ok(None) => None,
+            Ok(Some((sid, account, what))) => Some(format!("{} {what} it", account.unwrap_or(sid))),
+            Err(e) => Some(format!("its permissions cannot be checked ({e})")),
+        }
     }
 
     /// Moves the tree at `root` aside and `fresh` into its place; returns
@@ -909,7 +1065,9 @@ mod imp {
     /// path, lower-cased, is `src_final`) into the new folder `dst`, as new
     /// folders and files with the staged descriptors of their nodes
     /// ([`Node::staged`]). Links and extra names of hard-linked files are
-    /// left out, reported as removed.
+    /// left out, reported as removed. A file that another account owns or
+    /// could change ([`untrusted_contents`]) goes to `quarantine` instead:
+    /// whoever planted it must not have it adopted by elevated code.
     ///
     /// Every entry is opened without following links, for reading while
     /// denying writers, and used only once its handle is shown to be at
@@ -917,6 +1075,7 @@ mod imp {
     /// outside the tree is read. A folder stays open while its entries are
     /// copied, which keeps it, and every folder above it, from being
     /// renamed.
+    #[allow(clippy::too_many_arguments)]
     fn copy_entries(
         src: &Path,
         src_final: &str,
@@ -925,9 +1084,11 @@ mod imp {
         layout: &Layout<'_>,
         who: &Principals,
         report: &mut Secured,
+        quarantine: &mut Quarantine,
     ) -> io::Result<()> {
+        let relative = src.strip_prefix(&quarantine.root).unwrap_or(Path::new("")).to_path_buf();
         for (path, name) in entries(src)? {
-            let access = GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+            let access = GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
             let Some((file, expected)) = open_entry(&path, &name, src_final, access, FILE_SHARE_READ)? else {
                 continue;
             };
@@ -946,10 +1107,12 @@ mod imp {
             let target = dst.join(&name);
             if is_dir {
                 create_dir_with(&target, child.staged(), who).map_err(|e| with_path(&target, "cannot create", e))?;
-                copy_entries(&path, &expected, &target, child, layout, who, report)?;
+                copy_entries(&path, &expected, &target, child, layout, who, report, quarantine)?;
             } else if info.nNumberOfLinks > 1 {
                 tracing::warn!("left the hard link {} out of the rebuilt data directory", path.display());
                 report.removed_hard_links.push(path);
+            } else if let Some(reason) = untrusted_contents(&file, who) {
+                quarantine.put(file, &path, &relative.join(&name), reason, who)?;
             } else {
                 copy_file(file, &target, child.staged(), who).map_err(|e| with_path(&path, "cannot copy", e))?;
                 report.refreshed += 1;
@@ -1348,8 +1511,11 @@ mod imp {
                 return false;
             }
         }
-        if is_dir && !is_reparse(&info) {
-            let changes = evaluate_with(security.owner, security.dacl, Role::Dir, who.rules(false, false));
+        if !is_reparse(&info) {
+            // What a file holds is no better than whoever could write it: a
+            // rebuild quarantines such files instead of carrying them over.
+            let role = if is_dir { Role::Dir } else { Role::Contents };
+            let changes = evaluate_with(security.owner, security.dacl, role, who.rules(false, false));
             if !matches!(changes, Ok(None)) {
                 survey.compromised = true;
             }
@@ -1792,7 +1958,7 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::datadir::DataRoot;
+        use crate::datadir::{DataRoot, is_quarantine};
         use std::process::Command;
         use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
 
@@ -1933,6 +2099,8 @@ mod imp {
             assert_eq!(child(Node::Root, "profiles", true), Node::Dir { private: false });
             assert_eq!(child(Node::PrivateTop, "learned.json", false), Node::File { private: true });
             assert_eq!(child(Node::Dir { private: true }, "x", true), Node::Dir { private: true });
+            assert_eq!(child(Node::Root, "Quarantine-20261209-120000", true), Node::PrivateTop);
+            assert_eq!(child(Node::Root, "quarantine-", true), Node::Dir { private: false });
         }
 
         #[test]
@@ -2229,24 +2397,112 @@ mod imp {
             assert_eq!(audit_as_me(&root), []);
         }
 
+        /// Who may read `path` besides SYSTEM, the administrators and the
+        /// account running the tests, if anyone.
+        fn others_may_read(path: &Path, role: Role) -> bool {
+            let file = open_no_follow(path, READ_CONTROL, SHARE_ALL).unwrap();
+            let security = Security::of_handle(file.as_raw_handle()).unwrap();
+            let me = Principals::current_user();
+            evaluate_with(security.owner, security.dacl, role, me.rules(true, false)).unwrap().is_some()
+        }
+
+        /// The quarantine folders at the top of `root`.
+        fn quarantines(root: &Path) -> Vec<PathBuf> {
+            fs::read_dir(root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| is_quarantine(p.file_name().unwrap()))
+                .collect()
+        }
+
         #[test]
-        fn files_others_could_change_are_rewritten_in_place() {
-            let home = TempDir::new("in-place");
+        fn files_others_could_change_are_quarantined_not_carried_over() {
+            // A profile other accounts could write (as one a standard user
+            // created would be): its contents are theirs, so the rebuilt
+            // tree does not adopt it, wherever the folders came from.
+            let home = TempDir::new("quarantine");
             let root = home.0.join("fastdpi");
             fs::create_dir_all(root.join("lists")).unwrap();
-            let list = root.join("lists").join("mine.txt");
-            fs::write(&list, b"example.com\n").unwrap();
-            // Only the file: no folder could have been changed, so the
-            // tree is repaired where it is.
-            set_dacl(&list, &private_dacl("(A;;FA;;;WD)"));
-            let root_id = id_at(&root);
-            assert!(!audit_as_me(&root).is_empty());
-            assert!(!compromised(&root));
+            fs::create_dir_all(root.join("profiles")).unwrap();
+            let mine = root.join("lists").join("mine.txt");
+            fs::write(&mine, b"example.com\n").unwrap();
+            let planted = root.join("profiles").join("default.toml");
+            fs::write(&planted, b"[dns]\nmode = \"redirect\"\n").unwrap();
+            set_dacl(&planted, &private_dacl("(A;;FA;;;WD)"));
+            // Only the file: no folder could have been changed, yet the
+            // tree is rebuilt, not repaired in place with those contents.
+            assert!(compromised(&root));
+
             let report = secure_as_me(&root).unwrap();
-            assert!(report.changed && !report.rebuilt, "{report:?}");
-            assert_eq!(id_at(&root), root_id);
-            assert_eq!(fs::read(&list).unwrap(), b"example.com\n");
+            assert!(report.changed && report.rebuilt, "{report:?}");
+            let quarantine = report.quarantine.clone().expect("a quarantine folder");
+            assert_eq!(quarantines(&root), std::slice::from_ref(&quarantine));
+            assert_eq!(report.quarantined.len(), 1, "{report:?}");
+            let item = &report.quarantined[0];
+            assert_eq!(item.path, planted);
+            assert_eq!(item.moved_to, quarantine.join("profiles").join("default.toml"));
+            assert!(item.reason.contains("Everyone"), "{}", item.reason);
+            assert!(!planted.exists(), "not adopted");
+            assert_eq!(fs::read(&item.moved_to).unwrap(), b"[dns]\nmode = \"redirect\"\n", "kept for review");
+            assert_eq!(fs::read(&mine).unwrap(), b"example.com\n", "trusted files are carried over");
+            // Only administrators may even read the quarantine.
+            assert!(!others_may_read(&quarantine, Role::Dir));
+            assert!(!others_may_read(&item.moved_to, Role::File));
+            assert!(others_may_read(&mine, Role::File), "the public part stays readable");
+            assert_eq!(audit_as_me(&root), [], "secure afterwards");
+            assert_eq!(secure_as_me(&root).unwrap(), Secured::default(), "nothing more to do");
+            assert_eq!(home.names(), ["fastdpi"]);
+        }
+
+        #[test]
+        fn planted_files_other_accounts_own_are_quarantined() {
+            // Making another account the owner takes the restore privilege.
+            if !crate::admin::is_elevated() {
+                eprintln!("skipped: needs elevation");
+                return;
+            }
+            let home = TempDir::new("quarantine-owner");
+            let root = home.0.join("fastdpi");
+            fs::create_dir_all(root.join("profiles").join("deep")).unwrap();
+            let planted = root.join("profiles").join("deep").join("universal.toml");
+            fs::write(&planted, b"planted").unwrap();
+            let config = root.join("config.toml");
+            fs::write(&config, b"default-profile = \"universal\"\n").unwrap();
+            {
+                let _privileges = enable_privileges(&[SE_RESTORE_NAME]).unwrap();
+                for path in [&planted, &config] {
+                    let file = open_no_follow(path, READ_CONTROL | WRITE_OWNER, SHARE_ALL).unwrap();
+                    let descriptor = SecurityDescriptor::from_sddl("O:BU").unwrap();
+                    // SAFETY: valid handle opened with WRITE_OWNER; the
+                    // descriptor outlives the call.
+                    let ok = unsafe {
+                        SetKernelObjectSecurity(file.as_raw_handle(), OWNER_SECURITY_INFORMATION, descriptor.as_ptr())
+                    };
+                    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+                }
+            }
+            assert!(compromised(&root));
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.rebuilt);
+            let mut moved: Vec<&Path> = report.quarantined.iter().map(|q| q.path.as_path()).collect();
+            moved.sort();
+            assert_eq!(moved, [config.as_path(), planted.as_path()]);
+            assert!(report.quarantined.iter().all(|q| q.reason.contains("owns it")), "{report:?}");
+            assert!(!planted.exists() && !config.exists());
+            let quarantine = report.quarantine.unwrap();
+            assert_eq!(fs::read(quarantine.join("profiles").join("deep").join("universal.toml")).unwrap(), b"planted");
+            assert!(root.join("profiles").join("deep").is_dir(), "folders are made anew");
             assert_eq!(audit_as_me(&root), []);
+        }
+
+        #[test]
+        fn quarantine_folders_are_named_by_the_time() {
+            assert_eq!(quarantine_name(0), "quarantine-19700101-000000");
+            assert_eq!(quarantine_name(1_796_860_798), "quarantine-20261209-235958");
+            assert_eq!(quarantine_name(1_709_168_523), "quarantine-20240229-010203");
+            assert!(is_quarantine(OsStr::new("Quarantine-20261209-235958")));
+            assert!(!is_quarantine(OsStr::new("quarantine-")));
+            assert!(!is_quarantine(OsStr::new("profiles")));
         }
 
         #[test]
@@ -2272,16 +2528,22 @@ mod imp {
             // A program that could rename the root while it is walked (and
             // put something else in its place) stops the repair instead.
             let root = home.0.join("fastdpi");
-            fs::create_dir_all(root.join("lists")).unwrap();
-            let list = root.join("lists").join("mine.txt");
-            fs::write(&list, b"example.com\n").unwrap();
-            set_dacl(&list, &private_dacl("(A;;FA;;;WD)"));
+            fs::create_dir_all(root.join("state")).unwrap();
+            // Readable by everyone, in a private folder: repaired in place
+            // (nobody but the trusted accounts could have written it).
+            let learned = root.join("state").join("learned.json");
+            fs::write(&learned, b"{}").unwrap();
+            set_dacl(&learned, &private_dacl("(A;;FR;;;WD)"));
+            assert!(!audit_as_me(&root).is_empty());
             assert!(!compromised(&root));
             let renamer = open_no_follow(&root, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap();
             let err = secure_as_me(&root).unwrap_err();
             assert!(err.to_string().contains("in use by another program"), "{err}");
             drop(renamer);
-            assert!(!secure_as_me(&root).unwrap().rebuilt);
+            let report = secure_as_me(&root).unwrap();
+            assert!(report.changed && !report.rebuilt, "{report:?}");
+            assert_eq!(report.quarantined, []);
+            assert_eq!(fs::read(&learned).unwrap(), b"{}");
             assert_eq!(audit_as_me(&root), []);
         }
 
@@ -2360,13 +2622,18 @@ mod imp {
             fs::write(src.join("secret.txt"), b"x").unwrap();
             let me = Principals::current_user();
             let mut report = Secured::default();
-            let err = copy_entries(&src, r"\\?\c:\elsewhere", &dst, Node::Root, &LAYOUT, &me, &mut report).unwrap_err();
+            let mut quarantine = Quarantine::new(&src, &dst);
+            let err =
+                copy_entries(&src, r"\\?\c:\elsewhere", &dst, Node::Root, &LAYOUT, &me, &mut report, &mut quarantine)
+                    .unwrap_err();
             assert!(err.to_string().contains("outside the data directory"), "{err}");
             assert!(!dst.join("secret.txt").exists());
             // Where it is expected, it is copied.
             let src_final = final_path(&open_no_follow(&src, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap()).unwrap();
             fs::create_dir(src.join("profiles")).unwrap();
-            copy_entries(&src, &src_final.to_lowercase(), &dst, Node::Root, &LAYOUT, &me, &mut report).unwrap();
+            copy_entries(&src, &src_final.to_lowercase(), &dst, Node::Root, &LAYOUT, &me, &mut report, &mut quarantine)
+                .unwrap();
+            assert!(quarantine.items.is_empty());
             assert_eq!(fs::read(dst.join("secret.txt")).unwrap(), b"x");
             assert_eq!(report.refreshed, 1);
             // Nobody else may open what is copied until the tree is in

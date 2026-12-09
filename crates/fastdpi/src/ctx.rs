@@ -136,6 +136,9 @@ impl Ctx {
                 link.display()
             ));
         }
+        if let Some(folder) = &secured.quarantine {
+            report_quarantine(folder, &secured.quarantined);
+        }
         if secured.changed {
             tracing::info!("secured the data directory {} ({} files rewritten)", root.display(), secured.refreshed);
         }
@@ -197,6 +200,34 @@ impl Ctx {
     pub fn logs_dir(&self) -> PathBuf {
         self.paths.logs_dir()
     }
+}
+
+/// Says what a rebuild of the data directory quarantined
+/// ([`fastdpi_sys::datadir::Secured::quarantined`]): on the console and, at
+/// error level, in the log, which is all a daemon or the service leaves
+/// behind (the engine starts without those files; `status` and `doctor`
+/// point at the folder for as long as it exists).
+fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined]) {
+    for item in items {
+        tracing::error!(
+            "quarantined {} ({}): another account could have planted it, so fastdpi does not use it; the copy \
+             is {}",
+            item.path.display(),
+            item.reason,
+            item.moved_to.display()
+        );
+        crate::ui::warning(format!(
+            "quarantined {}: {}, so it may have been planted; fastdpi runs without it",
+            item.path.display(),
+            item.reason
+        ));
+    }
+    crate::ui::warning(format!(
+        "{} file(s) quarantined in {}, readable by administrators only. {}",
+        items.len(),
+        folder.display(),
+        crate::datadir::QUARANTINE_ADVICE
+    ));
 }
 
 /// Refuses a data directory chosen with `--home` that an elevated process

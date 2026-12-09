@@ -107,7 +107,21 @@ fn report_state(ctx: &Ctx, status: &EngineStatus) -> anyhow::Result<u8> {
             .hint("run `fastdpi doctor` to look for the cause")
             .into()),
         EngineState::Stopped => Err(Failure::new("the engine has stopped").into()),
-        _ => Ok(0),
+        _ => {
+            warn_quarantine(ctx);
+            Ok(0)
+        }
+    }
+}
+
+/// Points at what a rebuild of the data directory quarantined (the daemon
+/// that did it has no console).
+fn warn_quarantine(ctx: &Ctx) {
+    if !ctx.json()
+        && let Some(warning) = crate::datadir::quarantine_warning(&ctx.paths.root)
+    {
+        ui::warning(warning);
+        ui::tip(crate::datadir::QUARANTINE_ADVICE);
     }
 }
 
@@ -139,6 +153,7 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<u8> {
         ui::print_json(&status)?;
     } else {
         print_status(&status, Some(client.daemon_pid));
+        warn_quarantine(ctx);
     }
     Ok(0)
 }
