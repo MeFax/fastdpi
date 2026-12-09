@@ -33,6 +33,9 @@
 //! except an entry whose `strategy` names the `http` chain: HTTP set that
 //! level last, so it moves to its `http:` key (and is written back so).
 //!
+//! Each profile keeps at most [`MAX_ENTRIES`] entries; beyond that the
+//! least valuable are dropped.
+//!
 //! The file is read as UTF-8, with or without a byte order mark, or as
 //! UTF-16 with one (what Notepad and PowerShell may save after a hand
 //! edit). A file that is none of these, does not parse, or has another
@@ -55,6 +58,41 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 const FILE_VERSION: u32 = 1;
+
+/// Entries kept per profile, at most: wildcard subdomains (`a1.cdn.x`,
+/// `a2.cdn.x`...) would otherwise grow the file, which is rewritten whole
+/// every 30 seconds, without bound. Beyond it the least valuable go first
+/// (see [`worth`]), when an entry is added and when a file is loaded.
+pub const MAX_ENTRIES: usize = 4096;
+
+/// How much an entry is worth keeping, least first: level-0 entries that
+/// are not auto-listed (they hold little more than counters) before the
+/// rest, then those seen longest ago.
+fn worth(level: usize, auto_listed: bool, seen: [Option<u64>; 3]) -> (bool, u64) {
+    (level > 0 || auto_listed, seen.into_iter().flatten().max().unwrap_or(0))
+}
+
+fn entry_worth(e: &LearnedEntry) -> (bool, u64) {
+    worth(e.level, e.auto_listed, [Some(e.updated), e.last_success, e.last_failure])
+}
+
+/// Trims a namespace read from a file to [`MAX_ENTRIES`]. True when it
+/// was over.
+fn trim(namespace: &mut Namespace) -> bool {
+    let excess = namespace.len().saturating_sub(MAX_ENTRIES);
+    if excess == 0 {
+        return false;
+    }
+    let mut ranked: Vec<((bool, u64), String)> = namespace
+        .iter()
+        .map(|(key, e)| (worth(e.level, e.auto_listed, [Some(e.updated), e.last_success, e.last_failure]), key.clone()))
+        .collect();
+    ranked.sort_unstable();
+    for (_, key) in ranked.into_iter().take(excess) {
+        namespace.remove(&key);
+    }
+    true
+}
 
 /// What auto mode knows about one host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,7 +279,10 @@ impl LearnedStore {
             Err(e) => return Err(state_error(path, e)),
         };
         match parse(&bytes) {
-            Ok(file) => {
+            Ok(mut file) => {
+                for namespace in file.profiles.values_mut() {
+                    store.dirty |= trim(namespace);
+                }
                 store.others = file.profiles;
                 store.take_namespace();
             }
@@ -284,21 +325,42 @@ impl LearnedStore {
     }
 
     /// Inserts or updates (marks dirty). An existing host keeps its decay
-    /// state; a new one starts with the default.
+    /// state; a new one starts with the default. A new host beyond
+    /// [`MAX_ENTRIES`] evicts the least valuable other entry.
     pub fn upsert(&mut self, entry: LearnedEntry) {
         match self.entries.get_mut(&entry.host) {
             Some(record) => record.entry = entry,
-            None => {
-                self.entries.insert(entry.host.clone(), Record { entry, decay: DecayState::default() });
-            }
+            None => self.insert(Record { entry, decay: DecayState::default() }),
         }
         self.dirty = true;
     }
 
-    /// Inserts or updates an entry together with its decay state.
+    /// Inserts or updates an entry together with its decay state, as
+    /// [`LearnedStore::upsert`] does.
     pub fn upsert_with(&mut self, entry: LearnedEntry, decay: DecayState) {
-        self.entries.insert(entry.host.clone(), Record { entry, decay });
+        match self.entries.get_mut(&entry.host) {
+            Some(record) => *record = Record { entry, decay },
+            None => self.insert(Record { entry, decay }),
+        }
         self.dirty = true;
+    }
+
+    /// Adds a new entry, evicting the least valuable others (see [`worth`])
+    /// while the store is over [`MAX_ENTRIES`].
+    fn insert(&mut self, record: Record) {
+        let key = record.entry.host.clone();
+        self.entries.insert(key.clone(), record);
+        while self.entries.len() > MAX_ENTRIES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(other, _)| **other != key)
+                .min_by(|a, b| entry_worth(&a.1.entry).cmp(&entry_worth(&b.1.entry)).then_with(|| a.0.cmp(b.0)))
+                .map(|(other, _)| other.clone());
+            let Some(victim) = victim else { break };
+            tracing::debug!(host = %victim, "learned state is full: least valuable entry dropped");
+            self.entries.remove(&victim);
+        }
     }
 
     /// Applies the decay rules at `now` (Unix seconds): lowers levels,
@@ -891,6 +953,69 @@ mod tests {
         let store = LearnedStore::load(&path, "default").unwrap();
         assert_eq!(store.get("http:a.com").unwrap().strategy, Some(strategy));
         assert_eq!(store.get("b.com").unwrap().strategy, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// An entry last seen at `at`.
+    fn seen(host: &str, level: usize, at: u64) -> LearnedEntry {
+        LearnedEntry { last_success: None, updated: at, ..entry(host, level) }
+    }
+
+    #[test]
+    fn the_store_is_bounded_and_evicts_the_least_valuable_first() {
+        let mut store = LearnedStore::in_memory("p");
+        // Old, but worth keeping: a level above 0, an auto-listed host.
+        store.upsert(seen("level.com", 2, 1));
+        store.upsert(LearnedEntry { auto_listed: true, ..seen("listed.com", 0, 2) });
+        // Wildcard-subdomain churn at level 0.
+        for i in 0..MAX_ENTRIES {
+            store.upsert(seen(&format!("s{i}.churn.com"), 0, 100 + i as u64));
+        }
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(store.get("level.com").is_some() && store.get("listed.com").is_some());
+        assert!(store.get("s0.churn.com").is_none() && store.get("s1.churn.com").is_none());
+        assert!(store.get("s2.churn.com").is_some());
+
+        // Nothing but valuable entries: the longest unseen goes, never the
+        // one just learned.
+        let mut store = LearnedStore::in_memory("p");
+        for i in 0..MAX_ENTRIES {
+            store.upsert(seen(&format!("h{i}.com"), 1, 100 + i as u64));
+        }
+        store.upsert_with(seen("new.com", 1, 0), DecayState::default());
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(store.get("new.com").is_some() && store.get("h0.com").is_none() && store.get("h1.com").is_some());
+        // Updating an entry evicts nothing.
+        store.upsert(seen("h1.com", 2, 5000));
+        assert_eq!(store.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn oversized_files_load_and_save_bounded() {
+        let path = temp_file("bounded");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let namespace = |n: usize| -> String {
+            let entries: Vec<String> = (0..n)
+                .map(|i| format!(r#""s{i}.churn.com": {{ "level": 0, "auto_listed": false, "updated": {i} }}"#))
+                .collect();
+            format!(
+                "{{ {}, \"keep.com\": {{ \"level\": 1, \"auto_listed\": false, \"updated\": 0 }} }}",
+                entries.join(", ")
+            )
+        };
+        let over = MAX_ENTRIES + 50;
+        let text =
+            format!(r#"{{ "version": 1, "profiles": {{ "a": {}, "b": {} }} }}"#, namespace(over), namespace(over));
+        std::fs::write(&path, text).unwrap();
+        let mut store = LearnedStore::load(&path, "a").unwrap();
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(store.get("keep.com").is_some() && store.get("s50.churn.com").is_none());
+        assert!(store.get("s51.churn.com").is_some());
+        assert!(store.is_dirty());
+        store.save().unwrap();
+        for profile in ["a", "b"] {
+            assert_eq!(LearnedStore::load(&path, profile).unwrap().len(), MAX_ENTRIES, "{profile}");
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
