@@ -36,7 +36,8 @@
 //!   by what the client's first flight acknowledged (`seqs`): an
 //!   out-of-window reset or answer is ignored, as the client's stack does.
 //! * **socket tracker** – only when `needs_process_info`: SOCKET layer
-//!   CONNECT/BIND/CLOSE events → `(protocol, local port) → pid` table. Misses
+//!   CONNECT/BIND/CLOSE events → `(protocol, local address, local port) → pid`
+//!   table (a wildcard bind covers its address family). Misses
 //!   fall back to `fastdpi_sys::netstat`.
 //! * **maintenance** – every second: `Policy::tick`, periodic
 //!   `save_learned` (every 30 s when dirty), DNS map expiry, expiry of

@@ -697,7 +697,7 @@ impl Pipeline {
     /// PID and executable of the packet's sender: SOCKET-layer table first,
     /// the system connection table as a fallback.
     fn owner_of(&self, info: &PacketInfo, now: Instant) -> (Option<u32>, Option<Arc<str>>) {
-        let pid = self.owners.get(info.protocol, info.src_port, now).or_else(|| match info.protocol {
+        let pid = self.owners.get(info.protocol, info.src, info.src_port, now).or_else(|| match info.protocol {
             PROTO_TCP => fastdpi_sys::netstat::tcp_owner(info.src_socket(), info.dst_socket()),
             PROTO_UDP => fastdpi_sys::netstat::udp_owner(info.src_port, info.dst.is_ipv6()),
             _ => None,
@@ -833,9 +833,9 @@ impl Pipeline {
         use fastdpi_windivert::Event;
         match event {
             Event::SocketConnect | Event::SocketBind | Event::SocketAccept => {
-                self.owners.insert(data.protocol, data.local_port, data.process_id, now);
+                self.owners.insert(data.protocol, data.local_addr, data.local_port, data.process_id, now);
             }
-            Event::SocketClose => self.owners.remove(data.protocol, data.local_port),
+            Event::SocketClose => self.owners.remove(data.protocol, data.local_addr, data.local_port, data.process_id),
             _ => {}
         }
     }

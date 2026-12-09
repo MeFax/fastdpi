@@ -1,23 +1,50 @@
 //! Socket owner table fed by the WinDivert SOCKET layer.
+//!
+//! Sockets are told apart by protocol, local address and local port: an
+//! IPv4 and an IPv6 socket can share a port, and so can sockets bound to
+//! different local addresses, each of another app. A socket bound to the
+//! wildcard address (`0.0.0.0`, `::`) is kept under it and covers every
+//! address of its family that has no socket of its own on the port.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-/// `(ip protocol, local port) → pid` with expiry.
+/// Protocol, local address (the family's unspecified address for a
+/// wildcard bind) and local port.
+type Key = (u8, IpAddr, u16);
+
+/// `(ip protocol, local address, local port) → pid` with expiry.
 pub struct OwnerTable {
-    entries: Mutex<HashMap<(u8, u16), (u32, Instant)>>,
+    entries: Mutex<HashMap<Key, (u32, Instant)>>,
     capacity: usize,
     ttl: Duration,
+}
+
+/// `local` as the table keys it: IPv4-mapped IPv6 addresses as IPv4.
+fn key(protocol: u8, local: IpAddr, local_port: u16) -> Key {
+    (protocol, local.to_canonical(), local_port)
+}
+
+/// The wildcard address of `local`'s family.
+fn wildcard(local: IpAddr) -> IpAddr {
+    match local.to_canonical() {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    }
 }
 
 impl OwnerTable {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
         Self { entries: Mutex::new(HashMap::new()), capacity: capacity.max(1), ttl }
     }
-    pub fn insert(&self, protocol: u8, local_port: u16, pid: u32, now: Instant) {
+    /// A socket of `pid` on `local:local_port` (`local` unspecified for a
+    /// wildcard bind).
+    pub fn insert(&self, protocol: u8, local: IpAddr, local_port: u16, pid: u32, now: Instant) {
+        let key = key(protocol, local, local_port);
         let mut entries = self.entries.lock();
-        if entries.len() >= self.capacity && !entries.contains_key(&(protocol, local_port)) {
+        if entries.len() >= self.capacity && !entries.contains_key(&key) {
             entries.retain(|_, (_, at)| now.saturating_duration_since(*at) <= self.ttl);
             if entries.len() >= self.capacity {
                 // Ports are reused quickly; the oldest binding is the least
@@ -27,15 +54,28 @@ impl OwnerTable {
                 }
             }
         }
-        entries.insert((protocol, local_port), (pid, now));
+        entries.insert(key, (pid, now));
     }
-    pub fn remove(&self, protocol: u8, local_port: u16) {
-        self.entries.lock().remove(&(protocol, local_port));
+    /// The socket of `pid` on `local:local_port` closed. A wildcard bind of
+    /// the same process on the port goes with it: a socket that was bound
+    /// before it connected closes under its connected address.
+    pub fn remove(&self, protocol: u8, local: IpAddr, local_port: u16, pid: u32) {
+        let mut entries = self.entries.lock();
+        entries.remove(&key(protocol, local, local_port));
+        let any = (protocol, wildcard(local), local_port);
+        if entries.get(&any).is_some_and(|&(owner, _)| owner == pid) {
+            entries.remove(&any);
+        }
     }
-    pub fn get(&self, protocol: u8, local_port: u16, now: Instant) -> Option<u32> {
+    /// The process whose socket sends from `local:local_port`: the one bound
+    /// to that address, else the one bound to its family's wildcard.
+    pub fn get(&self, protocol: u8, local: IpAddr, local_port: u16, now: Instant) -> Option<u32> {
         let entries = self.entries.lock();
-        let &(pid, at) = entries.get(&(protocol, local_port))?;
-        (now.saturating_duration_since(at) <= self.ttl).then_some(pid)
+        let live = |key: &Key| {
+            let &(pid, at) = entries.get(key)?;
+            (now.saturating_duration_since(at) <= self.ttl).then_some(pid)
+        };
+        live(&key(protocol, local, local_port)).or_else(|| live(&(protocol, wildcard(local), local_port)))
     }
     pub fn expire(&self, now: Instant) {
         self.entries.lock().retain(|_, (_, at)| now.saturating_duration_since(*at) <= self.ttl);

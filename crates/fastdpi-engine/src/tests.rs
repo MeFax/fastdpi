@@ -2092,22 +2092,80 @@ fn socket_events_fill_the_owner_table() {
         remote_port: 443,
         protocol: 6,
     };
+    let local = data.local_addr;
     pipeline.on_socket(fastdpi_windivert::Event::SocketConnect, &data, now);
-    assert_eq!(pipeline.owners.get(6, 50000, now), Some(4242));
+    assert_eq!(pipeline.owners.get(6, local, 50000, now), Some(4242));
     pipeline.on_socket(fastdpi_windivert::Event::SocketClose, &data, now);
-    assert_eq!(pipeline.owners.get(6, 50000, now), None);
+    assert_eq!(pipeline.owners.get(6, local, 50000, now), None);
+}
+
+#[test]
+fn socket_owners_are_told_apart_by_local_address_and_family() {
+    // Two apps on the same port: one over IPv4, one over IPv6; two more on
+    // another port, each bound to its own address. A packet goes to the
+    // app of its own socket, so the right `scope.apps` rule applies.
+    let pipeline = pipeline_with(profile(), None);
+    let now = Instant::now();
+    let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+    let socket = |event, pid: u32, local: &str, port: u16, protocol: u8| {
+        let data = fastdpi_windivert::SocketData {
+            endpoint_id: u64::from(pid),
+            parent_endpoint_id: 0,
+            process_id: pid,
+            local_addr: ip(local),
+            remote_addr: ip("0.0.0.0"),
+            local_port: port,
+            remote_port: 0,
+            protocol,
+        };
+        pipeline.on_socket(event, &data, now);
+    };
+    use fastdpi_windivert::Event::{SocketBind, SocketClose, SocketConnect};
+    socket(SocketConnect, 1, "10.0.0.2", 50000, 6);
+    socket(SocketConnect, 2, "2a02:6b8::2", 50000, 6);
+    socket(SocketConnect, 3, "10.0.0.2", 50001, 6);
+    socket(SocketConnect, 4, "192.168.1.5", 50001, 6);
+    let owner = |local: &str, port: u16, protocol: u8| pipeline.owners.get(protocol, ip(local), port, now);
+    assert_eq!(owner("10.0.0.2", 50000, 6), Some(1));
+    assert_eq!(owner("2a02:6b8::2", 50000, 6), Some(2));
+    assert_eq!(owner("10.0.0.2", 50001, 6), Some(3));
+    assert_eq!(owner("192.168.1.5", 50001, 6), Some(4));
+    assert_eq!(owner("10.0.0.3", 50001, 6), None, "no socket on that address: ask the system");
+    assert_eq!(owner("::ffff:10.0.0.2", 50000, 6), Some(1), "an IPv4-mapped address is the IPv4 one");
+    // A wildcard bind covers every address of its family, and only that.
+    socket(SocketBind, 5, "0.0.0.0", 5353, 17);
+    socket(SocketBind, 6, "::", 5353, 17);
+    assert_eq!(owner("10.0.0.2", 5353, 17), Some(5));
+    assert_eq!(owner("2a02:6b8::2", 5353, 17), Some(6));
+    assert_eq!(owner("10.0.0.2", 5353, 6), None, "nor another protocol");
+    // A socket of its own on an address wins over the wildcard.
+    socket(SocketConnect, 7, "10.0.0.2", 5353, 17);
+    assert_eq!(owner("10.0.0.2", 5353, 17), Some(7));
+    assert_eq!(owner("192.168.1.5", 5353, 17), Some(5));
+    // Closing one leaves the other family's alone.
+    socket(SocketClose, 1, "10.0.0.2", 50000, 6);
+    assert_eq!(owner("10.0.0.2", 50000, 6), None);
+    assert_eq!(owner("2a02:6b8::2", 50000, 6), Some(2));
+    // A connected socket closes under the address it was given; the
+    // wildcard bind of the same process goes with it.
+    socket(SocketBind, 8, "::", 50002, 6);
+    socket(SocketConnect, 8, "2a02:6b8::2", 50002, 6);
+    socket(SocketClose, 8, "2a02:6b8::2", 50002, 6);
+    assert_eq!(owner("2a02:6b8::2", 50002, 6), None);
+    assert_eq!(owner("2a02:6b8::3", 50002, 6), None);
 }
 
 #[test]
 fn owner_table_expires_and_is_bounded() {
     let table = OwnerTable::new(4, Duration::from_secs(10));
     let now = Instant::now();
+    let local: std::net::IpAddr = "10.0.0.2".parse().unwrap();
     for port in 0..10 {
-        table.insert(17, port, u32::from(port), now + Duration::from_millis(u64::from(port)));
+        table.insert(17, local, port, u32::from(port), now + Duration::from_millis(u64::from(port)));
     }
     assert!(table.len() <= 4);
-    assert_eq!(table.get(17, 9, now), Some(9));
-    assert_eq!(table.get(17, 9, now + Duration::from_secs(20)), None);
+    assert_eq!(table.get(17, local, 9, now), Some(9));
+    assert_eq!(table.get(17, local, 9, now + Duration::from_secs(20)), None);
     table.expire(now + Duration::from_secs(20));
     assert!(table.is_empty());
 }
