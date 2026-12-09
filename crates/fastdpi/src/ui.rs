@@ -454,6 +454,12 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_of_fastdpi_auto_reads_as_such() {
+        let state = EngineState::Paused { reason: crate::ipc::PAUSED_BY_AUTO.into() };
+        assert_eq!(state_label(Painter { on: false }, &state), "◐ paused (by fastdpi auto)");
+    }
+
+    #[test]
     fn every_kind_has_a_name() {
         for kind in EVENT_KINDS {
             assert!(!kind_name(*kind).is_empty());

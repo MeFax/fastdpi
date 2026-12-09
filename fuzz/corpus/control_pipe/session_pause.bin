@@ -1,0 +1,4 @@
+@{"cmd":"hello","version":1}
+{"cmd":"pause"}
+{"cmd":"status"}
+{"cmd":"resume"}

@@ -133,10 +133,21 @@ engine that answers but has failed makes the `engine` line a failure,
 ## Finding a strategy: `fastdpi auto`
 
 `auto` validates its arguments, then (from a terminal that is not elevated)
-continues in a new elevated window. It installs the driver if needed, turns
-a running background engine off for the duration and back on afterwards,
-and starts a private engine that touches only the tuner's own connections,
-without plugins, the anti-cheat guard, or saved learning.
+continues in a new elevated window. It installs the driver if needed, pauses
+a running background engine for the duration, and starts a private engine
+that touches only the tuner's own connections, without plugins, the
+anti-cheat guard, or saved learning.
+
+The pause belongs to `auto`'s connection to the engine: the engine comes
+back on as soon as `auto` ends, however it ends (done, Ctrl+C, its window
+closed, the process killed). Meanwhile `fastdpi status` shows `paused (by
+fastdpi auto)`. A second `auto` shares the pause, and the engine comes back
+on when the last one ends. `fastdpi on`, `off`, `toggle` or the hotkey
+during a pause end it: the engine stays as they leave it, and `auto` says
+so when it finishes (its measurements may be off if the engine was turned
+on meanwhile). An engine started by an older fastdpi cannot be paused this
+way; `auto` turns it off and on again instead and warns that closing its
+window would leave it off until `fastdpi on`.
 
 1. Each domain is resolved once (DoH, then `77.88.8.8:1253`, then the
    system resolver); domains that do not resolve are skipped.

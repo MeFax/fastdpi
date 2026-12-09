@@ -5,7 +5,7 @@ use crate::cli::{AutoArgs, TuneProto};
 use crate::client::Client;
 use crate::ctx::Ctx;
 use crate::error::{EXIT_INTERRUPTED, Failure};
-use crate::ipc::Request;
+use crate::ipc::{self, Request, Response};
 use crate::ui::{self, Tone};
 use fastdpi_check::tune::{BypassController, TuneOptions, TuneProgress, TuneProtocol, TuneReport};
 use fastdpi_check::{CheckOptions, ProbeOutcome};
@@ -13,8 +13,8 @@ use fastdpi_config::{Paths, Profile, StrategyChain, StrategySpec, builtin, is_va
 use fastdpi_engine::{Engine, EngineOptions, EngineState};
 use serde::Serialize;
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 const DEFAULT_DOMAINS: [&str; 2] = ["discord.com", "youtube.com"];
@@ -43,7 +43,9 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
     files.check_profile(&base)?;
     ensure_driver(ctx)?;
 
-    // A running engine would interfere with the measurements.
+    // A running engine would interfere with the measurements. It comes
+    // back on when this process ends, however it ends (see DaemonPause):
+    // closing the window or killing the process needs no handler here.
     let pause = Arc::new(DaemonPause::begin(&ctx.pipe)?);
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -99,38 +101,100 @@ fn check_save_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Turns a running daemon off for the duration of the tuning and back on
-/// afterwards (also from the Ctrl+C handler, hence the atomic).
+/// Keeps a running background engine off while tuning.
+///
+/// The engine is paused through a connection that stays open meanwhile
+/// (`Request::Pause`, see "Pauses" in [`crate::ipc`]): the engine turns
+/// itself back on when that connection closes, also when this window is
+/// closed or the process killed, which no handler here would survive.
+/// [`resume`](Self::resume) ends it early, to report how the engine is.
+///
+/// An engine older than pauses is switched off and on instead (the Ctrl+C
+/// handler, the end of the run and drop turn it back on); a closed window
+/// leaves it off then, which the user is told.
 struct DaemonPause {
     pipe: String,
-    active: AtomicBool,
+    hold: Mutex<Hold>,
+}
+
+enum Hold {
+    Nothing,
+    /// The connection holding the pause.
+    Lease(Box<Client>),
+    /// An older engine, switched off with `Disable`.
+    Switched,
 }
 
 impl DaemonPause {
     fn begin(pipe: &str) -> anyhow::Result<DaemonPause> {
-        let pause = DaemonPause { pipe: pipe.to_string(), active: AtomicBool::new(false) };
+        let mut hold = Hold::Nothing;
         if let Some(mut client) = Client::connect(pipe)? {
             let status = client.status()?;
             if matches!(status.state, EngineState::Running | EngineState::Paused { .. }) {
-                client.expect_status(&Request::Disable { unload: false })?;
-                pause.active.store(true, Ordering::SeqCst);
-                ui::note("the background engine is off while tuning; it is turned back on afterwards");
+                hold = match client.request(&Request::Pause)? {
+                    Response::Status { .. } => {
+                        ui::note(
+                            "the background engine is off while tuning; it comes back on when tuning ends or this \
+                             window closes",
+                        );
+                        Hold::Lease(Box::new(client))
+                    }
+                    Response::Error { message } if message.starts_with(ipc::MALFORMED_PREFIX) => {
+                        // The older engine hung up on the request it did
+                        // not know.
+                        let version = client.daemon_version.clone();
+                        drop(client);
+                        Client::connect_running(pipe)?.expect_status(&Request::Disable { unload: false })?;
+                        ui::note("the background engine is off while tuning; it is turned back on afterwards");
+                        ui::warning(format!(
+                            "the running engine (fastdpi {version}) is older than this command: if this window is \
+                             closed before tuning ends, it stays off until `fastdpi on`"
+                        ));
+                        Hold::Switched
+                    }
+                    Response::Error { message } => return Err(crate::client::refusal(message)),
+                    other => {
+                        return Err(Failure::new(format!("unexpected answer from the engine: {other:?}")).into());
+                    }
+                };
             }
         }
-        Ok(pause)
+        Ok(DaemonPause { pipe: pipe.to_string(), hold: Mutex::new(hold) })
     }
 
+    /// Ends the pause now (also from the Ctrl+C handler, hence the lock).
     fn resume(&self) {
-        if !self.active.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        let result = Client::connect(&self.pipe).and_then(|client| match client {
-            Some(mut client) => client.expect_status(&Request::Enable).map(drop),
-            None => Ok(()),
-        });
-        match result {
-            Ok(()) => ui::note("the background engine is on again"),
-            Err(e) => ui::warning(format!("could not turn the background engine back on: {e:#}; run `fastdpi on`")),
+        let hold = std::mem::replace(&mut *self.hold.lock().unwrap_or_else(PoisonError::into_inner), Hold::Nothing);
+        match hold {
+            Hold::Nothing => {}
+            Hold::Lease(mut client) => match client.expect_status(&Request::Resume) {
+                Ok(status) => match status.state {
+                    EngineState::Running => ui::note("the background engine is on again"),
+                    EngineState::Paused { reason } => {
+                        ui::note(format!("the background engine is still paused ({reason})"));
+                    }
+                    // `fastdpi off` (or `on`, then the engine failed)
+                    // meanwhile: a manual change ends the pause.
+                    _ => ui::note(format!(
+                        "the background engine stays as it was left meanwhile ({})",
+                        ui::state_name(&status.state)
+                    )),
+                },
+                // Dropping the connection ends the pause all the same.
+                Err(e) => tracing::debug!("resuming the background engine: {e:#}"),
+            },
+            Hold::Switched => {
+                let result = Client::connect(&self.pipe).and_then(|client| match client {
+                    Some(mut client) => client.expect_status(&Request::Enable).map(drop),
+                    None => Ok(()),
+                });
+                match result {
+                    Ok(()) => ui::note("the background engine is on again"),
+                    Err(e) => {
+                        ui::warning(format!("could not turn the background engine back on: {e:#}; run `fastdpi on`"));
+                    }
+                }
+            }
         }
     }
 }

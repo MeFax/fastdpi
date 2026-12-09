@@ -448,6 +448,8 @@ mod seeds {
             Request::Enable,
             Request::Disable { unload: true },
             Request::Toggle,
+            Request::Pause,
+            Request::Resume,
             Request::Use { profile: "turkey".into() },
             Request::Reload,
             Request::Learned,
@@ -484,6 +486,12 @@ mod seeds {
             Response::Ok { message: Some("shutting down".into()) },
             Response::Hello { version: PROTOCOL_VERSION, daemon_version: "0.1.0".into(), pid: 1234 },
             Response::Status { status: status.clone() },
+            Response::Status {
+                status: EngineStatus {
+                    state: EngineState::Paused { reason: ipc::PAUSED_BY_AUTO.into() },
+                    ..status.clone()
+                },
+            },
             Response::Status { status: EngineStatus { state: EngineState::Failed { error: "boom".into() }, ..status } },
             Response::Learned { entries: vec![entry] },
             Response::Error { message: ipc::DENIED.into() },
@@ -520,6 +528,9 @@ mod seeds {
             .iter()
             .map(|r| ipc::encode(r).replace('\n', "\r\n"));
         out.push(seed("session_crlf", pipe(64, session)));
+        // `fastdpi auto` holding a pause, then ending it.
+        let pause = [Request::Hello { version: PROTOCOL_VERSION }, Request::Pause, Request::Status, Request::Resume];
+        out.push(seed("session_pause", pipe(64, pause.iter().map(ipc::encode))));
         // Malformed: missing field, unknown command, wrong types, a final
         // line without a newline.
         let malformed = [

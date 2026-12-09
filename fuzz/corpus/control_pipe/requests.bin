@@ -3,6 +3,8 @@
 {"cmd":"enable"}
 {"cmd":"disable","unload":true}
 {"cmd":"toggle"}
+{"cmd":"pause"}
+{"cmd":"resume"}
 {"cmd":"use","profile":"turkey"}
 {"cmd":"reload"}
 {"cmd":"learned"}

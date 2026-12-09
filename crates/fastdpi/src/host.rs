@@ -263,7 +263,13 @@ impl EngineHost {
         if let Some(spec) = opts.hotkey.filter(|s| !s.trim().is_empty()) {
             match fastdpi_sys::hotkey::parse(&spec) {
                 Ok(hotkey) => {
-                    let toggler = engine.clone();
+                    // Through the pipe's backend when there is one, so that
+                    // the hotkey ends a pause of `fastdpi auto` as `fastdpi
+                    // toggle` does (see "Pauses" in `ipc`).
+                    let toggler: Arc<dyn Backend> = match &server {
+                        Some(server) => server.backend(),
+                        None => late.clone(),
+                    };
                     let on_press = Box::new(move || {
                         let target = !toggler.is_enabled();
                         if let Err(e) = toggler.set_enabled(target) {

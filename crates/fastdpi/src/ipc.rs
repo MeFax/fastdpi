@@ -31,8 +31,31 @@
 //!   to, which on a shared computer are other users' browsing. Others get
 //!   [`DENIED_DETAILS`].
 //! * Requests that *change* the engine ([`Request::changes_state`]:
-//!   enable, disable, unload, toggle, use, reload, forget, shutdown) are
-//!   refused with [`DENIED`] unless the client is authorized.
+//!   enable, disable, unload, toggle, pause, resume, use, reload, forget,
+//!   shutdown) are refused with [`DENIED`] unless the client is authorized.
+//!
+//! # Pauses
+//!
+//! `fastdpi auto` keeps the background engine off while it tunes with a
+//! *pause*, a lease held by its connection rather than an `off` it would
+//! have to undo: [`Request::Pause`] turns the engine off, and it comes back
+//! on as soon as that connection closes, whatever ends it (the
+//! [`Request::Resume`] that `auto` sends when it is done, its window being
+//! closed, the process being killed or crashing), so no way out of `auto`
+//! leaves the bypass off. While a pause holds, `Status` reports the engine
+//! as paused with the reason [`PAUSED_BY_AUTO`], and its connection is
+//! exempt from the idle timeout (see "Limits").
+//!
+//! * A pause of an engine that is off already changes nothing, and the
+//!   engine stays off when it ends.
+//! * Several pauses (another `auto`, or the same connection pausing again)
+//!   share one: the engine comes back on when the last one ends.
+//! * `Enable`, `Disable`, `Toggle` (`fastdpi on`, `off`, `toggle`, and the
+//!   hotkey) during a pause win: they end every pause, so the engine stays
+//!   as they left it when `auto` finishes.
+//! * An engine older than pauses answers `Pause` with an error starting
+//!   with [`MALFORMED_PREFIX`]; `auto` then falls back to `Disable` and
+//!   `Enable`, which only it can undo.
 //!
 //! The same detail on disk is out of other accounts' reach as well: the
 //! default data directory keeps `state` (learned hosts) and `logs` readable
@@ -41,8 +64,9 @@
 //! # Limits
 //!
 //! The hello line must arrive within 5 s of connecting, and every later
-//! request line within 30 s of the previous answer; a client that stays
-//! silent or dribbles bytes is disconnected. A write that cannot complete
+//! request line within 30 s of the previous answer (except while the
+//! connection holds a pause); a client that stays silent or dribbles bytes
+//! is disconnected. A write that cannot complete
 //! for 5 s (a client that stops reading, typically a stalled `logs` stream)
 //! drops that client.
 //!
@@ -84,6 +108,13 @@ pub const DENIED_PREFIX: &str = "permission denied:";
 pub const DENIED: &str = "permission denied: only an elevated (administrator) process or the account that started \
                           the engine can change it";
 
+/// Start of the error answering a line that is not a request this server
+/// knows (an older engine says so about requests added since).
+pub const MALFORMED_PREFIX: &str = "malformed request:";
+
+/// The reason in the paused state while a [`Request::Pause`] holds.
+pub const PAUSED_BY_AUTO: &str = "by fastdpi auto";
+
 /// The error answering a request for per-host detail the client may not see.
 pub const DENIED_DETAILS: &str = "permission denied: only an elevated (administrator) process or the account that \
                                   started the engine can see which hosts it handles";
@@ -91,15 +122,28 @@ pub const DENIED_DETAILS: &str = "permission denied: only an elevated (administr
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum Request {
-    Hello { version: u32 },
+    Hello {
+        version: u32,
+    },
     Status,
     Enable,
-    Disable { unload: bool },
+    Disable {
+        unload: bool,
+    },
     Toggle,
-    Use { profile: String },
+    /// Turns the engine off for as long as this connection stays open, or
+    /// until [`Request::Resume`] (see "Pauses" in the module docs).
+    Pause,
+    /// Ends this connection's pause.
+    Resume,
+    Use {
+        profile: String,
+    },
     Reload,
     Learned,
-    Forget { host: Option<String> },
+    Forget {
+        host: Option<String>,
+    },
     Subscribe,
     Shutdown,
 }
@@ -113,6 +157,8 @@ impl Request {
             Request::Enable
             | Request::Disable { .. }
             | Request::Toggle
+            | Request::Pause
+            | Request::Resume
             | Request::Use { .. }
             | Request::Reload
             | Request::Forget { .. }
@@ -229,6 +275,8 @@ mod tests {
             Request::Enable,
             Request::Disable { unload: true },
             Request::Toggle,
+            Request::Pause,
+            Request::Resume,
             Request::Use { profile: "turkey".into() },
             Request::Reload,
             Request::Learned,
@@ -275,6 +323,8 @@ mod tests {
         assert_eq!(encode(&Request::Hello { version: 1 }), "{\"cmd\":\"hello\",\"version\":1}\n");
         assert_eq!(encode(&Request::Disable { unload: false }), "{\"cmd\":\"disable\",\"unload\":false}\n");
         assert_eq!(encode(&Request::Use { profile: "x".into() }), "{\"cmd\":\"use\",\"profile\":\"x\"}\n");
+        assert_eq!(encode(&Request::Pause), "{\"cmd\":\"pause\"}\n");
+        assert_eq!(encode(&Request::Resume), "{\"cmd\":\"resume\"}\n");
         assert_eq!(encode(&Response::Ok { message: None }), "{\"type\":\"ok\",\"message\":null}\n");
         let status = encode(&Response::Status { status: status() });
         assert!(status.contains("\"state\":\"paused\""), "{status}");

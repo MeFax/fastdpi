@@ -17,10 +17,15 @@
 //! has its own connection limit, and the main pipe also limits each
 //! account, so other users can neither take the connections authorized
 //! clients need nor crowd each other out.
+//!
+//! Pauses (see "Pauses" in [`crate::ipc`]) are kept by [`Pausable`], which
+//! stands between the connections and the backend: a [`Lease`] belongs to
+//! the connection thread that took it and ends when that thread does, so
+//! the engine comes back on however the client goes away.
 
 use crate::ipc::{self, PROTOCOL_VERSION, Request, Response};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use fastdpi_engine::{EngineEvent, EngineStatus};
+use fastdpi_engine::{EngineEvent, EngineState, EngineStatus};
 use fastdpi_policy::LearnedEntry;
 use fastdpi_sys::pipe::{PeerToken, PipeListener, PipeStream, is_account_sid};
 use std::collections::HashMap;
@@ -87,8 +92,8 @@ pub enum StopReason {
     Service,
 }
 
-/// Answers one request (everything except `Hello`, `Subscribe` and
-/// `Shutdown`, which need the connection).
+/// Answers one request (everything except `Hello`, `Subscribe`, `Pause`,
+/// `Resume` and `Shutdown`, which need the connection).
 pub fn handle(backend: &dyn Backend, request: &Request) -> Response {
     if !backend.ready() {
         return Response::Error { message: STARTING.into() };
@@ -116,7 +121,7 @@ pub fn handle(backend: &dyn Backend, request: &Request) -> Response {
             let what = if removed == 1 { "entry" } else { "entries" };
             Response::Ok { message: Some(format!("forgot {removed} learned {what}")) }
         }
-        Request::Hello { .. } | Request::Subscribe | Request::Shutdown => {
+        Request::Hello { .. } | Request::Subscribe | Request::Pause | Request::Resume | Request::Shutdown => {
             Response::Error { message: "request not valid here".into() }
         }
     }
@@ -179,6 +184,139 @@ impl AccessPolicy {
     }
 }
 
+/// The backend as the pipe's clients see it: the engine's own on/off
+/// switch, with the pauses connections hold on top (see "Pauses" in
+/// [`crate::ipc`]). Every switch of the engine goes through here, the
+/// hotkey's included ([`ControlServer::backend`]), so that a manual change
+/// ends the pauses rather than being undone by them.
+pub struct Pausable {
+    inner: Arc<dyn Backend>,
+    pauses: Mutex<Pauses>,
+    /// True while a pause keeps the engine off: what `status` shows,
+    /// readable while a slow change (unloading the driver) holds `pauses`.
+    showing: AtomicBool,
+}
+
+/// The pauses being held.
+#[derive(Debug, Default)]
+struct Pauses {
+    /// Leases of this round that have not ended.
+    holders: usize,
+    /// The first lease turned the engine off, so the last one turns it on.
+    resume: bool,
+    /// Bumped when a round ends, so the leases a manual change ended do
+    /// nothing when they go.
+    round: u64,
+}
+
+/// One connection's pause, ended on drop.
+pub struct Lease {
+    owner: Arc<Pausable>,
+    round: u64,
+}
+
+impl Pausable {
+    pub fn new(inner: Arc<dyn Backend>) -> Arc<Pausable> {
+        Arc::new(Pausable { inner, pauses: Mutex::new(Pauses::default()), showing: AtomicBool::new(false) })
+    }
+
+    fn pauses(&self) -> std::sync::MutexGuard<'_, Pauses> {
+        self.pauses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Turns the engine off, if it is on, until the returned lease and
+    /// every other one taken meanwhile have ended.
+    fn pause(self: &Arc<Self>) -> anyhow::Result<Lease> {
+        let mut pauses = self.pauses();
+        if pauses.holders == 0 {
+            let on = self.inner.is_enabled();
+            if on {
+                self.inner.set_enabled(false)?;
+                tracing::info!("interception paused by fastdpi auto until its connection closes");
+            }
+            pauses.resume = on;
+        }
+        pauses.holders += 1;
+        self.showing.store(pauses.resume, Ordering::Release);
+        Ok(Lease { owner: self.clone(), round: pauses.round })
+    }
+
+    /// Ends the current round of pauses, if any: a manual change of the
+    /// engine (`pauses` is held while it is made) takes over from them.
+    fn end_round(&self, pauses: &mut Pauses) {
+        if pauses.holders == 0 {
+            return;
+        }
+        tracing::info!("a manual change of the engine ends the pause of fastdpi auto");
+        *pauses = Pauses { holders: 0, resume: false, round: pauses.round.wrapping_add(1) };
+        self.showing.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let owner = &self.owner;
+        let mut pauses = owner.pauses();
+        if pauses.round != self.round || pauses.holders == 0 {
+            return;
+        }
+        pauses.holders -= 1;
+        if pauses.holders > 0 {
+            return;
+        }
+        let resume = pauses.resume;
+        *pauses = Pauses { holders: 0, resume: false, round: pauses.round.wrapping_add(1) };
+        owner.showing.store(false, Ordering::Release);
+        if resume {
+            match owner.inner.set_enabled(true) {
+                Ok(()) => tracing::info!("the pause of fastdpi auto ended; interception is on again"),
+                Err(e) => tracing::warn!("the pause of fastdpi auto ended, but the engine did not turn on: {e:#}"),
+            }
+        }
+    }
+}
+
+impl Backend for Pausable {
+    fn ready(&self) -> bool {
+        self.inner.ready()
+    }
+    fn status(&self) -> EngineStatus {
+        let mut status = self.inner.status();
+        if status.state == EngineState::Disabled && self.showing.load(Ordering::Acquire) {
+            status.state = EngineState::Paused { reason: ipc::PAUSED_BY_AUTO.into() };
+        }
+        status
+    }
+    fn is_enabled(&self) -> bool {
+        self.inner.is_enabled()
+    }
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        let mut pauses = self.pauses();
+        self.end_round(&mut pauses);
+        self.inner.set_enabled(enabled)
+    }
+    fn unload_driver(&self) -> anyhow::Result<bool> {
+        let mut pauses = self.pauses();
+        self.end_round(&mut pauses);
+        self.inner.unload_driver()
+    }
+    fn use_profile(&self, name: &str) -> anyhow::Result<()> {
+        self.inner.use_profile(name)
+    }
+    fn reload(&self) -> anyhow::Result<()> {
+        self.inner.reload()
+    }
+    fn learned(&self) -> Vec<LearnedEntry> {
+        self.inner.learned()
+    }
+    fn forget(&self, host: Option<&str>) -> usize {
+        self.inner.forget(host)
+    }
+    fn subscribe(&self) -> Receiver<EngineEvent> {
+        self.inner.subscribe()
+    }
+}
+
 /// Limits and policy of a [`ControlServer`].
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -203,6 +341,7 @@ impl ServerOptions {
 ///
 /// [`close`]: ControlServer::close
 pub struct ControlServer {
+    backend: Arc<Pausable>,
     listeners: Vec<Arc<PipeListener>>,
     closing: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -253,8 +392,9 @@ impl ControlServer {
                 }
             };
         let closing = Arc::new(AtomicBool::new(false));
+        let backend = Pausable::new(backend);
         let shared = Arc::new(Shared {
-            backend,
+            backend: backend.clone(),
             stop,
             closing: closing.clone(),
             options,
@@ -264,7 +404,7 @@ impl ControlServer {
             accounts: Mutex::new(HashMap::new()),
         });
         let mut server =
-            ControlServer { listeners: vec![main.clone(), authorized.clone()], closing, threads: Vec::new() };
+            ControlServer { backend, listeners: vec![main.clone(), authorized.clone()], closing, threads: Vec::new() };
         for (listener, lane, name) in
             [(main, Lane::Main, "fastdpi-ipc"), (authorized, Lane::Authorized, "fastdpi-ipc-auth")]
         {
@@ -278,6 +418,12 @@ impl ControlServer {
             }
         }
         Ok(server)
+    }
+
+    /// The backend as served, for switching the engine outside the pipe
+    /// (the hotkey): such a switch ends the pauses like `fastdpi on/off`.
+    pub fn backend(&self) -> Arc<dyn Backend> {
+        self.backend.clone()
     }
 
     /// Stops accepting connections and ends subscriptions.
@@ -300,7 +446,7 @@ impl Drop for ControlServer {
 
 /// State every connection thread shares.
 struct Shared {
-    backend: Arc<dyn Backend>,
+    backend: Arc<Pausable>,
     stop: Sender<StopReason>,
     closing: Arc<AtomicBool>,
     options: ServerOptions,
@@ -449,20 +595,25 @@ struct DeadlineReader {
 }
 
 impl DeadlineReader {
-    fn expire_in(&mut self, limit: Duration) {
-        self.deadline = Instant::now().checked_add(limit);
+    /// The next line must be complete within `limit`, or forever (`None`).
+    fn expire_in(&mut self, limit: Option<Duration>) {
+        self.deadline = limit.and_then(|limit| Instant::now().checked_add(limit));
     }
 }
 
 impl io::Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(deadline) = self.deadline {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "the client sent no complete request in time"));
+        let left = match self.deadline {
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "the client sent no complete request in time"));
+                }
+                Some(left)
             }
-            self.stream.set_read_timeout(Some(left))?;
-        }
+            None => None,
+        };
+        self.stream.set_read_timeout(left)?;
         self.stream.read(buf)
     }
 }
@@ -492,8 +643,18 @@ impl Connection {
         // Resolved after the first line: Windows only identifies a pipe
         // client once something has been read from it.
         let mut peer: Option<Option<PeerToken>> = None;
+        // This connection's pause: it ends when this function returns,
+        // however the client left (or panicking unwinds the thread).
+        let mut lease: Option<Lease> = None;
         loop {
-            reader.get_mut().expire_in(if greeted { options.idle_timeout } else { options.hello_timeout });
+            // A pause lasts as long as its client, which says nothing
+            // meanwhile: the read waits for the next line or the hang-up.
+            let limit = match (greeted, &lease) {
+                (false, _) => Some(options.hello_timeout),
+                (true, None) => Some(options.idle_timeout),
+                (true, Some(_)) => None,
+            };
+            reader.get_mut().expire_in(limit);
             let Some(line) = ipc::read_line(&mut reader, ipc::MAX_REQUEST_LINE)? else { break };
             let peer = match &mut peer {
                 Some(known) => &*known,
@@ -518,7 +679,8 @@ impl Connection {
             let request: Request = match ipc::decode(&line) {
                 Ok(request) => request,
                 Err(e) => {
-                    send(&mut writer, &Response::Error { message: format!("malformed request: {e}") })?;
+                    let message = format!("{} {e}", ipc::MALFORMED_PREFIX);
+                    send(&mut writer, &Response::Error { message })?;
                     return Ok(());
                 }
             };
@@ -546,8 +708,24 @@ impl Connection {
                     tracing::info!("control pipe: refused {request:?} from {who} (pid {:?})", writer.peer_pid());
                     send(&mut writer, &Response::Error { message: denied.into() })?;
                 }
-                Request::Subscribe if !self.shared.backend.ready() => {
+                Request::Subscribe | Request::Pause | Request::Resume if !self.shared.backend.ready() => {
                     send(&mut writer, &Response::Error { message: STARTING.into() })?;
+                }
+                Request::Pause => {
+                    if lease.is_none() {
+                        match self.shared.backend.pause() {
+                            Ok(taken) => lease = Some(taken),
+                            Err(e) => {
+                                send(&mut writer, &Response::Error { message: format!("{e:#}") })?;
+                                continue;
+                            }
+                        }
+                    }
+                    send(&mut writer, &Response::Status { status: self.shared.backend.status() })?;
+                }
+                Request::Resume => {
+                    drop(lease.take());
+                    send(&mut writer, &Response::Status { status: self.shared.backend.status() })?;
                 }
                 Request::Subscribe => {
                     let Some(_slot) = Slot::take(&self.shared, Limit::Subscribers) else {
@@ -1152,5 +1330,134 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    /// Waits up to 5 s for `fake` to be on (`true`) or off.
+    fn wait_enabled(fake: &FakeBackend, enabled: bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fake.is_enabled() != enabled {
+            assert!(Instant::now() < deadline, "the engine never turned {}", if enabled { "on" } else { "off" });
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn paused_by_auto() -> EngineState {
+        EngineState::Paused { reason: ipc::PAUSED_BY_AUTO.into() }
+    }
+
+    #[test]
+    fn a_pause_lasts_only_while_its_connection_is_open() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |o| o.idle_timeout = Duration::from_millis(300));
+
+        let mut holder = Client::connect(&pipe).unwrap().unwrap();
+        assert_eq!(holder.expect_status(&Request::Pause).unwrap().state, paused_by_auto());
+        assert!(!fake.is_enabled());
+        // Everyone sees why the engine is off.
+        assert_eq!(Client::connect(&pipe).unwrap().unwrap().status().unwrap().state, paused_by_auto());
+
+        // A pause outlasts the idle timeout: tuning takes minutes.
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(!fake.is_enabled(), "the pause ended while its holder waited");
+
+        // The holder goes away without a word, as a closed window or a
+        // killed process does: the engine comes back on.
+        drop(holder);
+        wait_enabled(&fake, true);
+        assert_eq!(Client::connect(&pipe).unwrap().unwrap().status().unwrap().state, EngineState::Running);
+        assert_eq!(*lock(&fake.calls), ["set_enabled false", "set_enabled true"]);
+    }
+
+    #[test]
+    fn resume_ends_a_pause_and_the_connection_is_served_as_before() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |o| o.idle_timeout = Duration::from_millis(300));
+        let mut holder = Client::connect(&pipe).unwrap().unwrap();
+        holder.expect_status(&Request::Pause).unwrap();
+        // Pausing again on the same connection changes nothing.
+        assert_eq!(holder.expect_status(&Request::Pause).unwrap().state, paused_by_auto());
+        assert_eq!(holder.expect_status(&Request::Resume).unwrap().state, EngineState::Running);
+        assert!(fake.is_enabled());
+        // Nothing left to resume, and the idle timeout applies again.
+        assert_eq!(holder.expect_status(&Request::Resume).unwrap().state, EngineState::Running);
+        std::thread::sleep(Duration::from_millis(900));
+        assert!(holder.status().is_err(), "an idle connection without a pause is closed");
+        assert_eq!(*lock(&fake.calls), ["set_enabled false", "set_enabled true"]);
+    }
+
+    #[test]
+    fn the_engine_comes_back_when_the_last_pause_ends() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |_| {});
+        let mut first = Client::connect(&pipe).unwrap().unwrap();
+        let mut second = Client::connect(&pipe).unwrap().unwrap();
+        first.expect_status(&Request::Pause).unwrap();
+        assert_eq!(second.expect_status(&Request::Pause).unwrap().state, paused_by_auto());
+        drop(first);
+        // Gives the server time to see the first one go.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(second.status().unwrap().state, paused_by_auto(), "one pause still holds");
+        assert_eq!(second.expect_status(&Request::Resume).unwrap().state, EngineState::Running);
+        assert_eq!(*lock(&fake.calls), ["set_enabled false", "set_enabled true"]);
+    }
+
+    #[test]
+    fn a_pause_of_an_engine_that_is_off_leaves_it_off() {
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |_| {});
+        let mut client = Client::connect(&pipe).unwrap().unwrap();
+        client.expect_status(&Request::Disable { unload: false }).unwrap();
+        let mut holder = Client::connect(&pipe).unwrap().unwrap();
+        assert_eq!(holder.expect_status(&Request::Pause).unwrap().state, EngineState::Disabled);
+        drop(holder);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(client.status().unwrap().state, EngineState::Disabled);
+        assert_eq!(*lock(&fake.calls), ["set_enabled false"]);
+    }
+
+    #[test]
+    fn on_and_off_during_a_pause_win() {
+        // `fastdpi on` during a pause: on now, and the pause is over.
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |_| {});
+        let mut holder = Client::connect(&pipe).unwrap().unwrap();
+        let mut user = Client::connect(&pipe).unwrap().unwrap();
+        holder.expect_status(&Request::Pause).unwrap();
+        assert_eq!(user.expect_status(&Request::Enable).unwrap().state, EngineState::Running);
+        // Then `fastdpi off`: the end of the pause does not undo it.
+        assert_eq!(user.expect_status(&Request::Disable { unload: false }).unwrap().state, EngineState::Disabled);
+        assert_eq!(holder.expect_status(&Request::Resume).unwrap().state, EngineState::Disabled);
+        drop(holder);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!fake.is_enabled());
+
+        // `fastdpi off` (or toggle) while paused: off it stays.
+        let fake = FakeBackend::new();
+        let (pipe, _server) = limited_server(fake.clone(), |_| {});
+        let mut holder = Client::connect(&pipe).unwrap().unwrap();
+        let mut user = Client::connect(&pipe).unwrap().unwrap();
+        holder.expect_status(&Request::Pause).unwrap();
+        assert_eq!(user.expect_status(&Request::Disable { unload: false }).unwrap().state, EngineState::Disabled);
+        drop(holder);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(user.status().unwrap().state, EngineState::Disabled);
+        assert!(!fake.is_enabled());
+    }
+
+    #[test]
+    fn only_authorized_clients_pause() {
+        let fake = FakeBackend::new();
+        let (stop_tx, _stop_rx) = crossbeam_channel::bounded(4);
+        let pipe = unique_pipe();
+        let policy = AccessPolicy::with_controllers(vec!["S-1-5-21-0-0-0-1".into()]);
+        let _server = ControlServer::bind_with(&pipe, fake.clone(), stop_tx, ServerOptions::new(policy)).unwrap();
+        if fastdpi_sys::admin::is_elevated() {
+            return;
+        }
+        let mut client = Client::connect(&pipe).unwrap().unwrap();
+        for request in [Request::Pause, Request::Resume] {
+            assert_eq!(client.request(&request).unwrap(), Response::Error { message: ipc::DENIED.into() });
+        }
+        assert!(fake.is_enabled());
     }
 }

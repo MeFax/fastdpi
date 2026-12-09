@@ -1022,7 +1022,8 @@ pub fn engine_dns(data: &[u8]) {
 /// data; every line (read under the server's limit) that decodes as a
 /// request, response or event encodes to one line that decodes to the same
 /// message (and encodes the same again); a request is never both a state
-/// change and a detail read.
+/// change and a detail read, and a pause or its end is a state change
+/// (only authorized clients may keep the engine off).
 pub fn control_pipe(data: &[u8]) {
     let Some((&first, stream)) = data.split_first() else { return };
     check_framing(stream, 1 + 4 * u64::from(first));
@@ -1033,6 +1034,9 @@ pub fn control_pipe(data: &[u8]) {
             round_trip(&request);
             assert!(!(request.changes_state() && request.reveals_hosts()), "{request:?}");
             assert_eq!(request.refusal().is_some(), request.changes_state() || request.reveals_hosts());
+            if matches!(request, Request::Pause | Request::Resume) {
+                assert_eq!(request.refusal(), Some(ipc::DENIED), "{request:?}");
+            }
         }
         if let Ok(response) = ipc::decode::<Response>(&line) {
             round_trip(&response);

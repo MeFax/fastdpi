@@ -98,6 +98,10 @@ fn report_state(ctx: &Ctx, status: &EngineStatus) -> anyhow::Result<u8> {
                 p.yellow("○"),
                 status.profile
             )),
+            EngineState::Paused { reason } if reason == crate::ipc::PAUSED_BY_AUTO => {
+                ui::note(format!("{} fastdpi is paused {reason}", p.yellow("◐")));
+                ui::tip("it comes back on when `fastdpi auto` ends or its window closes");
+            }
             EngineState::Paused { reason } => {
                 ui::note(format!("{} fastdpi is paused: {reason}", p.yellow("◐")));
                 ui::tip("it resumes automatically when the game or anti-cheat exits");
