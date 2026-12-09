@@ -11,8 +11,9 @@
 use crate::ctx::Ctx;
 use crate::error::Failure;
 use fastdpi_sys::fsacl::{self, Exposure};
+use fastdpi_sys::install::RunningImage;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,24 +32,39 @@ pub fn install_dir() -> io::Result<PathBuf> {
     Ok(fastdpi_sys::install::program_files()?.join(INSTALL_DIR_NAME))
 }
 
-/// Copies `source` to `dir\fastdpi.exe`, creating `dir`. The bytes go to a
-/// temporary file that is then renamed, so a failure never leaves a
-/// truncated binary; alternate streams (the downloaded-from-the-internet
-/// mark) are not copied. Nothing is copied when `source` already is that
-/// file. Returns the installed path.
-pub fn place_binary(source: &Path, dir: &Path) -> io::Result<PathBuf> {
+/// Copies the file at `source`, as `read` reads it, to `dir\fastdpi.exe`,
+/// creating `dir`. The bytes go to a temporary file that is then renamed,
+/// so a failure never leaves a truncated binary; alternate streams (the
+/// downloaded-from-the-internet mark) are not copied. Nothing is copied
+/// when `source` already is that file. Returns the installed path.
+pub fn place_binary(source: &Path, read: impl FnOnce() -> io::Result<Vec<u8>>, dir: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let target = dir.join(EXE_NAME);
     if same_file(source, &target) {
         return Ok(target);
     }
-    let data = fs::read(source)?;
+    let data = read()?;
     let temp = dir.join(format!(".{EXE_NAME}.{}.tmp", std::process::id()));
     if let Err(e) = fs::write(&temp, &data).and_then(|()| fs::rename(&temp, &target)) {
         let _ = fs::remove_file(&temp);
         return Err(e);
     }
     Ok(target)
+}
+
+/// Copies the running executable to `dir\fastdpi.exe` (see
+/// [`place_binary`]): the image this process runs, which the administrator
+/// agreed to run, read from a handle that keeps it in place
+/// ([`RunningImage`]). Whatever is at the path it was started from may be
+/// another file by now, put there by any account that can write the folder.
+pub fn place_running_binary(dir: &Path) -> io::Result<PathBuf> {
+    let image = RunningImage::open()?;
+    let read = || {
+        let mut data = Vec::new();
+        image.file().read_to_end(&mut data)?;
+        Ok(data)
+    };
+    place_binary(image.path(), read, dir)
 }
 
 /// True when both paths exist and lead to the same file.
@@ -197,16 +213,16 @@ mod tests {
         fs::write(&source, b"binary v1").unwrap();
         let dir = home.join("Program Files").join(INSTALL_DIR_NAME);
 
-        let installed = place_binary(&source, &dir).unwrap();
+        let installed = place_binary(&source, || fs::read(&source), &dir).unwrap();
         assert_eq!(installed, dir.join(EXE_NAME));
         assert_eq!(fs::read(&installed).unwrap(), b"binary v1");
         // An existing copy is replaced; no temporary files stay behind.
         fs::write(&source, b"binary v2").unwrap();
-        place_binary(&source, &dir).unwrap();
+        place_binary(&source, || fs::read(&source), &dir).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), b"binary v2");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         // Installing the installed copy is a no-op.
-        assert_eq!(place_binary(&installed, &dir).unwrap(), installed);
+        assert_eq!(place_binary(&installed, || fs::read(&installed), &dir).unwrap(), installed);
         assert_eq!(fs::read(&installed).unwrap(), b"binary v2");
 
         assert_eq!(remove_binary(&dir).unwrap(), Removal::Removed);
@@ -231,7 +247,8 @@ mod tests {
     fn missing_sources_fail_without_leftovers() {
         let home = temp_home("install-missing");
         let dir = home.join(INSTALL_DIR_NAME);
-        assert!(place_binary(&home.join("nope.exe"), &dir).is_err());
+        let missing = home.join("nope.exe");
+        assert!(place_binary(&missing, || fs::read(&missing), &dir).is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&home);
     }
@@ -242,7 +259,7 @@ mod tests {
         // A copy in the temp folder belongs to the user running the tests:
         // exactly the layout that must never become a SYSTEM service.
         let home = temp_home("install-exposed");
-        let installed = place_binary(&std::env::current_exe().unwrap(), &home.join(INSTALL_DIR_NAME)).unwrap();
+        let installed = place_running_binary(&home.join(INSTALL_DIR_NAME)).unwrap();
         let err = require_protected(&installed).unwrap_err();
         let report = crate::error::report(&err);
         assert!(report.message.starts_with("refusing to install the service"), "{}", report.message);
@@ -257,6 +274,54 @@ mod tests {
         let windows = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         require_protected(&windows.join("System32").join("svchost.exe")).unwrap();
         require_protected(&fastdpi_sys::install::program_files().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The environment variable that makes [`swap_then_install`] run, and
+    /// names the folder it installs to.
+    #[cfg(windows)]
+    const SWAP_DIR: &str = "FASTDPI_TEST_SWAP_DIR";
+    #[cfg(windows)]
+    const DECOY: &[u8] = b"not the program that is running";
+
+    /// Run by [`a_replaced_executable_is_never_installed`] in a copy of this
+    /// test binary: moves that copy away while it runs, puts another file at
+    /// its path, then installs "the running binary".
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by a_replaced_executable_is_never_installed"]
+    fn swap_then_install() {
+        let Some(dir) = std::env::var_os(SWAP_DIR) else { return };
+        let exe = std::env::current_exe().unwrap();
+        let size = fs::metadata(&exe).unwrap().len();
+        fs::rename(&exe, exe.with_extension("moved")).unwrap();
+        fs::write(&exe, DECOY).unwrap();
+        // Refusing is fine; installing anything but the running image is not.
+        if let Ok(installed) = place_running_binary(Path::new(&dir)) {
+            let copy = fs::read(installed).unwrap();
+            assert_ne!(copy, DECOY, "the file put in place of the running binary was installed");
+            assert_eq!(copy.len() as u64, size);
+        }
+    }
+
+    /// `service install` copies the binary that is running, which the
+    /// administrator agreed to run, never whatever has since been put at
+    /// its path: from a folder other accounts can change, that would make
+    /// their program a SYSTEM service.
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_executable_is_never_installed() {
+        let home = temp_home("install-swap");
+        let copy = home.join("fastdpi-tests.exe");
+        fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let output = std::process::Command::new(&copy)
+            .args(["--ignored", "--exact", "install::tests::swap_then_install", "--nocapture"])
+            .env(SWAP_DIR, home.join("installed"))
+            .output()
+            .unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("1 passed"), "{log}");
         let _ = fs::remove_dir_all(&home);
     }
 

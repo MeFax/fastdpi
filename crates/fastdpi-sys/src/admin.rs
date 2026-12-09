@@ -33,6 +33,14 @@ pub fn relaunch_elevated(args: &[OsString], window: ElevatedWindow, wait: bool) 
 /// Starts the current executable with `args` as a detached background
 /// process (no console window, DETACHED_PROCESS | CREATE_NO_WINDOW,
 /// CREATE_NEW_PROCESS_GROUP). Returns its PID.
+///
+/// It starts the image this process runs, held in place while the child
+/// starts ([`crate::install::RunningImage`]), not whatever is at the path
+/// this process was started from by now: an elevated caller would hand
+/// its rights to a file anyone who can write that folder put there. Off
+/// NTFS, where the image cannot be held in place, that path is started,
+/// as before; running elevated from such a drive is flagged anyway, since
+/// it lets every account change the executable.
 pub fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
     imp::spawn_detached(args)
 }
@@ -41,6 +49,7 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
 mod imp {
     use super::ElevatedWindow;
     use crate::cmdline;
+    use crate::install::RunningImage;
     use crate::win::{last_error, os_error, process_token, token_elevated, token_user_sid, wide};
     use std::ffi::OsString;
     use std::io;
@@ -124,13 +133,24 @@ mod imp {
     }
 
     pub(super) fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
-        let child = Command::new(std::env::current_exe()?)
+        // Kept open until the child has started.
+        let image = match RunningImage::open() {
+            Ok(image) => Some(image),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e),
+        };
+        let program = match &image {
+            Some(image) => image.path().to_path_buf(),
+            None => std::env::current_exe()?,
+        };
+        let child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()?;
+        drop(image);
         // Dropping `Child` only closes our handles; the process keeps running.
         Ok(child.id())
     }
@@ -182,5 +202,46 @@ mod tests {
         let pid = spawn_detached(&["--list".into()]).unwrap();
         assert_ne!(pid, 0);
         assert_ne!(pid, std::process::id());
+    }
+
+    /// Set for [`swap_then_spawn`] by the test that runs it.
+    const SWAPPED: &str = "FASTDPI_TEST_SWAPPED";
+
+    /// Run by [`a_replaced_executable_is_never_started`] in a copy of this
+    /// test binary: moves that copy away while it runs and puts another
+    /// program at its path.
+    #[test]
+    #[ignore = "run by a_replaced_executable_is_never_started"]
+    fn swap_then_spawn() {
+        if std::env::var_os(SWAPPED).is_none() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        std::fs::rename(&exe, exe.with_extension("moved")).unwrap();
+        let windows = crate::install::windows_dir().unwrap();
+        std::fs::copy(windows.join("System32").join("whoami.exe"), &exe).unwrap();
+        let err = spawn_detached(&["/?".into()]).expect_err("started the program put in place of the running one");
+        assert!(err.to_string().contains("moved or replaced"), "{err}");
+    }
+
+    /// An elevated `fastdpi on` starts the daemon from the image it runs,
+    /// never from whatever has since been put at its path: from a folder
+    /// other accounts can change, that would give their program its rights.
+    #[test]
+    fn a_replaced_executable_is_never_started() {
+        let dir = std::env::temp_dir().join(format!("fastdpi-sys-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("fastdpi-sys-tests.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let output = std::process::Command::new(&copy)
+            .args(["--ignored", "--exact", "admin::tests::swap_then_spawn", "--nocapture"])
+            .env(SWAPPED, "1")
+            .output()
+            .unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("1 passed"), "{log}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

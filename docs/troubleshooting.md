@@ -543,6 +543,10 @@ If a game still complains:
   [Links in the data directory](#links-in-the-data-directory)).
 - `fastdpi runs with administrator rights from a folder other accounts can
   change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
+- `service install` fails with `cannot copy fastdpi to ...: ... is no longer
+  the program that is running` when the file was moved or replaced while it
+  ran, or with `... is on a FAT32 drive` (any drive but NTFS), where that
+  cannot be ruled out: run `fastdpi.exe` from `%ProgramFiles%\fastdpi`.
 
 ### Control commands fail
 

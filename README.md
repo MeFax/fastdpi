@@ -108,7 +108,8 @@ rights, so keep it where only administrators can change it:
   `Downloads` or another folder your account can write, any program running
   as you could replace it, or drop a DLL next to it, and take over those
   rights. `fastdpi doctor` and the elevated commands warn about this.
-- `fastdpi service install` copies the running binary into
+- `fastdpi service install` copies the running binary (the file it runs,
+  held so it cannot be swapped meanwhile, which needs an NTFS drive) into
   `%ProgramFiles%\fastdpi`, restricts that folder to administrators, checks
   the permissions of the copy and every folder above it, and only then
   registers it to run as SYSTEM. `fastdpi service uninstall` removes the

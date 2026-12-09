@@ -83,9 +83,10 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
     super::ensure_driver(ctx)?;
 
     let dir = install::prepare_install_dir()?;
-    let source = std::env::current_exe()?;
-    let exe = install::place_binary(&source, &dir)
-        .map_err(|e| Failure::new(format!("cannot copy fastdpi to {}: {e}", dir.display())))?;
+    let exe = install::place_running_binary(&dir).map_err(|e| {
+        Failure::new(format!("cannot copy fastdpi to {}: {e}", dir.display()))
+            .hint("put fastdpi.exe in %ProgramFiles%\\fastdpi (see Installing in the README) and run it from there")
+    })?;
     // Decided from the ACLs of the copy and of every folder above it.
     if let Err(e) = install::require_protected(&exe) {
         let _ = install::remove_binary(&dir);
