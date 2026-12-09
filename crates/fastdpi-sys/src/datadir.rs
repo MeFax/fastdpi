@@ -230,6 +230,16 @@ pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
     imp::read_outside(path)
 }
 
+/// Why elevated code must not open `path` at all, if it must not: it is
+/// not a full path on a local drive, but a network (UNC) or device path, or
+/// on a drive that is a network share, so opening it would hand the
+/// credentials of the account running the engine to whoever runs that
+/// server. Decided from the path alone, as [`read_outside`] decides it;
+/// nothing is opened. Completes "`path` ...". `None` off Windows.
+pub fn why_not_local(path: &Path) -> Option<&'static str> {
+    imp::why_not_local(path)
+}
+
 /// Checked access to the files of a data directory (see the module docs).
 #[derive(Debug, Clone)]
 pub struct DataRoot {
@@ -1592,24 +1602,38 @@ mod imp {
         Ok(final_path(&file)?.to_lowercase())
     }
 
-    pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+    pub(super) fn why_not_local(path: &Path) -> Option<&'static str> {
+        match std::path::absolute(path) {
+            Ok(absolute) => local_drive(&absolute).err(),
+            Err(_) => Some("is not a full path on a drive"),
+        }
+    }
+
+    /// The letter of the local drive `absolute` is on, or why it is not on
+    /// one (see [`why_not_local`]).
+    fn local_drive(absolute: &Path) -> Result<u8, &'static str> {
         use std::path::{Component, Prefix};
-        let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display()));
-        let absolute = std::path::absolute(path)?;
         let mut components = absolute.components();
         let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (components.next(), components.next()) else {
-            return Err(refuse("is not a full path on a drive"));
+            return Err("is not a full path on a drive");
         };
         let Prefix::Disk(letter) = prefix.kind() else {
-            return Err(refuse("is a network or device path; only files on local drives are read"));
+            return Err("is a network or device path; only files on local drives are read");
         };
         if !is_local_drive(letter) {
-            return Err(refuse(
-                "is not on a local drive (a network drive, or none); only files on local drives are read",
-            ));
+            return Err("is not on a local drive (a network drive, or none); only files on local drives are read");
         }
+        Ok(letter)
+    }
+
+    pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+        use std::path::Component;
+        let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display()));
+        let absolute = std::path::absolute(path)?;
+        let letter = local_drive(&absolute).map_err(refuse)?;
         let mut names = Vec::new();
-        for component in components {
+        // After the drive and its root.
+        for component in absolute.components().skip(2) {
             match component {
                 Component::Normal(name) => names.push(name),
                 _ => return Err(refuse("is not a plain full path")),
@@ -2637,7 +2661,10 @@ mod imp {
                 let err = super::super::read_outside(Path::new(path)).unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{path}: {err}");
                 assert!(err.to_string().contains("network or device path"), "{path}: {err}");
+                let why = super::super::why_not_local(Path::new(path));
+                assert!(why.is_some_and(|why| err.to_string().ends_with(why)), "{path}: {why:?}");
             }
+            assert_eq!(super::super::why_not_local(Path::new(r"C:\Windows\System32\svchost.exe")), None);
             assert!(is_local_drive(b'C') || !Path::new(r"C:\").exists());
             assert!((b'A'..=b'Z').any(|letter| !is_local_drive(letter)), "some drive letter is unused");
 
@@ -3036,6 +3063,10 @@ mod imp {
 
     pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    pub(super) fn why_not_local(_: &Path) -> Option<&'static str> {
+        None
     }
 
     pub(super) fn read(data: &DataRoot, path: &Path) -> io::Result<Option<Vec<u8>>> {

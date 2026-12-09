@@ -316,11 +316,16 @@ fn outside_list(path: &Path, error: &std::io::Error) -> anyhow::Error {
 }
 
 /// Why a file outside the data directory may not be trusted by elevated
-/// code, if it may not: it is missing, it or a folder above it is a link
-/// (whoever controls the link decides what is read), or an account other
-/// than SYSTEM, Administrators and TrustedInstaller could change it or put
-/// another file in its place ([`fastdpi_sys::fsacl::writable_by_non_admins`]).
+/// code, if it may not: it is a network or device path, which is not even
+/// opened ([`fastdpi_sys::datadir::why_not_local`]), it is missing, it or a
+/// folder above it is a link (whoever controls the link decides what is
+/// read), or an account other than SYSTEM, Administrators and
+/// TrustedInstaller could change it or put another file in its place
+/// ([`fastdpi_sys::fsacl::writable_by_non_admins`]).
 pub fn outside_file_is_admin_only(path: &Path) -> Result<(), String> {
+    if let Some(why) = fastdpi_sys::datadir::why_not_local(path) {
+        return Err(format!("it {why}"));
+    }
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     match fastdpi_sys::fsacl::is_reparse_point(&path) {
         Ok(false) => {}
@@ -635,6 +640,14 @@ mod tests {
         assert!(problem.contains("can be changed by other accounts"), "{problem}");
         let problem = outside_file_is_admin_only(&home.join("missing.toml")).unwrap_err();
         assert!(problem.contains("does not exist"), "{problem}");
+        // Network and device paths are refused without being opened: that
+        // would hand the engine's credentials to whoever runs the server.
+        for path in
+            [r"\\attacker.invalid\share\mine.toml", r"\\?\UNC\attacker.invalid\share\mine.toml", r"\\.\pipe\mine"]
+        {
+            let problem = outside_file_is_admin_only(Path::new(path)).unwrap_err();
+            assert!(problem.contains("network or device path"), "{path}: {problem}");
+        }
 
         // Only administrators can change System32; the link to it cannot be
         // trusted, since whoever owns the link's folder can repoint it.

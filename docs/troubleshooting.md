@@ -276,7 +276,8 @@ rule a level was learned under to the detail
 **Foreground mode.** `fastdpi run [-p NAME | --profile-file FILE]` prints
 every event and start-up errors in the terminal; it refuses to start while a
 background engine runs. Like everything the elevated engine reads, a
-`--profile-file` outside the data directory must be a file that only
+`--profile-file` outside the data directory must be a file on a local drive
+(a network or device path is refused without being opened) that only
 administrators can change, in a folder only they can change (as under
 `%ProgramFiles%`), and reached without junctions or symbolic links;
 otherwise `run` refuses it (`refusing to load the profile file ...`): save

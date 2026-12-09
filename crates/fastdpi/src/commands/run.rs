@@ -18,6 +18,14 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     let store = ctx.store();
     let origin = match &args.profile_file {
         Some(path) => {
+            // The elevated engine refuses such a path without opening it
+            // (`EngineFiles::check_profile_file`); this process, elevated
+            // too after the relaunch, must not open it either.
+            if let Some(why) = fastdpi_sys::datadir::why_not_local(path) {
+                return Err(Failure::new(format!("refusing to load the profile file {}: it {why}", path.display()))
+                    .hint("copy it to a local drive, or save it as a profile with `fastdpi profile new NAME`")
+                    .into());
+            }
             store.load_file(path).map_err(|e| {
                 Failure::new(format!("cannot load {}: {e}", path.display()))
                     .hint("check it with `fastdpi profile validate <file>`")

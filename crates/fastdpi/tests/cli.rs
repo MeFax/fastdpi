@@ -349,6 +349,20 @@ fn elevated_run_refuses_a_profile_file_others_can_change() {
     assert!(run.stderr.contains("can be changed by other accounts"), "{run:#?}");
 }
 
+/// `run --profile-file` with a network path is refused before anything
+/// opens it, in this terminal: the elevated engine would refuse it too,
+/// and opening it there would hand the administrator's credentials to
+/// whoever runs the server.
+#[cfg(windows)]
+#[test]
+fn run_refuses_a_network_profile_file_without_opening_it() {
+    let home = Home::new("run-profile-file-unc");
+    let run = home.run(&["run", "--profile-file", r"\\attacker.invalid\share\mine.toml"]);
+    assert_ne!(run.code, 0, "{run:#?}");
+    assert!(run.stderr.contains("refusing to load the profile file"), "{run:#?}");
+    assert!(run.stderr.contains("network or device path"), "{run:#?}");
+}
+
 #[test]
 fn plugin_lifecycle() {
     let home = Home::new("plugin");
