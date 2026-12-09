@@ -164,7 +164,8 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         }
     });
 
-    let default = config.as_ref().map(|c| c.default_profile.clone()).unwrap_or_else(|_| "default".into());
+    let default =
+        config.as_ref().map(|c| c.default_profile.clone()).unwrap_or_else(|_| fastdpi_config::DEFAULT_PROFILE.into());
     let store = ctx.store();
     findings.push(match store.load(&default).and_then(|p| p.validate()) {
         Ok(warnings) if warnings.is_empty() => {
@@ -183,6 +184,25 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
             Some("fix it (`fastdpi profile validate`) or pick another (`fastdpi profile default NAME`)"),
         ),
     });
+    // The profile `on` resumes, when it is not the default one.
+    if let Ok(config) = &config {
+        let next = config.next_profile_in(&store);
+        if next.resumed {
+            findings.push(finding(
+                "last profile",
+                Level::Ok,
+                format!("profile '{}' loads; `fastdpi on` resumes it", next.name),
+                None,
+            ));
+        } else if let Some((last, why)) = next.skipped {
+            findings.push(finding(
+                "last profile",
+                Level::Warn,
+                format!("the last used profile '{last}' does not load ({why}); `fastdpi on` starts '{default}'"),
+                Some("fix it, or forget it with `fastdpi profile default NAME`"),
+            ));
+        }
+    }
 
     findings.push(match Client::connect(&ctx.pipe) {
         Ok(Some(mut client)) => match client.status() {

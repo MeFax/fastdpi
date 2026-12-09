@@ -4,7 +4,7 @@
 use crate::cli::GlobalArgs;
 use crate::error::Failure;
 use anyhow::Context as _;
-use fastdpi_config::{GeneralConfig, Paths, ProfileStore};
+use fastdpi_config::{GeneralConfig, NextProfile, Paths, ProfileStore};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -56,23 +56,43 @@ impl Ctx {
         })
     }
 
-    pub fn save_config(&self, config: &GeneralConfig) -> anyhow::Result<()> {
+    /// Changes keys of `config.toml` ([`GeneralConfig::update`]: the rest
+    /// of the file stays as it is), never through a link.
+    pub fn update_config(&self, changes: &[(&str, Option<&str>)]) -> anyhow::Result<GeneralConfig> {
         let path = self.paths.config_file();
         self.paths.check_no_links(&path)?;
-        config.save(&path).with_context(|| format!("cannot save {}", path.display()))
+        GeneralConfig::update(&path, changes).with_context(|| format!("cannot save {}", path.display()))
     }
 
-    /// The configured default profile name.
-    pub fn default_profile(&self) -> anyhow::Result<String> {
-        Ok(self.config()?.default_profile)
+    /// The profile an engine starts with when none is named: the last one
+    /// the background engine ran while it still loads, else the default
+    /// profile ([`GeneralConfig::next_profile`]).
+    pub fn next_profile(&self) -> anyhow::Result<NextProfile> {
+        Ok(self.config()?.next_profile_in(&self.store()))
     }
 
-    /// `-p NAME` if given, else the default profile.
-    pub fn profile_or_default(&self, profile: Option<&str>) -> anyhow::Result<String> {
+    /// `-p NAME` if given, else [`next_profile`](Self::next_profile).
+    pub fn profile_or_next(&self, profile: Option<&str>) -> anyhow::Result<String> {
         match profile {
             Some(name) => Ok(name.to_string()),
-            None => self.default_profile(),
+            None => Ok(self.next_profile()?.name),
         }
+    }
+
+    /// Like [`profile_or_next`](Self::profile_or_next) for a command that
+    /// starts an engine: says when the last profile is passed over.
+    pub fn starting_profile(&self, profile: Option<&str>) -> anyhow::Result<NextProfile> {
+        if let Some(name) = profile {
+            return Ok(NextProfile { name: name.to_string(), resumed: false, skipped: None });
+        }
+        let next = self.next_profile()?;
+        if let Some((last, why)) = &next.skipped {
+            crate::ui::warning(format!(
+                "the last used profile '{last}' does not load ({why}); starting the default profile '{}'",
+                next.name
+            ));
+        }
+        Ok(next)
     }
 
     /// True when everything the engine loads from the data directory must

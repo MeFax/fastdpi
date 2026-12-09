@@ -25,7 +25,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             ProfileOrigin::File(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
         }
         None => {
-            let name = ctx.profile_or_default(args.profile.as_deref())?;
+            let name = ctx.starting_profile(args.profile.as_deref())?.name;
             super::require_profile(&store, &name)?;
             store.load(&name)?;
             ProfileOrigin::Name(name)
@@ -67,6 +67,9 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             require_pipe: false,
             controller: None,
             files,
+            // A foreground run is a session of its own: the background
+            // engine's next start does not change.
+            remember_profile: false,
         },
     )?;
     let events = host.engine.subscribe();

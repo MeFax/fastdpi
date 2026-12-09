@@ -9,7 +9,8 @@ const AFTER_HELP: &str = "\
 Quick start:
   fastdpi check discord.com          diagnose how a site is blocked (no admin needed)
   fastdpi auto discord.com           find a strategy that works for your ISP and save it
-  fastdpi on                         start the background engine (default profile)
+  fastdpi on                         start the background engine (the profile it ran last,
+                                     else the default profile: universal, every site)
   fastdpi off                        turn bypass off instantly
   fastdpi run -p turkey              run in the foreground with a live event log
 
@@ -131,7 +132,8 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct OnArgs {
-    /// Profile to start with (default: config.toml default-profile)
+    /// Profile to start with (default: the profile the engine ran last,
+    /// else config.toml default-profile)
     #[arg(short, long)]
     pub profile: Option<String>,
 }
@@ -152,7 +154,8 @@ pub struct LogsArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Profile to run
+    /// Profile to run (default: the profile the engine ran last, else the
+    /// default profile)
     #[arg(short, long)]
     pub profile: Option<String>,
     /// Profile file path instead of a name
@@ -259,7 +262,8 @@ pub enum ProfileCommand {
     },
     /// Validate a profile by name or file path
     Validate { target: String },
-    /// Set the default profile
+    /// Set the default profile (and forget the last used one, so `on`
+    /// starts this one)
     Default { name: String },
 }
 
@@ -316,7 +320,8 @@ pub struct LearnedArgs {
     /// Forget everything learned for the profile (instead of --forget)
     #[arg(long, conflicts_with = "forget")]
     pub all: bool,
-    /// Profile namespace (default: active / default profile)
+    /// Profile namespace (default: the running engine's, else the profile
+    /// `fastdpi on` starts)
     #[arg(short, long)]
     pub profile: Option<String>,
 }
@@ -341,6 +346,9 @@ pub enum DriverCommand {
 pub enum ServiceCommand {
     /// Install and start the fastdpi service
     Install {
+        /// Profile the service always starts with (default: decided at each
+        /// start, like `fastdpi on`: the profile the engine ran last, else the
+        /// default profile)
         #[arg(short, long)]
         profile: Option<String>,
         /// Start on demand instead of at boot

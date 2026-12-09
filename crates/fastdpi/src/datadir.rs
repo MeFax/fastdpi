@@ -138,6 +138,34 @@ impl EngineFiles {
         }
     }
 
+    /// Records `name` as the profile the engine runs, for the next start
+    /// without a named profile: `last-profile` in `config.toml`, removed
+    /// when `name` is `default-profile` anyway
+    /// ([`GeneralConfig::last_profile_for`]). Only that key changes
+    /// ([`GeneralConfig::edit_text`]); the file is read and replaced through
+    /// the checked data root, never through a link
+    /// ([`DataRoot::write`]). Nothing is written when the file already
+    /// says so, and a broken file is left alone (an error). Returns whether
+    /// the file changed.
+    pub fn record_last_profile(&self, name: &str) -> anyhow::Result<bool> {
+        let path = self.paths.config_file();
+        let text = match self.data.read(&path).map_err(|e| unusable(&path, &e))? {
+            Some(bytes) => {
+                String::from_utf8(bytes).map_err(|_| Failure::new(format!("{} is not UTF-8 text", path.display())))?
+            }
+            None => String::new(),
+        };
+        let origin = path.display().to_string();
+        let config = GeneralConfig::parse(&text, &origin)?;
+        let last = config.last_profile_for(name);
+        if config.last_profile.as_deref() == last {
+            return Ok(false);
+        }
+        let edited = GeneralConfig::edit_text(&text, &origin, &[(fastdpi_config::LAST_PROFILE_KEY, last)])?;
+        self.data.write(&path, edited.as_bytes()).map_err(|e| unusable(&path, &e))?;
+        Ok(true)
+    }
+
     /// The profile store, after checking the profiles folder and every
     /// profile in it (any of them may be a base of the one loaded).
     pub fn store(&self) -> anyhow::Result<ProfileStore> {
@@ -408,6 +436,34 @@ mod tests {
         profile.targets.lists.push("mine".into());
         files.check_profile(&profile).unwrap();
         assert_eq!(files.logs_dir().unwrap(), paths.logs_dir());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_last_profile_is_recorded_in_config_toml() {
+        let home = temp_home("record-last");
+        let paths = Paths::with_root(&home);
+        paths.ensure().unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let read = || std::fs::read_to_string(paths.config_file()).unwrap_or_default();
+        // The default profile needs no record: no config.toml appears.
+        assert!(!files.record_last_profile(fastdpi_config::DEFAULT_PROFILE).unwrap());
+        assert!(!paths.config_file().exists());
+        assert!(files.record_last_profile("turkey").unwrap());
+        assert_eq!(read(), "last-profile = \"turkey\"\n");
+        assert_eq!(files.config().unwrap().last_profile.as_deref(), Some("turkey"));
+        assert!(!files.record_last_profile("turkey").unwrap(), "already recorded");
+        // The user's own lines stay.
+        std::fs::write(paths.config_file(), "# mine\nhotkey = \"ctrl+alt+f12\"\nlast-profile = \"turkey\"\n").unwrap();
+        assert!(files.record_last_profile("discord").unwrap());
+        assert_eq!(read(), "# mine\nhotkey = \"ctrl+alt+f12\"\nlast-profile = \"discord\"\n");
+        // Back to the default profile: the record goes.
+        assert!(files.record_last_profile("universal").unwrap());
+        assert_eq!(read(), "# mine\nhotkey = \"ctrl+alt+f12\"\n");
+        // A broken file is reported, never replaced.
+        std::fs::write(paths.config_file(), "not toml").unwrap();
+        assert!(files.record_last_profile("turkey").is_err());
+        assert_eq!(read(), "not toml");
         let _ = std::fs::remove_dir_all(&home);
     }
 

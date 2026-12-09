@@ -248,6 +248,80 @@ fn profile_lifecycle() {
     assert!(run.stderr.contains("built-in"), "{run:#?}");
 }
 
+/// The profile `fastdpi on` starts without `-p`: the built-in `universal`
+/// out of the box, the one the background engine ran last (`last-profile`,
+/// which the engine records) while it still loads, and the default profile
+/// again after `profile default` or once the last one is deleted.
+#[test]
+fn default_and_last_profile() {
+    let home = Home::new("last-profile");
+    let marked = |key: &str| -> Vec<String> {
+        let list = home.run(&["profile", "list", "--json"]).ok().json();
+        list.as_array().unwrap().iter().filter(|p| p[key] == true).map(|p| p["name"].as_str().unwrap().into()).collect()
+    };
+    let config = || std::fs::read_to_string(home.path("config.toml")).unwrap_or_default();
+    let doctor_last = || {
+        let findings = home.run(&["doctor", "--json"]).json();
+        findings.as_array().unwrap().iter().find(|f| f["check"] == "last profile").cloned()
+    };
+
+    // Out of the box: universal, with no warning about targeting every site.
+    assert_eq!(marked("default"), ["universal"]);
+    assert_eq!(marked("next"), ["universal"]);
+    assert!(marked("last").is_empty());
+    let run = home.run(&["status"]).code(3);
+    assert!(run.stderr.contains("profile universal, the default profile"), "{run:#?}");
+    let run = home.run(&["profile", "validate", "universal"]).ok();
+    assert!(!run.all().contains("targets.all"), "{run:#?}");
+    let run = home.run(&["profile", "show", "aggressive"]).ok();
+    assert!(!run.all().contains("modifies every connection"), "{run:#?}");
+    let run = home.run(&["profile", "list"]).ok();
+    assert!(run.all().contains("`fastdpi on` starts it"), "{run:#?}");
+    assert!(doctor_last().is_none(), "nothing remembered");
+
+    // What the engine records after `on -p turkey` or `use turkey`.
+    std::fs::write(home.path("config.toml"), "# my settings\nlast-profile = \"turkey\"\n").unwrap();
+    assert_eq!(marked("default"), ["universal"]);
+    assert_eq!(marked("last"), ["turkey"]);
+    assert_eq!(marked("next"), ["turkey"]);
+    let run = home.run(&["status"]).code(3);
+    assert!(run.stderr.contains("profile turkey, the last used one"), "{run:#?}");
+    let run = home.run(&["profile", "list"]).ok();
+    assert!(run.all().contains("`fastdpi on` resumes it"), "{run:#?}");
+    assert_eq!(doctor_last().unwrap()["level"], "ok");
+
+    // A remembered profile that no longer loads is passed over.
+    std::fs::write(home.path("config.toml"), "last-profile = \"gone\"\n").unwrap();
+    assert_eq!(marked("next"), ["universal"]);
+    let run = home.run(&["profile", "list"]).ok();
+    assert!(run.stderr.contains("the last used profile 'gone' does not load"), "{run:#?}");
+    assert_eq!(doctor_last().unwrap()["level"], "warn");
+
+    // Deleting the remembered profile forgets it.
+    home.run(&["profile", "new", "mine", "--from", "minimal"]).ok();
+    std::fs::write(home.path("config.toml"), "# my settings\nlast-profile = \"mine\"\n").unwrap();
+    assert_eq!(marked("next"), ["mine"]);
+    let run = home.run(&["profile", "delete", "mine", "-y"]).ok();
+    assert!(run.all().contains("was the last used profile"), "{run:#?}");
+    assert_eq!(config(), "# my settings\n");
+    assert_eq!(marked("next"), ["universal"]);
+
+    // `profile default` is an explicit choice: it wins over the last one.
+    std::fs::write(home.path("config.toml"), "# my settings\nlast-profile = \"turkey\"\n").unwrap();
+    let run = home.run(&["profile", "default", "minimal"]).ok();
+    assert!(run.all().contains("forgot the last used profile 'turkey'"), "{run:#?}");
+    assert_eq!(config(), "# my settings\ndefault-profile = \"minimal\"\n");
+    assert_eq!(marked("default"), ["minimal"]);
+    assert_eq!(marked("next"), ["minimal"]);
+    assert!(marked("last").is_empty());
+    let run = home.run(&["status"]).code(3);
+    assert!(run.stderr.contains("profile minimal, the default profile"), "{run:#?}");
+
+    // An explicit default-profile from before is kept, `default` included.
+    std::fs::write(home.path("config.toml"), "default-profile = \"default\"\n").unwrap();
+    assert_eq!(marked("next"), ["default"]);
+}
+
 /// `run --profile-file`: the elevated engine refuses a profile file that
 /// other accounts can change, before it loads anything else (no driver is
 /// touched). Needs administrator rights: without them `run` would ask for
@@ -354,7 +428,7 @@ fn plugin_lifecycle() {
     assert_eq!(shown["plugins"]["enabled"], serde_json::json!(["picker"]));
     home.run(&["plugin", "enable", "missing", "-p", "mine"]).code(1);
 
-    // the default profile is the built-in `default`: read-only
+    // the default profile is the built-in `universal`: read-only
     let run = home.run(&["plugin", "enable", "boost"]).code(1);
     assert!(run.stderr.contains("fastdpi profile new"), "{run:#?}");
     // ... until the default is a user profile
@@ -384,10 +458,13 @@ fn host_lists() {
     let patterns = home.run(&["list", "cat", "mine", "--json"]).ok().json();
     assert_eq!(patterns, serde_json::json!(["*.sub.example.net", "=exact.test", "example.org"]));
 
-    let run = home.run(&["list", "match", "https://www.discord.com/app"]).ok();
+    let run = home.run(&["list", "match", "https://www.discord.com/app", "-p", "default"]).ok();
     assert!(run.stdout.contains("list discord") && run.stdout.contains("targeted: yes"), "{run:#?}");
-    let run = home.run(&["list", "match", "example.org"]).ok();
+    let run = home.run(&["list", "match", "example.org", "-p", "default"]).ok();
     assert!(run.stdout.contains("targeted: no"), "{run:#?}");
+    // Without -p: the default profile, universal, targets every site.
+    let run = home.run(&["list", "match", "example.org"]).ok();
+    assert!(run.stdout.contains("in profile universal") && run.stdout.contains("targeted: yes"), "{run:#?}");
 
     // A profile using the user list, inline domains and an exclusion.
     std::fs::create_dir_all(home.path("profiles")).unwrap();
@@ -420,7 +497,7 @@ fn learned_without_a_daemon() {
     std::fs::create_dir_all(home.path("state")).unwrap();
     std::fs::write(
         home.path("state/learned.json"),
-        r#"{ "version": 1, "profiles": { "default": {
+        r#"{ "version": 1, "profiles": { "universal": {
             "discord.com": { "level": 2, "auto_listed": false, "successes": 3, "failures": 1, "last_success": 1700000000, "updated": 1700000000 },
             "blocked.test": { "level": 0, "auto_listed": true, "successes": 0, "failures": 2, "updated": 1700000000 }
         } } }"#,
@@ -450,7 +527,7 @@ fn learned_state_in_other_encodings_or_damaged() {
     let home = Home::new("learned-encodings");
     std::fs::create_dir_all(home.path("state")).unwrap();
     let json =
-        r#"{ "version": 1, "profiles": { "default": { "discord.com": { "level": 2, "updated": 1700000000 } } } }"#;
+        r#"{ "version": 1, "profiles": { "universal": { "discord.com": { "level": 2, "updated": 1700000000 } } } }"#;
     let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(json.encode_utf16().flat_map(u16::to_le_bytes)).collect();
     let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(json.encode_utf16().flat_map(u16::to_be_bytes)).collect();
     let bom: Vec<u8> = b"\xEF\xBB\xBF".iter().copied().chain(json.bytes()).collect();

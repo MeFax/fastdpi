@@ -86,7 +86,7 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
     }
 
     // No engine (or another profile): the state file.
-    let profile = ctx.profile_or_default(args.profile.as_deref())?;
+    let profile = ctx.profile_or_next(args.profile.as_deref())?;
     let path = ctx.paths.learned_file();
     if ctx.elevated {
         // Read and maybe rewritten with administrator rights: only once
@@ -202,6 +202,7 @@ mod tests {
     use super::*;
     use crate::server::tests::{FakeBackend, temp_home, test_ctx, unique_pipe};
     use crate::server::{Backend, ControlServer};
+    use fastdpi_config::DEFAULT_PROFILE;
 
     fn args(forget: Option<&str>, all: bool, profile: Option<&str>) -> LearnedArgs {
         LearnedArgs { forget: forget.map(str::to_string), rule: None, all, profile: profile.map(str::to_string) }
@@ -273,13 +274,14 @@ mod tests {
         let home = temp_home("learned-rules");
         let ctx = test_ctx(&home, &unique_pipe());
         let path = ctx.paths.learned_file();
-        let mut store = LearnedStore::load(&path, "default").unwrap();
+        // Without -p: the namespace of the default profile.
+        let mut store = LearnedStore::load(&path, DEFAULT_PROFILE).unwrap();
         for key in ["a.example", "a.example#discord", "a.example#rules[1]", "b.example#discord"] {
             store.upsert(entry(key));
         }
         store.save().unwrap();
         let keys = || -> Vec<String> {
-            LearnedStore::load(&path, "default").unwrap().entries().into_iter().map(|e| e.host).collect()
+            LearnedStore::load(&path, DEFAULT_PROFILE).unwrap().entries().into_iter().map(|e| e.host).collect()
         };
 
         assert_eq!(learned(&ctx, args(None, false, None)).unwrap(), 0);
@@ -298,7 +300,7 @@ mod tests {
         let home = temp_home("learned");
         let ctx = test_ctx(&home, &unique_pipe());
         let path = ctx.paths.learned_file();
-        let mut store = LearnedStore::load(&path, "default").unwrap();
+        let mut store = LearnedStore::load(&path, DEFAULT_PROFILE).unwrap();
         for host in ["a.example", "b.example"] {
             store.upsert(LearnedEntry {
                 host: host.into(),
@@ -316,9 +318,9 @@ mod tests {
 
         assert_eq!(learned(&ctx, args(None, false, None)).unwrap(), 0);
         assert_eq!(learned(&ctx, args(Some("https://A.example/"), false, None)).unwrap(), 0);
-        assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 1);
+        assert_eq!(LearnedStore::load(&path, DEFAULT_PROFILE).unwrap().len(), 1);
         assert_eq!(learned(&ctx, args(None, true, None)).unwrap(), 0);
-        assert!(LearnedStore::load(&path, "default").unwrap().is_empty());
+        assert!(LearnedStore::load(&path, DEFAULT_PROFILE).unwrap().is_empty());
         assert!(learned(&ctx, args(None, false, Some("no-such-profile"))).is_err());
         let _ = std::fs::remove_dir_all(&home);
     }

@@ -540,6 +540,7 @@ fn general_config_round_trip() {
     assert_eq!(GeneralConfig::load(&path).unwrap(), GeneralConfig::default());
     let config = GeneralConfig {
         default_profile: "turkey".into(),
+        last_profile: Some("discord".into()),
         hotkey: Some("ctrl+alt+f12".into()),
         log_level: "debug".into(),
         log_to_file: false,
@@ -550,6 +551,26 @@ fn general_config_round_trip() {
     assert!(matches!(GeneralConfig::load(&path), Err(ConfigError::Parse { .. })));
     std::fs::write(&path, "default-profile = \"minimal\"").unwrap();
     assert_eq!(GeneralConfig::load(&path).unwrap().log_level, "info");
+
+    // `update` changes single keys and keeps the rest of the file.
+    std::fs::write(&path, "# mine\ndefault-profile = \"minimal\"\n").unwrap();
+    let updated = GeneralConfig::update(&path, &[(LAST_PROFILE_KEY, Some("turkey"))]).unwrap();
+    assert_eq!(updated.last_profile.as_deref(), Some("turkey"));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# mine\ndefault-profile = \"minimal\"\nlast-profile = \"turkey\"\n"
+    );
+    let updated =
+        GeneralConfig::update(&path, &[(DEFAULT_PROFILE_KEY, Some("discord")), (LAST_PROFILE_KEY, None)]).unwrap();
+    assert_eq!((updated.default_profile.as_str(), updated.last_profile), ("discord", None));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\ndefault-profile = \"discord\"\n");
+    // A missing file is created with the one key; a broken one is left alone.
+    std::fs::remove_file(&path).unwrap();
+    GeneralConfig::update(&path, &[(LAST_PROFILE_KEY, Some("turkey"))]).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "last-profile = \"turkey\"\n");
+    std::fs::write(&path, "log-level = 3").unwrap();
+    assert!(GeneralConfig::update(&path, &[(LAST_PROFILE_KEY, None)]).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "log-level = 3");
 }
 
 #[test]

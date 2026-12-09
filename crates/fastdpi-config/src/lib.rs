@@ -18,10 +18,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub mod builtin;
 mod fsutil;
+mod general;
 pub mod iprange;
 mod merge;
 pub mod paths;
@@ -30,6 +31,7 @@ pub mod store;
 mod template;
 mod validate;
 
+pub use general::{DEFAULT_PROFILE, DEFAULT_PROFILE_KEY, GeneralConfig, LAST_PROFILE_KEY, NextProfile};
 pub use iprange::IpRange;
 pub use paths::Paths;
 pub use ports::PortSet;
@@ -808,45 +810,5 @@ impl Default for Advanced {
             priority: 0,
             drop_passive_dpi: false,
         }
-    }
-}
-
-/// Global settings stored in `<root>/config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct GeneralConfig {
-    /// Profile used by `fastdpi run/start/on` when none is given.
-    pub default_profile: String,
-    /// Global toggle hotkey such as `ctrl+alt+f12` (interactive daemon only).
-    pub hotkey: Option<String>,
-    /// tracing filter, e.g. `info` or `fastdpi_engine=debug`.
-    pub log_level: String,
-    /// Write a rotating log file under `<root>/logs`.
-    pub log_to_file: bool,
-}
-
-impl Default for GeneralConfig {
-    fn default() -> Self {
-        Self { default_profile: "default".into(), hotkey: None, log_level: "info".into(), log_to_file: true }
-    }
-}
-
-impl GeneralConfig {
-    /// Loads `path`, returning defaults when the file does not exist.
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        match fsutil::read_optional(path)? {
-            Some(text) => toml::from_str(&text).map_err(|e| parse_error(&path.display().to_string(), e)),
-            None => Ok(Self::default()),
-        }
-    }
-    /// Writes `path` atomically, without following or being redirected by
-    /// links on the way from its folder ([`fastdpi_sys::datadir::DataRoot`]).
-    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let text = toml::to_string_pretty(self).expect("general config serializes to TOML");
-        let folder = match path.parent() {
-            Some(folder) if !folder.as_os_str().is_empty() => folder.to_path_buf(),
-            _ => std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default(),
-        };
-        fsutil::write_atomic(&folder, path, &text)
     }
 }

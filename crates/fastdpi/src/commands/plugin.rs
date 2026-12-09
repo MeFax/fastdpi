@@ -157,7 +157,7 @@ fn new(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
 
 fn set_enabled(ctx: &Ctx, name: &str, profile: Option<&str>, enable: bool) -> anyhow::Result<u8> {
     check_name(name)?;
-    let target = ctx.profile_or_default(profile)?;
+    let target = ctx.profile_or_next(profile)?;
     let store = ctx.store();
     super::require_profile(&store, &target)?;
     let file = ctx.paths.profile_file(&target);
@@ -284,9 +284,9 @@ fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
             .hint(format!("create it with `fastdpi plugin new {name}`"))
             .into());
     }
-    // Settings and the strategy fastdpi would use come from the default
-    // profile, when it loads.
-    let profile = ctx.default_profile().ok().and_then(|n| ctx.store().load(&n).ok());
+    // Settings and the strategy fastdpi would use come from the profile
+    // `fastdpi on` starts, when it loads.
+    let profile = ctx.next_profile().ok().and_then(|n| ctx.store().load(&n.name).ok());
     let settings =
         profile.as_ref().and_then(|p| p.plugins.settings.get(name)).and_then(|v| serde_json::to_value(v).ok());
     let strategy = profile.as_ref().map(|p| p.tls.strategy.as_str().to_string());

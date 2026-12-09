@@ -49,11 +49,13 @@ pub struct EngineBackend {
     engine: Engine,
     files: EngineFiles,
     origin: Mutex<ProfileOrigin>,
+    /// Record the profile switched to ([`HostOptions::remember_profile`]).
+    remember: bool,
 }
 
 impl EngineBackend {
-    pub fn new(engine: Engine, files: EngineFiles, origin: ProfileOrigin) -> Self {
-        Self { engine, files, origin: Mutex::new(origin) }
+    pub fn new(engine: Engine, files: EngineFiles, origin: ProfileOrigin, remember: bool) -> Self {
+        Self { engine, files, origin: Mutex::new(origin), remember }
     }
 
     fn origin(&self) -> ProfileOrigin {
@@ -85,6 +87,9 @@ impl Backend for EngineBackend {
         self.engine.reload(profile)?;
         *self.origin.lock().unwrap_or_else(PoisonError::into_inner) = origin;
         tracing::info!("switched to profile {name}");
+        if self.remember {
+            remember_profile(&self.files, &ProfileOrigin::Name(name.to_string()));
+        }
         Ok(())
     }
     fn reload(&self) -> anyhow::Result<()> {
@@ -186,6 +191,12 @@ pub struct HostOptions {
     /// The checked data directory (`profile` came from it); reloads go
     /// through the same checks.
     pub files: EngineFiles,
+    /// Record the profile in `config.toml` as `last-profile` once the
+    /// engine runs, and whenever it switches to another one, so that the
+    /// next start without a named profile resumes it
+    /// ([`remember_profile`]). For the background engine (daemon and
+    /// service), not for a foreground `run`.
+    pub remember_profile: bool,
 }
 
 pub struct EngineHost {
@@ -242,7 +253,10 @@ impl EngineHost {
                 return Err(anyhow::Error::from(e).context("cannot start the engine"));
             }
         };
-        late.set(Arc::new(EngineBackend::new(engine.clone(), opts.files, opts.origin)));
+        if opts.remember_profile {
+            remember_profile(&opts.files, &opts.origin);
+        }
+        late.set(Arc::new(EngineBackend::new(engine.clone(), opts.files, opts.origin, opts.remember_profile)));
 
         let mut hotkey_guard = None;
         let mut hotkey_text = None;
@@ -299,6 +313,26 @@ impl EngineHost {
         let status = self.engine.status();
         self.engine.shutdown().context("engine shutdown")?;
         Ok(status)
+    }
+}
+
+/// Records the profile of `origin` as the last one the engine ran
+/// ([`EngineFiles::record_last_profile`]). A profile file is never recorded:
+/// only a name is resumed. The engine runs on whatever happens here: a
+/// failure is logged as a warning.
+pub fn remember_profile(files: &EngineFiles, origin: &ProfileOrigin) {
+    let ProfileOrigin::Name(name) = origin else { return };
+    match files.record_last_profile(name) {
+        Ok(true) => tracing::debug!("recorded {name} as the last profile in config.toml"),
+        Ok(false) => {}
+        Err(e) => {
+            let report = crate::error::report(&e);
+            tracing::warn!(
+                "cannot record {name} as the last profile in config.toml ({}); the next start without a profile \
+                 may use another one",
+                report.message
+            );
+        }
     }
 }
 
@@ -392,6 +426,29 @@ mod tests {
         assert_eq!(ProfileOrigin::File(file).load(&store).unwrap().name, "mine");
         assert!(ProfileOrigin::Name("nope".into()).load(&store).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_profile_names_are_remembered() {
+        let home = crate::server::tests::temp_home("remember");
+        let paths = fastdpi_config::Paths::with_root(home.join("data"));
+        paths.ensure().unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let last = || files.config().unwrap().last_profile;
+        // A profile file is never recorded: `on` could not resume it.
+        let file = home.join("mine.toml");
+        std::fs::write(&file, "extends = \"minimal\"\n").unwrap();
+        remember_profile(&files, &ProfileOrigin::File(file));
+        assert!(!paths.config_file().exists());
+        remember_profile(&files, &ProfileOrigin::Name("turkey".into()));
+        assert_eq!(last().as_deref(), Some("turkey"));
+        remember_profile(&files, &ProfileOrigin::Name("minimal".into()));
+        assert_eq!(last().as_deref(), Some("minimal"));
+        // A config.toml that cannot be updated is only a warning.
+        std::fs::write(paths.config_file(), "not toml").unwrap();
+        remember_profile(&files, &ProfileOrigin::Name("turkey".into()));
+        assert_eq!(std::fs::read_to_string(paths.config_file()).unwrap(), "not toml");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

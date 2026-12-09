@@ -30,8 +30,10 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         return report_state(ctx, &status);
     }
 
-    // Nothing is running: start the background daemon.
-    let name = ctx.profile_or_default(args.profile.as_deref())?;
+    // Nothing is running: start the background daemon, with the profile
+    // it ran last unless one is named. The daemon records it again.
+    let next = ctx.starting_profile(args.profile.as_deref())?;
+    let name = next.name;
     let profile = store.load(&name)?;
     show_warnings(&profile.validate()?);
     // The daemon runs this same executable with administrator rights.
@@ -54,7 +56,8 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     let since = host::now_ms().saturating_sub(1000);
     let pid = crate::elevate::spawn_daemon(daemon_args)?;
     if !ctx.json() {
-        ui::note(format!("starting fastdpi with profile {}…", ui::out().bold(&name)));
+        let resumed = if next.resumed { " (the last used one)" } else { "" };
+        ui::note(format!("starting fastdpi with profile {}{resumed}…", ui::out().bold(&name)));
     }
 
     let deadline = Instant::now() + START_TIMEOUT;
@@ -147,7 +150,15 @@ pub fn toggle(ctx: &Ctx) -> anyhow::Result<u8> {
 }
 
 pub fn status(ctx: &Ctx) -> anyhow::Result<u8> {
-    let mut client = Client::connect_running(&ctx.pipe)?;
+    let Some(mut client) = Client::connect(&ctx.pipe)? else {
+        // Which profile `on` would start, when config.toml says.
+        let mut failure = Failure::not_running();
+        if let Ok(next) = ctx.next_profile() {
+            let why = if next.resumed { "the last used one" } else { "the default profile" };
+            failure = failure.hint(format!("start it with `fastdpi on` (profile {}, {why})", next.name));
+        }
+        return Err(failure.into());
+    };
     let status = client.status()?;
     if ctx.json() {
         ui::print_json(&status)?;

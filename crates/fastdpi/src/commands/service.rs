@@ -60,7 +60,8 @@ pub fn service_args(ctx: &Ctx, profile: Option<&str>, controller: Option<&str>) 
 fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8> {
     require_admin("install the service")?;
     let store = ctx.store();
-    let name = ctx.profile_or_default(profile)?;
+    // Without `-p` the service decides at each start, like `fastdpi on`.
+    let name = ctx.starting_profile(profile)?.name;
     super::require_profile(&store, &name)?;
     super::show_warnings(&store.load(&name)?.validate()?);
     if service::query(SERVICE_NAME)? != ServiceState::NotInstalled {
@@ -114,6 +115,9 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
         "installed the {SERVICE_NAME} service ({}, profile {name})",
         if manual { "manual start" } else { "starts at boot" }
     ));
+    if profile.is_none() {
+        ui::tip("it starts the profile the engine ran last, else the default profile; `-p NAME` fixes one");
+    }
     ui::tip(format!("it runs {}, which only administrators can change", exe.display()));
     service::start(SERVICE_NAME, TIMEOUT).map_err(|e| {
         Failure::new(format!("the service was installed but did not start: {e}"))

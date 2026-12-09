@@ -27,7 +27,13 @@ struct ProfileInfo {
     description: String,
     source: &'static str,
     path: Option<PathBuf>,
+    /// `default-profile` in config.toml.
     default: bool,
+    /// `last-profile`: the background engine ran it last.
+    last: bool,
+    /// The profile `fastdpi on` starts without `-p` (the last one while it
+    /// loads, else the default).
+    next: bool,
     error: Option<String>,
 }
 
@@ -40,7 +46,9 @@ fn source_info(source: &ProfileSource) -> (&'static str, Option<PathBuf>) {
 }
 
 fn list(ctx: &Ctx) -> anyhow::Result<u8> {
-    let default = ctx.default_profile()?;
+    let config = ctx.config()?;
+    let default = config.default_profile.clone();
+    let next = config.next_profile_in(&ctx.store());
     let profiles: Vec<ProfileInfo> = ctx
         .store()
         .list()
@@ -49,6 +57,8 @@ fn list(ctx: &Ctx) -> anyhow::Result<u8> {
             let (source, path) = source_info(&entry.source);
             ProfileInfo {
                 default: entry.name == default,
+                last: config.last_profile.as_deref() == Some(entry.name.as_str()),
+                next: entry.name == next.name,
                 name: entry.name,
                 description: entry.description,
                 source,
@@ -63,7 +73,12 @@ fn list(ctx: &Ctx) -> anyhow::Result<u8> {
     }
     let mut table = ui::table(["", "Profile", "Source", "Description"]);
     for profile in &profiles {
-        let marker = if profile.default { ui::cell("*", Tone::Ok) } else { ui::cell("", Tone::Plain) };
+        // `>` the profile `on` resumes, `*` the default profile.
+        let marker = match (profile.next, profile.default) {
+            (true, false) => ui::cell(">", Tone::Ok),
+            (_, true) => ui::cell("*", if profile.next { Tone::Ok } else { Tone::Dim }),
+            _ => ui::cell("", Tone::Plain),
+        };
         let description = match &profile.error {
             Some(error) => ui::cell(format!("error: {error}"), Tone::Bad),
             None => ui::cell(&profile.description, Tone::Plain),
@@ -71,15 +86,25 @@ fn list(ctx: &Ctx) -> anyhow::Result<u8> {
         let source_tone = if profile.source == "built-in" { Tone::Dim } else { Tone::Info };
         table.add_row(vec![
             marker,
-            ui::cell(&profile.name, if profile.default { Tone::Ok } else { Tone::Plain }),
+            ui::cell(&profile.name, if profile.next { Tone::Ok } else { Tone::Plain }),
             ui::cell(profile.source, source_tone),
             description,
         ]);
     }
     println!("{table}");
-    ui::tip(
-        "* default profile · `fastdpi profile show NAME` prints one · `fastdpi profile new NAME --from BASE` creates one",
-    );
+    if next.resumed {
+        ui::tip(format!(
+            "> last used, `fastdpi on` resumes it · * default profile (`fastdpi profile default NAME` sets it and \
+             forgets {})",
+            next.name
+        ));
+    } else {
+        ui::tip("* default profile, `fastdpi on` starts it (`fastdpi profile default NAME` sets another)");
+    }
+    ui::tip("`fastdpi profile show NAME` prints one · `fastdpi profile new NAME --from BASE` creates one");
+    if let Some((last, why)) = &next.skipped {
+        ui::warning(format!("the last used profile '{last}' does not load ({why}); `fastdpi on` starts '{default}'"));
+    }
     if !profiles.iter().any(|p| p.default) {
         ui::warning(format!(
             "the default profile '{default}' does not exist; set another with `fastdpi profile default NAME`"
@@ -309,7 +334,25 @@ fn delete(ctx: &Ctx, name: &str, yes: bool) -> anyhow::Result<u8> {
     ui::success(format!("deleted profile {name}"));
     if is_builtin {
         ui::note(format!("the built-in profile '{name}' is in effect again"));
-    } else if ctx.default_profile().is_ok_and(|d| d == name) {
+        return Ok(0);
+    }
+    let Ok(config) = ctx.config() else { return Ok(0) };
+    if config.last_profile.as_deref() == Some(name) {
+        // `on` would pass over it anyway; forgetting it says so.
+        match ctx.update_config(&[(fastdpi_config::LAST_PROFILE_KEY, None)]) {
+            Ok(_) => ui::note(format!(
+                "'{name}' was the last used profile; `fastdpi on` starts the default profile '{}' now",
+                config.default_profile
+            )),
+            Err(e) => ui::warning(format!(
+                "'{name}' was the last used profile and stays recorded ({}); `fastdpi on` starts the default \
+                 profile '{}' instead",
+                crate::error::report(&e).message,
+                config.default_profile
+            )),
+        }
+    }
+    if config.default_profile == name {
         ui::warning(format!("'{name}' was the default profile; choose another with `fastdpi profile default NAME`"));
     }
     Ok(0)
@@ -341,10 +384,18 @@ fn set_default(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
             .hint(format!("fix it first: `fastdpi profile validate {name}`"))
     })?;
     ctx.prepare_for_changes()?;
-    let mut config = ctx.config()?;
-    config.default_profile = profile.name.clone();
-    ctx.save_config(&config)?;
+    // The explicit choice wins over the profile the engine ran last: that
+    // one is forgotten, and `on` starts this one. Switching the engine
+    // later (`use`, `on -p`) records the new profile again.
+    let before = ctx.config()?;
+    ctx.update_config(&[
+        (fastdpi_config::DEFAULT_PROFILE_KEY, Some(&profile.name)),
+        (fastdpi_config::LAST_PROFILE_KEY, None),
+    ])?;
     ui::success(format!("default profile is now {}", ui::out().bold(name)));
+    if let Some(last) = before.last_profile.filter(|last| last != name) {
+        ui::note(format!("forgot the last used profile '{last}': `fastdpi on` starts {name}"));
+    }
     ui::tip("a running engine keeps its profile; switch it with `fastdpi use NAME`");
     Ok(0)
 }

@@ -433,7 +433,7 @@ fn match_target(input: &str, ip: Option<&str>) -> anyhow::Result<(Option<String>
 
 fn matches(ctx: &Ctx, input: &str, ip: Option<&str>, profile: Option<&str>) -> anyhow::Result<u8> {
     let (host, ip) = match_target(input, ip)?;
-    let name = ctx.profile_or_default(profile)?;
+    let name = ctx.profile_or_next(profile)?;
     let store = ctx.store();
     super::require_profile(&store, &name)?;
     let profile = store.load(&name).with_context(|| format!("cannot load profile '{name}'"))?;
