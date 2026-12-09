@@ -6,16 +6,19 @@ use super::lockdown::secure;
 use super::survey::{audit, survey};
 use super::{Principals, SHARE_ALL};
 use crate::datadir::{Finding, Layout, Secured};
-use crate::win::SecurityDescriptor;
+use crate::win::{SecurityDescriptor, enable_privileges};
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SetKernelObjectSecurity,
+    DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SE_RESTORE_NAME,
+    SetKernelObjectSecurity,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+};
 
 pub(super) const LAYOUT: Layout<'static> =
     Layout { dirs: &["profiles", "plugins", "lists", "state", "logs", "driver"], private: &["state", "logs"] };
@@ -75,6 +78,19 @@ pub(super) fn set_dacl_of(file: &File, sddl: &str) -> io::Result<()> {
         )
     };
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Makes `owner` (an SDDL alias such as `BU`) the owner of `path` itself,
+/// a link included: another account, which takes the restore privilege
+/// (elevation).
+pub(super) fn give_to(path: &Path, owner: &str) {
+    let _privileges = enable_privileges(&[SE_RESTORE_NAME]).unwrap();
+    let file = open_no_follow(path, READ_CONTROL | WRITE_OWNER, SHARE_ALL).unwrap();
+    let descriptor = SecurityDescriptor::from_sddl(&format!("O:{owner}")).unwrap();
+    // SAFETY: valid handle opened with WRITE_OWNER; the descriptor
+    // outlives the call.
+    let ok = unsafe { SetKernelObjectSecurity(file.as_raw_handle(), OWNER_SECURITY_INFORMATION, descriptor.as_ptr()) };
+    assert_ne!(ok, 0, "{}", io::Error::last_os_error());
 }
 
 /// Lets everyone change the folder `path` itself, as a folder a

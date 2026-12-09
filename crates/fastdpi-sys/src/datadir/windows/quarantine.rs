@@ -11,6 +11,13 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
+/// `quarantine-YYYYMMDD-HHMMSS` for now, in local time when it is known.
+pub(super) fn quarantine_name_now() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let local = i64::try_from(now).unwrap_or(0) + crate::localtime::utc_offset_secs().unwrap_or(0);
+    quarantine_name(local)
+}
+
 /// Where a rebuild puts the files it does not carry over: the folder
 /// `quarantine-<date>-<time>` of the new tree (private, see
 /// [`Layout::is_private`]), created with the first of them, each file
@@ -28,9 +35,7 @@ pub(super) struct Quarantine {
 
 impl Quarantine {
     pub(super) fn new(root: &Path, fresh: &Path) -> Quarantine {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let local = i64::try_from(now).unwrap_or(0) + crate::localtime::utc_offset_secs().unwrap_or(0);
-        let base = quarantine_name(local);
+        let base = quarantine_name_now();
         // A name the old tree does not use (it is copied next to it).
         let name = (1..)
             .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })

@@ -31,9 +31,12 @@
 //!   renamed tree. Until it is in place, only administrators may open
 //!   anything in the new tree (a handle opened there would block the
 //!   rename in turn); if it cannot be put in place, the old tree is put
-//!   back. A missing root is created with its final permissions. The tree
-//!   is audited again afterwards. A directory that is already secure is
-//!   left alone.
+//!   back. A missing root is created with its final permissions. A file
+//!   or link that another account put where the root belongs (it may
+//!   create one in `%ProgramData%` before the first elevated run) is moved
+//!   aside first, never followed, so that a new root can take its place
+//!   ([`Secured::moved_aside`]). The tree is audited again afterwards. A
+//!   directory that is already secure is left alone.
 //!
 //!   A rebuild only carries over files that SYSTEM, Administrators or
 //!   TrustedInstaller own and that no other account could have written
@@ -168,14 +171,24 @@ pub struct Secured {
     /// The quarantine folder those went to (`<root>\quarantine-<date>-<time>`),
     /// when there are any.
     pub quarantine: Option<PathBuf>,
+    /// What stood where the root belongs when it was not a folder but a
+    /// file, or a junction, symbolic link or other reparse point, that an
+    /// account other than SYSTEM, Administrators and TrustedInstaller owns:
+    /// renamed, never followed, to `<root>.quarantine-<date>-<time>` next to
+    /// the root, for an administrator to review and delete. A new root took
+    /// its place.
+    pub moved_aside: Option<Quarantined>,
 }
 
-/// A file that a rebuild did not carry over (see [`Secured::quarantined`]).
+/// A file that a rebuild did not carry over (see [`Secured::quarantined`]),
+/// or what was moved aside from where the root belongs
+/// ([`Secured::moved_aside`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quarantined {
     /// Where it was.
     pub path: PathBuf,
-    /// Where its copy is now, in the quarantine folder.
+    /// Where its copy is now, in the quarantine folder; for
+    /// [`Secured::moved_aside`], its new name.
     pub moved_to: PathBuf,
     /// Why, e.g. `PC\bob owns it` or `BUILTIN\Users can modify it`.
     pub reason: String,
@@ -204,11 +217,16 @@ impl fmt::Display for Finding {
 /// Files another account owns or could have written are not carried over
 /// by a rebuild but quarantined ([`Secured::quarantined`]).
 ///
-/// Fails rather than leave a directory that may not be trusted: when the
-/// root or a folder above it is a link, when an entry is a reparse point
-/// other than a link, when a file is held open by another program (or,
-/// for a rebuild, anything in the tree is), or when the audit afterwards
-/// still finds a problem. No-op off Windows.
+/// A file or link in place of the root that another account owns is moved
+/// aside, and a new root made ([`Secured::moved_aside`]).
+///
+/// Fails rather than leave a directory that may not be trusted: when a
+/// folder above the root is a link, when the root is a link or file that a
+/// trusted account made, or one that cannot be moved aside because a
+/// program holds it, when an entry is a reparse point other than a link,
+/// when a file is held open by another program (or, for a rebuild,
+/// anything in the tree is), or when the audit afterwards still finds a
+/// problem. No-op off Windows.
 pub fn secure(root: &Path, layout: &Layout<'_>) -> io::Result<Secured> {
     imp::secure(root, layout, &imp::Principals::administrators())
 }

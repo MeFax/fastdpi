@@ -10,6 +10,7 @@ use super::quarantine::{Quarantine, untrusted_contents};
 use super::repair::repair;
 use super::{ATTEMPTS, Node, Principals, SHARE_ALL};
 use crate::datadir::{Layout, Secured};
+use crate::fsacl::{Security, untrusted_owner};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -34,7 +35,7 @@ pub(super) fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report
             format!("cannot rebuild {}: it has no parent folder", root.display()),
         ));
     };
-    let root_final = {
+    let (root_final, owner) = {
         let file = open_no_follow(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
             .map_err(|e| with_path(root, "cannot open", e))?;
         let info = handle_info(&file)?;
@@ -44,7 +45,7 @@ pub(super) fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report
         if !is_dir(&info) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a directory", root.display())));
         }
-        final_path(&file)?.to_lowercase()
+        (final_path(&file)?.to_lowercase(), untrusted_owner_of(&file, who))
     };
     tracing::info!(
         "rebuilding the data directory {}: another account owns part of it or could change it",
@@ -73,7 +74,7 @@ pub(super) fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report
         return Err(e);
     }
 
-    let old = swap(&fresh, root, parent, name)?;
+    let old = swap(&fresh, root, parent, name, owner.as_deref())?;
     if let Err(e) = fs::remove_dir_all(&old) {
         tracing::warn!("cannot delete the old data directory, now {}: {e}", old.display());
     }
@@ -92,11 +93,19 @@ pub(super) fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report
     Ok(())
 }
 
+/// The account other than SYSTEM, Administrators and TrustedInstaller
+/// that owns what `file` is (opened with READ_CONTROL), if one does.
+fn untrusted_owner_of(file: &File, who: &Principals) -> Option<String> {
+    let security = Security::of_handle(file.as_raw_handle()).ok()?;
+    let (sid, account) = untrusted_owner(security.owner, who.also_trusted.as_deref()).ok()??;
+    Some(account.unwrap_or(sid))
+}
+
 /// Moves the tree at `root` aside and `fresh` into its place; returns
 /// where the old tree went. On failure `fresh` is deleted and the old
 /// tree is where it was (or, if even that fails, the error says where
-/// both are).
-fn swap(fresh: &Path, root: &Path, parent: &Path, name: &OsStr) -> io::Result<PathBuf> {
+/// both are). `owner` is the other account that owns the root, if any.
+fn swap(fresh: &Path, root: &Path, parent: &Path, name: &OsStr, owner: Option<&str>) -> io::Result<PathBuf> {
     // Fails while anything in the old tree is open: Windows does not
     // rename a folder then. A handle to the root itself that allows
     // deletion follows it to its new name.
@@ -104,7 +113,7 @@ fn swap(fresh: &Path, root: &Path, parent: &Path, name: &OsStr) -> io::Result<Pa
         Ok(old) => old,
         Err(e) => {
             let _ = fs::remove_dir_all(fresh);
-            return Err(in_use(root, e));
+            return Err(in_use(root, owner, e));
         }
     };
     let Err(e) = place(fresh, root, parent, name) else { return Ok(old) };
@@ -168,6 +177,12 @@ fn sibling_name(parent: &Path, name: &OsStr, tag: &str, n: usize) -> PathBuf {
 /// administrators.
 fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let file = open_no_follow(from, DELETE | SYNCHRONIZE, SHARE_ALL)?;
+    rename_handle_no_replace(&file, to)
+}
+
+/// [`rename_no_replace`] for the object behind `file` (opened with DELETE,
+/// without following it).
+pub(super) fn rename_handle_no_replace(file: &File, to: &Path) -> io::Result<()> {
     let name: Vec<u16> = to.as_os_str().encode_wide().collect();
     let name_bytes = name.len() * size_of::<u16>();
     let size = size_of::<FILE_RENAME_INFO>() + name_bytes;
@@ -197,16 +212,24 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Why the old tree could not be renamed away.
-fn in_use(root: &Path, err: io::Error) -> io::Error {
+/// Why the old tree could not be renamed away. `owner` is the other
+/// account that owns the root, if any: a program of that account may be
+/// what keeps it open, on purpose even.
+fn in_use(root: &Path, owner: Option<&str>, err: io::Error) -> io::Error {
     if !is_in_use(&err) {
         return with_path(root, "cannot move away", err);
     }
     let user = if loaded_driver_inside(root) {
         "the WinDivert driver loaded from it (unload it with `fastdpi driver unload`, or restart Windows, and try \
          again)"
+            .to_string()
+    } else if let Some(owner) = owner {
+        format!(
+            "another program; {owner} owns it, so that account's programs may hold it (sign {owner} out, or \
+             restart Windows, and try again)"
+        )
     } else {
-        "another program (close it, or restart Windows, and try again)"
+        "another program (close it, or restart Windows, and try again)".to_string()
     };
     io::Error::new(
         err.kind(),
@@ -296,7 +319,7 @@ pub(super) fn copy_file(mut src: File, target: &Path, node: Node, who: &Principa
 mod tests {
     use super::*;
     use crate::datadir::windows::testutil::{
-        LAYOUT, TempDir, audit_as_me, compromised, expose, id_at, id_of, junction, secure_as_me, set_dacl_of,
+        LAYOUT, TempDir, audit_as_me, compromised, expose, give_to, id_at, id_of, junction, secure_as_me, set_dacl_of,
     };
     use crate::fsacl::{Role, Security, evaluate_with};
     use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
@@ -354,6 +377,25 @@ mod tests {
         drop(held);
         let report = secure_as_me(&root).unwrap();
         assert!(report.rebuilt);
+        assert_eq!(audit_as_me(&root), []);
+    }
+
+    #[test]
+    fn a_tree_another_account_owns_and_holds_open_names_that_account() {
+        // Making another account the owner takes the restore privilege.
+        if !crate::admin::is_elevated() {
+            eprintln!("skipped: needs elevation");
+            return;
+        }
+        let home = TempDir::new("rebuild-owner-busy");
+        let root = home.0.join("fastdpi");
+        fs::create_dir_all(root.join("state")).unwrap();
+        give_to(&root, "BU");
+        let held = open_no_follow(&root.join("state"), READ_CONTROL | WRITE_DAC, SHARE_ALL).unwrap();
+        let err = secure_as_me(&root).unwrap_err();
+        assert!(err.to_string().contains("owns it, so that account's programs may hold it (sign "), "{err}");
+        drop(held);
+        assert!(secure_as_me(&root).unwrap().rebuilt);
         assert_eq!(audit_as_me(&root), []);
     }
 
@@ -453,7 +495,7 @@ mod tests {
         // Open inside the new tree, as a reader who got in early would
         // be: it cannot be renamed.
         let held = open_no_follow(&fresh.join("lists"), READ_CONTROL, SHARE_ALL).unwrap();
-        let err = swap(&fresh, &root, &home.0, OsStr::new("fastdpi")).unwrap_err();
+        let err = swap(&fresh, &root, &home.0, OsStr::new("fastdpi"), None).unwrap_err();
         assert!(err.to_string().contains("cannot put the rebuilt data directory in place"), "{err}");
         assert!(!err.to_string().contains("the old one"), "the old tree was put back: {err}");
         assert_eq!(id_at(&root), before);

@@ -629,8 +629,27 @@ reparse point inside it.
   elevated terminal copy it (`copy`, not `move`, so it takes the
   permissions of its new folder) back to its place, and delete the
   quarantine folder.
-- **That fails and nothing starts** when the data directory itself, or a
-  folder above it, is a link; when an entry is another kind of reparse
+- **A file or link in place of the data directory is moved aside.** A
+  standard user can create `%ProgramData%\fastdpi` as a file, or as a
+  junction or symbolic link to somewhere else, before the first elevated
+  start; refusing it would stop every start until an administrator
+  removed it. When another account owns it (anyone but SYSTEM,
+  Administrators and TrustedInstaller), it is renamed, never followed, to
+  `%ProgramData%\fastdpi.quarantine-<date>-<time>` next to it, and a new
+  data directory takes its place: `moved X aside to Y: it was a junction
+  or symbolic link that PC\bob owns, not a data directory ...`, also in
+  the log at error level. Nothing is read from it and what a link points
+  to is not touched; review it from an elevated terminal, then delete it
+  (`rmdir` for a link to a folder, `del` for a file). If a program keeps
+  it open, it cannot be moved and nothing starts: `X is a file that
+  PC\bob owns, not a folder fastdpi can use as its data directory, and it
+  cannot be moved aside (a program has it open); sign PC\bob out, or
+  restart Windows, and try again, or remove it from an elevated
+  terminal`. A folder that account owns and keeps something open in fails
+  the rebuild the same way, and the message names the account too.
+- **That fails and nothing starts** when a folder above the data
+  directory is a link, or the data directory itself is a link or file an
+  administrator made; when an entry is another kind of reparse
   point, such as a cloud-storage placeholder (`... is a reparse point (a
   placeholder or link of some kind) whose contents fastdpi cannot vouch
   for; replace it with a plain file or folder`); or when another program

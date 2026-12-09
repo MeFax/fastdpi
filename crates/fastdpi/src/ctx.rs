@@ -136,6 +136,9 @@ impl Ctx {
                  and owners to fastdpi: changing them by hand does not take back access a program already has",
             )
         })?;
+        if let Some(moved) = &secured.moved_aside {
+            crate::datadir::report_moved_root(moved);
+        }
         if secured.rebuilt {
             crate::ui::warning(format!(
                 "rebuilt the data directory {} from new folders and files: another account owned part of it or \

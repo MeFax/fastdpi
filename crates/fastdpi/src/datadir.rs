@@ -83,6 +83,29 @@ pub fn quarantine_warning(root: &Path) -> Option<String> {
     ))
 }
 
+/// Says that locking the data directory down moved aside what stood where
+/// it belongs, a file or link another account owns
+/// ([`fastdpi_sys::datadir::Secured::moved_aside`]): on the console and, at
+/// error level, in the log, which is all a daemon or the service leaves
+/// behind.
+pub fn report_moved_root(moved: &fastdpi_sys::datadir::Quarantined) {
+    tracing::error!(
+        "moved {} aside to {} ({}): another account put it where the data directory belongs, so fastdpi made a \
+         new data directory in its place",
+        moved.path.display(),
+        moved.moved_to.display(),
+        moved.reason
+    );
+    crate::ui::warning(format!(
+        "moved {} aside to {}: {}, not a data directory, and would have stopped fastdpi from starting; a new \
+         one took its place. Review it from an elevated terminal, then delete it (deleting a link does not touch \
+         what it points to)",
+        moved.path.display(),
+        moved.moved_to.display(),
+        moved.reason
+    ));
+}
+
 /// The entries at the top of `root` that are not part of a data directory
 /// ([`is_data_dir_entry`]), sorted; none when `root` does not exist.
 pub fn foreign_entries(root: &Path) -> std::io::Result<Vec<String>> {

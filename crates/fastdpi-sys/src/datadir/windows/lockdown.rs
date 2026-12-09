@@ -1,6 +1,7 @@
 //! [`secure`](crate::datadir::secure): the lockdown of a whole tree, repaired in place or rebuilt.
 
 use super::handle::{check_root_path, open_no_follow, set_security, with_path};
+use super::planted::move_aside;
 use super::rebuild::rebuild;
 use super::repair::repair;
 use super::survey::survey;
@@ -23,7 +24,11 @@ pub(in crate::datadir) fn secure(root: &Path, layout: &Layout<'_>, who: &Princip
     // out of (so the audit sees everything too); skipped silently when
     // the token lacks them (tests).
     let _privileges = enable_privileges(&[SE_BACKUP_NAME, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME])?;
-    let mut report = Secured { changed: create_root(&root, who)?, ..Secured::default() };
+    // A file or link another account put where the root belongs would
+    // stop every start: it goes aside, and a new root takes its place.
+    let moved_aside = move_aside(&root, who)?;
+    let created = create_root(&root, who)?;
+    let mut report = Secured { changed: created || moved_aside.is_some(), moved_aside, ..Secured::default() };
     let mut survey = survey(&root, layout, who)?;
     if survey.findings.is_empty() {
         return Ok(report);

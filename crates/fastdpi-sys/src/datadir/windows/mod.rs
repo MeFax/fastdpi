@@ -12,6 +12,7 @@ mod driver;
 mod handle;
 mod lockdown;
 mod outside;
+mod planted;
 mod quarantine;
 mod read;
 mod rebuild;
