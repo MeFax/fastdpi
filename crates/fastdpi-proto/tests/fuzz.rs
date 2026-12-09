@@ -31,8 +31,10 @@ fn exercise(input: &[u8], rng: &mut Rng) {
         && let Some(sni) = &info.sni
     {
         assert!(sni.ext_offset < sni.offset, "{input:02x?}");
-        assert!(sni.offset + sni.len <= input.len(), "{input:02x?}");
+        assert!(info.sni_pos(sni.len).is_some_and(|end| end <= input.len()), "{input:02x?}");
         assert!(!sni.host.is_empty() && sni.host.len() == sni.len);
+        let name: Vec<u8> = (0..sni.len).map(|i| input[info.sni_byte(i).unwrap()].to_ascii_lowercase()).collect();
+        assert_eq!(name, sni.host.as_bytes(), "{input:02x?}");
     }
     if let Ok(info) = tls::parse_client_hello_handshake(input)
         && let Some(sni) = &info.sni

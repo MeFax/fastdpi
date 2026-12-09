@@ -151,9 +151,14 @@ pub fn tls_client_hello(data: &[u8]) {
 fn check_hello_offsets(data: &[u8], info: &tls::ClientHelloInfo) {
     if let Some(sni) = &info.sni {
         assert!(sni.ext_offset < sni.offset, "{sni:?}");
-        assert!(sni.offset + sni.len <= data.len(), "{sni:?} past {} bytes", data.len());
+        let end = info.sni_pos(sni.len).expect("the end of the name");
+        assert!(end <= data.len(), "{sni:?} past {} bytes", data.len());
         assert!(!sni.host.is_empty() && sni.host.len() == sni.len, "{sni:?}");
+        // Read byte by byte, around any record header inside the name.
+        let name: Vec<u8> = (0..sni.len).map(|i| data[info.sni_byte(i).expect("a name byte")]).collect();
+        assert!(name.eq_ignore_ascii_case(sni.host.as_bytes()), "{sni:?}: the name is not where it says");
     }
+    assert!(info.record_headers.windows(2).all(|w| w[0] + 5 <= w[1]), "{:?}", info.record_headers);
     if let Some(id) = &info.session_id {
         assert!(id.len() <= tls::SessionId::MAX_LEN);
     }
@@ -205,15 +210,8 @@ fn check_same_hello(out: &[u8], info: &tls::ClientHelloInfo, at: usize) {
         (&info.alpn, info.session_id, info.has_ech, info.handshake_len),
         "split at {at}"
     );
+    // The name is where the offsets say, even when the cut fell inside it.
     check_hello_offsets(out, &again);
-    if let Some(sni) = &again.sni {
-        // Unless the cut fell inside the name, it is where the offset says.
-        let inside = sni.offset < at && at < sni.offset + sni.len + 5;
-        if !inside {
-            let at_offset = &out[sni.offset..sni.offset + sni.len];
-            assert!(at_offset.eq_ignore_ascii_case(sni.host.as_bytes()), "split at {at}: SNI offset is off");
-        }
-    }
 }
 
 /// The server's first segment: what the sniffer parses.

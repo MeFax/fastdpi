@@ -179,6 +179,57 @@ fn split_record_output_still_parses_with_payload_offsets() {
     }
 }
 
+/// The host bytes of the server name, read through the record headers.
+fn host_bytes(payload: &[u8], info: &ClientHelloInfo) -> Vec<u8> {
+    (0..sni(info).len).map(|i| payload[info.sni_byte(i).unwrap()]).collect()
+}
+
+/// A record boundary inside the server name: every byte of the name and
+/// every split position maps around the record header, never onto it.
+#[test]
+fn record_boundary_inside_the_server_name() {
+    for e in &EXPECTED {
+        let len = e.host.len();
+        for at in e.offset + 1..e.offset + len {
+            let split = split_record(e.payload, at).unwrap();
+            let info = parse_client_hello(&split).unwrap();
+            let s = sni(&info);
+            assert_eq!((s.host.as_str(), s.offset, s.len), (e.host, e.offset, len), "{} at {at}", e.host);
+            assert_eq!(info.record_headers, [at], "{} at {at}", e.host);
+            assert_eq!(host_bytes(&split, &info), e.host.as_bytes(), "{} at {at}", e.host);
+            // Split positions: before the header when it sits right there.
+            let before = at - e.offset;
+            for i in 0..=len {
+                let expected = if i <= before { e.offset + i } else { e.offset + i + 5 };
+                assert_eq!(info.sni_pos(i), Some(expected), "{} at {at}, position {i}", e.host);
+            }
+            assert_eq!(info.sni_pos(len + 1), None);
+            assert_eq!(info.sni_byte(len), None);
+            // The end of the name is past the header, inside the payload.
+            assert!(info.sni_pos(len).unwrap() <= split.len());
+        }
+    }
+}
+
+/// One record per byte of the server name (and of everything else).
+#[test]
+fn server_name_in_one_byte_records() {
+    let e = &EXPECTED[2];
+    let mut payload = e.payload.to_vec();
+    // Split from the back, so earlier positions stay valid.
+    for at in (e.offset + 1..e.offset + e.host.len()).rev() {
+        payload = split_record(&payload, at).unwrap();
+    }
+    let info = parse_client_hello(&payload).unwrap();
+    assert!(info.complete);
+    assert_eq!(sni(&info).host, e.host);
+    assert_eq!(info.record_headers.len(), e.host.len() - 1);
+    assert_eq!(host_bytes(&payload, &info), e.host.as_bytes());
+    let end = info.sni_pos(e.host.len()).unwrap();
+    assert_eq!(end, e.offset + e.host.len() + 5 * (e.host.len() - 1));
+    assert_eq!(&payload[end - 1..end], &e.host.as_bytes()[e.host.len() - 1..]);
+}
+
 #[test]
 fn split_record_twice() {
     let once = split_record(TLS_OPENSSL_IANA, 100).unwrap();

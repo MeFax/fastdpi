@@ -294,6 +294,8 @@ mod seeds {
         let built = tls::build_client_hello(&tls::FakeClientHelloOptions::default());
         out.push(seed("built_www_google_com", built));
         out.push(seed("openssl_iana_org_two_records", tls::split_record(TLS_OPENSSL_IANA, 150).unwrap()));
+        // A record boundary inside the server name ("iana|.org").
+        out.push(seed("openssl_iana_org_split_in_sni", tls::split_record(TLS_OPENSSL_IANA, 160).unwrap()));
         // A hello followed by the ChangeCipherSpec a TLS 1.3 client sends
         // in middlebox compatibility mode.
         let mut with_ccs = TLS_SCHANNEL_GOOGLE.to_vec();

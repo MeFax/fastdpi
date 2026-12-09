@@ -5,6 +5,11 @@
 //! record header(s). When the ClientHello is spread over several TLS records
 //! inside one payload (record-layer splitting), the record headers are
 //! skipped transparently and offsets still point into the original payload.
+//! A record header can then also sit *inside* a field: `SniInfo::offset`
+//! is the first byte of the name, but `offset + len` is not its end. Use
+//! [`ClientHelloInfo::sni_pos`] and [`ClientHelloInfo::sni_byte`] for
+//! positions inside the name; they step over the headers listed in
+//! [`ClientHelloInfo::record_headers`].
 
 use crate::ProtoError;
 use crate::rng::SplitMix64;
@@ -51,7 +56,8 @@ pub struct SniInfo {
     pub host: String,
     /// Offset of the first hostname byte in the payload.
     pub offset: usize,
-    /// Hostname length in bytes.
+    /// Hostname length in bytes. With a record boundary inside the name the
+    /// payload span is longer (see [`ClientHelloInfo::sni_pos`]).
     pub len: usize,
     /// Offset of the server_name extension (its 2-byte type field).
     pub ext_offset: usize,
@@ -76,6 +82,49 @@ pub struct ClientHelloInfo {
     pub has_ech: bool,
     /// legacy_session_id; None when it lies beyond the available bytes.
     pub session_id: Option<SessionId>,
+    /// Payload offsets of the 5-byte headers of the second and later TLS
+    /// records that carry the hello (record-layer splitting), in order.
+    /// Empty when the hello sits in one record, and for a bare handshake
+    /// message. A field such as the server name may straddle one of them:
+    /// use [`ClientHelloInfo::sni_pos`] and [`ClientHelloInfo::sni_byte`]
+    /// rather than adding to [`SniInfo::offset`].
+    pub record_headers: Vec<usize>,
+}
+
+impl ClientHelloInfo {
+    /// Payload offset of the hello byte `n` bytes after the one at payload
+    /// offset `at`, skipping the record headers in between.
+    fn advance(&self, at: usize, n: usize) -> usize {
+        let (mut pos, mut left) = (at, n);
+        for &header in &self.record_headers {
+            if header < pos {
+                continue;
+            }
+            if header > pos.saturating_add(left) {
+                break;
+            }
+            left -= header - pos;
+            pos = header + RECORD_HEADER_LEN;
+        }
+        pos.saturating_add(left)
+    }
+
+    /// Payload offset of byte `i` of the server name (`i < len`). None
+    /// without a server name or past its end.
+    pub fn sni_byte(&self, i: usize) -> Option<usize> {
+        let sni = self.sni.as_ref().filter(|s| i < s.len)?;
+        Some(self.advance(sni.offset, i))
+    }
+
+    /// Payload position in front of byte `i` of the server name, as a split
+    /// position: `0` is its first byte, `len` just past its last byte. When
+    /// a record header falls between bytes `i - 1` and `i`, the position is
+    /// in front of the header, so it still cuts the name between those two
+    /// bytes. None without a server name or past `len`.
+    pub fn sni_pos(&self, i: usize) -> Option<usize> {
+        let sni = self.sni.as_ref().filter(|s| i <= s.len)?;
+        Some(if i == 0 { sni.offset } else { self.advance(sni.offset, i - 1) + 1 })
+    }
 }
 
 /// A TLS `legacy_session_id`: 0 to 32 bytes (RFC 8446 §4.1.2), kept inline
@@ -275,6 +324,7 @@ pub fn parse_client_hello(payload: &[u8]) -> Result<ClientHelloInfo, ProtoError>
         sni.offset = handshake.payload_offset(sni.offset);
         sni.ext_offset = handshake.payload_offset(sni.ext_offset);
     }
+    info.record_headers = handshake.record_headers();
     Ok(info)
 }
 
@@ -503,7 +553,19 @@ impl<'a> Handshake<'a> {
         }
     }
 
-    /// Maps an offset inside the handshake message to the payload.
+    /// Payload offsets of the headers of the records after the first.
+    fn record_headers(&self) -> Vec<usize> {
+        match self {
+            Handshake::Single(_) => Vec::new(),
+            Handshake::Gathered { segments, .. } => {
+                segments.iter().skip(1).map(|s| s.payload_start - RECORD_HEADER_LEN).collect()
+            }
+        }
+    }
+
+    /// Maps the offset of a byte inside the handshake message to the
+    /// payload. Only the byte itself is mapped: a span starting there may
+    /// cross into the next record (see [`ClientHelloInfo::record_headers`]).
     fn payload_offset(&self, msg_offset: usize) -> usize {
         match self {
             Handshake::Single(_) => RECORD_HEADER_LEN + msg_offset,

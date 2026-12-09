@@ -90,12 +90,14 @@ pub(crate) fn apply_mods(fake: &mut [u8], mods: &[TlsMod], real: &[u8], seed: u6
                 rng.fill(&mut fake[l.session_id.clone()]);
             }
             TlsMod::RndSni => {
-                if let Ok(info) = tls::parse_client_hello(fake)
-                    && let Some(sni) = info.sni
-                {
-                    // Same length and dot positions, so no length field moves.
-                    for byte in &mut fake[sni.offset..sni.offset + sni.len] {
-                        if *byte != b'.' {
+                if let Ok(info) = tls::parse_client_hello(fake) {
+                    // Same length and dot positions, so no length field
+                    // moves. Byte by byte: a record header may sit inside
+                    // the name.
+                    for at in (0..).map_while(|i| info.sni_byte(i)) {
+                        if let Some(byte) = fake.get_mut(at)
+                            && *byte != b'.'
+                        {
                             *byte = b'a' + (rng.next_u64() % 26) as u8;
                         }
                     }

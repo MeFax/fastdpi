@@ -161,3 +161,38 @@ fn splitting_at_sld_markers() {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].payload().len(), 1);
 }
+
+/// The bytes of `payload[start..end]` without the TLS record headers in it.
+fn hello_bytes(payload: &[u8], headers: &[usize], start: usize, end: usize) -> String {
+    let bytes = (start..end).filter(|&i| !headers.iter().any(|&h| (h..h + 5).contains(&i))).map(|i| payload[i]);
+    String::from_utf8(bytes.collect()).unwrap()
+}
+
+/// A hello split into two TLS records anywhere inside the server name: the
+/// server name markers still cut the name where they would without the
+/// split, and never land inside the record header.
+#[test]
+fn sni_markers_across_a_record_boundary() {
+    for host in ["www.youtube.com", "discord.com", "api.example.com.tr"] {
+        let hello = tls::build_client_hello(&FakeClientHelloOptions { sni: host.into(), seed: 1, pad_to: Some(517) });
+        let offset = tls::parse_client_hello(&hello).unwrap().sni.unwrap().offset;
+        let sld = second_level_domain(host).unwrap();
+        for at in offset + 1..offset + host.len() {
+            let split = tls::split_record(&hello, at).unwrap();
+            let l7 = L7::Tls(tls::parse_client_hello(&split).unwrap());
+            let len = split.len();
+            let pos = |marker| resolve_pos(&Pos::marker(marker, 0), &l7, len).unwrap();
+            let headers = [at];
+            let between = |from, to| hello_bytes(&split, &headers, pos(from), pos(to));
+            assert_eq!(between(Marker::Sni, Marker::EndSni), host, "{host} at {at}");
+            assert_eq!(between(Marker::Sni, Marker::MidSni), &host[..host.len() / 2], "{host} at {at}");
+            assert_eq!(between(Marker::Sld, Marker::EndSld), &host[sld.clone()], "{host} at {at}");
+            let mid_sld = sld.start + sld.len() / 2;
+            assert_eq!(between(Marker::Sld, Marker::MidSld), &host[sld.start..mid_sld], "{host} at {at}");
+            for marker in [Marker::Sni, Marker::MidSni, Marker::EndSni, Marker::Sld, Marker::MidSld, Marker::EndSld] {
+                let p = pos(marker);
+                assert!(!(at + 1..at + 5).contains(&p), "{host} at {at}: {marker:?} at {p} is inside the header");
+            }
+        }
+    }
+}

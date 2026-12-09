@@ -450,12 +450,13 @@ pub fn resolve_pos(pos: &Pos, l7: &L7, payload_len: usize) -> Option<usize> {
 
 /// Payload offset a named marker points at, before its `+N`/`-N`.
 fn marker_offset(marker: Marker, l7: &L7) -> Option<usize> {
-    // (start, len) of the TLS server name or the HTTP Host value, and the
-    // name itself (lowercased, same bytes otherwise).
-    let (start, len, ext, name) = match l7 {
+    // Length of the TLS server name or the HTTP Host value, where the
+    // server_name extension or the Host line starts, and the name itself
+    // (lowercased, same bytes otherwise).
+    let (len, ext, name) = match l7 {
         L7::Tls(hello) => {
             let sni = hello.sni.as_ref()?;
-            (sni.offset, sni.len, Some(sni.ext_offset), Some(sni.host.as_str()))
+            (sni.len, Some(sni.ext_offset), Some(sni.host.as_str()))
         }
         L7::Http(request) => {
             if marker == Marker::Method {
@@ -464,21 +465,30 @@ fn marker_offset(marker: Marker, l7: &L7) -> Option<usize> {
             // The Host line plays the role the server_name extension plays
             // in TLS. The parsed name is the start of the raw value, which
             // may go on with ":port".
-            (request.host_value_offset?, request.host_value_len, request.host_line_offset, request.host.as_deref())
+            request.host_value_offset?;
+            (request.host_value_len, request.host_line_offset, request.host.as_deref())
         }
         _ => return None,
     };
+    // Payload position in front of byte `i` of the name. A ClientHello
+    // spread over several TLS records may have a record header inside the
+    // name, which the position has to step over.
+    let at = |i: usize| match l7 {
+        L7::Tls(hello) => hello.sni_pos(i),
+        L7::Http(request) => request.host_value_offset.map(|start| start + i),
+        _ => None,
+    };
     match marker {
-        Marker::Sni | Marker::Host => Some(start),
-        Marker::MidSni | Marker::MidHost => Some(start + len / 2),
-        Marker::EndSni | Marker::EndHost => Some(start + len),
+        Marker::Sni | Marker::Host => at(0),
+        Marker::MidSni | Marker::MidHost => at(len / 2),
+        Marker::EndSni | Marker::EndHost => at(len),
         Marker::SniExt => ext,
         Marker::Sld | Marker::MidSld | Marker::EndSld => {
             let sld = crate::strategy::second_level_domain(name?).filter(|sld| sld.end <= len)?;
-            Some(match marker {
-                Marker::Sld => start + sld.start,
-                Marker::MidSld => start + sld.start + sld.len() / 2,
-                _ => start + sld.end,
+            at(match marker {
+                Marker::Sld => sld.start,
+                Marker::MidSld => sld.start + sld.len() / 2,
+                _ => sld.end,
             })
         }
         Marker::Method | Marker::Abs => None,
