@@ -795,8 +795,8 @@ fn echo(session: u8) -> Signal {
     Signal::ServerHello { session_id: SessionId::new(&[session; 32]) }
 }
 
-fn fake(session: u8, ttl_only: Option<u8>) -> FakeHello {
-    FakeHello { session_id: SessionId::new(&[session; 32]).unwrap(), ttl_only }
+fn fake(session: u8, ttl: Option<u8>) -> FakeHello {
+    FakeHello { session_id: SessionId::new(&[session; 32]).unwrap(), ttl }
 }
 
 fn failure_reason(out: &[Outcome]) -> &str {
@@ -839,8 +839,8 @@ fn a_fake_answered_by_the_server_is_a_failure_and_lowers_the_ttl() {
     }
     assert!(policy.learned().iter().all(|e| e.host != "discord.com" || e.level == 0), "{:?}", policy.learned());
 
-    // A fake that other fooling should have stopped says nothing about the
-    // distance: it counts like any other failure and escalates.
+    // A fake that was not TTL-limited (an MD5-only fake, say) says nothing
+    // about the distance: it counts like any other failure and escalates.
     for i in 0..2u16 {
         let g = flow(10 + i, "203.0.113.5:443");
         policy.decide(&meta(g, 1, now), &tls_with_session("discord.com", 0xAB));

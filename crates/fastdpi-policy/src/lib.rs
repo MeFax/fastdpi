@@ -21,9 +21,10 @@
 //!   answer within the timeout; for plain HTTP, a 451 or a redirect that
 //!   looks like a block page (see `blockpage`); a ServerHello that answers
 //!   one of the *fakes* (it echoes the fake's session id, see
-//!   [`fastdpi_desync::Plan`]): the fake reached the server, and when only
-//!   its TTL should have stopped it, the hop estimate for that address is
-//!   lowered below that TTL ([`Policy::hops`]).
+//!   [`fastdpi_desync::Plan`]): the fake reached the server, and when its
+//!   TTL should have stopped it (with or without other fooling), the hop
+//!   estimate for that address is lowered below that TTL instead of
+//!   escalating ([`Policy::hops`]).
 //! * **Successes**: an HTTP response that is no block page; for TLS, the
 //!   ServerHello when `auto.success-bytes` is 0. Otherwise a desynced TLS
 //!   connection must also *receive* `success-bytes` from the server, or be
@@ -555,12 +556,17 @@ enum Evidence {
     /// auto-lists: a connection can also go quiet because the server had
     /// nothing more to say.
     Stall,
-    /// A fake fooled only by its TTL reached the server: the hop estimate
-    /// was too high, not the strategy wrong. Reported, and the server's
-    /// estimate is lowered, but it never escalates: escalating there moves
-    /// a host off a working strategy (in Turkey, onto badseq fakes the DPI
-    /// ignores). Once the estimate is below 3 hops the fakes carry badseq
-    /// too, so a fake that still gets through counts as [`Evidence::Strong`].
+    /// A TTL-limited fake (see [`FakeHello::ttl`]) reached the server: the
+    /// hop estimate was too high, not the strategy wrong. That holds when
+    /// it carried other fooling too: `fake(ttl=auto, fooling=md5sig)`
+    /// reaches a Windows server, which accepts MD5-signed segments, only
+    /// when its TTL got too far. Reported, and the server's estimate is
+    /// lowered, but it never escalates: escalating there moves a host off a
+    /// working strategy (in Turkey, onto badseq fakes the DPI ignores, or
+    /// from a TTL-limited MD5 fake to an MD5-only one, which every Windows
+    /// server takes). Once the estimate is below 3 hops no TTL is trusted
+    /// and the fakes are not TTL-limited any more, so a fake that still
+    /// gets through counts as [`Evidence::Strong`].
     Calibration,
 }
 
@@ -732,12 +738,13 @@ impl Policy {
                     match session_id.and_then(|echo| state.answered_fake(echo)) {
                         Some(fake) => {
                             reached = Some(fake);
-                            let reason = match fake.ttl_only {
+                            let reason = match fake.ttl {
                                 Some(ttl) => format!("fake reached the server (ttl {ttl})"),
                                 None => "fake reached the server".to_string(),
                             };
-                            let evidence =
-                                if fake.ttl_only.is_some() { Evidence::Calibration } else { Evidence::Strong };
+                            // A TTL-limited fake got too far: the TTL was
+                            // wrong, whatever other fooling it carried.
+                            let evidence = if fake.ttl.is_some() { Evidence::Calibration } else { Evidence::Strong };
                             Err((reason, evidence))
                         }
                         None if auto.success_bytes > 0 && !state.observing() => {
@@ -776,7 +783,7 @@ impl Policy {
         if let Some(fake) = reached {
             self.fakes_reached.fetch_add(1, Ordering::Relaxed);
             let host = snapshot.host.as_deref().map_or("?", rules::host_of);
-            match fake.ttl_only {
+            match fake.ttl {
                 Some(ttl) => {
                     let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
                     tracing::info!(

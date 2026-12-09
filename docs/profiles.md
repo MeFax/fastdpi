@@ -454,9 +454,9 @@ DPI lets the handshake through and freezes the connection after about
   path that names the block);
 - a ServerHello that answers one of the fakes instead of the real hello:
   the fake reached the server (`fake reached the server`, see
-  [strategies.md](strategies.md#session-ids)). When only the TTL should
-  have stopped it, the server's hop estimate is lowered instead of
-  escalating;
+  [strategies.md](strategies.md#session-ids)). When its TTL should have
+  stopped it, with or without other fooling such as `md5sig`, the server's
+  hop estimate is lowered instead of escalating;
 - with `success-bytes`: a connection that goes quiet for 15 seconds below
   it while still open (`stalled after N bytes`), or that is reset after the
   answer (`connection reset after N bytes`, with `reset-is-failure`).

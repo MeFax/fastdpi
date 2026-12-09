@@ -703,15 +703,34 @@ fn tls_fakes_get_a_fresh_session_id_and_are_reported() {
     let fake = session_id_of(parts[0].payload());
     assert_ne!(fake, real);
     assert_eq!(fake.len(), real.len(), "same shape as the real hello");
-    assert_eq!(fakes, [FakeHello { session_id: fake, ttl_only: Some(8) }]);
+    assert_eq!(fakes, [FakeHello { session_id: fake, ttl: Some(8) }]);
     assert_eq!(tls::parse_client_hello(parts[0].payload()).unwrap().sni.unwrap().host, "www.google.com");
 
-    // Fooling the server rejects anyway, or a TTL that is only a guess (it
-    // gets badseq as a backup): reported, but not as TTL-only.
-    for (strategy, hops) in [("fake(fooling=ttl|badsum) disorder(1)", Some(12)), ("fake disorder(1)", None)] {
-        let (_, fakes) = planned(strategy, &packet, &l7, hops);
+    // A safe TTL with other fooling on top is still TTL-limited: if the
+    // server answers it (a Windows server takes md5sig segments), the TTL
+    // got too far.
+    // (plan_packet directly: the MD5 option is random, so two plans differ.)
+    let fakes_of = |strategy: &str, hops| {
+        let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 99, ..DesyncContext::default() };
+        plan_packet(&strategy.parse().unwrap(), &packet, &l7, &ctx).fakes
+    };
+    for strategy in ["fake(fooling=ttl|badsum) disorder(1)", "fake(ttl=auto, fooling=md5sig) split(1)"] {
+        let fakes = fakes_of(strategy, Some(12));
         assert_eq!(fakes.len(), 1, "{strategy}");
-        assert_eq!(fakes[0].ttl_only, None, "{strategy}");
+        assert_eq!(fakes[0].ttl, Some(8), "{strategy}");
+    }
+    // No TTL, a TTL that is only a guess (it gets badseq as a backup), or a
+    // server too close to trust one: reported, but not as TTL-limited.
+    for (strategy, hops) in [
+        ("fake(fooling=md5sig) split(1)", Some(12)),
+        ("fake(fooling=badseq) disorder(1)", Some(12)),
+        ("fake disorder(1)", None),
+        ("fake(ttl=auto, fooling=md5sig) split(1)", None),
+        ("fake(ttl=auto, fooling=md5sig) split(1)", Some(2)),
+    ] {
+        let fakes = fakes_of(strategy, hops);
+        assert_eq!(fakes.len(), 1, "{strategy} {hops:?}");
+        assert_eq!(fakes[0].ttl, None, "{strategy} {hops:?}");
     }
 
     // Two fake actions: two fresh ids; repeats of one fake share its id.
@@ -731,7 +750,7 @@ fn tls_fakes_get_a_fresh_session_id_and_are_reported() {
             stream[at..at + bytes.len()].copy_from_slice(&bytes);
             stream
         });
-    assert_eq!(fakes, [FakeHello { session_id: tls::SessionId::new(&stream[44..76]).unwrap(), ttl_only: Some(8) }]);
+    assert_eq!(fakes, [FakeHello { session_id: tls::SessionId::new(&stream[44..76]).unwrap(), ttl: Some(8) }]);
 
     // A different seed, a different id: fakes differ across connections.
     let ctx = DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 100, ..DesyncContext::default() };

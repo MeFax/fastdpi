@@ -333,14 +333,20 @@ echoes a fake's ID shows that the fake reached the server and was taken
 for the real hello. Then:
 
 - the connection is reported as a failure, `fake reached the server`
-  (with `(ttl N)` when the TTL was all that should have stopped it);
-- if the TTL was all that should have stopped it (no `badseq`, `badsum`
-  or other fooling the server rejects on any path), the engine lowers its
-  hop estimate for that address below that TTL, so later automatic TTLs
-  to it are smaller. That is a measuring error, not a failing strategy, so
-  auto mode does not escalate the host for it. Below 3 hops no TTL is
-  trusted and the fakes carry `badseq`;
-- a fake with other fooling that still got through counts towards
+  (with `(ttl N)` when the fake was *TTL-limited*: sent with a TTL that
+  the measured hop count says expires before the server);
+- if the fake was TTL-limited, with or without other fooling, the engine
+  lowers its hop estimate for that address below that TTL, so later
+  automatic TTLs to it are smaller. That is a measuring error, not a
+  failing strategy, so auto mode does not escalate the host for it. This
+  includes `fake(ttl=auto, fooling=md5sig)`: a Windows server accepts the
+  MD5 option, so the fake reaches it only when its TTL got too far, and
+  escalating would move the host onto fakes that only `md5sig` protects,
+  which break every such server. Below 3 hops no TTL is trusted, so the
+  fakes are no longer TTL-limited (they carry `badseq`, or only their
+  other fooling);
+- a fake that was not TTL-limited (no `ttl`, a hop count that is only a
+  guess, or a server too close) and still got through counts towards
   escalation like any other failure;
 - `fastdpi status` counts it in the `fakes` row as `reached the server`.
 

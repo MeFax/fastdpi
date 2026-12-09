@@ -305,7 +305,7 @@ fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
         let plan = fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx);
         let Verdict::Replace(packets) = &plan.verdict else { panic!("desynced") };
         assert_eq!(plan.fakes.len(), 1, "{strategy}");
-        assert_eq!(plan.fakes[0].ttl_only, Some(10), "{strategy}");
+        assert_eq!(plan.fakes[0].ttl, Some(10), "{strategy}");
         policy.note_fakes(&p.flow, &plan.fakes);
 
         // The fake got through: the server answers it, not the real hello
@@ -325,7 +325,7 @@ fn a_fake_the_server_answers_is_recognised_by_its_session_id() {
     let p = packet(TCP, 50110, &remote.to_string(), TLS_CHROME_DISCORD);
     let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote).seq(1).payload(TLS_CHROME_DISCORD).build();
     let strategy: fastdpi_desync::Strategy = Profile::default().tls.strategy.parse().unwrap();
-    assert_eq!(fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx).fakes[0].ttl_only, Some(5));
+    assert_eq!(fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx).fakes[0].ttl, Some(5));
 }
 
 #[test]
@@ -342,4 +342,58 @@ fn the_real_hello_answered_counts_once_enough_data_arrived() {
     let enough = Profile::default().auto.success_bytes;
     let out = policy.on_signal(&p.flow, Signal::Data { seq: base + enough, len: 1, fin: false }, now);
     assert_eq!(out[0].kind, OutcomeKind::Success);
+}
+
+#[test]
+fn a_ttl_limited_md5_fake_that_reaches_the_server_only_lowers_its_ttl() {
+    // `universal` starts every site on a fake with a low TTL and an MD5
+    // signature. A Windows server takes MD5-signed segments, so when the TTL
+    // gets too far (the way there is shorter than the way back) it answers
+    // the fake. The estimate was too high, not the strategy wrong: the host
+    // must stay on that level rather than escalate onto the MD5-only fake,
+    // which breaks every such server (field test, December 2026).
+    let paths = Paths::with_root(std::env::temp_dir().join("fastdpi-policy-captures-unused"));
+    let universal = fastdpi_config::ProfileStore::new(paths).load("universal").unwrap();
+    let first = displayed(&universal.tls.strategy);
+    let policy = policy(universal);
+    let server = tls_server();
+    let now = Instant::now();
+    let remote = SocketAddr::from(([128, 116, 13, 9], 443));
+    policy.record_synack_ttl(remote.ip(), 128 - 17);
+
+    // More answered fakes than `fail-threshold`, each with a lower TTL.
+    for (i, (ttl, hops)) in [(10u8, 9u8), (5, 4), (2, 1)].into_iter().enumerate() {
+        let p = packet(TCP, 50200 + i as u16, &remote.to_string(), TLS_CHROME_DISCORD);
+        let d = decide(&policy, &p, now + Duration::from_secs(10 * i as u64));
+        assert_eq!(strategy(&d), first, "still level 0");
+        let Decision::Desync { strategy, .. } = d else { unreachable!() };
+        let real = TcpPacketBuilder::new(p.flow.local, p.flow.remote)
+            .seq(1000)
+            .ack(1)
+            .ttl(128)
+            .payload(TLS_CHROME_DISCORD)
+            .build();
+        let ctx = DesyncContext {
+            hops: policy.hops(remote.ip()),
+            fallback_ttl: 5,
+            seed: i as u64,
+            ..DesyncContext::default()
+        };
+        let plan = fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx);
+        let Verdict::Replace(packets) = &plan.verdict else { panic!("desynced") };
+        assert_eq!(plan.fakes.len(), 1);
+        assert_eq!(plan.fakes[0].ttl, Some(ttl), "TTL-limited, md5sig or not");
+        policy.note_fakes(&p.flow, &plan.fakes);
+
+        let fake = packets.iter().find(|q| q.info().ttl == ttl).expect("the fake");
+        let (echo, _) = answer(&server, fake.payload());
+        let out = policy.on_signal(&p.flow, echo, now + Duration::from_secs(10 * i as u64));
+        assert_eq!(out.len(), 1, "a failure, no escalation: {out:?}");
+        assert!(
+            matches!(&out[0].kind, OutcomeKind::Failure { reason } if *reason == format!("fake reached the server (ttl {ttl})")),
+            "{out:?}"
+        );
+        assert_eq!(policy.hops(remote.ip()), Some(hops));
+    }
+    assert!(policy.learned().iter().all(|e| e.level == 0), "{:?}", policy.learned());
 }

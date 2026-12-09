@@ -61,10 +61,14 @@ pub struct Plan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FakeHello {
     pub session_id: SessionId,
-    /// The TTL the fake was sent with, when that TTL was all that should
-    /// keep it from the server (no fooling the server rejects on any path).
-    /// If the server answers such a fake, the hop estimate was too high.
-    pub ttl_only: Option<u8>,
+    /// The TTL the fake was sent with, when a measured hop count says that
+    /// TTL expires before the server: the fake is *TTL-limited*, whatever
+    /// other fooling (`md5sig`, `badsum`, ...) it carries as well. If the
+    /// server answers such a fake, the TTL got further than it should have,
+    /// so the hop estimate was too high. None for fakes without a TTL that
+    /// is known to stop short (no `ttl` fooling, an unknown hop count, or a
+    /// server too close to trust one).
+    pub ttl: Option<u8>,
 }
 
 /// Host used by `payload=auto` fakes.
@@ -133,9 +137,9 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
             let bytes = fake_payload(opts, &l7, payload, action_seed(ctx.seed, index));
             // A fake that cannot be built (it would exceed 64 KiB) is skipped.
             if let Ok(fake) = real.try_with_payload(&bytes)
-                && let Some(ttl_only) = push_fakes(&mut out, fake, opts, ctx)
+                && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx)
             {
-                note_fake_hello(&mut fakes, &l7, &bytes, ttl_only);
+                note_fake_hello(&mut fakes, &l7, &bytes, ttl);
             }
         }
     }
@@ -178,8 +182,8 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         order.reverse();
     }
     let mut first_real = 0;
-    // TTL-only state of the segment fakes that were sent (all are fooled
-    // alike), for the report.
+    // TTL limit of the segment fakes that were sent (all are fooled alike),
+    // for the report.
     let mut stream_sent = None;
     // (index in `out`, payload offset) of each real segment, in stream order
     // once sorted.
@@ -188,9 +192,9 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         let (start, end, segment) = &segments[i];
         if let (Some(opts), Some(stream)) = (faked, &fake_stream)
             && let Ok(fake) = segment.try_with_payload(&slice_padded(stream, *start, *end))
-            && let Some(ttl_only) = push_fakes(&mut out, fake, opts, ctx)
+            && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx)
         {
-            stream_sent = Some(ttl_only);
+            stream_sent = Some(ttl);
         }
         if i == 0 {
             first_real = out.len();
@@ -221,8 +225,8 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         }
     }
 
-    if let (Some(ttl_only), Some(stream)) = (stream_sent, &fake_stream) {
-        note_fake_hello(&mut fakes, &l7, stream, ttl_only);
+    if let (Some(ttl), Some(stream)) = (stream_sent, &fake_stream) {
+        note_fake_hello(&mut fakes, &l7, stream, ttl);
     }
 
     if out.len() == 1 && out[0] == *packet {
@@ -235,14 +239,14 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
 /// Records the session id of a fake TLS hello that was sent. Fakes the
 /// server's echo cannot tell from the real hello (no session id, or the
 /// real one copied by `tlsmod=dupsid`) are left out.
-fn note_fake_hello(fakes: &mut Vec<FakeHello>, l7: &L7, bytes: &[u8], ttl_only: Option<u8>) {
+fn note_fake_hello(fakes: &mut Vec<FakeHello>, l7: &L7, bytes: &[u8], ttl: Option<u8>) {
     let L7::Tls(real) = l7 else { return };
     let Some(session_id) = tls::parse_client_hello(bytes).ok().and_then(|h| h.session_id) else { return };
     if !session_id.is_empty()
         && real.session_id != Some(session_id)
         && !fakes.iter().any(|f| f.session_id == session_id)
     {
-        fakes.push(FakeHello { session_id, ttl_only });
+        fakes.push(FakeHello { session_id, ttl });
     }
 }
 
@@ -340,12 +344,12 @@ fn seq_overlap(segment: &Packet, n: usize, decoy: &[u8]) -> Option<Packet> {
 }
 
 /// Fools `fake` according to `opts` and appends `repeat` copies. Returns
-/// None when the fake is not sent, otherwise its TTL when that TTL is all
-/// that keeps it from the server.
+/// None when the fake is not sent, otherwise its TTL when it is
+/// TTL-limited (see [`FakeHello::ttl`]).
 fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Option<u8>> {
-    let (fooled, ttl_only) = fool(fake, opts, ctx)?;
+    let (fooled, ttl) = fool(fake, opts, ctx)?;
     out.extend(std::iter::repeat_n(fooled, usize::from(opts.repeat.max(1))));
-    Some(ttl_only)
+    Some(ttl)
 }
 
 /// Applies every fooling method that fits the transport.
@@ -357,8 +361,8 @@ fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &Desync
 /// a backup; if nothing works the fake is not sent, because the server
 /// would accept it as stream data.
 ///
-/// Returns the fooled fake and, when a safe TTL is all that keeps it from
-/// the server, that TTL.
+/// Returns the fooled fake and, when a safe TTL should keep it from the
+/// server (with or without other fooling), that TTL.
 fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packet, Option<u8>)> {
     let mut ttl_safe = false;
     let mut needs_backup = false;
@@ -418,8 +422,11 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packe
         fake.corrupt_transport_checksum();
         rejected = true;
     }
-    let ttl_only = (ttl_safe && !rejected).then(|| fake.info().ttl);
-    (rejected || ttl_safe).then_some((fake, ttl_only))
+    // TTL-limited even with other fooling: a fake that reaches the server
+    // anyway shows the TTL was too high, whatever else should have stopped
+    // it (a Windows server accepts md5sig segments, for one).
+    let ttl = ttl_safe.then(|| fake.info().ttl);
+    (rejected || ttl_safe).then_some((fake, ttl))
 }
 
 /// Distinct, deterministic seed per action so two fakes in one strategy do
