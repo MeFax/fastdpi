@@ -908,8 +908,14 @@ fn confirming_policy(bytes: u32) -> Policy {
     policy_with(p)
 }
 
+/// A segment from the middle of a server write (no PSH).
 fn data(seq: u32, len: u32) -> Signal {
-    Signal::Data { seq, len, fin: false }
+    Signal::Data { seq, len, fin: false, push: false }
+}
+
+/// A segment that ends a server write (PSH).
+fn write_end(seq: u32, len: u32) -> Signal {
+    Signal::Data { seq, len, fin: false, push: true }
 }
 
 #[test]
@@ -970,6 +976,77 @@ fn a_connection_that_freezes_after_the_handshake_is_a_failure() {
 }
 
 #[test]
+fn an_idle_connection_is_not_a_stall() {
+    // An HTTP/2 or WebSocket connection with a small answer (an avatar,
+    // telemetry) that the browser keeps open: the server finished its last
+    // write and owes the client nothing. It used to fail as "stalled" after
+    // 15 seconds, and two of them escalated a host that works.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let stall = policy.options.stall_timeout;
+    for port in [1u16, 2, 3] {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, now);
+        // The server's flight, ending its write.
+        policy.on_signal(&f, data(0, 1400), now);
+        assert!(policy.on_signal(&f, write_end(1400, 2000), now).is_empty());
+        if port >= 2 {
+            // The client finishes its handshake and asks; the answer ends a
+            // write too.
+            policy.on_signal(&f, Signal::ClientData, now + SECOND);
+            policy.on_signal(&f, data(3400, 1400), now + SECOND);
+            policy.on_signal(&f, write_end(4800, 600), now + SECOND);
+        }
+        if port == 3 {
+            // Later client data that needs no answer (a cancelled request).
+            policy.on_signal(&f, Signal::ClientData, now + 2 * SECOND);
+        }
+    }
+    for t in [now + stall + 2 * SECOND, now + policy.options.confirm_timeout] {
+        let out = policy.tick(t);
+        assert!(out.is_empty(), "{out:?}");
+    }
+    assert_eq!((policy.stats().stalls, policy.stats().failures), (0, 0));
+    // Let go after the confirm timeout: no verdict either way.
+    assert!(policy.on_signal(&flow(2, "203.0.113.5:443"), data(40_000, 1400), now + 50 * SECOND).is_empty());
+    assert_eq!(policy.stats().successes, 0);
+}
+
+#[test]
+fn a_connection_stuck_mid_write_or_unanswered_stalls() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let stall = policy.options.stall_timeout;
+    let answered = |port: u16| {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, now);
+        policy.on_signal(&f, write_end(0, 3400), now);
+        f
+    };
+    // The server's stream stopped in the middle of a write: the rest is held
+    // up, as by a DPI that freezes the connection after ~16 KB.
+    let f = answered(1);
+    policy.on_signal(&f, Signal::ClientData, now);
+    policy.on_signal(&f, data(3400, 1400), now);
+    // A segment that ends a write, seen late, does not hide where it stopped.
+    policy.on_signal(&f, write_end(0, 3400), now + SECOND);
+    let out = policy.tick(now + stall);
+    assert_eq!(failure_reason(&out), "stalled after 4800 bytes");
+
+    // The client's first data after the answer (the end of its handshake,
+    // its request) got nothing back.
+    let g = answered(2);
+    policy.on_signal(&g, Signal::ClientData, now + 2 * SECOND);
+    assert!(policy.tick(now + stall + SECOND).is_empty(), "the stall counts from the client's data");
+    let out = policy.tick(now + 2 * SECOND + stall);
+    assert_eq!(failure_reason(&out), "stalled after 3400 bytes");
+    assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
+    assert_eq!(policy.stats().stalls, 2);
+}
+
+#[test]
 fn closed_reset_and_slow_connections() {
     let policy = confirming_policy(32_768);
     let now = Instant::now();
@@ -982,7 +1059,7 @@ fn closed_reset_and_slow_connections() {
     };
     // The server closed after a short answer: it said all it had to say.
     let f = answered(1);
-    let out = policy.on_signal(&f, Signal::Data { seq: 3000, len: 0, fin: true }, now);
+    let out = policy.on_signal(&f, Signal::Data { seq: 3000, len: 0, fin: true, push: false }, now);
     assert_eq!(out[0].kind, OutcomeKind::Success);
     // The client let go (an unused preconnect): no verdict.
     let f = answered(2);

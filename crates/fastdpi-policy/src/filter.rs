@@ -82,7 +82,8 @@
 //!     or (<http ports on tcp.SrcPort> and tcp.PayloadLength > 8 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54)
 //!     or (<tls ports on tcp.SrcPort> and (tcp.Fin or (tcp.PayloadLength > 0
 //!         and (tcp.Psh or random8 < 16))))))                       -- auto.success-bytes
-//!   or (outbound and <tls ports on tcp.DstPort> and (tcp.Fin or tcp.Rst)))  -- auto.success-bytes
+//!   or (outbound and <tls ports on tcp.DstPort> and (tcp.Fin or tcp.Rst
+//!       or (tcp.PayloadLength > 0 and tcp.Psh))))                  -- auto.success-bytes
 //! ```
 //!
 //! **Progress** (`auto.success-bytes` > 0). A desynced TLS connection counts
@@ -96,7 +97,9 @@
 //! (`random8` hashes the headers and a timestamp, so it differs per packet).
 //! A bulk transfer is copied at about one packet in sixteen, plus one per
 //! server write. The client's FIN or RST tells that it let the connection
-//! go.
+//! go, and the segments that end its writes that it asked for something:
+//! a connection whose server finished its last write and owes the client
+//! nothing is idle, not stalled (an upload is copied once per write).
 //!
 //! `socket` (SOCKET layer, SNIFF|RECV_ONLY), only when
 //! [`crate::CompiledProfile::needs_process_info`]:
@@ -309,7 +312,10 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>, progress: bool) -
                 src(t)
             ));
             parts.push(format!("(inbound and {ports} and ({}))", signals.join(" or ")));
-            parts.push(format!("(outbound and {} and (tcp.Fin or tcp.Rst))", t.filter_expr("tcp.DstPort")));
+            parts.push(format!(
+                "(outbound and {} and (tcp.Fin or tcp.Rst or (tcp.PayloadLength > 0 and tcp.Psh)))",
+                t.filter_expr("tcp.DstPort")
+            ));
         }
         None => parts.push(format!("(inbound and {ports} and ({}))", signals.join(" or "))),
     }
@@ -427,7 +433,12 @@ mod tests {
             ),
             "{sniff}"
         );
-        assert!(sniff.contains("(outbound and (tcp.DstPort == 443) and (tcp.Fin or tcp.Rst))"), "{sniff}");
+        assert!(
+            sniff.contains(
+                "(outbound and (tcp.DstPort == 443) and (tcp.Fin or tcp.Rst or (tcp.PayloadLength > 0 and tcp.Psh)))"
+            ),
+            "{sniff}"
+        );
         assert!(balanced(&sniff));
 
         let off = filters(|p| p.auto.success_bytes = 0).sniff.unwrap();

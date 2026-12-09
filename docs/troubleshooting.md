@@ -221,8 +221,8 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
   `dns.exclude-*`; see [profiles.md](profiles.md#dns)).
 - `reassembly`, once it happens: first flights put together from several
   packets, and those whose rest `timed out` and went out unchanged.
-- `auto`: successes, failures, `stalls` (desynced TLS connections that went
-  quiet below `auto.success-bytes`), escalations and de-escalations.
+- `auto`: successes, failures, `stalls` (desynced TLS connections stuck
+  below `auto.success-bytes`), escalations and de-escalations.
 - `learned`: learned hosts, `unlisted` hosts, tracked flows; then errors
   (when non-zero), plugins and the WinDivert DLL in use. The `plugins` row
   adds, once they happen, first flights judged without the plugins because
@@ -305,13 +305,16 @@ that answers a fake (`fake reached the server`), or for plain HTTP a 451 or
 block-page redirect. A success resets the failure count.
 
 A desynced TLS connection only succeeds once `auto.success-bytes` (32768
-bytes) came back from the server, or the server closed it. One that goes
-quiet for 15 seconds below that while still open fails as `stalled after
+bytes) came back from the server, or the server closed it. One that is
+stuck for 15 seconds below that while still open fails as `stalled after
 N bytes`, which catches DPI that lets the handshake through and freezes
-the connection after about 16 KB. If a site works but its hosts keep
-escalating on stalls (a server that keeps a quiet connection open after a
-short answer, say), lower `success-bytes` or set it to 0 to count the
-ServerHello alone. Details in [profiles.md](profiles.md#auto).
+the connection after about 16 KB: stuck means the server's data stopped
+in the middle of a write, or the client's first data after the answer got
+nothing back. A connection that is only idle (the server finished writing
+and the browser keeps it open for later) is not a stall. If a site works
+but its hosts keep escalating on stalls, lower `success-bytes` or set it
+to 0 to count the ServerHello alone. Details in
+[profiles.md](profiles.md#auto).
 
 - **Escalated**: `auto.fail-threshold` (2) failures within `auto.window`
   (120 s) move the host one level up. Only connections started at the

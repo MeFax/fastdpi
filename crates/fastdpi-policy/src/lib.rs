@@ -29,12 +29,17 @@
 //!   ServerHello when `auto.success-bytes` is 0. Otherwise a desynced TLS
 //!   connection must also *receive* `success-bytes` from the server, or be
 //!   closed by it, because some DPI lets the handshake through and freezes
-//!   the connection after ~16 KB. One that goes quiet for
-//!   [`PolicyOptions::stall_timeout`] below that is a failure ("stalled");
-//!   one the client closes, or that is still receiving after
-//!   [`PolicyOptions::confirm_timeout`], says nothing either way. The engine
+//!   the connection after ~16 KB. One that is stuck below that for
+//!   [`PolicyOptions::stall_timeout`] is a failure ("stalled"): the
+//!   server's stream stopped in the middle of a write, or the client's
+//!   first data after the answer got nothing back. One that is merely idle
+//!   (the server finished its last write and owes the client nothing, like
+//!   an HTTP/2 connection kept open after a small answer), one the client
+//!   closes, and one still receiving after
+//!   [`PolicyOptions::confirm_timeout`] say nothing either way. The engine
 //!   feeds the server's progress with [`Signal::Data`] from a sampled
-//!   kernel filter (see [`filter`]).
+//!   kernel filter and the client's writes with [`Signal::ClientData`]
+//!   (see [`filter`]).
 //!
 //! After `auto.fail-threshold` failures within `auto.window` the host moves
 //! one level up the chain. Only *fresh* failures count: those of
@@ -316,10 +321,14 @@ pub enum Signal {
     /// HTTP response head received (status, Location).
     HttpResponse { status: u16, location: Option<String> },
     /// A segment of the server's stream: `len` payload bytes at sequence
-    /// number `seq`, with FIN when the server closed its side. Send it for
-    /// the answer itself too (right after its `ServerHello`), so progress is
-    /// counted from there.
-    Data { seq: u32, len: u32, fin: bool },
+    /// number `seq`, with FIN when the server closed its side and `push`
+    /// when it ended a write of the server (PSH). Send it for the answer
+    /// itself too (right after its `ServerHello`), so progress is counted
+    /// from there.
+    Data { seq: u32, len: u32, fin: bool, push: bool },
+    /// The client sent data on the connection (a segment that ended one of
+    /// its writes), after the first flight.
+    ClientData,
     /// The client closed or reset the connection.
     ClientClosed,
     /// Flow closed / forgotten.
@@ -379,7 +388,7 @@ pub struct PolicyStats {
     /// Fakes the server answered (they echoed in its ServerHello).
     #[serde(default)]
     pub fakes_reached: u64,
-    /// Desynced TLS connections that went quiet below `auto.success-bytes`.
+    /// Desynced TLS connections stuck below `auto.success-bytes`.
     #[serde(default)]
     pub stalls: u64,
 }
@@ -394,7 +403,10 @@ pub struct PolicyOptions {
     /// Max tracked flows (oldest evicted).
     pub max_flows: usize,
     /// A connection that got an answer but not yet `auto.success-bytes`,
-    /// and whose server sent nothing more for this long, has stalled.
+    /// and that has been stuck for this long, has stalled: the server's
+    /// stream stopped in the middle of a write, or the client's first data
+    /// after the answer got nothing back. A merely idle one (the server
+    /// finished its last write) has not.
     pub stall_timeout: Duration,
     /// Such a connection that keeps receiving but stays below
     /// `auto.success-bytes` this long after the answer is let go without a
@@ -551,10 +563,11 @@ enum Evidence {
     /// the server's (or a shortener's) business far more often than the
     /// censor's.
     Redirect,
-    /// A desynced connection that stopped (or was reset) after the answer
-    /// but before `auto.success-bytes`. Counts towards escalating, never
-    /// auto-lists: a connection can also go quiet because the server had
-    /// nothing more to say.
+    /// A desynced connection that got stuck (or was reset) after the answer
+    /// but before `auto.success-bytes` (see [`flows::Confirm::stall_clock`]).
+    /// Counts towards escalating, never auto-lists: it is read from a
+    /// sample of the server's packets, weaker evidence than no answer at
+    /// all.
     Stall,
     /// A TTL-limited fake (see [`FakeHello::ttl`]) reached the server: the
     /// hop estimate was too high, not the strategy wrong. That holds when
@@ -715,8 +728,12 @@ impl Policy {
         let verdict: Result<(), (String, Evidence)> = if let Some(confirm) = state.confirm.as_mut() {
             // Answered; waiting for enough data to call it a success.
             match signal {
-                Signal::Data { seq, len, fin } => {
-                    confirm.advance(seq, len, now);
+                Signal::ClientData => {
+                    confirm.client_data(now);
+                    return Vec::new();
+                }
+                Signal::Data { seq, len, fin, push } => {
+                    confirm.advance(seq, len, push, now);
                     // A FIN means the server said everything it had to say.
                     if !fin && confirm.progress < auto.success_bytes {
                         return Vec::new();
@@ -845,7 +862,7 @@ impl Policy {
                 None if since(state.hello_at) >= self.options.handshake_timeout => {
                     Some(("no answer (timeout)".to_string(), Evidence::Strong))
                 }
-                Some(c) if since(c.progress_at) >= self.options.stall_timeout => {
+                Some(c) if c.stall_clock().is_some_and(|at| since(at) >= self.options.stall_timeout) => {
                     Some((format!("stalled after {} bytes", c.progress), Evidence::Stall))
                 }
                 Some(c) if since(c.since) >= self.options.confirm_timeout => {

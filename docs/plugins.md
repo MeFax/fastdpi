@@ -313,7 +313,8 @@ fastdpi's outcome tracking:
 - **Failure:** a reset (with `auto.reset-is-failure`), a retransmitted first flight
   (with `auto.retransmit-is-failure`), no answer within 5 seconds, an HTTP block
   page, a ServerHello that answers a fake, or a desynced TLS connection that
-  stalls below `auto.success-bytes`.
+  is stuck below `auto.success-bytes` (its server stopped in the middle of a
+  write, or never answered the client's first data after the handshake).
 
 See [profiles.md](profiles.md#auto) for the details. A connection that ends without
 either, such as one the client closes first, is not reported.

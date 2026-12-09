@@ -68,7 +68,10 @@ pub(crate) const MAX_FAKES: usize = 8;
 ///
 /// Only some segments are seen (the kernel filter samples them), so
 /// progress is measured in sequence space: any segment tells how far the
-/// stream reached, whichever came before it.
+/// stream reached, whichever came before it. Every segment that ends a
+/// server write (PSH) is seen, though, and so is every client write after
+/// the answer: together they tell a connection that is merely idle from
+/// one that stalled (see [`Confirm::stall_clock`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Confirm {
     /// Sequence number of the answer's first byte, once a segment was seen.
@@ -79,16 +82,23 @@ pub(crate) struct Confirm {
     pub since: Instant,
     /// When `progress` last grew.
     pub progress_at: Instant,
+    /// The segment that took the stream to `progress` ended a write of the
+    /// server (it had PSH): the server said what it had to say for now.
+    write_end: bool,
+    /// The client's first data after the answer (the rest of its handshake,
+    /// usually with its first request): when, and `progress` at that time.
+    asked: Option<(Instant, u32)>,
 }
 
 impl Confirm {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { base: None, progress: 0, since: now, progress_at: now }
+        Self { base: None, progress: 0, since: now, progress_at: now, write_end: false, asked: None }
     }
 
-    /// A segment of the server's stream: `len` bytes at `seq`. The first one
-    /// seen (the answer itself) sets the base.
-    pub(crate) fn advance(&mut self, seq: u32, len: u32, now: Instant) {
+    /// A segment of the server's stream: `len` bytes at `seq`, `push` when it
+    /// ended a write (PSH). The first one seen (the answer itself) sets the
+    /// base.
+    pub(crate) fn advance(&mut self, seq: u32, len: u32, push: bool, now: Instant) {
         let base = *self.base.get_or_insert(seq);
         let end = seq.wrapping_add(len).wrapping_sub(base);
         // Behind the base (wrapped around) or implausibly far ahead: a
@@ -96,6 +106,43 @@ impl Confirm {
         if end > self.progress && end < 1 << 30 {
             self.progress = end;
             self.progress_at = now;
+            self.write_end = push;
+        } else if end == self.progress && push && len > 0 {
+            // The segment that ends there, seen again (or after a sample of
+            // itself): it ended a write.
+            self.write_end = true;
+        }
+    }
+
+    /// The client sent data after the answer. Only the first time counts:
+    /// a healthy server always answers that (TLS 1.2 with its Finished,
+    /// TLS 1.3 servers with session tickets or the response), while later
+    /// client data may need no answer at all (a cancelled request, an
+    /// upstream-only message).
+    pub(crate) fn client_data(&mut self, now: Instant) {
+        if self.asked.is_none() {
+            self.asked = Some((now, self.progress));
+        }
+    }
+
+    /// The server sent nothing since the client's first data after the
+    /// answer.
+    pub(crate) fn waiting(&self) -> bool {
+        self.asked.is_some_and(|(_, progress)| self.progress == progress)
+    }
+
+    /// Since when the connection has been stuck, None while it is merely
+    /// idle. It is stuck when the server's stream stopped in the middle of
+    /// a write (the last segment seen did not end one: the rest is held
+    /// up), or when the client's first data after the answer got nothing
+    /// back. It is idle when the server finished a write and owes the
+    /// client nothing: an HTTP/2 or WebSocket connection with a small
+    /// answer, kept open for later.
+    pub(crate) fn stall_clock(&self) -> Option<Instant> {
+        match self.asked {
+            _ if !self.write_end => Some(self.progress_at),
+            Some((at, _)) if self.waiting() => Some(at),
+            _ => None,
         }
     }
 }

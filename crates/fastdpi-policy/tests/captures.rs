@@ -338,9 +338,13 @@ fn the_real_hello_answered_counts_once_enough_data_arrived() {
     let (echo, first) = answer(&server, TLS_CHROME_DISCORD);
     assert!(policy.on_signal(&p.flow, echo, now).is_empty(), "the ServerHello alone is not enough");
     let base = 7_000_000u32;
-    assert!(policy.on_signal(&p.flow, Signal::Data { seq: base, len: first as u32, fin: false }, now).is_empty());
+    assert!(
+        policy
+            .on_signal(&p.flow, Signal::Data { seq: base, len: first as u32, fin: false, push: true }, now)
+            .is_empty()
+    );
     let enough = Profile::default().auto.success_bytes;
-    let out = policy.on_signal(&p.flow, Signal::Data { seq: base + enough, len: 1, fin: false }, now);
+    let out = policy.on_signal(&p.flow, Signal::Data { seq: base + enough, len: 1, fin: false, push: false }, now);
     assert_eq!(out[0].kind, OutcomeKind::Success);
 }
 

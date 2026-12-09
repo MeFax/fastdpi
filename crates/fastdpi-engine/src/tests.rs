@@ -1746,6 +1746,37 @@ fn success_waits_for_the_servers_data() {
 }
 
 #[test]
+fn client_writes_tell_an_idle_connection_from_a_stalled_one() {
+    let pipeline = pipeline_with(profile(), None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let real = session_of(original.payload());
+    let later = now + pipeline.policy.options().stall_timeout + Duration::from_secs(1);
+    for (port, asks) in [(50010u16, false), (50011, true)] {
+        let mut conn = original.clone();
+        conn.set_src(SocketAddr::new(addr(CLIENT).ip(), port)).unwrap();
+        let _ = run(&pipeline, &conn, now);
+        // The server's flight ends a write: nothing is held up.
+        let answer = from_server(&conn, 1, TcpFlags::ACK | TcpFlags::PSH, &server_hello_echoing(&real));
+        pipeline.on_sniffed(answer.as_bytes(), false, now);
+        if asks {
+            // The client finishes its handshake and asks; no answer comes.
+            let ask = TcpPacketBuilder::new(conn.src(), conn.dst())
+                .seq(conn.tcp().unwrap().seq + conn.payload().len() as u32)
+                .flags(TcpFlags(TcpFlags::ACK | TcpFlags::PSH))
+                .payload(vec![0x17; 80])
+                .build();
+            pipeline.on_sniffed(ask.as_bytes(), true, now);
+        }
+    }
+    pipeline.report(pipeline.policy.tick(later));
+    let failures = events_of(&events, EventKind::Failure);
+    assert_eq!(failures.len(), 1, "only the connection that asked and got nothing: {failures:?}");
+    assert!(failures[0].detail.starts_with("stalled after"), "{failures:?}");
+}
+
+#[test]
 fn socket_events_fill_the_owner_table() {
     let pipeline = pipeline_with(profile(), None);
     let now = Instant::now();

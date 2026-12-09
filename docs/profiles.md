@@ -457,16 +457,27 @@ DPI lets the handshake through and freezes the connection after about
   [strategies.md](strategies.md#session-ids)). When its TTL should have
   stopped it, with or without other fooling such as `md5sig`, the server's
   hop estimate is lowered instead of escalating;
-- with `success-bytes`: a connection that goes quiet for 15 seconds below
-  it while still open (`stalled after N bytes`), or that is reset after the
-  answer (`connection reset after N bytes`, with `reset-is-failure`).
+- with `success-bytes`: a connection that is stuck below it for 15 seconds
+  while still open (`stalled after N bytes`), or that is reset after the
+  answer (`connection reset after N bytes`, with `reset-is-failure`). It
+  is stuck when the server's data stopped in the middle of a write (the
+  rest is held up, as by a DPI that freezes the connection), or when the
+  client's first data after the answer (the end of its handshake, its
+  first request) got nothing back.
 
-A connection the client closes before `success-bytes` came back (an
-unused connection a browser opened in advance, for example), or that is
-still receiving 45 seconds after the answer, counts neither way. The
-engine follows the server's progress from the sequence numbers of a sample
-of its packets: those that end a write, its FIN, and about one in sixteen
-of the rest, which the kernel copies to the engine without holding them.
+A connection that is merely *idle* below `success-bytes` is not stuck: the
+server finished its last write and owes the client nothing, as an HTTP/2
+or WebSocket connection that fetched a small file and stays open for
+later. It counts neither way, nor does a connection the client closes
+before `success-bytes` came back (an unused connection a browser opened in
+advance, for example), or one still receiving 45 seconds after the answer.
+The engine follows the server's progress from the sequence numbers of a
+sample of its packets: those that end a write, its FIN, and about one in
+sixteen of the rest, which the kernel copies to the engine without holding
+them; and the client's side from the packets that end its writes. A
+freeze whose sampled packets all happen to end writes looks idle and is
+missed on that connection: a missed failure costs a slower escalation, a
+false one would move a working site off its strategy.
 
 **Escalation.** After `fail-threshold` failures within `window` a targeted
 host moves one level up its chain. Only failures of connections started at

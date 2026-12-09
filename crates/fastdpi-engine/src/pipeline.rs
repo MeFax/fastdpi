@@ -744,17 +744,22 @@ impl Pipeline {
     }
 
     /// Feeds one sniffed packet to the policy: the server's answers and
-    /// resets, its progress (sampled segments and FIN, for
-    /// `auto.success-bytes`), and the client closing a connection.
+    /// resets, its progress (sampled segments, those ending a write, and
+    /// FIN, for `auto.success-bytes`), and the client's writes and closing.
     pub(crate) fn on_sniffed(&self, bytes: &[u8], outbound: bool, now: Instant) {
         let Ok(packet) = Packet::from_slice(bytes) else { return };
         let info = packet.info();
         let Some(tcp) = info.tcp() else { return };
         if outbound {
-            if tcp.flags.fin() || tcp.flags.rst() {
-                let outcomes = self.policy.on_signal(&packet.flow(true), Signal::ClientClosed, now);
-                self.report(outcomes);
-            }
+            let signal = if tcp.flags.fin() || tcp.flags.rst() {
+                Signal::ClientClosed
+            } else if info.payload_len > 0 {
+                Signal::ClientData
+            } else {
+                return;
+            };
+            let outcomes = self.policy.on_signal(&packet.flow(true), signal, now);
+            self.report(outcomes);
             return;
         }
         if tcp.flags.syn() && tcp.flags.ack() {
@@ -787,7 +792,8 @@ impl Pipeline {
         }
         // The answer itself counts as progress too, so it goes after it.
         if !tcp.flags.rst() && (!payload.is_empty() || tcp.flags.fin()) {
-            let data = Signal::Data { seq: tcp.seq, len: payload.len() as u32, fin: tcp.flags.fin() };
+            let data =
+                Signal::Data { seq: tcp.seq, len: payload.len() as u32, fin: tcp.flags.fin(), push: tcp.flags.psh() };
             outcomes.extend(self.policy.on_signal(&flow, data, now));
         }
         self.report(outcomes);
