@@ -452,7 +452,9 @@ the service then still names `<data dir>\driver\WinDivert64.sys`.
 
 With `[anticheat] mode = "pause"` (the default) the engine checks running
 processes every 2 seconds. When one matches `processes` (case-insensitive;
-a trailing `*` matches a prefix) it closes its handles, so traffic flows
+a trailing `*` matches a prefix) and, for a built-in name, runs elevated, as
+a service account, or from a folder only administrators can change (see
+[profiles.md](profiles.md#anticheat)), it closes its handles, so traffic flows
 untouched, stops the WinDivert driver when `unload-driver` is true (the
 default), and reports `paused` (`anti-cheat: X is running`). It resumes
 `resume-delay` seconds (default 10) after the last match exits; reopening
@@ -469,8 +471,12 @@ before resuming.
 
 If a game still complains:
 
-- Look at `fastdpi status` while it runs. Not `paused`? Add its anti-cheat
-  executable to `processes` in your own profile. Arrays replace inherited
+- Look at `fastdpi status` while it runs. Not `paused`? The log may say
+  `anti-cheat guard: ignoring X`: a built-in name ran as a standard user from
+  a folder standard users can change. Otherwise add its anti-cheat
+  executable to `processes` in your own profile; for an ignored built-in
+  name add a pattern instead (`"VALORANT-Win64-Shipping*"`), which matches
+  by name alone. Arrays replace inherited
   ones, so start from the list in `fastdpi profile show default`, then
   `fastdpi reload`.
 - The pause starts only after a listed process appears. If the anti-cheat

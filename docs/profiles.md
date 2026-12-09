@@ -552,6 +552,22 @@ EA Javelin (`EAAntiCheat.GameService.exe`), Riot Vanguard protected games
 `processes` replaces the list; copy it from `fastdpi profile show default`
 to extend it.
 
+Any program can be started under any name, so a built-in name pauses
+fastdpi only for a process a standard user could not have started: one
+that runs elevated or as a service account (SYSTEM, LocalService,
+NetworkService), or whose executable and every folder above it only
+SYSTEM, Administrators and TrustedInstaller can change (as under
+`%ProgramFiles%`). Anti-cheat services such as Easy Anti-Cheat and BattlEye
+run as SYSTEM from `%ProgramFiles%`, so they qualify wherever the game
+itself is installed. A process with a built-in name that runs as a standard
+user from a folder standard users can change (a copy in Downloads, a game
+in a Steam library) is ignored, with a warning in the log. Every other
+entry, including `*` patterns, matches by name alone: if a protected game
+runs unelevated from such a folder (for example a Riot game whose
+`C:\Riot Games` folder standard users can change), add a pattern for it
+such as `"VALORANT-Win64-Shipping*"`, accepting that any program by that
+name can then pause fastdpi.
+
 ## `[plugins]`
 
 | Key | Default | Meaning |

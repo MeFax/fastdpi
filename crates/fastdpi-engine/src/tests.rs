@@ -1781,11 +1781,12 @@ fn owner_table_expires_and_is_bounded() {
 
 #[test]
 fn guard_pauses_and_resumes_after_the_delay() {
-    let mut guard = Guard::new(&["EasyAntiCheat.exe".into(), "vgc*".into()], Duration::from_secs(10));
+    let mut guard = Guard::new(&["mygame.exe".into(), "vgc*".into()], Duration::from_secs(10));
     let t0 = Instant::now();
-    assert_eq!(guard.find(["chrome.exe", "explorer.exe"]), None);
-    assert_eq!(guard.find(["easyanticheat.EXE"]).as_deref(), Some("easyanticheat.EXE"));
-    assert_eq!(guard.find(["vgc.exe"]).as_deref(), Some("vgc.exe"));
+    let source = crate::guard::SystemProcesses;
+    assert_eq!(guard.find([(1, "chrome.exe"), (2, "explorer.exe")], &source), None);
+    assert_eq!(guard.find([(3, "MYGAME.exe")], &source).as_deref(), Some("MYGAME.exe"));
+    assert_eq!(guard.find([(4, "vgc.exe")], &source).as_deref(), Some("vgc.exe"));
     assert_eq!(guard.update(None, t0), None);
     assert_eq!(guard.update(Some("vgc.exe".into()), t0), Some(GuardAction::Pause { process: "vgc.exe".into() }));
     assert_eq!(guard.update(Some("vgc.exe".into()), t0 + Duration::from_secs(5)), None);

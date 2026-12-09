@@ -642,7 +642,11 @@ pub struct AntiCheatConfig {
     pub mode: AntiCheatMode,
     /// Also stop the WinDivert driver service while paused.
     pub unload_driver: bool,
-    /// Executable names that trigger the pause (case-insensitive).
+    /// Executable names that trigger the pause (case-insensitive, trailing
+    /// `*` = prefix). An entry that is exactly a built-in name
+    /// ([`builtin::ANTICHEAT_PROCESSES`]) only counts for a process that runs
+    /// elevated or as a service account, or whose image only administrators
+    /// can change; every other entry matches by name alone.
     pub processes: Vec<String>,
     /// Seconds to wait after the last trigger process exits before resuming.
     pub resume_delay: u64,

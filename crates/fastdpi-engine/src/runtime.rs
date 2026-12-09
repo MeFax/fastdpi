@@ -1,7 +1,7 @@
 //! Threads and WinDivert handle lifecycle behind [`crate::Engine`].
 
 use crate::dns::{DnsRedirector, Scope, route_exists};
-use crate::guard::{Guard, GuardAction};
+use crate::guard::{Guard, GuardAction, SystemProcesses};
 use crate::pipeline::{Action, Held, Out, Pipeline};
 use crate::plugins::Plugins;
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
@@ -728,7 +728,7 @@ impl Inner {
             }
             let (_, _, g) = guard.as_mut().expect("guard initialised above");
             let processes = fastdpi_sys::process::list();
-            let found = g.find(processes.iter().map(|p| p.name.as_str()));
+            let found = g.find(processes.iter().map(|p| (p.pid, p.name.as_str())), &SystemProcesses);
             match g.update(found, Instant::now()) {
                 Some(GuardAction::Pause { process }) => self.pause_for(&process, config.unload_driver),
                 Some(GuardAction::Resume) => self.resume_after_guard(),

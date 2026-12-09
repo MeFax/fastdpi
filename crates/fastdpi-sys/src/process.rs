@@ -1,6 +1,7 @@
 //! Process information.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -24,6 +25,21 @@ pub fn list() -> Vec<ProcessEntry> {
 pub fn exe_path(pid: u32) -> Option<PathBuf> {
     imp::exe_path(pid)
 }
+
+/// Who `pid` runs as: `(user SID, elevated)` of its token
+/// (OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) + OpenProcessToken +
+/// TokenUser / TokenElevation). `elevated` is true for elevated
+/// administrators, SYSTEM and administrators without UAC filtering; a
+/// standard user cannot start a process for which it is true. Fails when
+/// this process may not open `pid` or its token; `Unsupported` off Windows.
+pub fn identity(pid: u32) -> io::Result<(String, bool)> {
+    imp::identity(pid)
+}
+
+/// SIDs of the accounts Windows services run as: LocalSystem, LocalService
+/// and NetworkService. Only the service control manager (or another process
+/// already running as one of them) starts processes under these accounts.
+pub const SERVICE_ACCOUNT_SIDS: &[&str] = &["S-1-5-18", "S-1-5-19", "S-1-5-20"];
 
 /// Executable file name of `pid` (`chrome.exe`). PID 4 → `System`,
 /// PID 0 → `Idle`.
@@ -161,6 +177,10 @@ mod imp {
         processes
     }
 
+    pub(super) fn identity(pid: u32) -> std::io::Result<(String, bool)> {
+        crate::win::process_identity(pid)
+    }
+
     pub(super) fn exe_path(pid: u32) -> Option<PathBuf> {
         // SAFETY: plain call; the returned handle is taken over right away.
         let process = unsafe { owned_handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) }.ok()?;
@@ -199,6 +219,10 @@ mod imp {
     pub(super) fn exe_path(_: u32) -> Option<PathBuf> {
         None
     }
+
+    pub(super) fn identity(_: u32) -> std::io::Result<(String, bool)> {
+        Err(crate::unsupported())
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +253,21 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert!(path.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()));
         assert!(exe_path(u32::MAX - 3).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_of_this_process_is_the_current_user() {
+        let (sid, elevated) = identity(std::process::id()).expect("own identity");
+        assert_eq!(sid, crate::admin::current_user_sid().unwrap());
+        assert_eq!(elevated, crate::admin::is_elevated());
+        assert!(identity(u32::MAX - 3).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn identity_is_unsupported_off_windows() {
+        assert_eq!(identity(std::process::id()).unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]
