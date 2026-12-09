@@ -455,6 +455,8 @@ impl Inner {
         stats.unlisted = policy.unlisted;
         stats.fakes_reached = policy.fakes_reached;
         stats.stalls = policy.stalls;
+        stats.outages = policy.outages;
+        stats.learning_held = policy.learning_held;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
         let plugins = self.pipeline.plugins.load_full().map(|p| p.names().to_vec());

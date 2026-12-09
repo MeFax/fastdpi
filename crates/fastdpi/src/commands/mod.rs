@@ -243,17 +243,22 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
             [format!("reassembled {}", c(s.reassembled)), warn("timed out", s.hold_timeouts)].join(&dot),
         ));
     }
-    rows.push((
-        "auto",
-        [
-            p.green(format!("successes {}", c(s.successes))),
-            warn("failures", s.failures),
-            warn("stalls", s.stalls),
-            format!("escalations {}", c(s.escalations)),
-            format!("de-escalations {}", c(s.deescalations)),
-        ]
-        .join(&dot),
-    ));
+    let mut auto = vec![
+        p.green(format!("successes {}", c(s.successes))),
+        warn("failures", s.failures),
+        warn("stalls", s.stalls),
+        format!("escalations {}", c(s.escalations)),
+        format!("de-escalations {}", c(s.deescalations)),
+    ];
+    // Many sites failing at once (a captive portal, a dead uplink): learning
+    // holds until sites work again.
+    if s.outages > 0 || s.learning_held {
+        auto.push(warn("outages", s.outages));
+    }
+    if s.learning_held {
+        auto.push(p.tone(Tone::Warn, "learning held: sites fail everywhere (captive portal or outage?)"));
+    }
+    rows.push(("auto", auto.join(&dot)));
     rows.push((
         "learned",
         [
@@ -322,6 +327,10 @@ mod tests {
         (status.stats.plugin_busy, status.stats.plugin_results_dropped) = (8, 9);
         let slow = text(&status);
         assert!(slow.contains("plugins: none · busy 8 · results dropped 9"), "{slow}");
+        assert!(!slow.contains("outages") && !slow.contains("learning held"), "{slow}");
+        (status.stats.outages, status.stats.learning_held) = (1, true);
+        let portal = text(&status);
+        assert!(portal.contains("outages 1") && portal.contains("learning held"), "{portal}");
 
         // `status --json` prints the status as it is: every counter, by name.
         status.stats.dns_skipped = 10;

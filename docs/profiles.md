@@ -576,6 +576,21 @@ strategy) do not count towards escalating it even when they fail after
 it was listed, so it takes `fail-threshold` new failures at level 0 to
 move it on. There is no `dwell` before that first step.
 
+**Outages are not censorship.** A captive portal (a hotel's, resetting
+TLS and redirecting HTTP to its address) or an uplink that went down makes
+every site fail at once; with `targets.all` (`universal`) every site
+contacted would climb its chain or be listed. So when at least 8 sites
+(registrable domains: `www.a.com` and `cdn.a.com` are one) failed within
+20 seconds without succeeding, and at most one site worked for every 4
+failing ones, learning holds: failures are still reported, but they
+neither count nor escalate nor list a host, and those counted just before
+are dropped. It ends once 3 sites worked since it began, or 60 seconds
+after the last failure that still met the rule. It is logged once as a
+warning, and `fastdpi status` shows `outages` and `learning held` while
+it lasts. A real block looks different (a few sites fail while the rest
+of the page loads) and is never held; at worst, a burst of only blocked
+sites with nothing else open delays learning by that minute.
+
 **Decay.** One bad evening should not pin a host to an aggressive strategy
 or the automatic list forever:
 

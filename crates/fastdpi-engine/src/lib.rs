@@ -223,6 +223,13 @@ pub struct Stats {
     /// Desynced TLS connections that went quiet below `auto.success-bytes`.
     #[serde(default)]
     pub stalls: u64,
+    /// Broad outages (a captive portal, a dead uplink) during which auto
+    /// mode held its learning: many sites failed at once, hardly any worked.
+    #[serde(default)]
+    pub outages: u64,
+    /// Auto mode holds its learning right now because of such an outage.
+    #[serde(default)]
+    pub learning_held: bool,
     /// First flights judged without plugins because the plugins were busy
     /// with another call for longer than a worker waits.
     #[serde(default)]

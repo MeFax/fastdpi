@@ -68,6 +68,10 @@
 //! the strategy it stands for: when a profile's chain is reordered or
 //! edited, a level follows its strategy (see [`Policy::swap_profile`]).
 //!
+//! When many sites fail at once with hardly any working, a captive portal or
+//! a network outage is far likelier than censorship: learning holds until
+//! sites work again ([`outage`]).
+//!
 //! Learning decays ([`decay`]): a quiet period with successes lowers a level
 //! by one (a failure right after returns to it at once), auto-listed hosts
 //! expire after a period without failures, and unseen entries are forgotten.
@@ -102,6 +106,7 @@ mod flows;
 mod hops;
 pub mod ipset;
 pub mod learned;
+mod outage;
 pub mod psl;
 pub mod rules;
 
@@ -446,6 +451,13 @@ pub struct PolicyStats {
     /// Desynced TLS connections stuck below `auto.success-bytes`.
     #[serde(default)]
     pub stalls: u64,
+    /// Broad outages seen (a captive portal, a dead uplink): many sites
+    /// failing at once with hardly any working (see `outage`).
+    #[serde(default)]
+    pub outages: u64,
+    /// Learning holds because of such an outage.
+    #[serde(default)]
+    pub learning_held: bool,
 }
 
 /// Tunables that are not part of the profile.
@@ -553,6 +565,8 @@ struct Learning {
     base_epoch: u64,
     /// The last epoch handed out; epochs are never reused.
     last_epoch: u64,
+    /// Holds learning during broad outages.
+    outage: outage::OutageGuard,
 }
 
 /// A host's stay on its current level.
@@ -576,6 +590,7 @@ impl Learning {
             runs: HashMap::new(),
             base_epoch: 0,
             last_epoch: 0,
+            outage: outage::OutageGuard::default(),
         }
     }
 
@@ -958,7 +973,7 @@ impl Policy {
         }
         let mut learning = self.learning.lock();
         match verdict {
-            Ok(()) => self.record_success(&mut learning, &snapshot),
+            Ok(()) => self.record_success(&mut learning, &snapshot, now),
             Err(_) if snapshot.failed_at_level == Some(snapshot.failure_level()) => Vec::new(),
             Err((reason, evidence)) => {
                 self.record_failure(&profile, &mut learning, &snapshot, flow, &reason, evidence, now)
@@ -1044,6 +1059,7 @@ impl Policy {
         drop(flows);
 
         let mut learning = self.learning.lock();
+        learning.outage.expire(now);
         let mut outcomes = std::mem::take(&mut learning.pending);
         for (key, state, reason, evidence) in stalled {
             outcomes.extend(self.record_failure(&profile, &mut learning, &state, &key, &reason, evidence, now));
@@ -1235,6 +1251,8 @@ impl Policy {
             forgotten: self.forgotten.load(Ordering::Relaxed),
             fakes_reached: self.fakes_reached.load(Ordering::Relaxed),
             stalls: self.stalls.load(Ordering::Relaxed),
+            outages: learning.outage.outages,
+            learning_held: learning.outage.held(),
         }
     }
 
@@ -1486,8 +1504,9 @@ impl Policy {
         }
     }
 
-    fn record_success(&self, learning: &mut Learning, state: &FlowState) -> Vec<Outcome> {
+    fn record_success(&self, learning: &mut Learning, state: &FlowState, now: Instant) -> Vec<Outcome> {
         let Some(host) = state.host.as_deref() else { return Vec::new() };
+        learning.outage.success(rules::host_of(host), now);
         learning.windows.remove(host);
         if state.observing() {
             // The host works without help: nothing to report or learn.
@@ -1552,6 +1571,17 @@ impl Policy {
         let label = state.host.as_deref().map_or_else(|| flow.remote.ip().to_string(), str::to_string);
         let mut outcomes = vec![Self::outcome(state, label, OutcomeKind::Failure { reason: reason.to_string() })];
         let Some(host) = state.host.as_deref() else { return outcomes };
+        if evidence != Evidence::Calibration {
+            match learning.outage.failure(rules::host_of(host), now) {
+                outage::Verdict::Learn => {}
+                outage::Verdict::Held => return outcomes,
+                outage::Verdict::Started => {
+                    // Failures counted before it showed were the outage's.
+                    learning.windows.clear();
+                    return outcomes;
+                }
+            }
+        }
         let p = &profile.profile;
         let observing = state.observing();
         if observing && !p.targets.auto_hostlist {

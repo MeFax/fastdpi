@@ -652,6 +652,75 @@ fn auto_hostlist_learns_blocked_sites() {
     assert_eq!(policy.stats().learned_hosts, 1);
 }
 
+/// A captive portal or a dead uplink fails every site at once. With
+/// `targets.all` (`universal`) that would escalate every site contacted:
+/// learning holds instead, until sites work again.
+#[test]
+fn a_broad_outage_holds_learning_until_sites_work_again() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    let policy = policy_with(p);
+    let t = Instant::now();
+    let site = |i: u16| format!("www.site{i}.example");
+    for i in 0..8u16 {
+        assert!(escalations(&failing_connection(&policy, i, &site(i), t + SECOND * u32::from(i))).is_empty());
+    }
+    let stats = policy.stats();
+    assert!(stats.learning_held && stats.outages == 1, "{stats:?}");
+    // Every site failing again: reported, but nothing escalates or is kept.
+    for i in 0..8u16 {
+        let out = failing_connection(&policy, 100 + i, &site(i), t + SECOND * u32::from(10 + i));
+        assert!(matches!(out[0].kind, OutcomeKind::Failure { .. }) && escalations(&out).is_empty(), "{out:?}");
+    }
+    assert!(policy.learned().is_empty());
+    assert_eq!(policy.stats().outages, 1, "one outage, logged once");
+
+    // Three sites work again: learning resumes.
+    for i in 0..3u16 {
+        succeeding_connection(&policy, 200 + i, &format!("ok{i}.example"), t + 30 * SECOND);
+    }
+    assert!(!policy.stats().learning_held);
+    assert_eq!(escalations(&two_failures(&policy, 300, &site(0), t + 45 * SECOND)), [(0, 1)]);
+}
+
+/// The hold also ends on its own once failures stop for a while (the
+/// uplink came back, and nothing was tried yet).
+#[test]
+fn an_outage_hold_ends_after_a_quiet_cooldown() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    let policy = policy_with(p);
+    let t = Instant::now();
+    for i in 0..8u16 {
+        failing_connection(&policy, i, &format!("site{i}.example"), t);
+    }
+    assert!(policy.stats().learning_held);
+    policy.tick(t + 30 * SECOND);
+    assert!(policy.stats().learning_held);
+    policy.tick(t + 5 * SECOND + outage::COOLDOWN);
+    assert!(!policy.stats().learning_held);
+    assert_eq!(escalations(&two_failures(&policy, 100, "site0.example", t + 90 * SECOND)), [(0, 1)]);
+}
+
+/// Censorship: a few blocked sites fail while the rest of the page works.
+/// That must never pass for an outage.
+#[test]
+fn blocked_sites_failing_among_working_ones_are_no_outage() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    let policy = policy_with(p);
+    let t = Instant::now();
+    for i in 0..3u16 {
+        succeeding_connection(&policy, i, &format!("cdn{i}.example"), t);
+    }
+    for i in 0..8u16 {
+        let out = two_failures(&policy, 100 + 2 * i, &format!("blocked{i}.example"), t + SECOND * u32::from(i));
+        assert_eq!(escalations(&out), [(0, 1)], "blocked{i}");
+    }
+    let stats = policy.stats();
+    assert!(!stats.learning_held && stats.outages == 0, "{stats:?}");
+}
+
 #[test]
 fn resets_and_http_block_pages() {
     let policy = policy_with(base_profile());
