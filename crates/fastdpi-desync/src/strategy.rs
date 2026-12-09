@@ -418,6 +418,16 @@ impl FakeOpts {
         self.fooling.contains(&fooling)
     }
 
+    /// True when nothing but the TCP MD5 option keeps the fake from the
+    /// server: `md5sig` without `ttl`, `badseq`, `badsum` or `datanoack`
+    /// (`ts` does not count: Windows uses no timestamps by default). Linux
+    /// and BSD drop such a fake; Windows, which does not implement RFC
+    /// 2385, accepts it as stream data.
+    pub fn md5_only(&self) -> bool {
+        self.has(Fooling::Md5Sig)
+            && ![Fooling::Ttl, Fooling::BadSeq, Fooling::BadSum, Fooling::DataNoAck].into_iter().any(|f| self.has(f))
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.fooling.is_empty() {
             // An unfooled fake would be accepted by the server and corrupt
@@ -703,6 +713,17 @@ impl Strategy {
         self.actions
             .iter()
             .any(|a| matches!(a, Action::Fake(_) | Action::FakedSplit { .. } | Action::FakedDisorder { .. }))
+    }
+
+    /// True when some fake of the strategy is [`FakeOpts::md5_only`]: a
+    /// server on Windows would take it as stream data.
+    pub fn md5_only_fakes(&self) -> bool {
+        self.actions.iter().any(|a| match a {
+            Action::Fake(fake) | Action::FakedSplit { fake, .. } | Action::FakedDisorder { fake, .. } => {
+                fake.md5_only()
+            }
+            _ => false,
+        })
     }
 }
 

@@ -236,6 +236,31 @@ fn predicates() {
 }
 
 #[test]
+fn fakes_only_an_md5_option_protects() {
+    // Windows servers accept such fakes as stream data.
+    for text in [
+        "fake(fooling=md5sig) split(1)",
+        "fake(fooling=md5sig) disorder(1, midsld)",
+        "fakedsplit(midsld, fooling=md5sig)",
+        "fakeddisorder(1, fooling=md5sig|ts)",
+        "fake(ttl=auto) fake(fooling=md5sig) split(1)",
+    ] {
+        assert!(parse(text).md5_only_fakes(), "{text}");
+    }
+    for text in [
+        "fake(ttl=auto, fooling=md5sig) split(1)",
+        "fake(fooling=badseq|md5sig) disorder(1)",
+        "fake(fooling=md5sig|badsum) disorder(1)",
+        "fake(fooling=md5sig|datanoack) disorder(1)",
+        "fake(ttl=auto) disorder(2)",
+        "split(1)",
+        "",
+    ] {
+        assert!(!parse(text).md5_only_fakes(), "{text}");
+    }
+}
+
+#[test]
 fn validate_catches_hand_built_mistakes() {
     let no_fooling = FakeOpts { ttl: None, fooling: vec![], ..FakeOpts::default() };
     assert!(Strategy { actions: vec![Action::Fake(no_fooling)] }.validate().is_err());

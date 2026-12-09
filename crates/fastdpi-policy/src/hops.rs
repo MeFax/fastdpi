@@ -23,6 +23,7 @@
 //! keeping the minimum of several samples (one forged sample would still
 //! pin the estimate, only in the other direction).
 
+use crate::ServerOs;
 use fastdpi_packet::FlowKey;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -127,6 +128,12 @@ impl HopCache {
     /// no TCP connection reached, such as voice servers.
     pub(crate) fn nearby(&self, remote: IpAddr) -> Option<u8> {
         self.nearby.get(&neighbourhood(remote)).copied()
+    }
+
+    /// What the last confirmed SYN-ACK from `remote` says about its
+    /// operating system (see [`crate::server_os`]).
+    pub(crate) fn os(&self, remote: IpAddr) -> Option<ServerOs> {
+        self.entries.get(&remote).and_then(|e| ServerOs::from_synack_ttl(e.ttl))
     }
 
     /// Estimated distance: the observed TTL's distance (if plausible), never

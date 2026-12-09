@@ -129,9 +129,11 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   government server that took more than 5 seconds to answer twice gets
   listed too), so it starts with a fake that has a low TTL as well, and
   reaches the MD5-only fake only after that and GoodbyeDPI `-5` failed.
-  Should that fake break its server anyway, auto mode notices (the server
-  answers the fake, or gives up on the handshake with an alert or without
-  a word) and moves on. The [`universal`](profiles.md#built-in-profiles)
+  A server whose SYN-ACK TTL says Windows (65..=128) never gets an
+  MD5-only fake: auto mode skips those levels for it, on the listed
+  sites' chains too. Should such a fake break a server whose system was
+  not known yet, auto mode notices (the server answers the fake, or gives
+  up on the handshake with an alert or without a word) and moves on. The [`universal`](profiles.md#built-in-profiles)
   profile, which handles every site, is built the same way. Pastebin, ProtonVPN,
   NordVPN and WikiLeaks opened with either kind; Ekşi Sözlük and the Tor
   Project site only needed the DNS redirect.

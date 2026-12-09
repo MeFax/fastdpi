@@ -109,12 +109,14 @@ pub mod learned;
 mod outage;
 pub mod psl;
 pub mod rules;
+pub mod server_os;
 
 pub use decay::{DecayEvent, DecayRules, DecayState};
 pub use filter::KernelFilters;
 pub use flows::RuleKind;
 pub use ipset::IpSet;
 pub use learned::{LearnedEntry, LearnedStore, LearnedStrategy};
+pub use server_os::ServerOs;
 
 /// Errors from compiling a profile or persisting state.
 #[derive(Debug, thiserror::Error)]
@@ -323,6 +325,10 @@ pub enum PassReason {
     /// The destination is on this network (see [`is_local_destination`])
     /// and no `targets.ips` entry names it.
     LocalDestination,
+    /// The server looks like Windows and every level the host could use
+    /// sends fakes only an MD5 option protects, which Windows accepts as
+    /// data (see [`server_os`]).
+    WindowsServer,
 }
 
 /// Addresses on this network or a VPN's: loopback, RFC 1918, shared
@@ -1141,6 +1147,12 @@ impl Policy {
         self.hops.lock().record(remote, ttl);
     }
 
+    /// The operating system the last confirmed SYN-ACK from `remote` points
+    /// to, if it says one (see [`server_os`]).
+    pub fn server_os(&self, remote: IpAddr) -> Option<ServerOs> {
+        self.hops.lock().os(remote)
+    }
+
     /// Estimated hop count to `remote`: `initial - observed` where initial is
     /// the smallest of 64/128 that is >= observed, trusted up to 29 hops as
     /// GoodbyeDPI does, and kept below the TTL of any fake that reached the
@@ -1310,12 +1322,16 @@ impl Policy {
             return Decision::Pass(PassReason::RuleDisabled);
         }
         let (matched, chain) = profile.select(kind, host.as_deref(), meta.flow.remote.ip());
+        // MD5-only fakes never go to a Windows server (see `server_os`).
+        let windows = self.server_os(meta.flow.remote.ip()) == Some(ServerOs::Windows);
+        let usable = |level: usize| if windows { server_os::level_for_windows(chain, level) } else { Some(level) };
         let Some(host) = host else {
             // Without a name there is nothing to learn; only `targets.all`,
             // the IP sets and rules matching the address reach such
             // connections.
             return if matched.is_some() || profile.hosts.all || profile.ips.contains(meta.flow.remote.ip()) {
-                strategy_decision(chain[0].clone(), 0, None)
+                usable(0)
+                    .map_or(Decision::Pass(PassReason::WindowsServer), |l| strategy_decision(chain[l].clone(), l, None))
             } else {
                 Decision::Pass(PassReason::NoHost)
             };
@@ -1378,7 +1394,9 @@ impl Policy {
         let entry = learning.store.get(&key);
         let (strategy, level) = if targeted {
             let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 };
-            let level = learned.min(chain.len() - 1);
+            let Some(level) = usable(learned.min(chain.len() - 1)) else {
+                return Decision::Pass(PassReason::WindowsServer);
+            };
             (Some(chain[level].clone()), Some(level))
         } else {
             (None, None)
@@ -1614,6 +1632,9 @@ impl Policy {
         let entry = learning.store.get(host).cloned();
         let mut decay = learning.store.decay(host).copied().unwrap_or_default();
         let current = entry.as_ref().map_or(0, |e| e.level).min(chain_len - 1);
+        // A Windows server skipped the host's level for a higher one (see
+        // `server_os`): the flow failed there, so it moves on from there.
+        let current = state.level.filter(|&l| l > current && l < chain_len).unwrap_or(current);
         let unix = self.unix_now();
 
         // Probation after a de-escalation: back to the proven level at once.

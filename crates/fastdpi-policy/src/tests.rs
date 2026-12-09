@@ -2239,3 +2239,167 @@ fn absolute_form_http_targets_by_either_name() {
     // An excluded name is not used to reach a target.
     assert_eq!(pass_reason(&decide(4, &request("safe.blocked.test", "example.net"))), PassReason::NotTargeted);
 }
+
+/// The TLS chain of `profile`'s rule `rule` (the profile-level one with
+/// None), as decisions display it.
+fn tls_chain(profile: &Profile, rule: Option<&str>) -> Vec<String> {
+    let (strategy, fallback) = match rule {
+        Some(name) => {
+            let rule = profile.rules.iter().find(|r| r.name == name).unwrap();
+            let chain = rule.tls.as_ref().unwrap();
+            (&chain.strategy, &chain.fallback)
+        }
+        None => (&profile.tls.strategy, &profile.tls.fallback),
+    };
+    std::iter::once(strategy).chain(fallback).map(displayed).collect()
+}
+
+/// Built-in profile `name`.
+fn builtin_profile(name: &str) -> Profile {
+    fastdpi_config::ProfileStore::new(paths()).load(name).unwrap()
+}
+
+const WINDOWS: &str = "203.0.113.5";
+const LINUX: &str = "203.0.113.6";
+/// No SYN-ACK seen.
+const UNSEEN: &str = "203.0.113.7";
+/// A SYN-ACK from a stack that starts at 255: no guess.
+const GEAR: &str = "203.0.113.8";
+
+/// Records the SYN-ACKs of the servers above.
+fn see_servers(policy: &Policy) {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    policy.record_synack_ttl(ip(WINDOWS), 128 - 17);
+    policy.record_synack_ttl(ip(LINUX), 64 - 12);
+    policy.record_synack_ttl(ip(GEAR), 255 - 9);
+    assert_eq!(policy.server_os(ip(WINDOWS)), Some(ServerOs::Windows));
+    assert_eq!(policy.server_os(ip(LINUX)), Some(ServerOs::Unix));
+    assert_eq!(policy.server_os(ip(UNSEEN)), None);
+    assert_eq!(policy.server_os(ip(GEAR)), None, "above 128: no guess");
+}
+
+/// Level and strategy of a TLS connection to `remote` for `host`.
+fn decided(policy: &Policy, port: u16, remote: &str, host: &str, now: Instant) -> (usize, String) {
+    let d = policy.decide(&meta(flow(port, &format!("{remote}:443")), 1, now), &tls(host));
+    (level_of(&d).unwrap_or_else(|| panic!("{host} at {remote}: {d:?}")), strategy_of(&d))
+}
+
+#[test]
+fn server_os_from_the_synack_ttl() {
+    assert_eq!(ServerOs::from_synack_ttl(0), None);
+    assert_eq!(ServerOs::from_synack_ttl(1), Some(ServerOs::Unix));
+    assert_eq!(ServerOs::from_synack_ttl(64), Some(ServerOs::Unix));
+    assert_eq!(ServerOs::from_synack_ttl(65), Some(ServerOs::Windows));
+    assert_eq!(ServerOs::from_synack_ttl(128), Some(ServerOs::Windows));
+    assert_eq!(ServerOs::from_synack_ttl(129), None);
+    assert_eq!(ServerOs::from_synack_ttl(255), None);
+}
+
+#[test]
+fn md5_only_fakes_never_go_to_a_windows_server_in_universal() {
+    // A Windows server accepts segments with an MD5 option, so the fake
+    // hello of `fake(fooling=md5sig)` becomes stream data there (banks,
+    // e-Devlet, Outlook in the Turkish field test).
+    let universal = builtin_profile("universal");
+    let known = tls_chain(&universal, Some("known"));
+    let chain = tls_chain(&universal, None);
+    let md5_only = |s: &str| s.parse::<fastdpi_desync::Strategy>().unwrap().md5_only_fakes();
+    assert!(md5_only(&known[0]) && !md5_only(&known[1]));
+    assert!(!md5_only(&chain[0]) && !md5_only(&chain[1]) && md5_only(&chain[2]) && md5_only(&chain[3]));
+    assert!(!md5_only(&chain[4]));
+
+    let mut store = LearnedStore::in_memory("universal");
+    store.upsert(pinned("example.com", 2, tls_strategy(&chain[2])));
+    store.upsert(pinned("example.net", 3, tls_strategy(&chain[3])));
+    let policy = policy_with_store(universal, store);
+    see_servers(&policy);
+    let now = Instant::now();
+
+    // `known` starts on the MD5-only fake: kept for Linux front ends and
+    // servers nothing is known about, skipped for Windows.
+    for remote in [LINUX, UNSEEN, GEAR] {
+        assert_eq!(decided(&policy, 1, remote, "www.wattpad.com", now), (0, known[0].clone()), "{remote}");
+    }
+    assert_eq!(decided(&policy, 2, WINDOWS, "www.wattpad.com", now), (1, known[1].clone()));
+    // The profile-level chain starts TTL-limited: no change.
+    assert_eq!(decided(&policy, 3, WINDOWS, "example.org", now), (0, chain[0].clone()));
+    // Hosts learned at the MD5-only levels move past them on Windows.
+    assert_eq!(decided(&policy, 4, LINUX, "example.com", now), (2, chain[2].clone()));
+    assert_eq!(decided(&policy, 5, WINDOWS, "example.com", now), (4, chain[4].clone()));
+    assert_eq!(decided(&policy, 6, WINDOWS, "example.net", now), (4, chain[4].clone()));
+
+    // Skipping is no failure, and the learned levels stay as they were.
+    assert_eq!((policy.stats().failures, policy.stats().escalations), (0, 0));
+    let level = |host: &str| policy.learned().into_iter().find(|e| e.host == host).map(|e| e.level);
+    assert_eq!((level("example.com"), level("example.net")), (Some(2), Some(3)));
+    assert_eq!(level("www.wattpad.com#known"), None);
+}
+
+#[test]
+fn failures_on_the_level_skipped_to_move_on_from_there() {
+    let universal = builtin_profile("universal");
+    let chain = tls_chain(&universal, None);
+    let mut store = LearnedStore::in_memory("universal");
+    store.upsert(pinned("example.com", 2, tls_strategy(&chain[2])));
+    let policy = policy_with_store(universal, store);
+    see_servers(&policy);
+    let now = Instant::now();
+    let mut out = Vec::new();
+    for port in [1u16, 2] {
+        let t = now + SECOND * u32::from(port);
+        assert_eq!(decided(&policy, port, WINDOWS, "example.com", t), (4, chain[4].clone()));
+        out.extend(policy.tick(t + policy.options.handshake_timeout));
+    }
+    // Level 4 failed: on to 5, not to 3, which would be skipped to 4 again.
+    assert_eq!(escalations(&out), [(4, 5)], "{out:?}");
+    assert_eq!(decided(&policy, 3, WINDOWS, "example.com", now + 20 * SECOND), (5, chain[5].clone()));
+}
+
+#[test]
+fn md5_only_fakes_never_go_to_a_windows_server_in_turkey() {
+    let turkey = builtin_profile("turkey");
+    let roblox = tls_chain(&turkey, Some("roblox"));
+    let listed = tls_chain(&turkey, Some("tr-blocked"));
+    let chain = tls_chain(&turkey, None);
+    // A host auto mode listed on its own, learned at the MD5-only fake.
+    let mut store = LearnedStore::in_memory("turkey");
+    store.upsert(LearnedEntry { auto_listed: true, ..pinned("example.com", 2, tls_strategy(&chain[2])) });
+    let policy = policy_with_store(turkey, store);
+    see_servers(&policy);
+    let now = Instant::now();
+
+    assert_eq!(decided(&policy, 1, LINUX, "roblox.com", now), (0, roblox[0].clone()));
+    assert_eq!(decided(&policy, 2, WINDOWS, "roblox.com", now), (1, roblox[1].clone()));
+    assert_eq!(decided(&policy, 3, LINUX, "www.wattpad.com", now), (0, listed[0].clone()));
+    assert_eq!(decided(&policy, 4, WINDOWS, "www.wattpad.com", now), (1, listed[1].clone()));
+    // Levels 2, 3 and 4 all have MD5-only fakes.
+    assert_eq!(decided(&policy, 5, LINUX, "example.com", now), (2, chain[2].clone()));
+    assert_eq!(decided(&policy, 6, WINDOWS, "example.com", now), (5, chain[5].clone()));
+    assert_eq!((policy.stats().failures, policy.stats().escalations), (0, 0));
+}
+
+#[test]
+fn a_chain_of_md5_only_fakes_leaves_a_windows_server_alone() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    p.tls.strategy = "fake(fooling=md5sig) split(1)".into();
+    p.tls.fallback = vec!["fake(fooling=md5sig) disorder(1)".into()];
+    let policy = policy_with(p);
+    see_servers(&policy);
+    let now = Instant::now();
+    let decide = |port, remote: &str, l7: &L7| policy.decide(&meta(flow(port, &format!("{remote}:443")), 1, now), l7);
+    assert_eq!(pass_reason(&decide(1, WINDOWS, &tls("discord.com"))), PassReason::WindowsServer);
+    assert_eq!(pass_reason(&decide(2, WINDOWS, &tls_without_sni())), PassReason::WindowsServer);
+    assert_eq!(level_of(&decide(3, LINUX, &tls("discord.com"))), Some(0));
+    assert_eq!(level_of(&decide(4, LINUX, &tls_without_sni())), Some(0));
+    // The level below when none above is safe.
+    let mut p = base_profile();
+    p.tls.strategy = "fake disorder(1)".into();
+    p.tls.fallback = vec!["fake(fooling=md5sig) disorder(1)".into()];
+    let mut store = LearnedStore::in_memory("default");
+    store.upsert(pinned("discord.com", 1, tls_strategy("fake(fooling=md5sig) disorder(1)")));
+    let policy = policy_with_store(p, store);
+    see_servers(&policy);
+    assert_eq!(decided(&policy, 5, WINDOWS, "discord.com", now).0, 0);
+    assert_eq!(decided(&policy, 6, LINUX, "discord.com", now).0, 1);
+}

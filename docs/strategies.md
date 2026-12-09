@@ -381,12 +381,19 @@ without an answer`; one that closes after answering counts neither way.
 
 **The safety rule.** A TCP fake that reaches the server and is accepted
 would corrupt the stream, so fastdpi sends a TCP fake only when the server
-is expected to reject it. The one gap is `md5sig` against a server on
-Windows: the fake is taken as data and that connection breaks. For TLS
-1.3 the [session ID check](#session-ids) reports it as `fake reached the
-server`, for TLS 1.2 the server's alert does, and auto mode moves the host
-on; add `badseq` or a `ttl` to an `md5sig` fake where that matters. The
-rule:
+is expected to reject it. The gap is `md5sig` against a server on
+Windows, which takes the fake as data. The engine guesses the server's
+system from its SYN-ACK: a TTL of 65..=128 (initial 128) is Windows, 64
+or less Linux, BSD or a CDN front end, above 128 unknown. For an address
+that looks like Windows, auto mode skips the levels whose strategy has a
+fake that only `md5sig` protects (no `ttl`, `badseq`, `badsum` or
+`datanoack`): the host gets the next level up without one, else the
+nearest one below, else the connection passes untouched. The skip is no
+failure and changes no learned level; a failure on the level skipped to
+moves the host on from there. A server whose system is not known yet (no
+confirmed SYN-ACK) can still get such a fake: for TLS 1.3 the [session
+ID check](#session-ids) reports it as `fake reached the server`, for TLS
+1.2 the server's alert does, and auto mode moves the host on. The rule:
 
 - A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
   not larger than the hop count. A packet with TTL `t` crosses `t - 1`
