@@ -319,6 +319,49 @@ fn gsub_output_is_capped_at_the_memory_limit() {
 }
 
 #[test]
+fn nested_gsub_results_share_the_cap() {
+    // Each result alone fits in the 1 MiB cap; built at the same time, the
+    // outer one half done while its callback runs the inner one, they do
+    // not. Sixteen nested levels must not hold sixteen caps' worth.
+    let (lua, _budget) = ported_with_budget(0);
+    let outcome: String = lua
+        .load(
+            r#"
+            local chunk = string.rep('x', 100000)
+            local inner, err
+            local outer = string.gsub(string.rep('a', 6) .. 'b', '.', function(c)
+              if c == 'b' then
+                inner, err = pcall(string.gsub, string.rep('a', 6), 'a', chunk)
+                return ''
+              end
+              return chunk
+            end)
+            -- Everything reserved was given back: a result near the cap fits.
+            local alone = string.gsub(string.rep('a', 10), 'a', chunk)
+            err = inner and #err .. ' bytes' or tostring(err)
+            return tostring(inner) .. ' ' .. err .. ' ' .. #outer .. ' ' .. #alone
+            "#,
+        )
+        .eval()
+        .expect("runs");
+    assert!(outcome.starts_with("false "), "{outcome}");
+    assert!(outcome.contains("not enough memory"), "{outcome}");
+    assert!(outcome.ends_with(" 600000 1000000"), "{outcome}");
+}
+
+#[test]
+fn errors_passed_on_from_gsub_callbacks_are_bounded() {
+    let (lua, _budget) = ported_with_budget(0);
+    let big = "y".repeat(1 << 20);
+    lua.globals().set("big", big).expect("global");
+    let err =
+        lua.load("return string.gsub('a', 'a', function() error(big, 0) end)").exec().expect_err("the callback fails");
+    let mlua::Error::CallbackError { cause, .. } = &err else { panic!("not from the callback: {err:?}") };
+    let mlua::Error::RuntimeError(message) = cause.as_ref() else { panic!("not a runtime error: {cause:?}") };
+    assert!(message.starts_with("yyyy") && message.len() < 8192, "{} bytes passed on", message.len());
+}
+
+#[test]
 fn plain_find_is_linear() {
     let (lua, _budget) = ported_with_budget(0);
     let started = Instant::now();

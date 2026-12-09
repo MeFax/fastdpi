@@ -63,7 +63,12 @@
 //!   whose work an argument decides (`string.rep`, `table.insert`, ...),
 //!   before they run; `table.sort` compares in Lua code. `pcall` cannot
 //!   catch running out.
-//! * A plugin may log at most 64 lines per call.
+//! * A plugin may log at most 64 lines per call, of at most 1024 bytes.
+//!   Only the start of a long string, or of what `__tostring` returns, is
+//!   read, and `print` stops converting arguments once the line is full.
+//! * Strings the host copies out of the sandbox are bounded: `version`,
+//!   `description` and `author` are cut at 1024 bytes, and over-long
+//!   decisions, strategies and host patterns are refused without a copy.
 //! * `fastdpi.match_host(host, pattern)` matches like a one-pattern host
 //!   list: case-insensitive, trailing dot ignored, punycode-aware, `*.` and
 //!   `=` prefixes. A nil host matches nothing; an invalid pattern raises an
@@ -83,7 +88,7 @@ mod budget;
 mod pattern;
 mod sandbox;
 
-use args::{describe, root_cause, truncate, type_name};
+use args::{describe, root_cause, truncate_lua, type_name};
 use budget::Exhaustion;
 use sandbox::{LOG_TARGET, Label, Sandbox, json_to_lua};
 
@@ -174,6 +179,10 @@ const MAX_STRATEGY_LEN: usize = 4096;
 /// Plugin files larger than this are refused.
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 const MAX_NAME_LEN: usize = 64;
+/// `version`, `description` and `author` are cut at this many bytes. The
+/// host keeps them for as long as the plugin is loaded, outside the Lua
+/// memory limit.
+const MAX_INFO_LEN: usize = 1024;
 
 /// True for names plugins may declare and profiles may enable: 1 to 64
 /// ASCII letters, digits, `-` and `_`. The name is also the file stem in
@@ -501,7 +510,7 @@ impl PluginHost {
 /// code runs outside a budgeted call.
 fn read_module(lua: &Lua, table: &Table, fallback_name: &str) -> Result<Module, PluginError> {
     let name = match table.raw_get::<Value>("name") {
-        Ok(Value::String(s)) => s.to_str().ok().map(|s| s.to_owned()).filter(|n| is_valid_plugin_name(n)),
+        Ok(Value::String(s)) => s.to_str().ok().filter(|n| is_valid_plugin_name(n)).map(|n| str::to_owned(&n)),
         _ => None,
     }
     .ok_or_else(|| PluginError::Invalid {
@@ -512,7 +521,7 @@ fn read_module(lua: &Lua, table: &Table, fallback_name: &str) -> Result<Module, 
     let text = |field: &str| -> Result<String, PluginError> {
         match table.raw_get::<Value>(field) {
             Ok(Value::Nil) => Ok(String::new()),
-            Ok(Value::String(s)) => Ok(s.to_string_lossy()),
+            Ok(Value::String(s)) => Ok(truncate_lua(&s, MAX_INFO_LEN)),
             Ok(number @ (Value::Integer(_) | Value::Number(_))) => {
                 Ok(lua.coerce_string(number).ok().flatten().map(|s| s.to_string_lossy()).unwrap_or_default())
             }
@@ -592,22 +601,22 @@ fn decision_from(value: Value) -> Result<Decision, String> {
         Value::String(s) => match s.as_bytes().as_ref() {
             b"pass" => Ok(Decision::Pass),
             b"drop" => Ok(Decision::Drop),
-            _ => Err(format!(
-                "returned unknown decision \"{}\" (expected \"pass\" or \"drop\")",
-                truncate(&s.to_string_lossy(), 64)
-            )),
+            _ => Err(format!("returned unknown decision \"{}\" (expected \"pass\" or \"drop\")", truncate_lua(&s, 64))),
         },
         Value::Table(t) => {
             let strategy = match t.raw_get::<Value>("strategy") {
-                Ok(Value::String(s)) => s.to_str().map(|s| s.trim().to_owned()).ok(),
+                Ok(Value::String(s)) => Some(s),
                 _ => None,
             };
-            match strategy {
-                Some(s) if s.is_empty() => Err("returned an empty strategy".to_owned()),
+            // Checked in place, before the copy: the string can be as large
+            // as the memory limit.
+            let text = strategy.as_ref().and_then(|s| s.to_str().ok());
+            match text.as_deref().map(str::trim) {
+                Some("") => Err("returned an empty strategy".to_owned()),
                 Some(s) if s.len() > MAX_STRATEGY_LEN => {
                     Err(format!("returned a strategy over {MAX_STRATEGY_LEN} bytes"))
                 }
-                Some(s) => Ok(Decision::Strategy(s)),
+                Some(s) => Ok(Decision::Strategy(s.to_owned())),
                 None => Err("returned a table without a 'strategy' string".to_owned()),
             }
         }

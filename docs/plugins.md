@@ -155,7 +155,8 @@ A plugin file must return a table:
 | `on_result` | function | `on_result(ev)`, told whether a connection worked |
 
 `version`, `description` and `author` can be left out (they become empty) or given
-as numbers (they are converted to strings). Any other type is a load error. Hook
+as numbers (they are converted to strings). Any other type is a load error. Each is
+cut at 1024 bytes (the cut is marked with `...`). Hook
 fields must be functions or absent. Other fields are ignored. The fields are read
 with raw access, so a metatable on the returned table has no effect.
 
@@ -406,8 +407,10 @@ Some functions behave differently from standard Lua:
   or ranges of more than 2,097,152 elements (the memory limit divided by 16).
   They read a table's length (`__len`) once and work over exactly that range.
   `string.rep` of an empty string returns at once.
-- `print` and `fastdpi.log` read at most the first 1,028 bytes of a string, and
-  nothing of a line that is suppressed.
+- `print` and `fastdpi.log` read at most the first 1,028 bytes of a string, or of
+  what `tostring` (and so `__tostring` or `__name`) makes of a value, and nothing
+  of a line that is suppressed. `print` stops converting its arguments once the
+  line has passed 1024 bytes, so the `__tostring` of later arguments does not run.
 
 ### Limits
 
@@ -421,7 +424,8 @@ The limits are built in. Profiles cannot change them.
 | Consecutive failed calls | 5 | The plugin is disabled until plugins are reloaded |
 | Log output | 64 lines per call, 1024 bytes per line | Extra lines dropped, long lines cut |
 | Returned strategy | 4096 bytes | Failed call |
-| `gsub` result | 32 MiB | Error |
+| `gsub` result | 32 MiB, for all results being built at once (a `gsub` callback that calls `gsub` shares it) | Error |
+| Plugin metadata | 1024 bytes each for `version`, `description` and `author` | Cut |
 | Plugin file | 1 MiB, UTF-8 | Load error |
 | Settings | 64 levels of nesting | Load error |
 

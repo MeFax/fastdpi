@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
-use crate::args::{bad_argument, located, runtime, type_name};
+use crate::args::{bad_argument, bounded, located, runtime, type_name};
 use crate::budget::{Budget, Meter};
 
 /// `LUA_MAXCAPTURES`.
@@ -599,20 +599,27 @@ enum Replacement {
 }
 
 /// The result being built. It lives on the Rust heap, outside Lua's memory
-/// accounting, so it is capped at the state's memory limit.
-struct Output {
+/// accounting, so it is capped at the state's memory limit: all the results
+/// being built at once together, as a callback can start another `gsub`
+/// while this one is half done.
+struct Output<'a> {
     bytes: Vec<u8>,
     limit: usize,
+    budget: &'a Budget,
 }
 
-impl Output {
+impl Output<'_> {
     fn push(&mut self, bytes: &[u8], meter: &mut Meter<'_>) -> mlua::Result<()> {
-        if self.bytes.len().saturating_add(bytes.len()) > self.limit {
-            return Err(mlua::Error::MemoryError("not enough memory".into()));
-        }
         meter.bytes(bytes.len())?;
+        self.budget.reserve(bytes.len(), self.limit)?;
         self.bytes.extend_from_slice(bytes);
         Ok(())
+    }
+}
+
+impl Drop for Output<'_> {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes.len());
     }
 }
 
@@ -640,7 +647,7 @@ fn gsub(lua: &Lua, budget: &Budget, args: &MultiValue, max_output: usize) -> mlu
         None => (false, &pat[..]),
     };
     let mut ms = MatchState::new(&src, pat, budget);
-    let mut out = Output { bytes: Vec::new(), limit: max_output };
+    let mut out = Output { bytes: Vec::new(), limit: max_output, budget };
     let mut position = 0;
     let mut last_match = None;
     let mut count: i64 = 0;
@@ -680,7 +687,7 @@ fn add_value(
     lua: &Lua,
     budget: &Budget,
     ms: &mut MatchState<'_>,
-    out: &mut Output,
+    out: &mut Output<'_>,
     s: usize,
     e: usize,
     replacement: &Replacement,
@@ -694,13 +701,13 @@ fn add_value(
             let mut args = Vec::new();
             ms.captures(lua, Some((s, e)), &mut args)?;
             let _nested = budget.enter()?;
-            function.call::<Value>(MultiValue::from_vec(args))?
+            function.call::<Value>(MultiValue::from_vec(args)).map_err(bounded)?
         }
         Replacement::Index(table) => {
             let capture = ms.get_capture(0, s, e)?;
             let key = ms.capture_value(lua, capture)?;
             let _nested = budget.enter()?;
-            table.get::<Value>(key)?
+            table.get::<Value>(key).map_err(bounded)?
         }
     };
     match value {
@@ -722,7 +729,7 @@ fn add_value(
 }
 
 /// `add_s`: a replacement string with `%0`-`%9` and `%%` escapes.
-fn add_text(ms: &mut MatchState<'_>, out: &mut Output, s: usize, e: usize, text: &[u8]) -> mlua::Result<()> {
+fn add_text(ms: &mut MatchState<'_>, out: &mut Output<'_>, s: usize, e: usize, text: &[u8]) -> mlua::Result<()> {
     let mut rest = text;
     while let Some(at) = memchr::memchr(ESC, rest) {
         out.push(&rest[..at], &mut ms.meter)?;

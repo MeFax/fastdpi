@@ -5,7 +5,7 @@
 //! must be `Send`, hence atomics (all `Relaxed`: there is no cross-thread
 //! ordering to establish).
 
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// The VM hook fires every this many instructions. Lua C functions and
@@ -53,6 +53,9 @@ pub(crate) struct Budget {
     epoch: Instant,
     log_lines: AtomicU32,
     nesting: AtomicU32,
+    /// Bytes host functions hold on the Rust heap for results they are
+    /// building (see [`Budget::reserve`]).
+    host_bytes: AtomicUsize,
 }
 
 /// What [`Budget::log_line`] allows.
@@ -72,6 +75,7 @@ impl Budget {
             epoch: Instant::now(),
             log_lines: AtomicU32::new(0),
             nesting: AtomicU32::new(0),
+            host_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -169,6 +173,22 @@ impl Budget {
             return Err(mlua::Error::runtime("too many nested calls into the plugin host"));
         }
         Ok(NestingGuard(self))
+    }
+
+    /// Takes `n` bytes from the allowance for results host functions build
+    /// on the Rust heap, which Lua's allocator does not see; `limit` is for
+    /// all of them together. Nested calls (a `gsub` callback that calls
+    /// `gsub`) share it, so their results cannot add up to more than one
+    /// limit. Every reservation is given back with [`Budget::release`].
+    pub(crate) fn reserve(&self, n: usize, limit: usize) -> mlua::Result<()> {
+        self.host_bytes
+            .fetch_update(Relaxed, Relaxed, |held| held.checked_add(n).filter(|&total| total <= limit))
+            .map(drop)
+            .map_err(|_| mlua::Error::MemoryError("not enough memory".into()))
+    }
+
+    pub(crate) fn release(&self, n: usize) {
+        let _ = self.host_bytes.fetch_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(n)));
     }
 
     fn elapsed_nanos(&self) -> u64 {
@@ -310,6 +330,17 @@ mod tests {
         assert!(matches!(permits[0], LogPermit::Emit));
         assert!(matches!(permits[LOG_LINES_PER_CALL as usize - 1], LogPermit::Last));
         assert!(matches!(permits[LOG_LINES_PER_CALL as usize], LogPermit::Suppressed));
+    }
+
+    #[test]
+    fn host_heap_reservations_are_shared_and_released() {
+        let budget = Budget::new();
+        budget.reserve(600, 1000).expect("within limit");
+        assert!(matches!(budget.reserve(500, 1000), Err(mlua::Error::MemoryError(_))));
+        assert!(budget.reserve(usize::MAX, usize::MAX).is_err(), "no overflow");
+        budget.reserve(400, 1000).expect("exactly the limit");
+        budget.release(1000);
+        budget.reserve(1000, 1000).expect("all given back");
     }
 
     #[test]

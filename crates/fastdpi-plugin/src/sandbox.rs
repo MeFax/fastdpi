@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mlua::{ChunkMode, Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value, VmState};
 
-use crate::args::{bad_argument, describe, located, runtime, truncate, type_name};
+use crate::args::{bad_argument, describe, located, lossy_head, runtime, truncate, truncate_lua, type_name};
 use crate::budget::{Budget, HOOK_STEP, LogPermit};
 use crate::{PluginLimits, pattern};
 use fastdpi_hostlist::{HostPattern, MAX_HOST_INPUT_LEN};
@@ -30,6 +30,10 @@ const LIBRARIES: &[&str] = &["string", "table", "math", "utf8"];
 /// Longest log line a plugin can emit, in bytes.
 const MAX_LOG_LEN: usize = 1024;
 
+/// How much of a value's text [`display`] reads: a little past the cut, so
+/// a longer text is still marked as cut.
+const LOG_READ_LEN: usize = MAX_LOG_LEN + 4;
+
 pub(crate) struct Sandbox {
     pub(crate) lua: Lua,
     pub(crate) budget: Arc<Budget>,
@@ -40,6 +44,8 @@ pub(crate) struct Sandbox {
     libraries: Vec<(&'static str, Table)>,
     match_host: Function,
     now_ms: Function,
+    /// Lua's own `tostring`, for converting log arguments.
+    tostring: Function,
 }
 
 impl Sandbox {
@@ -91,6 +97,7 @@ impl Sandbox {
             LIBRARIES.iter().map(|&name| Ok((name, globals.raw_get::<Table>(name)?))).collect::<mlua::Result<_>>()?;
         let match_host = lua.create_function(|lua, args| match_host(args).map_err(|e| located(lua, e)))?;
         let now_ms = lua.create_function(|_, ()| Ok(now_ms()))?;
+        let tostring = globals.raw_get::<Function>("tostring")?;
 
         budget.disarm();
         // Set last, so the setup above can never fail on it.
@@ -99,7 +106,7 @@ impl Sandbox {
         {
             tracing::error!(target: LOG_TARGET, "cannot cap plugin memory: {err}");
         }
-        Ok(Sandbox { lua, budget, base, libraries, match_host, now_ms })
+        Ok(Sandbox { lua, budget, base, libraries, match_host, now_ms, tostring })
     }
 
     /// A fresh global environment for one plugin.
@@ -115,11 +122,11 @@ impl Sandbox {
 
         let api = lua.create_table()?;
         api.raw_set("version", env!("CARGO_PKG_VERSION"))?;
-        api.raw_set("log", log_function(lua, label, &self.budget)?)?;
+        api.raw_set("log", log_function(lua, label, &self.budget, &self.tostring)?)?;
         api.raw_set("match_host", self.match_host.clone())?;
         api.raw_set("now_ms", self.now_ms.clone())?;
         env.raw_set("fastdpi", api)?;
-        env.raw_set("print", print_function(lua, label, &self.budget)?)?;
+        env.raw_set("print", print_function(lua, label, &self.budget, &self.tostring)?)?;
         env.raw_set("_G", env.clone())?;
         Ok(env)
     }
@@ -195,8 +202,8 @@ impl LogLevel {
 }
 
 /// `fastdpi.log(level, message)`; `fastdpi.log(message)` logs at info.
-fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Result<Function> {
-    let (label, budget) = (Arc::clone(label), Arc::clone(budget));
+fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>, tostring: &Function) -> mlua::Result<Function> {
+    let (label, budget, tostring) = (Arc::clone(label), Arc::clone(budget), tostring.clone());
     lua.create_function(move |lua, args: MultiValue| {
         let (level, message) = match (args.front(), args.get(1)) {
             (None, _) => return Ok(()),
@@ -208,7 +215,7 @@ fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Re
         if matches!(permit, LogPermit::Suppressed) {
             return Ok(());
         }
-        let text = display(lua, &budget, message)?;
+        let text = display(lua, &budget, &tostring, message)?;
         emit(&label, permit, level, &text);
         Ok(())
     })
@@ -216,30 +223,44 @@ fn log_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Re
 
 /// `print(...)`: tab-separated, to the log at info level. Standard output
 /// goes nowhere in a service.
-fn print_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>) -> mlua::Result<Function> {
-    let (label, budget) = (Arc::clone(label), Arc::clone(budget));
+fn print_function(lua: &Lua, label: &Arc<Label>, budget: &Arc<Budget>, tostring: &Function) -> mlua::Result<Function> {
+    let (label, budget, tostring) = (Arc::clone(label), Arc::clone(budget), tostring.clone());
     lua.create_function(move |lua, args: MultiValue| {
         let permit = budget.log_line();
         if matches!(permit, LogPermit::Suppressed) {
             return Ok(());
         }
-        let parts = args.iter().map(|value| display(lua, &budget, value)).collect::<mlua::Result<Vec<_>>>()?;
-        emit(&label, permit, LogLevel::Info, &parts.join("\t"));
+        let line = print_line(&args, |value| display(lua, &budget, &tostring, value))?;
+        emit(&label, permit, LogLevel::Info, &line);
         Ok(())
     })
 }
 
-/// `tostring` semantics, including `__tostring`, which runs plugin code.
-/// Only the start of a long string is read: the line is cut at
-/// [`MAX_LOG_LEN`] bytes anyway, and converting megabytes on every call
-/// would take time that no budget check sees.
-fn display(lua: &Lua, budget: &Budget, value: &Value) -> mlua::Result<String> {
-    Ok(match value {
-        Value::String(s) => {
-            let bytes = s.as_bytes();
-            // A little past the cut, so a long string is still marked as cut.
-            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_LOG_LEN + 4)]).into_owned()
+/// The tab-separated text of `print`'s arguments, as far as the log line
+/// goes: arguments past the cut are not converted (nor their `__tostring`
+/// run), so the line stays a few kilobytes however many there are.
+fn print_line(args: &MultiValue, mut display: impl FnMut(&Value) -> mlua::Result<String>) -> mlua::Result<String> {
+    let mut line = String::new();
+    for (i, value) in args.iter().enumerate() {
+        if line.len() > MAX_LOG_LEN {
+            break;
         }
+        if i > 0 {
+            line.push('\t');
+        }
+        line.push_str(&display(value)?);
+    }
+    Ok(line)
+}
+
+/// `tostring` semantics, including `__tostring`, which runs plugin code.
+/// Only the start of the text is read ([`LOG_READ_LEN`] bytes): the line is
+/// cut at [`MAX_LOG_LEN`] bytes anyway, and the text can be as large as the
+/// memory limit. Converting it all would copy that much to the Rust heap,
+/// where the limit does not see it, once per argument and call.
+fn display(lua: &Lua, budget: &Budget, tostring: &Function, value: &Value) -> mlua::Result<String> {
+    Ok(match value {
+        Value::String(s) => lossy_head(s, LOG_READ_LEN),
         Value::Nil => "nil".to_owned(),
         Value::Boolean(b) => b.to_string(),
         Value::Integer(_) | Value::Number(_) => {
@@ -247,11 +268,14 @@ fn display(lua: &Lua, budget: &Budget, value: &Value) -> mlua::Result<String> {
         }
         other => {
             let _nested = budget.enter()?;
-            match other.to_string() {
-                Ok(text) => text,
+            // Lua's tostring leaves the text in a Lua string, inside the
+            // memory limit, and only its start is copied out. It raises an
+            // error unless __tostring returns a string.
+            match tostring.call::<Value>(other.clone()) {
+                Ok(Value::String(text)) => lossy_head(&text, LOG_READ_LEN),
                 // A failing __tostring is the plugin's problem, unless it
                 // failed because the budget ran out.
-                Err(_) => {
+                _ => {
                     budget.check()?;
                     format!("<{}>", type_name(other))
                 }
@@ -290,13 +314,21 @@ fn sanitize(text: &str) -> String {
 /// (no SNI) matches nothing; an invalid pattern is an error, like a
 /// malformed Lua pattern.
 fn match_host((host, pattern): (Value, Value)) -> mlua::Result<bool> {
-    let pattern = match &pattern {
-        Value::String(s) => s.to_string_lossy(),
+    let text = match &pattern {
+        Value::String(s) => s,
         other => return Err(bad_argument(2, "match_host", &format!("string expected, got {}", type_name(other)))),
     };
-    let Ok(pattern) = HostPattern::parse(&pattern) else {
-        return Err(runtime(format!("invalid host pattern '{}'", truncate(&pattern, 100))));
-    };
+    let invalid = || runtime(format!("invalid host pattern '{}'", truncate_lua(text, 100)));
+    // Read in place: the pattern can be as large as the memory limit. Only
+    // its trimmed text counts, and no pattern parses that is longer than a
+    // host plus a `*.` prefix, so a longer one is refused without a copy.
+    // (Invalid UTF-8 never parses either.)
+    let Ok(borrowed) = text.to_str() else { return Err(invalid()) };
+    let trimmed = borrowed.trim();
+    if trimmed.len() > MAX_HOST_INPUT_LEN + 2 {
+        return Err(invalid());
+    }
+    let Ok(pattern) = HostPattern::parse(trimmed) else { return Err(invalid()) };
     let host = match &host {
         Value::Nil => return Ok(false),
         Value::String(s) => s,
@@ -360,6 +392,68 @@ mod tests {
         assert_eq!(sanitize("a\tb"), "a\tb");
         assert_eq!(sanitize("line\nforged"), "line\\nforged");
         assert_eq!(sanitize(&"x".repeat(5000)).len(), MAX_LOG_LEN + 3);
+    }
+
+    /// A sandbox-free setup for [`display`]: plain Lua, unlimited budget.
+    fn display_setup() -> (Lua, Budget, Function) {
+        let lua = Lua::new();
+        let budget = Budget::new();
+        budget.arm(0);
+        let tostring = lua.globals().get("tostring").expect("tostring");
+        (lua, budget, tostring)
+    }
+
+    #[test]
+    fn huge_tostring_results_are_read_only_as_far_as_the_line_goes() {
+        let (lua, budget, tostring) = display_setup();
+        let values: MultiValue = lua
+            .load(
+                "local big = string.rep('x', 1 << 20)
+                 return big,
+                   setmetatable({}, { __tostring = function() return big end }),
+                   setmetatable({}, { __name = big })",
+            )
+            .eval()
+            .expect("values");
+        for value in values.iter() {
+            let text = display(&lua, &budget, &tostring, value).expect("display");
+            assert_eq!(text.len(), LOG_READ_LEN, "{}", type_name(value));
+        }
+
+        // A full line ends the conversion: the other arguments, and their
+        // __tostring, are never touched.
+        let many = MultiValue::from_vec(vec![values[1].clone(); 1000]);
+        let mut converted = 0;
+        let line = print_line(&many, |value| {
+            converted += 1;
+            display(&lua, &budget, &tostring, value)
+        })
+        .expect("line");
+        assert_eq!((converted, line.len()), (1, LOG_READ_LEN));
+        assert_eq!(sanitize(&line), format!("{}...", "x".repeat(MAX_LOG_LEN)));
+    }
+
+    #[test]
+    fn ordinary_values_print_as_before() {
+        let (lua, budget, tostring) = display_setup();
+        let values: MultiValue = lua
+            .load(
+                "return 'a', 1, 2.5, nil, true,
+                   setmetatable({}, { __tostring = function() return 'custom' end }),
+                   setmetatable({}, { __tostring = function() return 1 end }),
+                   setmetatable({}, { __tostring = function() return {} end }),
+                   setmetatable({}, { __tostring = function() error('boom') end })",
+            )
+            .eval()
+            .expect("values");
+        let line = print_line(&values, |value| display(&lua, &budget, &tostring, value)).expect("line");
+        assert_eq!(line, "a\t1\t2.5\tnil\ttrue\tcustom\t1\t<table>\t<table>");
+
+        // Short arguments keep going until the line is full.
+        let many = MultiValue::from_vec(vec![Value::Integer(7); 1000]);
+        let line = print_line(&many, |value| display(&lua, &budget, &tostring, value)).expect("line");
+        assert_eq!(line.len(), MAX_LOG_LEN + 1);
+        assert!(line.starts_with("7\t7\t7"));
     }
 
     #[test]
