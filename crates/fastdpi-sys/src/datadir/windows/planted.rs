@@ -147,6 +147,15 @@ mod tests {
     // running the tests is then as foreign as a standard user is to the
     // engine, and moving its things aside needs no elevation.
 
+    /// Makes the account running the tests own `path`. Elevated (as on CI)
+    /// what it creates belongs to the Administrators group, which these
+    /// tests trust; unelevated it is the user already.
+    fn own_as_me(path: &std::path::Path) {
+        if crate::admin::is_elevated() {
+            give_to(path, &crate::admin::current_user_sid().unwrap());
+        }
+    }
+
     #[test]
     fn a_junction_where_the_root_belongs_is_moved_aside_not_followed() {
         let home = TempDir::new("planted-junction");
@@ -155,6 +164,7 @@ mod tests {
         fs::write(target.join("default.toml"), b"theirs").unwrap();
         let root = home.0.join("fastdpi");
         junction(&root, &target);
+        own_as_me(&root);
 
         let moved = move_aside(&root, &Principals::administrators()).unwrap().expect("moved aside");
         assert_eq!(moved.path, root);
@@ -184,6 +194,7 @@ mod tests {
         let home = TempDir::new("planted-file");
         let root = home.0.join("fastdpi");
         fs::write(&root, b"in the way").unwrap();
+        own_as_me(&root);
         let moved = move_aside(&root, &Principals::administrators()).unwrap().expect("moved aside");
         assert!(moved.reason.starts_with("it was a file that"), "{moved:?}");
         assert_eq!(fs::read(&moved.moved_to).unwrap(), b"in the way", "kept for review");
@@ -243,6 +254,7 @@ mod tests {
         let home = TempDir::new("planted-busy");
         let root = home.0.join("fastdpi");
         fs::write(&root, b"in the way").unwrap();
+        own_as_me(&root);
         // Held without sharing deletion: it cannot be renamed meanwhile.
         let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&root).unwrap();
         let err = move_aside(&root, &Principals::administrators()).unwrap_err();
