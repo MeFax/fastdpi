@@ -670,18 +670,27 @@ impl Packet {
 
     /// Ones-complement sum of the RFC 793 / RFC 8200 pseudo-header.
     ///
-    /// For IPv6 with a routing header the real pseudo-header would use the
-    /// final destination; fastdpi never sees such packets on the hosts it
-    /// runs on, so the header destination is used.
+    /// For IPv6 its destination is the final one: with a Routing header that
+    /// still has segments left, the last address of the route rather than
+    /// the fixed header's next hop (RFC 8200 §8.1).
     fn pseudo_header_sum(&self, segment_len: usize) -> u32 {
-        let addresses = match self.info.version {
-            IpVersion::V4 => &self.buf[12..20],
-            IpVersion::V6 => &self.buf[8..40],
-        };
         let len = segment_len as u32;
         // Seed the accumulator with the small terms; adding them after the
-        // address sum could overflow a nearly full accumulator.
-        checksum::sum(u32::from(self.info.protocol) + (len >> 16) + (len & 0xffff), addresses)
+        // address sum could overflow a nearly full accumulator (`sum` folds
+        // its result back into 32 bits, so chaining it is safe).
+        let seed = u32::from(self.info.protocol) + (len >> 16) + (len & 0xffff);
+        match self.info.version {
+            IpVersion::V4 => checksum::sum(seed, &self.buf[12..20]),
+            IpVersion::V6 => {
+                let routed = (self.info.ip_header_len > 40)
+                    .then(|| parse::v6_final_destination(&self.buf, self.info.ip_header_len))
+                    .flatten();
+                match routed {
+                    Some(destination) => checksum::sum(checksum::sum(seed, &self.buf[8..24]), &destination),
+                    None => checksum::sum(seed, &self.buf[8..40]),
+                }
+            }
+        }
     }
 }
 

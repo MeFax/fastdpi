@@ -161,6 +161,70 @@ fn network_v6(buf: &[u8]) -> Result<Network, PacketError> {
     })
 }
 
+/// The destination address of an IPv6 transport pseudo-header when it is
+/// not the fixed header's (RFC 8200 §8.1): the final destination of a
+/// Routing header that still has segments left, as the sending node writes
+/// it, where the fixed header holds the next hop. `header_len` is the
+/// length of the fixed and extension headers ([`PacketInfo::ip_header_len`]).
+///
+/// The last address of a type 0 (RFC 5095) or type 2 (RFC 6275) header,
+/// Segment List[0] of a type 4 (segment routing, RFC 8754), the last
+/// address of a type 3 (RPL, RFC 6554) with its elided first octets taken
+/// from the fixed header. None without a routing header, with no segments
+/// left (the packet is at its final destination), or with a type no node
+/// would forward (RFC 8200 §4.4).
+///
+/// [`PacketInfo::ip_header_len`]: crate::PacketInfo::ip_header_len
+pub(crate) fn v6_final_destination(packet: &[u8], header_len: usize) -> Option<[u8; 16]> {
+    let headers = packet.get(..header_len)?;
+    let mut next = *headers.get(6)?;
+    let mut offset = IPV6_HEADER;
+    while offset < header_len {
+        let len = match next {
+            EXT_HOP_BY_HOP | EXT_ROUTING | EXT_DEST_OPTS => (usize::from(*headers.get(offset + 1)?) + 1) * 8,
+            EXT_AUTH => (usize::from(*headers.get(offset + 1)?) + 2) * 4,
+            EXT_FRAGMENT => 8,
+            _ => return None,
+        };
+        if next == EXT_ROUTING {
+            return routing_final_destination(headers, headers.get(offset..offset + len)?);
+        }
+        next = *headers.get(offset)?;
+        offset += len;
+    }
+    None
+}
+
+/// See [`v6_final_destination`]; `rh` is the whole routing header.
+fn routing_final_destination(packet: &[u8], rh: &[u8]) -> Option<[u8; 16]> {
+    let (kind, segments_left) = (*rh.get(2)?, *rh.get(3)?);
+    if segments_left == 0 {
+        return None;
+    }
+    let address = |at: usize| rh.get(at..at + 16).and_then(|a| a.try_into().ok());
+    match kind {
+        // Reserved bytes, then the route's addresses: the last is final.
+        0 | 2 => {
+            let count = (rh.len() - 8) / 16;
+            address(8 + 16 * count.checked_sub(1)?)
+        }
+        // Last entry, flags, tag, then the segments, the last one first.
+        4 => address(8),
+        // CmprI, CmprE, Pad: every address but the last has its first CmprI
+        // octets elided, the last its first CmprE, and Pad octets follow.
+        3 => {
+            let elided = usize::from(rh.get(4)? & 0x0F);
+            let pad = usize::from(rh.get(5)? >> 4);
+            let start = rh.len().checked_sub(pad + 16 - elided).filter(|&start| start >= 8)?;
+            let mut out = [0; 16];
+            out[..elided].copy_from_slice(packet.get(24..24 + elided)?);
+            out[elided..].copy_from_slice(rh.get(start..start + 16 - elided)?);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Decodes the transport header. `packet` is exactly the declared IP length.
 fn transport(packet: &[u8], net: Network) -> Result<PacketInfo, PacketError> {
     let t = net.ip_header_len;

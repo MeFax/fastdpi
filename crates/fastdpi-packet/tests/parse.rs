@@ -220,3 +220,111 @@ fn tcp_flags_debug() {
     assert_eq!(format!("{:?}", TcpFlags(TcpFlags::SYN | TcpFlags::ACK)), "TcpFlags(SA)");
     assert_eq!(format!("{:?}", TcpFlags(0)), "TcpFlags(-)");
 }
+
+/// `packet` (IPv6, no extension headers) with routing header `rh` (next
+/// header byte included) after the fixed header and its destination set to
+/// `dst`, the transport checksum written for the pseudo-header destination
+/// `final_dst`, computed here independently of the crate.
+fn with_routing_header(packet: &Packet, rh: &[u8], dst: &str, final_dst: &str) -> Vec<u8> {
+    let bytes = packet.as_bytes();
+    let mut p = bytes[..40].to_vec();
+    let mut rh = rh.to_vec();
+    rh[0] = p[6];
+    p[6] = 43;
+    p[24..40].copy_from_slice(&dst.parse::<std::net::Ipv6Addr>().unwrap().octets());
+    p.extend_from_slice(&rh);
+    let transport = p.len();
+    p.extend_from_slice(&bytes[40..]);
+    let payload_len = (p.len() - 40) as u16;
+    p[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    let checksum_at = transport + if rh[0] == 6 { 16 } else { 6 };
+    p[checksum_at..checksum_at + 2].fill(0);
+    let mut pseudo = p[8..24].to_vec();
+    pseudo.extend_from_slice(&final_dst.parse::<std::net::Ipv6Addr>().unwrap().octets());
+    pseudo.extend_from_slice(&((p.len() - transport) as u32).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, rh[0]]);
+    let total = ones_sum(&pseudo) + ones_sum(&p[transport..]);
+    let folded = (total & 0xffff) + (total >> 16);
+    let folded = (folded & 0xffff) + (folded >> 16);
+    p[checksum_at..checksum_at + 2].copy_from_slice(&(!(folded as u16)).to_be_bytes());
+    p
+}
+
+/// An address as 16 bytes.
+fn a6(s: &str) -> [u8; 16] {
+    s.parse::<std::net::Ipv6Addr>().unwrap().octets()
+}
+
+/// A routing header of `kind` with `segments_left`, then `data` (from the
+/// fifth byte on), padded to a multiple of 8 bytes.
+fn routing(kind: u8, segments_left: u8, data: &[u8]) -> Vec<u8> {
+    let mut rh = vec![0, 0, kind, segments_left];
+    rh.extend_from_slice(data);
+    rh.resize(rh.len().div_ceil(8) * 8, 0);
+    rh[1] = (rh.len() / 8 - 1) as u8;
+    rh
+}
+
+#[test]
+fn ipv6_checksums_use_the_final_destination_of_a_routing_header() {
+    // RFC 8200 §8.1: the pseudo-header carries the final destination, which
+    // the sender finds in the routing header while segments are left; the
+    // fixed header holds the next hop.
+    let hop = "2001:db8:ff::1";
+    let fin = "2001:db8::1";
+    let addresses = |list: &[&str]| -> Vec<u8> {
+        let mut data = vec![0; 4]; // reserved
+        for a in list {
+            data.extend_from_slice(&a6(a));
+        }
+        data
+    };
+    // Type 4 (segment routing, RFC 8754): Segment List[0] is the last segment.
+    let mut srh = vec![1, 0, 0, 0]; // last entry 1, flags, tag
+    srh.extend_from_slice(&a6(fin));
+    srh.extend_from_slice(&a6(hop));
+    // Type 3 (RPL, RFC 6554): CmprI = CmprE = 8, no padding; the elided
+    // first 8 bytes of each address are those of the fixed header's.
+    let mut rpl = vec![0x88, 0, 0, 0];
+    rpl.extend_from_slice(&a6("2001:db8:ff::9")[8..]);
+    rpl.extend_from_slice(&a6("2001:db8:ff::1:2")[8..]);
+    let cases = [
+        ("type 0", routing(0, 2, &addresses(&["2001:db8:ff::2", fin])), hop, fin),
+        ("type 0, one segment done", routing(0, 1, &addresses(&[hop, fin])), "2001:db8:ff::2", fin),
+        ("type 2 (mobile IPv6 home address)", routing(2, 1, &addresses(&[fin])), hop, fin),
+        ("type 4", routing(4, 1, &srh), hop, fin),
+        ("type 3", routing(3, 2, &rpl), hop, "2001:db8:ff::1:2"),
+        // Arrived (no segments left): the fixed header's destination.
+        ("type 0 at the final destination", routing(0, 0, &addresses(&[hop])), fin, fin),
+        ("type 4 at the final destination", routing(4, 0, &srh), fin, fin),
+        // A type no node processes is discarded on the way (RFC 8200 §4.4).
+        ("unknown type", routing(200, 1, &addresses(&[fin])), hop, hop),
+    ];
+    for transport in [tcp6(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"), udp6(&pattern(33))] {
+        for (name, rh, dst, final_dst) in &cases {
+            let bytes = with_routing_header(&transport, rh, dst, final_dst);
+            let packet = Packet::parse(bytes.clone()).unwrap();
+            assert_eq!(packet.info().ip_header_len, 40 + rh.len(), "{name}");
+            assert!(packet.verify_checksums(), "{name}: a valid checksum fails");
+            let mut recomputed = packet.clone();
+            recomputed.corrupt_transport_checksum();
+            recomputed.recompute_checksums();
+            assert_eq!(recomputed.as_bytes(), &bytes[..], "{name}: recomputed differently");
+            if packet.info().is_tcp() {
+                // The pieces reassembly cuts a combined packet into.
+                for (start, end) in [(0, 5), (5, packet.info().payload_len)] {
+                    let piece = packet.tcp_segment(start, end).unwrap();
+                    let (rh_end, sum_at) = (40 + rh.len(), 40 + rh.len() + 16);
+                    let mut stripped = piece.as_bytes()[..40].to_vec();
+                    stripped[6] = 6;
+                    stripped.extend_from_slice(&piece.as_bytes()[rh_end..]);
+                    let payload_len = (stripped.len() - 40) as u16;
+                    stripped[4..6].copy_from_slice(&payload_len.to_be_bytes());
+                    let expected = with_routing_header(&Packet::parse(stripped).unwrap(), rh, dst, final_dst);
+                    assert_eq!(&piece.as_bytes()[sum_at..sum_at + 2], &expected[sum_at..sum_at + 2], "{name}");
+                    assert!(piece.verify_checksums(), "{name}: piece {start}..{end}");
+                }
+            }
+        }
+    }
+}
