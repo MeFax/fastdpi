@@ -314,6 +314,34 @@ pub enum PassReason {
     RuleDisabled,
     /// Strategy is a no-op.
     Noop,
+    /// The destination is on this network (see [`is_local_destination`])
+    /// and no `targets.ips` entry names it.
+    LocalDestination,
+}
+
+/// Addresses on this network or a VPN's: loopback, RFC 1918, shared
+/// (CGNAT and Tailscale, 100.64.0.0/10), link-local, unique-local and
+/// unspecified. Nobody censors them, and a fake sent there arrives with a
+/// full TTL: an MD5-signed one becomes stream data on a Windows server on
+/// the LAN. GoodbyeDPI leaves them alone too.
+pub fn is_local_destination(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (a == 100 && (64..128).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_destination(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
 }
 
 /// Result of [`Policy::decide`].
@@ -753,6 +781,10 @@ impl Policy {
         if !self.in_scope(&profile, meta) {
             return Decision::Pass(PassReason::OutOfScope);
         }
+        let remote = meta.flow.remote.ip();
+        if is_local_destination(remote) && !profile.ips.contains(remote) {
+            return Decision::Pass(PassReason::LocalDestination);
+        }
         match l7 {
             L7::Tls(_) => self.decide_tcp(&profile, RuleKind::Tls, meta, l7),
             L7::Http(_) => self.decide_tcp(&profile, RuleKind::Http, meta, l7),
@@ -842,7 +874,13 @@ impl Policy {
                             Err((reason, evidence))
                         }
                         None if auto.success_bytes > 0 && !state.observing() => {
-                            state.confirm = Some(Confirm::new(now).tls12(*tls12));
+                            // A TLS 1.2 server that echoes the client's
+                            // own session id resumes the session: it sent
+                            // its Finished first and owes the client's
+                            // nothing.
+                            let resumed =
+                                session_id.is_some_and(|echo| !echo.is_empty() && state.session_id == Some(echo));
+                            state.confirm = Some(Confirm::new(now).tls12(*tls12 && !resumed));
                             return Vec::new();
                         }
                         None => Ok(()),

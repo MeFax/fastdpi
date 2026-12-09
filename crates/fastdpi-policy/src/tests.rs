@@ -179,6 +179,32 @@ fn targets_all_reaches_hosts_without_a_name() {
 }
 
 #[test]
+fn local_destinations_are_left_alone_unless_an_ip_set_names_them() {
+    // `universal` targets everything: a LAN or VPN server must not get a
+    // fake at full TTL (an MD5-signed one breaks a Windows server).
+    let mut p = base_profile();
+    p.targets.all = true;
+    p.targets.ips = vec!["192.168.7.0/24".into()];
+    let policy = policy_with(p);
+    let now = Instant::now();
+    let to = |port: u16, remote: &str| meta(flow(port, remote), 1, now);
+    for (port, remote) in [
+        (1, "192.168.1.10:443"),
+        (2, "10.0.0.5:443"),
+        (3, "172.20.1.1:443"),
+        (4, "100.101.102.103:443"),
+        (5, "169.254.3.4:443"),
+        (6, "[fd12::1]:443"),
+        (7, "[fe80::1]:443"),
+    ] {
+        let d = policy.decide(&to(port, remote), &tls("discord.com"));
+        assert_eq!(pass_reason(&d), PassReason::LocalDestination, "{remote}");
+    }
+    assert_eq!(strategy_of(&policy.decide(&to(8, "192.168.7.9:443"), &tls("discord.com"))), "split(1)");
+    assert_eq!(strategy_of(&policy.decide(&to(9, "100.128.0.1:443"), &tls("discord.com"))), "split(1)");
+}
+
+#[test]
 fn ip_sets_target_connections_without_a_usable_name() {
     let mut p = base_profile();
     p.targets.ips = vec!["198.51.100.0/24".into(), "2001:db8::/32".into()];
@@ -1138,6 +1164,16 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.on_signal(&k, Signal::ClientData, now);
     assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
     assert_eq!(failure_reason(&policy.tick(now + policy.options.handshake_timeout)), "stalled after 3544 bytes");
+
+    // A resumed TLS 1.2 session (the server echoes the client's own
+    // session id) has the server's Finished first: nothing is owed after
+    // the client's, so only the stall timeout applies.
+    let r = flow(5, "203.0.113.5:443");
+    policy.decide(&meta(r, 1, now), &tls_with_session("discord.com", 9));
+    policy.on_signal(&r, Signal::ServerHello { session_id: SessionId::new(&[9; 32]), tls12: true }, now);
+    policy.on_signal(&r, write_end(0, 200), now);
+    policy.on_signal(&r, Signal::ClientData, now);
+    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty(), "resumed: no 5 s rule");
 }
 
 #[test]

@@ -141,9 +141,15 @@ Which destinations are affected.
 | `lists` | `["discord", "youtube", "twitter", "telegram"]` | built-in list names, or list files in `lists\` (`.txt` added when there is no extension) or absolute paths |
 | `domains` | `[]` | inline host patterns, same syntax as list files |
 | `exclude` | `[]` | host patterns that are never touched; they win over everything, rules included |
-| `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20` |
+| `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20`; the only way to reach a local destination (below) |
 | `ip-lists` | `[]` | files of such addresses in `lists\`, one per line |
 | `auto-hostlist` | `true` | add hosts that look blocked automatically (see [`[auto]`](#auto)) |
+
+Connections to this network or a VPN's are never touched, whatever the
+targets say (even `all = true`): loopback, RFC 1918, 100.64.0.0/10 (CGNAT,
+Tailscale), link-local and unique-local addresses. Nobody censors them,
+and a fake sent there arrives with a full TTL. List such an address in
+`ips` to have it handled anyway.
 
 Every entry of `domains` and `exclude` (here and in `[[rules]]`) must be a
 valid [host pattern](#host-lists-and-ip-lists): a host name, optionally
