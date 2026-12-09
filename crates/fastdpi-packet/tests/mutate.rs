@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use fastdpi_packet::{PacketError, TcpFlags, TcpPacketBuilder, Transport, parse};
+use fastdpi_packet::{Packet, PacketError, TcpFlags, TcpPacketBuilder, Transport, parse};
 
 #[test]
 fn with_payload_updates_lengths_and_checksums() {
@@ -44,6 +44,48 @@ fn tcp_segment_splits_sequence_space() {
     assert!(matches!(original.tcp_segment(5, 5), Err(PacketError::Invalid(_))));
     assert!(matches!(original.tcp_segment(0, 101), Err(PacketError::Invalid(_))));
     assert!(matches!(udp4(b"abc").tcp_segment(0, 1), Err(PacketError::Invalid(_))));
+}
+
+/// `p` with URG and urgent pointer `urgent` (BSD: the offset of the byte
+/// after the urgent one).
+fn urgent(p: &Packet, urgent: u16) -> Packet {
+    let mut bytes = p.as_bytes().to_vec();
+    let t = p.info().transport_offset;
+    bytes[t + 13] |= TcpFlags::URG;
+    bytes[t + 18..t + 20].copy_from_slice(&urgent.to_be_bytes());
+    let mut p = Packet::from_slice(&bytes).unwrap();
+    p.set_tcp_window(p.tcp().unwrap().window); // checksums
+    p
+}
+
+#[test]
+fn tcp_segments_keep_urg_only_where_the_urgent_byte_is() {
+    for original in [tcp4(&pattern(20)), tcp6(&pattern(20))] {
+        let check = |pointer: u16, start: usize, end: usize, expected: Option<u16>| {
+            let piece = urgent(&original, pointer).tcp_segment(start, end).unwrap();
+            let tcp = piece.tcp().unwrap();
+            let got = tcp.flags.contains(TcpFlags::URG).then_some(tcp.urgent);
+            assert_eq!(got, expected, "pointer {pointer}, piece {start}..{end}");
+            if expected.is_none() {
+                assert_eq!(tcp.urgent, 0, "pointer {pointer}, piece {start}..{end}");
+            }
+            assert!(checksums_ok(piece.as_bytes()));
+            assert_eq!(&parse(piece.as_bytes()).unwrap(), piece.info());
+        };
+        // The urgent byte is byte 3 of the payload.
+        check(4, 0, 10, Some(4));
+        check(4, 10, 20, None);
+        check(4, 3, 10, Some(1));
+        check(4, 4, 10, None);
+        check(4, 0, 3, None);
+        check(4, 2, 20, Some(2));
+        // The urgent byte is still to come, after the payload: only the
+        // last piece says so, still pointing at it.
+        check(30, 0, 10, None);
+        check(30, 10, 20, Some(20));
+        // A zero pointer points at no byte.
+        check(0, 0, 20, None);
+    }
 }
 
 #[test]

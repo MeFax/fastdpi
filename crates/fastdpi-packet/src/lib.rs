@@ -308,8 +308,12 @@ impl Packet {
     /// TCP only: a segment carrying `payload[start..end]` of this packet.
     /// `seq` becomes `seq + start` (wrapping). FIN is kept only on the segment
     /// that ends at the original payload end; PSH is kept only on that last
-    /// segment as well. Errors with [`PacketError::Invalid`] for non-TCP packets
-    /// or `start >= end` / `end > payload_len`.
+    /// segment as well. URG is kept only on the segment that carries the
+    /// urgent byte (the one before the urgent pointer, as BSD and Windows
+    /// read it), with the pointer rebased onto it, or on the last segment
+    /// when the pointer reaches past the payload; elsewhere it is cleared
+    /// and the pointer zeroed. Errors with [`PacketError::Invalid`] for
+    /// non-TCP packets or `start >= end` / `end > payload_len`.
     pub fn tcp_segment(&self, start: usize, end: usize) -> Result<Packet, PacketError> {
         let Transport::Tcp(header) = self.info.transport else {
             return Err(PacketError::Invalid("not a TCP packet"));
@@ -322,10 +326,19 @@ impl Packet {
         }
         let mut segment = self.try_with_payload(&self.payload()[start..end])?;
         let last = end == self.info.payload_len;
-        let flags = if last { header.flags } else { header.flags.with(TcpFlags::FIN | TcpFlags::PSH, false) };
+        let mut flags = if last { header.flags } else { header.flags.with(TcpFlags::FIN | TcpFlags::PSH, false) };
+        let pointer = usize::from(header.urgent);
+        let urgent_here = (start < pointer && pointer <= end) || (last && pointer > end);
+        let urgent = if header.flags.contains(TcpFlags::URG) && urgent_here {
+            (pointer - start) as u16
+        } else {
+            flags = flags.with(TcpFlags::URG, false);
+            0
+        };
         segment.update_tcp(|h| {
             h.seq = header.seq.wrapping_add(start as u32);
             h.flags = flags;
+            h.urgent = urgent;
         });
         Ok(segment)
     }
@@ -592,6 +605,7 @@ impl Packet {
         self.put_u32(t + 8, header.ack);
         self.buf[t + 13] = header.flags.0;
         self.put_u16(t + 14, header.window);
+        self.put_u16(t + 18, header.urgent);
         self.info.transport = Transport::Tcp(header);
         self.recompute_transport_checksum();
     }
