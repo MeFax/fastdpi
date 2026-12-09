@@ -516,7 +516,8 @@ left out where zapret would send it as written.
   Initials the profile intercepts dropped so browsers stay on TCP (with a
   profile that passes QUIC, such as `minimal`, QUIC is left alone).
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
-  path-independent fakes, then TTL fakes, faked splits and IP
-  fragmentation) and saves the first one that works as a profile (with
+  fakes every server rejects, then TTL fakes, MD5-only fakes, faked splits
+  and IP fragmentation; MD5-only fakes are skipped when the site's server
+  looks like Windows) and saves the first one that works as a profile (with
   `--full` it tries them all and saves the fastest), see
   [troubleshooting.md](troubleshooting.md).

@@ -92,7 +92,7 @@
 //! and only then is the handle closed.
 
 use fastdpi_config::{Paths, Profile};
-use fastdpi_policy::LearnedEntry;
+use fastdpi_policy::{LearnedEntry, ServerOs};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -343,6 +343,12 @@ impl Engine {
 
     pub fn forget(&self, host: Option<&str>) -> usize {
         self.inner.policy().forget(host)
+    }
+
+    /// What the last confirmed SYN-ACK from `ip` says about the server's
+    /// system (see `fastdpi_policy::server_os`); the tuner asks it.
+    pub fn server_os(&self, ip: std::net::IpAddr) -> Option<ServerOs> {
+        self.inner.policy().server_os(ip)
     }
 
     /// Disables the engine and stops the WinDivert driver service.

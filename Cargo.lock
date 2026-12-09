@@ -416,6 +416,7 @@ name = "fastdpi-check"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "fastdpi-desync",
  "fastdpi-policy",
  "fastdpi-proto",
  "libc",

@@ -143,8 +143,14 @@ without plugins, the anti-cheat guard, or saved learning.
 2. **Baseline** (`Without bypass:`): domains that already work are left
    out; if all work, nothing is tuned.
 3. **Candidates**, from the least invasive (plain splits and disorders)
-   through fakes the server rejects, TTL-limited fakes and faked splits to
-   IP fragmentation. Each blocked domain is probed `--attempts` times and a
+   through fakes every server rejects, TTL-limited fakes, fakes only an
+   MD5 option protects and faked splits to IP fragmentation. An MD5-only
+   candidate is skipped (`skipped: the server of ... looks like Windows`)
+   when the SYN-ACK of a domain's server, as the tuner's engine saw it,
+   says Windows, which takes such fakes as data; the engine sees a server
+   only once a candidate was applied to it, so when such a candidate wins
+   while a server's system is still unknown, the result comes with a
+   warning. Each blocked domain is probed `--attempts` times and a
    candidate passes only if every probe succeeds. A TLS probe succeeds
    when the connection works as auto mode judges it in the engine: a
    browser-sized ClientHello with a fresh random session ID must get a

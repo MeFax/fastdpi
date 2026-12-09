@@ -19,6 +19,8 @@ serde_json.workspace = true
 fastdpi-proto.workspace = true
 # Block-page redirect rules, shared with auto mode.
 fastdpi-policy.workspace = true
+# Which tuner candidates send fakes only an MD5 option protects.
+fastdpi-desync.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 # Test servers reset connections with SO_LINGER 0.

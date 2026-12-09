@@ -166,6 +166,22 @@ fn preset_sizes_and_coverage() {
 }
 
 #[test]
+fn md5_only_candidates_come_after_the_ttl_limited_fakes() {
+    // The tuner stops at the first candidate that works and the winner
+    // leads the tuned chain. An MD5-only fake breaks every Windows server,
+    // so it must not win over a TTL-limited fake that works as well.
+    for candidates in [presets::tls_candidates(), presets::http_candidates()] {
+        let ttl_fake = |s: &Strategy| {
+            s.actions.iter().any(|a| matches!(a, Action::Fake(fake) if fake.has(Fooling::Ttl)))
+                && !s.actions.iter().any(|a| matches!(a, Action::IpFrag(_)))
+        };
+        let last_ttl = candidates.iter().rposition(ttl_fake).unwrap();
+        let first_md5 = candidates.iter().position(Strategy::md5_only_fakes).unwrap();
+        assert!(first_md5 > last_ttl, "{} comes before {}", candidates[first_md5], candidates[last_ttl]);
+    }
+}
+
+#[test]
 fn structural_rules() {
     assert_eq!(error("split(1) disorder(2)").0, 9);
     assert!(error("split(1) disorder(2)").1.contains("only one"));

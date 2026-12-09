@@ -4,8 +4,18 @@
 //! that makes the given strategy active for the *tuner's own* connections
 //! (the CLI restricts the engine scope to its own PID, so the rest of the
 //! system is unaffected while tuning).
+//!
+//! **Windows servers.** A candidate with a fake that only a TCP MD5 option
+//! protects (see [`fastdpi_desync::Strategy::md5_only_fakes`]) is skipped
+//! when the server of a domain still being tuned looks like Windows, which
+//! takes such a fake as data: the controller reports what the engine's
+//! SYN-ACKs say ([`BypassController::server_os`]; the tuner's own sockets
+//! cannot read a TTL without raw access). The engine sees a server's
+//! SYN-ACK only once it probed it with a candidate applied, so a winner
+//! with such a fake whose servers are not all known comes with a warning.
 
 use crate::{CheckOptions, ProbeOutcome, Resolution, dns, probe, verdict};
+use fastdpi_policy::ServerOs;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -16,6 +26,11 @@ pub trait BypassController {
     fn apply(&mut self, strategy: &str) -> anyhow::Result<()>;
     /// Disable any bypass (baseline measurement).
     fn clear(&mut self) -> anyhow::Result<()>;
+    /// What the SYN-ACKs from `ip` the engine saw say about the server's
+    /// system, if anything.
+    fn server_os(&mut self, _ip: IpAddr) -> Option<ServerOs> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,11 +72,35 @@ fn default_success_bytes() -> u32 {
 /// Progress callbacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuneProgress {
-    Resolving { domain: String },
-    Baseline { domain: String, outcome: ProbeOutcome },
-    Candidate { index: usize, total: usize, strategy: String },
-    Probe { strategy: String, domain: String, outcome: ProbeOutcome },
-    CandidateDone { strategy: String, successes: u32, total: u32 },
+    Resolving {
+        domain: String,
+    },
+    Baseline {
+        domain: String,
+        outcome: ProbeOutcome,
+    },
+    Candidate {
+        index: usize,
+        total: usize,
+        strategy: String,
+    },
+    Probe {
+        strategy: String,
+        domain: String,
+        outcome: ProbeOutcome,
+    },
+    CandidateDone {
+        strategy: String,
+        successes: u32,
+        total: u32,
+    },
+    /// The candidate was not tried (see the module docs).
+    Skipped {
+        index: usize,
+        total: usize,
+        strategy: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +117,7 @@ impl CandidateResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuneReport {
     /// Trusted address used per domain.
     pub targets: Vec<(String, Option<IpAddr>)>,
@@ -89,6 +128,15 @@ pub struct TuneReport {
     pub best: Option<String>,
     /// Up to 3 runners-up that also passed (for fallback chains).
     pub alternatives: Vec<String>,
+    /// Candidates not tried: they send fakes only an MD5 option protects,
+    /// and a server in `windows_servers` would take those as data.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// Tuned domains whose server looks like Windows.
+    #[serde(default)]
+    pub windows_servers: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Runs the tuner. Resolves each domain once via DoH (fallback alt DNS,
@@ -163,9 +211,32 @@ pub(crate) fn tune_with(
     let attempts = opts.attempts.max(1);
     let total_per_candidate = u32::try_from(blocked.len()).unwrap_or(u32::MAX).saturating_mul(attempts);
     let mut results = Vec::new();
+    let mut skipped = Vec::new();
+    let mut windows_servers: Vec<String> = Vec::new();
     if !blocked.is_empty() {
         let total = opts.candidates.len();
         for (index, strategy) in opts.candidates.iter().enumerate() {
+            if md5_only(strategy) {
+                let windows: Vec<String> = blocked
+                    .iter()
+                    .filter(|(_, ip)| ctrl.server_os(*ip) == Some(ServerOs::Windows))
+                    .map(|(domain, _)| domain.clone())
+                    .collect();
+                if !windows.is_empty() {
+                    let reason = format!(
+                        "the server of {} looks like Windows, which takes fakes only an MD5 option protects as data",
+                        windows.join(", ")
+                    );
+                    progress(TuneProgress::Skipped { index, total, strategy: strategy.clone(), reason });
+                    skipped.push(strategy.clone());
+                    for domain in windows {
+                        if !windows_servers.contains(&domain) {
+                            windows_servers.push(domain);
+                        }
+                    }
+                    continue;
+                }
+            }
             progress(TuneProgress::Candidate { index, total, strategy: strategy.clone() });
             let mut successes = 0;
             let mut latencies = Vec::new();
@@ -206,7 +277,24 @@ pub(crate) fn tune_with(
     passed.sort_by_key(|(i, r)| (r.avg_latency_ms.unwrap_or(u64::MAX), *i));
     let best = passed.first().map(|(_, r)| r.strategy.clone());
     let alternatives = passed.iter().skip(1).take(3).map(|(_, r)| r.strategy.clone()).collect();
-    TuneReport { targets, already_ok, results, best, alternatives }
+    let mut warnings = Vec::new();
+    if let Some(best) = best.as_deref().filter(|s| md5_only(s)) {
+        let unknown: Vec<&str> =
+            blocked.iter().filter(|(_, ip)| ctrl.server_os(*ip).is_none()).map(|(d, _)| d.as_str()).collect();
+        if !unknown.is_empty() {
+            warnings.push(format!(
+                "{best} sends fakes only an MD5 option protects, and the system of the server of {} is not known: \
+                 a Windows server takes such fakes as data (auto mode keeps them from servers that look like Windows)",
+                unknown.join(", ")
+            ));
+        }
+    }
+    TuneReport { targets, already_ok, results, best, alternatives, skipped, windows_servers, warnings }
+}
+
+/// Whether the candidate `strategy` sends fakes only an MD5 option protects.
+fn md5_only(strategy: &str) -> bool {
+    strategy.parse::<fastdpi_desync::Strategy>().is_ok_and(|s| s.md5_only_fakes())
 }
 
 #[cfg(test)]
@@ -219,6 +307,8 @@ mod tests {
         active: Option<String>,
         log: Vec<String>,
         fail_apply: Vec<String>,
+        /// What the engine's SYN-ACKs say about every server.
+        os: Option<ServerOs>,
     }
 
     impl BypassController for Recorder {
@@ -234,6 +324,9 @@ mod tests {
             self.log.push("clear".into());
             self.active = None;
             Ok(())
+        }
+        fn server_os(&mut self, _: IpAddr) -> Option<ServerOs> {
+            self.os
         }
     }
 
@@ -282,6 +375,9 @@ mod tests {
                     self.inner.clear()?;
                     *self.active.borrow_mut() = None;
                     Ok(())
+                }
+                fn server_os(&mut self, ip: IpAddr) -> Option<ServerOs> {
+                    self.inner.server_os(ip)
                 }
             }
             let mut mirror = Mirror { inner: ctrl, active: active.clone() };
@@ -343,5 +439,43 @@ mod tests {
         assert!(report.results.is_empty());
         assert_eq!(report.best, None);
         assert_eq!(ctrl.log, ["clear", "clear"]);
+    }
+
+    const MD5_ONLY: &str = "fake(fooling=md5sig) split(1)";
+
+    #[test]
+    fn md5_only_candidates_are_skipped_for_a_windows_server() {
+        // A Windows server takes an MD5-only fake as data: the candidate is
+        // never applied, and a TTL-limited fake wins instead.
+        let opts = options(&["split(1)", MD5_ONLY, "fake disorder(1)"], true);
+        let mut ctrl = Recorder { os: Some(ServerOs::Windows), ..Recorder::default() };
+        let (report, events) = run(&opts, &mut ctrl, &[(MD5_ONLY, 5), ("fake disorder(1)", 50)]);
+        assert_eq!(report.best.as_deref(), Some("fake disorder(1)"));
+        assert_eq!(report.skipped, [MD5_ONLY]);
+        assert_eq!(report.windows_servers, ["blocked.test"]);
+        assert!(report.results.iter().all(|r| r.strategy != MD5_ONLY));
+        assert!(!ctrl.log.iter().any(|l| l.contains("md5sig")), "{:?}", ctrl.log);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TuneProgress::Skipped { index: 1, strategy, reason, .. } if strategy == MD5_ONLY && reason.contains("blocked.test")
+        )));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
+    #[test]
+    fn md5_only_candidates_are_tried_for_other_servers() {
+        let opts = options(&["split(1)", MD5_ONLY, "fake disorder(1)"], true);
+        let mut ctrl = Recorder { os: Some(ServerOs::Unix), ..Recorder::default() };
+        let (report, _) = run(&opts, &mut ctrl, &[(MD5_ONLY, 5), ("fake disorder(1)", 50)]);
+        assert_eq!(report.best.as_deref(), Some(MD5_ONLY));
+        assert!(report.skipped.is_empty() && report.warnings.is_empty());
+
+        // Nothing known about the server: tried, but the winner comes with
+        // a warning.
+        let mut ctrl = Recorder::default();
+        let (report, _) = run(&opts, &mut ctrl, &[(MD5_ONLY, 5)]);
+        assert_eq!(report.best.as_deref(), Some(MD5_ONLY));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("blocked.test"), "{:?}", report.warnings);
     }
 }

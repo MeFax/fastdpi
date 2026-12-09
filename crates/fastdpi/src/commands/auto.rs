@@ -168,6 +168,10 @@ impl BypassController for EngineController<'_> {
         self.engine.set_strategy_override(None)?;
         Ok(())
     }
+
+    fn server_os(&mut self, ip: std::net::IpAddr) -> Option<fastdpi_policy::ServerOs> {
+        self.engine.server_os(ip)
+    }
 }
 
 fn candidates(protocol: TuneProto) -> Vec<String> {
@@ -289,6 +293,16 @@ impl ProgressPrinter {
                 let tone = if total > 0 && successes == total { Tone::Ok } else { Tone::Dim };
                 println!(" {}", p.tone(tone, format!("{successes}/{total}")));
                 self.open_line = false;
+            }
+            TuneProgress::Skipped { index, total, strategy, reason } => {
+                self.end_line();
+                let width = total.to_string().len();
+                println!(
+                    "{} {:<52} {}",
+                    p.dim(format!("[{:>width$}/{total}]", index + 1)),
+                    strategy,
+                    p.dim(format!("skipped: {reason}"))
+                );
             }
         }
         let _ = std::io::stdout().flush();
@@ -558,6 +572,16 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
     if !report.alternatives.is_empty() {
         ui::note(format!("  also working: {}", report.alternatives.join(" | ")));
     }
+    if !report.skipped.is_empty() {
+        ui::note(format!(
+            "  not tried for the Windows server of {}: {}",
+            report.windows_servers.join(", "),
+            report.skipped.join(" | ")
+        ));
+    }
+    for warning in &report.warnings {
+        ui::warning(warning);
+    }
     let (lines, excluded) = placement_lines(&placements, args.protocol);
     let lead = if saved.is_some() { "leads" } else { "would lead" };
     for line in lines {
@@ -603,6 +627,7 @@ mod tests {
             }],
             best: best.map(str::to_string),
             alternatives: alternatives.iter().map(|s| s.to_string()).collect(),
+            ..TuneReport::default()
         }
     }
 
@@ -694,6 +719,7 @@ mod tests {
             results: vec![],
             best: Some("split(1)".into()),
             alternatives: vec!["disorder(1)".into()],
+            ..TuneReport::default()
         }
     }
 
