@@ -730,7 +730,7 @@ mod tests {
                 ("discord.com", Some("discord"), Some(0), false),
                 ("roblox.com", Some("roblox"), Some(1), false),
                 ("youtube.com", None, None, false),
-                ("by-address.example", Some("rules[2]"), Some(2), false),
+                ("by-address.example", Some("rules[3]"), Some(3), false),
                 ("blocked.example", None, None, true),
             ],
             "already reachable and unresolved domains were not tuned"

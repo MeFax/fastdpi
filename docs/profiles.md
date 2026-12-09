@@ -45,13 +45,13 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | Profile | Purpose |
 |---|---|
 | `default` | all programs; Discord, YouTube, Twitter and Telegram lists plus automatic detection; GoodbyeDPI `-5` style TLS chain |
-| `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox`, an MD5-signed fake (`fake(fooling=md5sig) split(1)`) first, then GoodbyeDPI `-5`/`-9`, own chains for Discord and Roblox ([turkey.md](turkey.md)) |
+| `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox` with chains of their own, the listed sites starting with an MD5-signed fake (`fake(fooling=md5sig) split(1)`), sites auto mode lists with a low-TTL MD5-signed one; GoodbyeDPI `-5`/`-9` as fallbacks ([turkey.md](turkey.md)) |
 | `discord` | only Discord and browsers, Discord list, voice enabled |
 | `browsers` | only common browsers, every site |
 | `minimal` | segmentation only, no fakes, QUIC untouched |
 | `aggressive` | every site, several fakes per connection, QUIC blocked |
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
-| `universal` | every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, auto mode climbs a chain of the other kinds per site, DNS redirect to OpenDNS:5353 |
+| `universal` | every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third), DNS redirect to OpenDNS:5353 |
 
 A user file named like a built-in profile replaces it. Manage profiles
 with:

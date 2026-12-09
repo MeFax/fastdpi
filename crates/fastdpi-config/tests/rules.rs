@@ -200,12 +200,13 @@ fn rules_inherit_as_a_whole() {
 }
 
 #[test]
-fn turkey_gives_discord_and_roblox_their_own_chains() {
+fn turkey_gives_its_listed_sites_their_own_chains() {
     let root = TempRoot::new("turkey");
     let turkey = root.store().load("turkey").unwrap();
     assert_eq!(turkey.validate().unwrap(), Vec::<String>::new());
     let names: Vec<&str> = turkey.rules.iter().map(|r| r.name.as_str()).collect();
-    assert_eq!(names, ["discord", "roblox"]);
+    // tr-blocked also lists Discord and Roblox: it comes after their rules.
+    assert_eq!(names, ["discord", "roblox", "tr-blocked"]);
     for rule in &turkey.rules {
         assert_eq!(rule.lists, std::slice::from_ref(&rule.name));
         let tls = rule.tls.as_ref().unwrap();
@@ -217,13 +218,22 @@ fn turkey_gives_discord_and_roblox_their_own_chains() {
         first_two.sort_unstable();
         assert_eq!(first_two[0], "fake(fooling=md5sig) split(1)", "{chain:?}");
         assert!(first_two[1].starts_with("fake(ttl=auto)"), "{chain:?}");
-        assert!(chain[..3].iter().any(|s| s.contains("midsld")), "{chain:?}");
+        assert!(chain[..5].iter().any(|s| s.contains("midsld")), "{chain:?}");
         assert!(tls.fallback.len() >= 3);
         assert_ne!(tls.fallback, turkey.tls.fallback);
         assert!(rule.http.is_none() && rule.quic.is_none(), "HTTP and QUIC come from the profile");
     }
-    // The top-level keys are unchanged.
+    for rule in &turkey.rules[..2] {
+        let tls = rule.tls.as_ref().unwrap();
+        let chain: Vec<&str> = std::iter::once(&tls.strategy).chain(&tls.fallback).map(|s| s.as_str()).collect();
+        assert!(chain[..3].iter().any(|s| s.contains("midsld")), "{chain:?}");
+    }
+    // The rest of tr-blocked (Wattpad) starts on the MD5-signed fake that
+    // opened it. Hosts auto mode lists use [tls], which does not: an
+    // MD5-only fake breaks the Windows servers a timeout or two can list.
+    let blocked = turkey.rules[2].tls.as_ref().unwrap();
+    assert_eq!(blocked.strategy.as_str(), "fake(fooling=md5sig) split(1)");
     assert_eq!(turkey.targets.lists, ["tr-blocked", "discord", "roblox"]);
-    assert_eq!(turkey.tls.strategy.as_str(), "fake(fooling=md5sig) split(1)");
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto, fooling=md5sig) split(1)");
     assert_eq!(turkey.tls.fallback[0].as_str(), "fake(ttl=auto) disorder(2)");
 }

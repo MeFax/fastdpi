@@ -1865,12 +1865,90 @@ fn levels_follow_their_strategy_when_the_engine_starts() {
     // The turkey chains were reordered (December 2026): a host learned at
     // the low-TTL fake, then level 0, finds it at level 1 now.
     let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();
-    let ttl = displayed(&turkey.tls.fallback[0]);
+    let blocked = turkey.rules.iter().find(|r| r.name == "tr-blocked").unwrap().tls.clone().unwrap();
+    let ttl = displayed(&blocked.fallback[0]);
+    let md5 = displayed(&blocked.strategy);
     let mut store = LearnedStore::in_memory("turkey");
-    store.upsert(pinned("www.wattpad.com", 0, tls_strategy(&ttl)));
+    store.upsert(pinned("www.wattpad.com#tr-blocked", 0, tls_strategy(&ttl)));
+    // An auto-listed host learned on the MD5-only fake when it led the
+    // profile-level chain keeps it, two levels up now.
+    store.upsert(LearnedEntry { auto_listed: true, ..pinned("listed.example", 0, tls_strategy(&md5)) });
     let compiled = CompiledProfile::compile(&turkey, &paths()).unwrap();
     let policy = Policy::new(compiled, store, PolicyOptions::default());
     assert_eq!(level_and_strategy(&policy, 1, "www.wattpad.com"), (Some(1), ttl));
+    assert_eq!(level_and_strategy(&policy, 2, "listed.example"), (Some(2), md5));
+}
+
+/// Whether `strategy` sends a fake that only its MD5 signature keeps from
+/// the server, which Windows servers accept.
+fn md5_only(strategy: &str) -> bool {
+    use fastdpi_desync::{Action, Fooling};
+    let strategy: fastdpi_desync::Strategy = strategy.parse().unwrap();
+    strategy.actions.iter().any(|a| match a {
+        Action::Fake(o) | Action::FakedSplit { fake: o, .. } | Action::FakedDisorder { fake: o, .. } => {
+            o.fooling == [Fooling::Md5Sig]
+        }
+        _ => false,
+    })
+}
+
+#[test]
+fn turkey_lists_a_slow_unlisted_server_on_a_ttl_limited_fake() {
+    // e-Devlet is not blocked, but its server can take more than 5 s to
+    // answer. Two such timeouts within `auto.window` auto-list it, and its
+    // next connections used to get the MD5-only fake, which breaks it (a
+    // Windows server accepts MD5-signed segments).
+    let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();
+    let policy = policy_with(turkey.clone());
+    let host = "www.turkiye.gov.tr";
+    let now = Instant::now();
+    failing_connection(&policy, 1, host, now);
+    let out = failing_connection(&policy, 2, host, now + SECOND);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+    let (level, strategy) = level_and_strategy(&policy, 3, host);
+    assert_eq!((level, strategy.clone()), (Some(0), displayed(&turkey.tls.strategy)));
+    assert_eq!(strategy, displayed(&"fake(ttl=auto, fooling=md5sig) split(1)".into()));
+    assert!(!md5_only(&strategy));
+    // More timeouts move it on, still not onto the MD5-only fake: that
+    // takes two levels failing.
+    let t = now + 10 * SECOND;
+    let mut out = failing_connection(&policy, 4, host, t);
+    out.extend(failing_connection(&policy, 5, host, t + SECOND));
+    assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
+    let (_, strategy) = level_and_strategy(&policy, 6, host);
+    assert!(!md5_only(&strategy), "{strategy}");
+
+    // The listed sites still start on what worked in the field tests.
+    for (port, host, start) in [
+        (10, "www.wattpad.com", "fake(fooling=md5sig) split(1)"),
+        (11, "www.roblox.com", "fake(fooling=md5sig) split(1)"),
+        (12, "discord.com", "fake disorder(2)"),
+    ] {
+        assert_eq!(level_and_strategy(&policy, port, host), (Some(0), start.to_string()), "{host}");
+    }
+}
+
+#[test]
+fn universal_moves_a_slow_server_off_level_0_onto_a_ttl_limited_fake() {
+    // With every site targeted, the same two timeouts escalate e-Devlet
+    // from level 0; level 1 used to be the MD5-only fake.
+    let universal = fastdpi_config::ProfileStore::new(paths()).load("universal").unwrap();
+    let policy = policy_with(universal);
+    let host = "www.turkiye.gov.tr";
+    let now = Instant::now();
+    assert!(!md5_only(&level_and_strategy(&policy, 1, host).1));
+    failing_connection(&policy, 2, host, now);
+    let out = failing_connection(&policy, 3, host, now + SECOND);
+    assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
+    let (level, strategy) = level_and_strategy(&policy, 4, host);
+    assert_eq!(level, Some(1));
+    assert!(!md5_only(&strategy), "{strategy}");
+    // Only a second level failing reaches it.
+    let t = now + 10 * SECOND;
+    let mut out = failing_connection(&policy, 5, host, t);
+    out.extend(failing_connection(&policy, 6, host, t + SECOND));
+    assert_eq!(escalations(&out), [(1, 2)], "{out:?}");
+    assert!(md5_only(&level_and_strategy(&policy, 7, host).1));
 }
 
 fn displayed(spec: &StrategySpec) -> String {

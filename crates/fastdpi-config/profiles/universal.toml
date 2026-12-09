@@ -12,15 +12,19 @@
 #   if it lives that long anyway, a server without the MD5 key drops it.
 #   Of every strategy tried it broke none of the sites that work without
 #   fastdpi, and it opened most of the blocked ones.
+# - Second, GoodbyeDPI -5: a low-TTL fake without the MD5 option, as safe
+#   for those servers. A host that only timed out at the first level (a
+#   slow server, not a blocked one) moves there, not onto the next fake.
 # - An MD5-signed fake alone opened the rest (Wattpad, Grindr, Roblox's
 #   content host), but broke a fifth of the unblocked sites, all of them
 #   Windows servers (banks, government sites, Outlook, Office, Netflix),
-#   which accept segments with an MD5 option. So it only comes second:
-#   auto mode reaches it for a host only after the first level failed
-#   there, which is never the case for those servers.
-# - Then GoodbyeDPI -5, MD5-signed fakes with other cuts, and the modes that
-#   work on DPIs elsewhere (wrong sequence number or checksum fakes,
-#   faked segments, sequence overlap).
+#   which accept segments with an MD5 option. So it only comes third:
+#   auto mode reaches it for a host only after two levels failed there.
+#   Should it break the server anyway, auto mode sees that (the server
+#   answers the fake, or gives up on the handshake) and moves on.
+# - Then MD5-signed fakes with another cut, and the modes that work on
+#   DPIs elsewhere (wrong sequence number or checksum fakes, faked
+#   segments, sequence overlap).
 #
 # DNS goes to OpenDNS on port 5353, which interception of port 53 does not
 # see and which answered every name truthfully in the test; IPv6 queries
@@ -36,8 +40,8 @@ all = true
 [tls]
 strategy = "fake(ttl=auto, fooling=md5sig) split(1)"
 fallback = [
-    "fake(fooling=md5sig) split(1)",
     "fake(ttl=auto) disorder(2)",                       # goodbyedpi -5
+    "fake(fooling=md5sig) split(1)",
     "fake(fooling=md5sig) disorder(1, midsld)",
     "fake(fooling=badseq|badsum) disorder(2)",          # goodbyedpi -9
     "fakeddisorder(sni+1, fooling=badseq)",

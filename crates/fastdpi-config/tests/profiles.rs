@@ -61,7 +61,15 @@ fn builtin_profiles_have_their_documented_character() {
     assert_eq!(turkey.dns.mode, DnsMode::Redirect);
     assert_eq!(turkey.dns.upstream, "77.88.8.8:1253".parse().unwrap());
     assert!(turkey.targets.lists.iter().any(|l| l == "tr-blocked"));
-    assert_eq!(turkey.tls.strategy.as_str(), "fake(fooling=md5sig) split(1)", "field-tested in Turkey");
+    // Field tests: the MD5-signed fake opened the listed sites, but alone it
+    // breaks Windows servers that are not blocked. Hosts auto mode lists on
+    // its own use [tls]: a TTL-limited MD5 fake first, the MD5-only fake
+    // only after two levels failed. The listed sites keep it first through
+    // their rule (see tests/rules.rs).
+    assert!(turkey.targets.auto_hostlist);
+    assert_eq!(turkey.tls.strategy.as_str(), "fake(ttl=auto, fooling=md5sig) split(1)");
+    assert_eq!(turkey.tls.fallback[0].as_str(), "fake(ttl=auto) disorder(2)");
+    assert_eq!(turkey.tls.fallback[1].as_str(), "fake(fooling=md5sig) split(1)");
     // The Turkish DPI ignored badseq/badsum fakes: they only come at the end.
     let chain: Vec<&str> = turkey.tls.fallback.iter().map(|s| s.as_str()).collect();
     let first_bad = chain.iter().position(|s| s.contains("badseq") || s.contains("badsum")).unwrap();
@@ -96,10 +104,12 @@ fn builtin_profiles_have_their_documented_character() {
     assert!(!universal.dns.only_targets, "every query: a hijacked answer defeats every strategy");
     assert!(universal.auto.enabled);
     // Field test: an MD5-signed fake alone broke Windows servers that were not
-    // blocked, so the first level, which every site gets, also limits its TTL;
-    // the MD5-only fake comes second, reached only by hosts that fail.
+    // blocked, so the first level, which every site gets, also limits its TTL,
+    // and so does the second, where a host that only timed out (a slow
+    // server) goes; the MD5-only fake comes third.
     assert_eq!(universal.tls.strategy.as_str(), "fake(ttl=auto, fooling=md5sig) split(1)");
-    assert_eq!(universal.tls.fallback[0].as_str(), "fake(fooling=md5sig) split(1)");
+    assert_eq!(universal.tls.fallback[0].as_str(), "fake(ttl=auto) disorder(2)");
+    assert_eq!(universal.tls.fallback[1].as_str(), "fake(fooling=md5sig) split(1)");
     assert!(universal.tls.fallback.len() >= 5);
     assert_eq!(universal.anticheat.mode, AntiCheatMode::Pause);
 

@@ -4,8 +4,17 @@
 # chains start with what worked in field tests on a Turk Telekom line
 # (December 2026): fakes carrying a TCP MD5 signature option, which the DPI
 # reads and servers drop, and low-TTL fakes (GoodbyeDPI -5). Fakes fooled
-# only by a bad sequence number were ignored by the DPI there. Discord and
-# Roblox have chains of their own (see [[rules]] below).
+# only by a bad sequence number were ignored by the DPI there. The listed
+# sites have chains of their own (see [[rules]] below).
+#
+# An MD5-signed fake alone breaks Windows servers, which accept segments
+# with an MD5 option (e-Devlet, banks, Outlook, Office, Netflix in a wider
+# test). The listed sites are not among them, so their rules start with it.
+# Sites auto mode lists on its own (targets.auto-hostlist, inherited from
+# default) may well be: a slow government server that timed out twice gets
+# listed too. They use the [tls] chain below, which starts with a fake that
+# also has a low TTL and broke none of those servers, and reaches the
+# MD5-only fake only after two levels failed.
 
 name = "turkey"
 description = "Turkish ISPs: DNS redirect, MD5-signed and low-TTL fakes, GoodbyeDPI-style fallbacks"
@@ -14,14 +23,16 @@ extends = "default"
 [targets]
 lists = ["tr-blocked", "discord", "roblox"]
 
+# Hosts no rule matches: those auto mode lists (and targets.ips). As in
+# the universal profile: low-TTL fakes, MD5-signed or not, before any fake
+# that only an MD5 signature keeps from the server; the GoodbyeDPI -9 and
+# sequence-overlap modes, which work on DPIs elsewhere but were ignored by
+# the Turkish one, only at the end.
 [tls]
-strategy = "fake(fooling=md5sig) split(1)"
-# Ordered by the field tests: low-TTL and MD5-signed fakes with different
-# cuts first; the GoodbyeDPI -9 and sequence-overlap modes, which work on
-# DPIs elsewhere but were ignored by the Turkish one, only at the end.
+strategy = "fake(ttl=auto, fooling=md5sig) split(1)"
 fallback = [
     "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
-    "fake(ttl=auto, fooling=md5sig) split(1)",
+    "fake(fooling=md5sig) split(1)",
     "fake(fooling=md5sig) disorder(1, midsld)",
     "fakedsplit(midsld, fooling=md5sig)",
     "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
@@ -46,16 +57,18 @@ upstream-v6 = "[2a02:6b8::feed:ff]:1253"
 # and exclude-tunnels in the default profile).
 only-targets = false
 
-# Discord and Roblox get chains of their own, checked before the profile-level
-# [tls] above. In the field tests Discord worked at once with a low-TTL fake
-# and Roblox, whose content servers the TTL fake did not get through to,
-# with an MD5-signed one; each tries the other next, then MD5-signed fakes
-# with zapret-style cuts inside the registered name (midsld), and GoodbyeDPI
-# -9 last. Auto mode keeps their levels per
-# rule, shown as "discord.com#discord" in `fastdpi learned`, so a level never
-# indexes the wrong chain. HTTP and QUIC come from the profile.
-# Both lists stay in [targets] too: removing these rules in a profile that
-# extends this one (`rules = []`) leaves the services on the [tls] chain.
+# The listed sites get chains of their own, checked in this order before
+# the profile-level [tls] above. In the field tests Discord worked at once
+# with a low-TTL fake and Roblox, whose content servers the TTL fake did not
+# get through to, with an MD5-signed one; each tries the other next, then
+# MD5-signed fakes with zapret-style cuts inside the registered name
+# (midsld), and GoodbyeDPI -9 last. The rest of tr-blocked (Wattpad,
+# Grindr, ...) starts with the MD5-signed fake that opened them. Auto mode
+# keeps their levels per rule, shown as "discord.com#discord" in `fastdpi
+# learned`, so a level never indexes the wrong chain. HTTP and QUIC come
+# from the profile. The lists stay in [targets] too: removing these rules
+# in a profile that extends this one (`rules = []`) leaves the sites on the
+# [tls] chain.
 
 [[rules]]
 name = "discord"
@@ -79,4 +92,20 @@ tls.fallback = [
     "fakedsplit(midsld, fooling=md5sig)",
     "fake(ttl=auto, fooling=md5sig) split(1)",
     "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+]
+
+# tr-blocked comes after discord and roblox, which it also lists. Ordered by
+# the field tests: the MD5-signed fake that opened Wattpad, then low-TTL
+# and MD5-signed fakes with different cuts.
+[[rules]]
+name = "tr-blocked"
+lists = ["tr-blocked"]
+tls.strategy = "fake(fooling=md5sig) split(1)"
+tls.fallback = [
+    "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
+    "fake(ttl=auto, fooling=md5sig) split(1)",
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=md5sig)",
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)",
 ]

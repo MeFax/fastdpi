@@ -74,8 +74,9 @@ The built-in `turkey` profile is tuned for Turkish ISPs, which combine DNS
 hijacking with SNI-based DPI: it sends plain DNS to a resolver on a
 non-standard port (`77.88.8.8:1253`), starts with MD5-signed and low-TTL
 fakes (the two kinds that got through in field tests on a Turk Telekom
-line), keeps GoodbyeDPI's modes as fallbacks and gives Discord and Roblox
-chains of their own. `fastdpi on -p turkey` is a good first try; see
+line), keeps GoodbyeDPI's modes as fallbacks and gives its listed sites
+chains of their own; sites it detects on its own start with a fake whose
+low TTL keeps it from the Windows servers an MD5-signed fake alone breaks. `fastdpi on -p turkey` is a good first try; see
 [docs/turkey.md](docs/turkey.md).
 
 ### Windows Defender

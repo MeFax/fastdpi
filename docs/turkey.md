@@ -47,21 +47,24 @@ changes:
 | Section | Setting | Why |
 |---|---|---|
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
-| `[tls]` | `fake(fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, low-TTL and MD5-signed fakes with other cuts, and GoodbyeDPI `-9` and a sequence overlap last | the MD5-signed fake got through every time in the field tests (see below); fakes the Turkish DPI ignored (`badseq`, `badsum`) only come at the end, for lines where the DPI differs |
+| `[tls]` | for sites the automatic host list picks up: `fake(ttl=auto, fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, then MD5-signed fakes with different cuts, and GoodbyeDPI `-9` and a sequence overlap last | an MD5-signed fake alone breaks Windows servers that are not blocked (see below), and a slow one that timed out twice gets listed too: these sites get a fake that also has a low TTL first, and the MD5-only fake only after two levels failed; fakes the Turkish DPI ignored (`badseq`, `badsum`) only come at the end, for lines where the DPI differs |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
 | `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups and queries through a VPN adapter are left alone | see above |
-| `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
+| `[[rules]]` | `discord`, `roblox` and `tr-blocked` with chains of their own; `tr-blocked` starts with `fake(fooling=md5sig) split(1)` | the MD5-signed fake got through every time in the field tests (see below) |
 
 Inherited from `default`: every program is in scope, QUIC to targeted
 sites is blocked (browsers fall back to TCP, where the TLS strategies
 apply), auto mode and the automatic host list are on, and the anti-cheat
 pause is active.
 
-**Discord and Roblox rules.** The two services get their own TLS chains
-through [`[[rules]]`](profiles.md#rules). Each starts with what worked for
-it in the field tests and tries the other kind next, then MD5-signed fakes
-with a cut inside the registered name (`midsld`, see
-[strategies.md](strategies.md)), and GoodbyeDPI `-9` last:
+**Rules for the listed sites.** The listed sites get their own TLS
+chains through [`[[rules]]`](profiles.md#rules), checked in this order.
+Discord and Roblox each start with what worked for them in the field
+tests and try the other kind next, then MD5-signed fakes with a cut inside
+the registered name (`midsld`, see [strategies.md](strategies.md)), and
+GoodbyeDPI `-9` last. The rest of `tr-blocked` (Wattpad, Grindr, ...),
+which also lists Discord and Roblox and so comes after their rules, starts
+with the MD5-signed fake that opened Wattpad:
 
 ```text
 discord   fake(ttl=auto) disorder(2)
@@ -75,15 +78,22 @@ roblox    fake(fooling=md5sig) split(1)
           → fakedsplit(midsld, fooling=md5sig)
           → fake(ttl=auto, fooling=md5sig) split(1)
           → fake(fooling=badseq|badsum) disorder(2)
+
+tr-blocked fake(fooling=md5sig) split(1)
+          → fake(ttl=auto) disorder(2) → fake(ttl=auto, fooling=md5sig) split(1)
+          → fake(fooling=md5sig) disorder(1, midsld) → fakedsplit(midsld, fooling=md5sig)
+          → fake(fooling=badseq|badsum) disorder(2)
+          → fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)
 ```
 
-Their hosts no longer climb the general chain, built for the rest of
-`tr-blocked`, level by level before reaching something that suits them.
-Auto mode keeps their levels per rule, under keys such as
-`discord.com#discord` and `www.roblox.com#roblox` (`fastdpi learned` shows
-the host, with the rule in its Rule column), and a level learned under a
-rule is never applied to another chain. HTTP and QUIC for
-both come from the profile.
+Their hosts no longer climb a general chain level by level before
+reaching something that suits them. Auto mode keeps their levels per
+rule, under keys such as `discord.com#discord`, `www.roblox.com#roblox`
+and `www.wattpad.com#tr-blocked` (`fastdpi learned` shows the host, with
+the rule in its Rule column), and a level learned under a rule is never
+applied to another chain. HTTP and QUIC for them come from the profile.
+Sites no rule matches, the ones auto mode lists on its own, use the
+`[tls]` chain.
 
 ## Field notes
 
@@ -105,16 +115,22 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   `fake(fooling=md5sig) split(1)` in seconds: a fake with a TCP MD5
   signature option, which the DPI reads and servers without the key drop.
   With it, Discord, Roblox, its content host and Wattpad passed 20 of 20
-  checks and loaded in Chrome, so it now leads the `[tls]` and `roblox`
-  chains.
+  checks and loaded in Chrome, so it now leads the `tr-blocked` and
+  `roblox` chains.
 
 - A wider test in December 2026 over 57 sites showed where MD5-signed
   fakes fall short: sent to every site, they broke e-Devlet, ÖSYM, SGK,
   MEB, GİB, Ziraat, Garanti, İş Bankası, Outlook, Office and Netflix,
   Windows servers that accept segments with an MD5 option. That is why
-  `turkey` uses them only for its listed sites, and why the
-  [`universal`](profiles.md#built-in-profiles) profile, which handles every
-  site, starts with a fake that has a low TTL as well. Pastebin, ProtonVPN,
+  `turkey` starts with them only for its listed sites. A site the
+  automatic host list picks up need not be blocked at all (a slow
+  government server that took more than 5 seconds to answer twice gets
+  listed too), so it starts with a fake that has a low TTL as well, and
+  reaches the MD5-only fake only after that and GoodbyeDPI `-5` failed.
+  Should that fake break its server anyway, auto mode notices (the server
+  answers the fake, or gives up on the handshake with an alert or without
+  a word) and moves on. The [`universal`](profiles.md#built-in-profiles)
+  profile, which handles every site, is built the same way. Pastebin, ProtonVPN,
   NordVPN and WikiLeaks opened with either kind; Ekşi Sözlük and the Tor
   Project site only needed the DNS redirect.
 
