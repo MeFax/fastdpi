@@ -212,7 +212,7 @@ fn levels_are_learned_per_rule() {
     // A success at the rule's level lands on the rule's entry.
     let f = flow(4000, "203.0.113.5:443");
     policy.decide(&meta(f, later), &tls("discord.com"));
-    let outcomes = policy.on_signal(&f, Signal::ServerHello { session_id: None }, later);
+    let outcomes = policy.on_signal(&f, Signal::ServerHello { session_id: None, tls12: false }, later);
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].host, "discord.com");
     let entry = policy.learned().into_iter().find(|e| e.host == "discord.com#discord").unwrap();

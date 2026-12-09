@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 const SECOND: Duration = Duration::from_secs(1);
 
 /// A ServerHello whose session id was not read.
-const HELLO: Signal = Signal::ServerHello { session_id: None };
+const HELLO: Signal = Signal::ServerHello { session_id: None, tls12: false };
 
 fn paths() -> Paths {
     Paths::with_root(std::env::temp_dir().join("fastdpi-policy-tests-unused"))
@@ -838,7 +838,7 @@ fn tls_with_session(host: &str, session: u8) -> L7 {
 }
 
 fn echo(session: u8) -> Signal {
-    Signal::ServerHello { session_id: SessionId::new(&[session; 32]) }
+    Signal::ServerHello { session_id: SessionId::new(&[session; 32]), tls12: false }
 }
 
 fn fake(session: u8, ttl: Option<u8>) -> FakeHello {
@@ -905,10 +905,10 @@ fn the_real_hello_answered_is_a_success() {
     let policy = policy_with(base_profile());
     let now = Instant::now();
     let answers = [
-        echo(0xAA),                               // TLS 1.3: the real hello's id
-        echo(0x77),                               // TLS 1.2: an id of the server's own
-        Signal::ServerHello { session_id: None }, // not read
-        Signal::ServerHello { session_id: SessionId::new(&[]) },
+        echo(0xAA),                                             // TLS 1.3: the real hello's id
+        echo(0x77),                                             // TLS 1.2: an id of the server's own
+        Signal::ServerHello { session_id: None, tls12: false }, // not read
+        Signal::ServerHello { session_id: SessionId::new(&[]), tls12: false },
     ];
     for (i, answer) in answers.into_iter().enumerate() {
         let f = flow(10 + i as u16, "203.0.113.5:443");
@@ -1123,7 +1123,21 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.on_signal(&h, data(0, 3000), now);
     policy.on_signal(&h, Signal::ClientData, now);
     assert!(policy.tick(now + policy.options.handshake_timeout).is_empty());
-    assert_eq!(failure_reason(&policy.tick(now + policy.options.stall_timeout)), "stalled after 3000 bytes");
+    let out = policy.tick(now + policy.options.stall_timeout);
+    let reasons = format!("{out:?}");
+    assert!(reasons.contains("stalled after 3000 bytes") && reasons.contains("stalled after 20000 bytes"), "{out:?}");
+
+    // A TLS 1.2 server owes the client's Finished its own at once: an
+    // unanswered one is judged like a cut flight (www.osym.gov.tr: the
+    // whole flight came, then nothing after the client's Finished). A
+    // TLS 1.3 server owes it nothing, as above.
+    let k = flow(4, "203.0.113.5:443");
+    policy.decide(&meta(k, 1, now), &tls("discord.com"));
+    policy.on_signal(&k, Signal::ServerHello { session_id: None, tls12: true }, now);
+    policy.on_signal(&k, write_end(0, 3544), now);
+    policy.on_signal(&k, Signal::ClientData, now);
+    assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
+    assert_eq!(failure_reason(&policy.tick(now + policy.options.handshake_timeout)), "stalled after 3544 bytes");
 }
 
 #[test]

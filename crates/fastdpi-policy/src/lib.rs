@@ -330,7 +330,13 @@ pub enum Signal {
     /// TLS ServerHello received from the remote: handshake progressed.
     /// `session_id` is the session id it echoes, when it could be read; a
     /// TLS 1.3 server echoes the one of the hello it answered.
-    ServerHello { session_id: Option<SessionId> },
+    ServerHello {
+        session_id: Option<SessionId>,
+        /// The server chose TLS 1.2 or older (no `supported_versions`
+        /// extension naming 1.3). Such a server must answer the client's
+        /// Finished right away with its own.
+        tls12: bool,
+    },
     /// TCP RST received from the remote.
     Reset,
     /// HTTP response head received (status, Location).
@@ -821,7 +827,7 @@ impl Policy {
             }
         } else {
             match (&signal, state.rule) {
-                (Signal::ServerHello { session_id }, RuleKind::Tls) => {
+                (Signal::ServerHello { session_id, tls12 }, RuleKind::Tls) => {
                     match session_id.and_then(|echo| state.answered_fake(echo)) {
                         Some(fake) => {
                             reached = true;
@@ -836,7 +842,7 @@ impl Policy {
                             Err((reason, evidence))
                         }
                         None if auto.success_bytes > 0 && !state.observing() => {
-                            state.confirm = Some(Confirm::new(now));
+                            state.confirm = Some(Confirm::new(now).tls12(*tls12));
                             return Vec::new();
                         }
                         None => Ok(()),

@@ -779,8 +779,12 @@ impl Pipeline {
         } else if is_plain_tls_alert(payload) {
             Some(Signal::Alert)
         } else if fastdpi_proto::tls::is_server_hello(payload) {
-            let session_id = fastdpi_proto::tls::parse_server_hello(payload).ok().map(|hello| hello.session_id);
-            Some(Signal::ServerHello { session_id })
+            let hello = fastdpi_proto::tls::parse_server_hello(payload).ok();
+            let session_id = hello.as_ref().map(|hello| hello.session_id);
+            // Unknown (a cut or malformed hello) counts as TLS 1.3: the
+            // stricter TLS 1.2 handshake rule only applies when it is sure.
+            let tls12 = hello.is_some_and(|hello| hello.selected_version.is_none_or(|v| v < 0x0304));
+            Some(Signal::ServerHello { session_id, tls12 })
         } else if fastdpi_proto::http::is_http_response(payload) {
             fastdpi_proto::http::parse_response(payload)
                 .ok()

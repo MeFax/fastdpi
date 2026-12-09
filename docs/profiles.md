@@ -509,9 +509,10 @@ and freezes the connection after about 16 KB. Failures are:
   (`closed after N bytes without an answer`). A server that stops in the
   middle of its first flight (under 16 KB, before the client could send
   anything) is judged after 5 seconds instead of 15: nothing on the
-  client's side holds such a write up, and in the field a firewall in
-  front of a government site dropped the rest of the flight after a fake
-  reached it.
+  client's side holds such a write up. The same holds for a TLS 1.2
+  server that does not answer the client's Finished, which it must answer
+  at once; in the field a government site's server went silent right
+  there after a fake reached the firewall in front of it.
 
 A connection that is merely *idle* below `success-bytes` is not stuck: the
 server finished its last write and owes the client nothing, as an HTTP/2

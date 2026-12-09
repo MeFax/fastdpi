@@ -280,7 +280,13 @@ fn answer(server: &Arc<rustls::ServerConfig>, wire: &[u8]) -> (Signal, usize) {
         conn.write_tls(&mut out).unwrap();
     }
     let hello = tls::parse_server_hello(&out).unwrap();
-    (Signal::ServerHello { session_id: Some(hello.session_id) }, out.len().min(MSS))
+    (
+        Signal::ServerHello {
+            session_id: Some(hello.session_id),
+            tls12: hello.selected_version.is_none_or(|v| v < 0x0304),
+        },
+        out.len().min(MSS),
+    )
 }
 
 #[test]

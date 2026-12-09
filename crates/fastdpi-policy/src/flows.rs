@@ -91,6 +91,8 @@ pub(crate) struct Confirm {
     /// The client's first data after the answer (the rest of its handshake,
     /// usually with its first request): when, and `progress` at that time.
     asked: Option<(Instant, u32)>,
+    /// The server chose TLS 1.2 or older.
+    tls12: bool,
 }
 
 /// Bytes a server's first flight (ServerHello to the end of its
@@ -99,7 +101,13 @@ pub(crate) const HANDSHAKE_FLIGHT: u32 = 16 * 1024;
 
 impl Confirm {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { base: None, progress: 0, since: now, progress_at: now, write_end: false, asked: None }
+        Self { base: None, progress: 0, since: now, progress_at: now, write_end: false, asked: None, tls12: false }
+    }
+
+    /// Marks a server that chose TLS 1.2 or older.
+    pub(crate) fn tls12(mut self, tls12: bool) -> Self {
+        self.tls12 = tls12;
+        self
     }
 
     /// A segment of the server's stream: `len` bytes at `seq`, `push` when it
@@ -152,8 +160,16 @@ impl Confirm {
     /// is: a fake that reached a firewall in front of the server can make
     /// it drop the rest of the flight (a Turkish government site in the
     /// field).
+    ///
+    /// A TLS 1.2 server must also answer the client's first data (its
+    /// ClientKeyExchange and Finished) with its own Finished at once, so the
+    /// same holds when that got nothing back. TLS 1.3 servers owe the
+    /// client's Finished nothing (session tickets are optional), so there
+    /// an unanswered client waits for the stall timeout, which an unused
+    /// preconnected socket never reaches.
     pub(crate) fn stuck_in_handshake(&self) -> bool {
-        !self.write_end && self.asked.is_none() && self.progress < HANDSHAKE_FLIGHT
+        self.progress < HANDSHAKE_FLIGHT
+            && ((!self.write_end && self.asked.is_none()) || (self.tls12 && self.waiting()))
     }
 
     pub(crate) fn stall_clock(&self) -> Option<Instant> {
