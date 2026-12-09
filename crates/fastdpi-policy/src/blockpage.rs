@@ -161,8 +161,7 @@ pub(crate) fn classify_response(status: u16, location: Option<&str>, host: Optio
 /// (see the module docs).
 pub fn block_page_redirect(location: &str, host: Option<&str>) -> Option<String> {
     let location = location.trim();
-    // Relative redirects stay on the same server.
-    if !location.contains("://") && !location.starts_with("//") {
+    if !names_a_server(location) {
         return None;
     }
     let target = fastdpi_hostlist::normalize_host_input(location)?;
@@ -184,6 +183,30 @@ pub fn block_page_redirect(location: &str, host: Option<&str>) -> Option<String>
     Some(format!("redirected to a block page ({why}): {target}"))
 }
 
+/// Whether a browser that followed `location` from a plain `http://` page
+/// would leave the server: true for an absolute URL and a scheme-relative
+/// one, false for a relative redirect, which stays on the same server.
+/// Parsed as browsers parse it (WHATWG URL): `\` is a `/`, so `\\host`
+/// and `http:\\host` name a server; `http:path`, with the page's own
+/// scheme and fewer than two slashes, is a relative path.
+fn names_a_server(location: &str) -> bool {
+    let location: String = location.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+    if fastdpi_hostlist::is_scheme_relative(&location) {
+        return true;
+    }
+    match location.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => fastdpi_hostlist::is_scheme_relative(rest),
+        Some((scheme, _)) => is_scheme(scheme),
+        None => false,
+    }
+}
+
+/// RFC 3986 scheme: a letter followed by letters, digits, `+`, `-` or `.`.
+fn is_scheme(scheme: &str) -> bool {
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 fn is_known_block_host(host: &str) -> bool {
     BLOCK_PAGE_HOSTS
         .iter()
@@ -197,9 +220,15 @@ fn has_block_label(host: &str) -> bool {
 }
 
 fn has_block_path(location: &str) -> bool {
-    let after_scheme = location.split_once("//").map_or(location, |(_, rest)| rest);
-    let Some(slash) = after_scheme.find('/') else { return false };
-    let path = &after_scheme[slash..];
+    // As browsers read http and https URLs: a backslash is a slash.
+    let location = location.replace('\\', "/");
+    let after_scheme = match location.split_once(':') {
+        Some((scheme, rest)) if is_scheme(scheme) => rest,
+        _ => location.as_str(),
+    };
+    let after_slashes = after_scheme.trim_start_matches('/');
+    let Some(slash) = after_slashes.find('/') else { return false };
+    let path = &after_slashes[slash..];
     let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
     path.split('/').filter(|s| !s.is_empty()).any(|segment| {
         let segment = segment.to_ascii_lowercase();
@@ -290,6 +319,22 @@ mod tests {
         assert!(!blocked("https://blocked.com/", "t.co"));
         // The query does not count.
         assert!(!blocked("https://www.example.com/?q=blocked", "t.co"));
+    }
+
+    /// The target is the host a browser goes to: for http and https a
+    /// backslash is a slash (WHATWG URL), so `http://a\@b/` goes to `a`.
+    #[test]
+    fn backslashes_parse_like_in_browsers() {
+        assert!(blocked("http://195.175.254.2\\@example.com/", "example.com"));
+        assert!(!blocked("http://www.example.com\\@195.175.254.2/", "example.com"));
+        assert!(blocked("http:\\\\195.175.254.2\\", "example.com"));
+        assert!(blocked("\\\\195.175.254.2/", "example.com"));
+        assert!(blocked("/\\195.175.254.2/", "example.com"));
+        assert!(blocked("http:///195.175.254.2/", "example.com"));
+        assert!(blocked("http://rinet.ru\\blocked\\index.html", "example.com"));
+        // A relative path stays relative.
+        assert!(!blocked("\\login", "example.com"));
+        assert!(!blocked("http:195.175.254.2", "example.com"));
     }
 
     #[test]

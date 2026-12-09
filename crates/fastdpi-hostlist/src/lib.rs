@@ -520,16 +520,35 @@ impl HostFilter {
 /// Accepts bare hosts, URLs with any scheme, user info and ports. The result
 /// is canonical (lowercase, punycode, no trailing dot). IPv6 literals, with
 /// or without brackets, come back in their standard text form.
+///
+/// URLs of the special schemes (`http`, `https`, `ws`, `wss`, `ftp`), bare
+/// hosts and scheme-relative URLs (`//host`) parse the way browsers parse
+/// them (WHATWG URL), so the result is the host a browser would contact: a
+/// backslash counts as a slash (`http://a\@b/` is `a`), any number of
+/// slashes may follow the scheme, and tabs and newlines are dropped.
 pub fn normalize_host_input(input: &str) -> Option<String> {
+    let input: Cow<'_, str> = if input.contains(['\t', '\n', '\r']) {
+        Cow::Owned(input.replace(['\t', '\n', '\r'], ""))
+    } else {
+        Cow::Borrowed(input)
+    };
+    let slashes: &[char] = &['/', '\\'];
     let mut rest = input.trim();
-    if let Some((scheme, after)) = rest.split_once("://")
+    let mut special = true;
+    if let Some((scheme, after)) = rest.split_once(':')
+        && is_special_scheme(scheme)
+    {
+        rest = after.trim_start_matches(slashes);
+    } else if let Some((scheme, after)) = rest.split_once("://")
         && is_url_scheme(scheme)
     {
         rest = after;
-    } else if let Some(after) = rest.strip_prefix("//") {
-        rest = after;
+        special = false;
+    } else if is_scheme_relative(rest) {
+        rest = rest.trim_start_matches(slashes);
     }
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let delimiters: &[char] = if special { &['/', '\\', '?', '#'] } else { &['/', '?', '#'] };
+    let authority = &rest[..rest.find(delimiters).unwrap_or(rest.len())];
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
 
     if let Some(bracketed) = host_port.strip_prefix('[') {
@@ -548,6 +567,19 @@ pub fn normalize_host_input(input: &str) -> Option<String> {
         None => host_port,
     };
     hostname::canonicalize(host).map(|name| name.as_str().to_owned())
+}
+
+/// `//host...`, where either slash may be a backslash: a URL that names a
+/// server but takes the scheme of the page it is on.
+pub fn is_scheme_relative(url: &str) -> bool {
+    let slash = |b: &u8| matches!(b, b'/' | b'\\');
+    url.as_bytes().get(..2).is_some_and(|two| two.iter().all(slash))
+}
+
+/// A scheme whose URLs have a host and treat `\` as `/` (WHATWG URL's
+/// special schemes, but for `file`).
+pub fn is_special_scheme(scheme: &str) -> bool {
+    ["http", "https", "ws", "wss", "ftp"].iter().any(|s| s.eq_ignore_ascii_case(scheme))
 }
 
 /// RFC 3986 scheme: a letter followed by letters, digits, `+`, `-` or `.`.
@@ -819,6 +851,31 @@ mod tests {
             ("example.com:http", None),
             ("[not-an-ip]", None),
             ("[::1]junk", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_host_input(input).as_deref(), expected, "{input:?}");
+        }
+    }
+
+    /// URLs of the special schemes parse as browsers parse them (WHATWG
+    /// URL): `\` is a `/`, any number of slashes may follow the scheme, and
+    /// tabs and newlines are dropped.
+    #[test]
+    fn normalize_parses_special_urls_like_browsers() {
+        let cases = [
+            ("http://evil.example\\@good.example/", Some("evil.example")),
+            ("https://evil.example\\x", Some("evil.example")),
+            ("HTTP:\\\\evil.example/", Some("evil.example")),
+            ("http:/\\evil.example", Some("evil.example")),
+            ("https:///evil.example", Some("evil.example")),
+            ("ws://a.example\\@b.example", Some("a.example")),
+            ("ftp://a.example\\@b.example/", Some("a.example")),
+            ("\\\\evil.example\\x", Some("evil.example")),
+            ("/\\evil.example/", Some("evil.example")),
+            ("http://ev\til.exa\nmple/", Some("evil.example")),
+            // Other schemes keep the backslash in the authority.
+            ("foo://a.example\\@b.example/", Some("b.example")),
+            ("http:\\\\", None),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_host_input(input).as_deref(), expected, "{input:?}");
