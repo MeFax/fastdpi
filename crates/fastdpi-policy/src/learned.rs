@@ -27,6 +27,14 @@
 //! existed load with defaults (an entry without `strategy` keeps its bare
 //! level), and older readers ignore them.
 //!
+//! The file is read as UTF-8, with or without a byte order mark, or as
+//! UTF-16 with one (what Notepad and PowerShell may save after a hand
+//! edit). A file that is none of these, does not parse, or has another
+//! version is renamed to `learned.json.bad-<UTC time>` and learning starts
+//! fresh, logged as a warning: a damaged file never stops the engine from
+//! starting, and the next save does not destroy what may still be
+//! recoverable by hand.
+//!
 //! The engine rewrites the file every 30 seconds with administrator rights,
 //! so it is never written by path: the folder is opened without following
 //! links when the store is loaded (or first saved) and every save goes
@@ -191,6 +199,9 @@ pub struct LearnedStore {
     /// the store was loaded, or at the first save when it did not exist
     /// yet: saves go there, wherever a link appears on the way later.
     folder: Option<DataRoot>,
+    /// Why the file could not be used, while it could not be moved aside
+    /// either: every save tries again first, so it is never overwritten.
+    unusable: Option<String>,
 }
 
 impl LearnedStore {
@@ -203,35 +214,42 @@ impl LearnedStore {
             dirty: false,
             path: None,
             folder: None,
+            unusable: None,
         }
     }
 
     /// Loads the namespace of `profile` from `path`. A missing file yields an
-    /// empty store; a corrupt file is renamed to `learned.json.corrupt` and
-    /// an empty store is returned (logged with tracing::warn).
+    /// empty store. So does a file that cannot be used (not UTF-8 or UTF-16
+    /// text, not valid JSON, another version): it is renamed to
+    /// `learned.json.bad-<UTC time>` (see the module docs), logged with
+    /// tracing::warn. Only a file that cannot be read at all (access
+    /// denied) is an error.
     pub fn load(path: &Path, profile: &str) -> Result<Self, PolicyError> {
         // A folder that cannot be opened safely (a link) is reported by the
         // first save, which tries again.
         let folder = path.parent().and_then(|dir| DataRoot::open(dir, &[], false).ok());
         let mut store = Self { path: Some(path.to_path_buf()), folder, ..Self::in_memory(profile) };
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
             Err(e) => return Err(state_error(path, e)),
         };
-        let file = match serde_json::from_str::<LearnedFile>(&text) {
-            Ok(file) if file.version == FILE_VERSION => file,
+        match parse(&bytes) {
             Ok(file) => {
-                set_aside(store.folder()?, path, &format!("unsupported version {}", file.version))?;
-                return Ok(store);
+                store.others = file.profiles;
+                store.take_namespace();
             }
-            Err(e) => {
-                set_aside(store.folder()?, path, &e.to_string())?;
-                return Ok(store);
+            Err(reason) => {
+                if let Err(e) = store.set_aside(&reason) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "learned state is unusable ({reason}) and could not be moved aside ({e}); starting \
+                         fresh, and nothing learned is saved until it can be"
+                    );
+                    store.unusable = Some(reason);
+                }
             }
-        };
-        store.others = file.profiles;
-        store.take_namespace();
+        }
         Ok(store)
     }
 
@@ -350,6 +368,10 @@ impl LearnedStore {
             self.dirty = false;
             return Ok(());
         };
+        if let Some(reason) = self.unusable.clone() {
+            self.set_aside(&reason)?;
+            self.unusable = None;
+        }
         let mut profiles = self.others.clone();
         let current = self.namespace();
         if !current.is_empty() {
@@ -375,6 +397,40 @@ impl LearnedStore {
             self.folder = Some(DataRoot::open(dir, &[], false).map_err(|e| state_error(dir, e))?);
         }
         Ok(self.folder.as_ref().expect("opened above"))
+    }
+
+    /// Renames the unusable state file so the next save does not destroy
+    /// what may still be recoverable by hand: to `<name>.bad-<UTC time>`
+    /// (with `-2`, `-3`… when that is taken), through the folder, so a link
+    /// there is renamed itself, never followed. Nothing to do when the file
+    /// is gone already.
+    fn set_aside(&mut self, reason: &str) -> Result<(), PolicyError> {
+        let path = self.path.clone().unwrap_or_default();
+        let folder = self.folder()?;
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".bad-{}", utc_stamp(unix_now())));
+        let first = path.with_file_name(&name);
+        let numbered = (2..100).map(|n| {
+            let mut numbered = name.clone();
+            numbered.push(format!("-{n}"));
+            path.with_file_name(numbered)
+        });
+        let aside = std::iter::once(first.clone())
+            .chain(numbered)
+            .find(|candidate| matches!(folder.check_file(candidate), Ok(false)))
+            .unwrap_or(first);
+        match folder.rename(&path, &aside) {
+            Ok(()) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    aside = %aside.display(),
+                    "learned state is unusable ({reason}): moved aside, starting fresh"
+                );
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(state_error(&path, e)),
+        }
     }
 
     /// Number of entries in the current namespace.
@@ -410,15 +466,55 @@ fn state_error(path: &Path, e: std::io::Error) -> PolicyError {
     PolicyError::State { path: path.to_path_buf(), message: e.to_string() }
 }
 
-/// Renames an unreadable state file so the next save does not destroy what
-/// may still be recoverable by hand: through `folder`, so a link there is
-/// renamed itself, never followed.
-fn set_aside(folder: &DataRoot, path: &Path, reason: &str) -> Result<(), PolicyError> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".corrupt");
-    let aside = path.with_file_name(name);
-    tracing::warn!(path = %path.display(), aside = %aside.display(), "learned state is unreadable ({reason}); starting fresh");
-    folder.rename(path, &aside).map_err(|e| state_error(path, e))
+/// The state in the file's `bytes`, or why it cannot be used.
+fn parse(bytes: &[u8]) -> Result<LearnedFile, String> {
+    let text = decode(bytes).ok_or("not UTF-8 or UTF-16 text")?;
+    match serde_json::from_str::<LearnedFile>(&text) {
+        Ok(file) if file.version == FILE_VERSION => Ok(file),
+        Ok(file) => Err(format!("unsupported version {}", file.version)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The text of a state file: UTF-8 with or without a byte order mark, or
+/// UTF-16 (little or big endian) with one. None for anything else,
+/// including a single invalid sequence: a host name must not come out
+/// garbled.
+fn decode(bytes: &[u8]) -> Option<String> {
+    fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> Option<String> {
+        let (units, rest) = bytes.as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+        char::decode_utf16(units.iter().map(|pair| unit(*pair))).collect::<Result<String, _>>().ok()
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, u16::from_le_bytes);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, u16::from_be_bytes);
+    }
+    String::from_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).to_vec()).ok()
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `YYYYMMDDTHHMMSSZ` for Unix time `secs` (UTC), for file names.
+fn utc_stamp(secs: u64) -> String {
+    // Days to the civil date (Howard Hinnant's algorithm).
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let time = secs % 86_400;
+    format!("{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z", time / 3600, time / 60 % 60, time % 60)
 }
 
 #[cfg(test)]
@@ -560,6 +656,11 @@ mod tests {
         assert_eq!(store.profile(), "b");
     }
 
+    /// The names of the files set aside next to `path`, sorted.
+    fn set_aside_names(path: &Path) -> Vec<String> {
+        names_in(path.parent().unwrap()).into_iter().filter(|n| n.starts_with("learned.json.bad-")).collect()
+    }
+
     #[test]
     fn corrupt_file_is_set_aside() {
         let path = temp_file("corrupt");
@@ -568,11 +669,105 @@ mod tests {
         let store = LearnedStore::load(&path, "default").unwrap();
         assert!(store.is_empty());
         assert!(!path.exists());
-        assert!(path.with_file_name("learned.json.corrupt").exists());
+        let aside = set_aside_names(&path);
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        let stamp = aside[0].strip_prefix("learned.json.bad-").unwrap();
+        assert!(stamp.len() == 16 && stamp.ends_with('Z') && stamp.as_bytes()[8] == b'T', "{stamp}");
+        let kept = path.with_file_name(&aside[0]);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
 
+        // A second bad file (in the same second) does not replace the first.
         std::fs::write(&path, r#"{"version": 99, "profiles": {}}"#).unwrap();
         assert!(LearnedStore::load(&path, "default").unwrap().is_empty());
+        assert_eq!(set_aside_names(&path).len(), 2);
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    const STATE: &str = r#"{ "version": 1, "profiles": { "default": {
+        "discord.com": { "level": 2, "auto_listed": false, "successes": 3, "failures": 1,
+                         "last_success": 1700000000, "updated": 1700000000 } } } }"#;
+
+    #[test]
+    fn bom_and_utf16_files_load() {
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(STATE.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(STATE.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        let bom: Vec<u8> = b"\xEF\xBB\xBF".iter().copied().chain(STATE.bytes()).collect();
+        for (tag, bytes) in [("utf8", STATE.as_bytes().to_vec()), ("bom", bom), ("utf16le", le), ("utf16be", be)] {
+            let path = temp_file(tag);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut store = LearnedStore::load(&path, "default").unwrap();
+            assert_eq!(store.get("discord.com").map(|e| e.level), Some(2), "{tag}");
+            assert!(set_aside_names(&path).is_empty(), "{tag}");
+            // The next save writes plain UTF-8.
+            store.upsert(entry("a.com", 1));
+            store.save().unwrap();
+            let text = std::fs::read(&path).unwrap();
+            assert!(text.starts_with(b"{") && std::str::from_utf8(&text).is_ok(), "{tag}");
+            assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 2, "{tag}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn undecodable_files_are_set_aside() {
+        let odd: Vec<u8> =
+            [0xFF, 0xFE].into_iter().chain(STATE.encode_utf16().flat_map(u16::to_le_bytes)).chain([0x78]).collect();
+        let lone_surrogate: Vec<u8> = [0xFF, 0xFE, b'{', 0, 0x00, 0xD8, b'}', 0].to_vec();
+        let latin1: Vec<u8> = STATE.replace("discord.com", "d\u{e9}cord.com").chars().map(|c| c as u8).collect();
+        let garbage: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for (tag, bytes) in [("odd", odd), ("surrogate", lone_surrogate), ("latin1", latin1), ("garbage", garbage)] {
+            let path = temp_file(tag);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut store = LearnedStore::load(&path, "default").unwrap();
+            assert!(store.is_empty(), "{tag}");
+            let aside = set_aside_names(&path);
+            assert_eq!(aside.len(), 1, "{tag}: {aside:?}");
+            assert_eq!(std::fs::read(path.with_file_name(&aside[0])).unwrap(), bytes, "{tag}");
+            store.upsert(entry("a.com", 1));
+            store.save().unwrap();
+            assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 1, "{tag}");
+            let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        }
+    }
+
+    /// A bad file that cannot be renamed yet (another program has it open
+    /// without sharing deletion) is kept: saves fail until it can be moved
+    /// aside, instead of overwriting it.
+    #[cfg(windows)]
+    #[test]
+    fn a_bad_file_that_cannot_be_moved_is_never_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let path = temp_file("locked");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        let holder = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        assert!(store.is_empty());
+        assert!(set_aside_names(&path).is_empty());
+        store.upsert(entry("a.com", 1));
+        assert!(store.save().is_err());
+        assert!(store.is_dirty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+
+        drop(holder);
+        store.save().unwrap();
+        let aside = set_aside_names(&path);
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::read_to_string(path.with_file_name(&aside[0])).unwrap(), "{ not json");
+        assert_eq!(LearnedStore::load(&path, "default").unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn utc_stamps() {
+        assert_eq!(utc_stamp(0), "19700101T000000Z");
+        assert_eq!(utc_stamp(1_764_300_000), "20251128T032000Z");
+        assert_eq!(utc_stamp(951_782_400 + 86_399), "20000229T235959Z");
+        assert_eq!(utc_stamp(4_107_542_400), "21000301T000000Z");
     }
 
     #[test]

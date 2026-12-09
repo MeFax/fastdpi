@@ -333,8 +333,18 @@ profile is reloaded, and starts again at 0 when the strategy is gone. It
 reads them
 from the running engine if it uses
 that profile, else from `<data dir>\state\learned.json` (kept per profile;
-with `auto.learn` on, saved every 30 seconds and at shutdown). A corrupt
-state file is renamed to `learned.json.corrupt` and learning starts fresh.
+with `auto.learn` on, saved every 30 seconds and at shutdown). A file
+edited by hand may be saved as UTF-8 with or without a byte order mark or
+as UTF-16 (Notepad's "Unicode", PowerShell's `Out-File`): all are read,
+and the next save writes UTF-8. One that still cannot be used (another
+encoding, invalid JSON, a `version` from a newer fastdpi) never stops the
+engine or `fastdpi learned`: it is renamed to
+`learned.json.bad-<UTC time>` (for example
+`learned.json.bad-20261209T153000Z`, never replacing an earlier one), a
+`learned state is unusable (...): moved aside, starting fresh` warning is
+logged, and learning starts fresh. While another program keeps the file
+open so that it cannot be renamed, the engine still starts, but saving
+fails (and the file is left as it is) until it can be moved aside.
 Both list the hosts people connect to, so the running engine answers only
 an elevated terminal or the account that started it, and in the default
 data directory only administrators can read the state file: without

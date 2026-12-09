@@ -523,7 +523,10 @@ left the chain starts again at level 0; strategies are compared as
 `fastdpi` writes them, so spacing does not matter. Entries written before
 fastdpi kept the strategy keep their bare level until a connection at that
 level succeeds or the level changes. Hosts learned under a rule use the key
-`host#rule`; files written before rules existed load unchanged.
+`host#rule`; files written before rules existed load unchanged. A file
+saved as UTF-16 or with a byte order mark loads too; one that cannot be
+used is renamed to `learned.json.bad-<UTC time>` and learning starts fresh
+(see [troubleshooting.md](troubleshooting.md#auto-mode-and-learned-state)).
 
 ## `[anticheat]`
 

@@ -415,6 +415,43 @@ fn learned_without_a_daemon() {
     assert_eq!(home.run(&["learned", "--json"]).ok().json(), serde_json::json!([]));
 }
 
+/// A state file saved as UTF-16 (Notepad, PowerShell) or with a byte order
+/// mark reads like UTF-8; one that cannot be used is moved aside with a
+/// warning, as the engine does at startup, and does not fail the command.
+#[test]
+fn learned_state_in_other_encodings_or_damaged() {
+    let home = Home::new("learned-encodings");
+    std::fs::create_dir_all(home.path("state")).unwrap();
+    let json =
+        r#"{ "version": 1, "profiles": { "default": { "discord.com": { "level": 2, "updated": 1700000000 } } } }"#;
+    let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(json.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(json.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    let bom: Vec<u8> = b"\xEF\xBB\xBF".iter().copied().chain(json.bytes()).collect();
+    for bytes in [le, be, bom] {
+        std::fs::write(home.path("state/learned.json"), &bytes).unwrap();
+        let entries = home.run(&["learned", "--json"]).ok().json();
+        assert_eq!(entries[0]["host"], "discord.com", "{entries}");
+        assert_eq!(entries[0]["level"], 2);
+        assert_eq!(std::fs::read(home.path("state/learned.json")).unwrap(), bytes, "only read");
+    }
+
+    let garbage = [0xC3, 0x28, 0x00, 0xFF, b'{'];
+    std::fs::write(home.path("state/learned.json"), garbage).unwrap();
+    let run = home.run(&["learned", "--json"]).ok();
+    assert_eq!(run.json(), serde_json::json!([]));
+    assert!(run.stderr.contains("moved aside"), "{run:#?}");
+    assert!(!home.path("state/learned.json").exists());
+    let aside: Vec<PathBuf> = std::fs::read_dir(home.path("state"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("learned.json.bad-"))
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(&aside[0]).unwrap(), garbage);
+    let run = home.run(&["learned"]).ok();
+    assert!(run.stdout.contains("nothing learned") && run.stderr.is_empty(), "{run:#?}");
+}
+
 #[test]
 fn completions() {
     let home = Home::new("completions");

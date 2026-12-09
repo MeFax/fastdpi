@@ -1086,6 +1086,39 @@ fn forget_save_and_profile_swap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A learned state the engine cannot use (saved as UTF-16 by Notepad, or
+/// damaged) never stops it from starting: UTF-16 and a byte order mark are
+/// read, anything else is moved aside and learning starts fresh.
+#[test]
+fn startup_survives_any_learned_state() {
+    let dir = std::env::temp_dir().join(format!("fastdpi-policy-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let paths = Paths::with_root(&dir);
+    let state = paths.learned_file();
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let json = r#"{ "version": 1, "profiles": { "default": { "discord.com": { "level": 2 } } } }"#;
+    let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(json.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    std::fs::write(&state, utf16).unwrap();
+    let policy = load_policy(&base_profile(), &paths, PolicyOptions::default()).unwrap();
+    assert_eq!(policy.learned().iter().map(|e| (e.host.as_str(), e.level)).collect::<Vec<_>>(), [("discord.com", 2)]);
+
+    std::fs::write(&state, [0xC3, 0x28, 0x00, 0xFF, b'{']).unwrap();
+    let policy = load_policy(&base_profile(), &paths, PolicyOptions::default()).unwrap();
+    assert!(policy.learned().is_empty());
+    assert!(!state.exists(), "moved aside");
+    let now = Instant::now();
+    failing_connection(&policy, 1, "discord.com", now);
+    failing_connection(&policy, 2, "discord.com", now + SECOND);
+    assert!(policy.save_learned().unwrap());
+    let names: Vec<String> = std::fs::read_dir(state.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.iter().any(|n| n.starts_with("learned.json.bad-")), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn flow_table_is_bounded_and_expires() {
     let compiled = CompiledProfile::compile(&base_profile(), &paths()).unwrap();
