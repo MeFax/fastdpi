@@ -17,8 +17,9 @@
 //!
 //! Feedback arrives through [`Policy::on_signal`] and [`Policy::tick`]:
 //!
-//! * **Failures**: a RST before the answer, a retransmitted ClientHello, no
-//!   answer within the timeout; for plain HTTP, a 451 or a redirect that
+//! * **Failures**: a RST before the answer, a ClientHello retransmitted
+//!   twice (once is packet loss more often than not), no answer within the
+//!   timeout; for plain HTTP, a 451 or a redirect that
 //!   looks like a block page (see `blockpage`); a ServerHello that answers
 //!   one of the *fakes* (it echoes the fake's session id, see
 //!   [`fastdpi_desync::Plan`]): the fake reached the server, and when its
@@ -475,6 +476,11 @@ const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 /// when nobody collects them.
 const MAX_DECAY_EVENTS: usize = 1024;
 
+/// Retransmissions of a first flight that count as a failure: one is
+/// packet loss more often than censorship (see `decide_tcp`). The
+/// handshake timeout still counts from the last one.
+const RETRANSMISSIONS_FOR_FAILURE: u8 = 2;
+
 /// How long a level change is remembered in memory (beyond the longest
 /// dwell). Far longer than a flow waits for its verdict.
 const RUN_MEMORY: Duration = Duration::from_secs(600);
@@ -567,7 +573,7 @@ struct FailWindow {
 /// How much a failure says about censorship.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Evidence {
-    /// No answer, a reset, a retransmitted hello or HTTP 451.
+    /// No answer, a reset, a hello retransmitted twice or HTTP 451.
     Strong,
     /// A redirect that looks like a block page. Counts towards escalating a
     /// targeted host, but never auto-lists a host on its own: a redirect is
@@ -716,8 +722,9 @@ impl Policy {
     ///   (lists / all / auto-listed) → level (learned, auto) → Desync.
     ///   Non-targeted hosts are tracked as `Observing` when auto-hostlist is
     ///   on. A packet whose flow+seq was already seen is a retransmission:
-    ///   it counts as a failure (if `retransmit-is-failure`) and, if that
-    ///   escalates the host, the *new* level is used right away.
+    ///   the second one of a connection counts as a failure (if
+    ///   `retransmit-is-failure`) and, if that escalates the host, the *new*
+    ///   level is used right away.
     /// * QUIC: action pass → Pass; block → Drop for targeted hosts (or all
     ///   when targets.all, also when SNI is unknown); desync → Desync.
     /// * TLS, HTTP and QUIC destinations in the IP sets are targeted when the
@@ -1202,6 +1209,12 @@ impl Policy {
         let mut learning = self.learning.lock();
 
         // A repeated first segment means the previous attempt got nowhere.
+        // Once is not enough to say so: on a lossy link (Wi-Fi) a hello is
+        // lost now and then, and two such losses within `auto.window`
+        // would list or escalate a host nobody blocks. A hello lost twice
+        // in a row is far less likely by chance, while a hello a DPI drops
+        // is sent again and again, the second time about a second after
+        // the first: soon enough to move the connection on in flight.
         if let Some(state) = flows.get_mut(&meta.flow)
             && state.rule == kind
             && !state.resolved
@@ -1210,7 +1223,12 @@ impl Policy {
         {
             state.last_seen = meta.now;
             state.hello_at = meta.now;
-            if p.auto.retransmit_is_failure && state.failed_at_level != Some(state.failure_level()) {
+            state.retransmissions = state.retransmissions.saturating_add(1);
+            if p.auto.retransmit_is_failure
+                && state.retransmissions >= RETRANSMISSIONS_FOR_FAILURE
+                && state.failed_at_level != Some(state.failure_level())
+            {
+                state.retransmissions = 0;
                 state.failed_at_level = Some(state.failure_level());
                 let snapshot = state.clone();
                 let outcomes = self.record_failure(
@@ -1292,6 +1310,7 @@ impl Policy {
             hello_at: meta.now,
             resolved: false,
             failed_at_level: None,
+            retransmissions: 0,
             last_seen: meta.now,
             session_id,
             fakes: Vec::new(),

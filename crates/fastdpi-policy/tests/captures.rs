@@ -211,11 +211,14 @@ fn retransmitted_real_hello_escalates() {
     let now = Instant::now();
     let p = packet(TCP, 50030, "162.159.137.232:443", TLS_CHROME_DISCORD);
     assert!(matches!(decide(&policy, &p, now), Decision::Desync { level: 0, .. }));
-    // The same hello again on the same connection: the first got nowhere.
+    // The same hello again on the same connection, twice: the first got
+    // nowhere (once could be packet loss).
     let d = decide(&policy, &p, now + Duration::from_secs(1));
+    assert!(matches!(&d, Decision::Desync { level: 0, .. }), "{d:?}");
+    let d = decide(&policy, &p, now + Duration::from_secs(2));
     assert!(matches!(&d, Decision::Desync { level: 1, .. }), "{d:?}");
     assert_eq!(strategy(&d), fallback);
-    let out = policy.tick(now + Duration::from_secs(1));
+    let out = policy.tick(now + Duration::from_secs(2));
     assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 } && o.host == "discord.com"));
     assert_eq!(policy.learned()[0].host, "discord.com");
 }

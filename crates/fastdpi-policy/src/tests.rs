@@ -430,10 +430,11 @@ fn auto_listed_hosts_expire_and_return_on_one_failure() {
     let out = failing_connection(&policy, 6, host, t + 2 * MINUTES);
     assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
     // A connection started before it was listed again fails after: its
-    // retransmission and timeout do not escalate it.
+    // hello, sent again (desynced now), then its timeout do not escalate
+    // it. (One retransmission is no failure of its own.)
     assert_eq!(level_of(&policy.decide(&meta(stale, 1, t + 2 * MINUTES + 6 * SECOND), &tls(host))), Some(0));
     let out = policy.tick(t + 2 * MINUTES + 12 * SECOND);
-    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out.len(), 1, "{out:?}");
     assert!(escalations(&out).is_empty(), "{out:?}");
     assert_eq!(level_of(&succeeding_connection(&policy, 7, host, t + 3 * MINUTES)), Some(0));
     let (_, state) = policy.learned_detailed().into_iter().find(|(e, _)| e.host == host).unwrap();
@@ -516,29 +517,36 @@ fn success_resets_the_failure_count() {
 }
 
 #[test]
-fn retransmission_counts_once_and_escalates_immediately() {
+fn a_second_retransmission_counts_once_and_escalates_immediately() {
     let mut p = base_profile();
     p.auto.fail_threshold = 1;
     let policy = policy_with(p);
     let now = Instant::now();
     let f = flow(1, "203.0.113.5:443");
     assert_eq!(level_of(&policy.decide(&meta(f, 1000, now), &tls("discord.com"))), Some(0));
-    // Same seq again: the first ClientHello went unanswered.
+    // Same seq again: the first ClientHello went unanswered. Once may be
+    // packet loss.
     let d = policy.decide(&meta(f, 1000, now + SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(0), "one retransmission is no evidence");
+    // Twice is not: the new level is used right away.
+    let d = policy.decide(&meta(f, 1000, now + 2 * SECOND), &tls("discord.com"));
     assert_eq!(level_of(&d), Some(1), "new level used right away");
     // The connection started at level 0, where the DPI may have flagged it:
     // its hello failing again at level 1 says nothing about level 1. (It
     // used to count, and a burst of such retransmissions climbed a whole
     // chain within a second.)
-    let d = policy.decide(&meta(f, 1000, now + 7 * SECOND), &tls("discord.com"));
-    assert_eq!(level_of(&d), Some(1), "a retransmission of an older connection does not escalate");
-    let pending = policy.tick(now + 7 * SECOND);
+    for t in [7, 9] {
+        let d = policy.decide(&meta(f, 1000, now + t * SECOND), &tls("discord.com"));
+        assert_eq!(level_of(&d), Some(1), "a retransmission of an older connection does not escalate");
+    }
+    let pending = policy.tick(now + 9 * SECOND);
     assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 2);
     assert_eq!(pending.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).count(), 1);
     // A connection started at level 1 is evidence about level 1.
     let g = flow(2, "203.0.113.5:443");
-    assert_eq!(level_of(&policy.decide(&meta(g, 1, now + 8 * SECOND), &tls("discord.com"))), Some(1));
-    let d = policy.decide(&meta(g, 1, now + 9 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&policy.decide(&meta(g, 1, now + 10 * SECOND), &tls("discord.com"))), Some(1));
+    policy.decide(&meta(g, 1, now + 11 * SECOND), &tls("discord.com"));
+    let d = policy.decide(&meta(g, 1, now + 12 * SECOND), &tls("discord.com"));
     assert_eq!(level_of(&d), Some(2), "{d:?}");
 
     // A different seq on the same flow is a continuation, not a failure.
@@ -546,7 +554,43 @@ fn retransmission_counts_once_and_escalates_immediately() {
     policy.forget(None);
     policy.decide(&meta(h, 1, now), &tls("discord.com"));
     policy.decide(&meta(h, 500, now), &tls("discord.com"));
+    policy.decide(&meta(h, 501, now), &tls("discord.com"));
     assert_eq!(policy.stats().failures, 3);
+}
+
+#[test]
+fn a_single_retransmission_neither_lists_nor_escalates_a_host() {
+    // Lossy Wi-Fi: now and then a hello is lost and sent again, then
+    // answered. Two such connections within `auto.window` used to auto-list
+    // a site nobody blocks (and escalate a targeted one).
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    for (i, host) in ["fine.example", "fine.example", "discord.com", "discord.com"].into_iter().enumerate() {
+        let t = now + SECOND * (3 * i as u32);
+        let f = flow(10 + i as u16, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, t), &tls(host));
+        policy.decide(&meta(f, 1, t + SECOND), &tls(host));
+        assert!(policy.tick(t + SECOND).is_empty());
+        let out = policy.on_signal(&f, HELLO, t + 2 * SECOND);
+        assert!(out.iter().all(|o| matches!(o.kind, OutcomeKind::Success)), "{out:?}");
+    }
+    assert_eq!(policy.stats().failures, 0);
+    assert_eq!(policy.stats().auto_listed, 0);
+    assert!(policy.learned().iter().all(|e| e.level == 0 && !e.auto_listed), "{:?}", policy.learned());
+
+    // A hello a DPI drops is sent again and again: twice is a failure, and
+    // two such connections list the host, as two timeouts do.
+    let mut out = Vec::new();
+    for (i, port) in [20u16, 21].into_iter().enumerate() {
+        let t = now + 20 * SECOND + SECOND * (3 * i as u32);
+        let f = flow(port, "203.0.113.6:443");
+        for k in 0..3 {
+            policy.decide(&meta(f, 1, t + SECOND * k), &tls("newly-blocked.example"));
+        }
+        out.extend(policy.tick(t + 2 * SECOND));
+    }
+    assert_eq!(out.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 2, "{out:?}");
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed);
 }
 
 #[test]
@@ -1521,17 +1565,20 @@ fn a_burst_of_parallel_connections_climbs_one_level() {
     assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
     assert_eq!(level(), 1);
 
-    // New connections fail fast at level 1 too: within `auto.dwell` they
-    // are counted, but do not move the host on.
+    // New connections fail fast at level 1 too (their hellos are sent
+    // again twice): within `auto.dwell` they are counted, but do not move
+    // the host on.
     for port in 10..14 {
         let f = flow(port, "203.0.113.5:443");
         policy.decide(&meta(f, 1, now + 2 * SECOND), &tls(host));
+        policy.decide(&meta(f, 1, now + 2250 * MILLIS), &tls(host));
         policy.decide(&meta(f, 1, now + 2500 * MILLIS), &tls(host));
     }
     assert_eq!(level(), 1);
     // One after it does.
     let f = flow(20, "203.0.113.5:443");
     policy.decide(&meta(f, 1, now + 7 * SECOND), &tls(host));
+    policy.decide(&meta(f, 1, now + 7250 * MILLIS), &tls(host));
     let d = policy.decide(&meta(f, 1, now + 7500 * MILLIS), &tls(host));
     assert_eq!(level_of(&d), Some(2));
     assert_eq!(escalations(&policy.tick(now + 7500 * MILLIS)), [(1, 2)]);
@@ -1552,11 +1599,12 @@ fn dwell_can_be_turned_off() {
         p.auto.dwell = dwell;
         let policy = policy_with(p);
         let now = Instant::now();
-        // Each connection's hello is retransmitted once, 100 ms apart.
+        // Each connection's hello is retransmitted twice, 50 ms apart.
         for port in 1..=2u16 {
             let f = flow(port, "203.0.113.5:443");
             let at = now + 200 * MILLIS * u32::from(port);
             policy.decide(&meta(f, 1, at), &tls("discord.com"));
+            policy.decide(&meta(f, 1, at + 50 * MILLIS), &tls("discord.com"));
             policy.decide(&meta(f, 1, at + 100 * MILLIS), &tls("discord.com"));
         }
         assert_eq!(policy.learned()[0].level, expected, "dwell {dwell}");
@@ -1677,14 +1725,15 @@ fn an_auto_listed_host_escalates_on_fresh_failures_only() {
     assert_eq!(level(), Some(0));
 
     // Those two retransmit their hello after the listing (desynced at level
-    // 0 now), then time out: nothing escalates.
+    // 0 now), then time out: nothing escalates. (One retransmission is no
+    // failure of its own.)
     for port in 3..=4 {
         let d = policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, t + timeout + SECOND), &tls(host));
         assert_eq!(level_of(&d), Some(0));
     }
     let mut out = policy.tick(t + timeout + SECOND);
     out.extend(policy.tick(t + 2 * timeout + 2 * SECOND));
-    assert_eq!(out.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 4, "{out:?}");
+    assert_eq!(out.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 2, "{out:?}");
     assert!(escalations(&out).is_empty(), "{out:?}");
     assert_eq!(level(), Some(0));
     assert_eq!(policy.stats().escalations, 0);

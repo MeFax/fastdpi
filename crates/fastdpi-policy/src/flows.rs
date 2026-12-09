@@ -51,6 +51,9 @@ pub(crate) struct FlowState {
     /// Level at which a failure was already counted for this flow, so one
     /// stalled connection is not counted once per retransmission.
     pub failed_at_level: Option<usize>,
+    /// Retransmissions of the first segment not counted as a failure yet
+    /// (see `RETRANSMISSIONS_FOR_FAILURE` in the crate root).
+    pub retransmissions: u8,
     pub last_seen: Instant,
     /// Session id of the real ClientHello.
     pub session_id: Option<SessionId>,

@@ -800,8 +800,9 @@ fn flush_releases_everything_held() {
 }
 
 /// The usual RTO retransmission repeats only the first segment. The flight
-/// is completed from memory: the policy sees the retransmission (a failure
-/// in auto mode) and the whole hello is desynced again.
+/// is completed from memory: the policy sees the retransmission (from the
+/// second one on, a failure in auto mode) and the whole hello is desynced
+/// again.
 #[test]
 fn retransmitted_first_segment_is_completed_from_memory() {
     let pipeline = pipeline_with(youtube("fake(fooling=badseq) disorder(1, midsni)"), None);
@@ -820,8 +821,10 @@ fn retransmitted_first_segment_is_completed_from_memory() {
     let desync = events_of(&events, EventKind::Desync);
     assert_eq!(desync.len(), 2);
     assert_eq!(desync[1].host.as_deref(), Some("www.youtube.com"));
-    assert_eq!(pipeline.policy.stats().failures, 1, "counted as a retransmission");
+    assert_eq!(pipeline.policy.stats().failures, 0, "one retransmission may be packet loss");
     assert_eq!(pipeline.counters.snapshot().reassembled, 1);
+    let _ = run(&pipeline, &segs[0], later + Duration::from_secs(1));
+    assert_eq!(pipeline.policy.stats().failures, 1, "the second counts as a retransmission");
 
     // A retransmission of the second segment passes as it is.
     assert!(matches!(run(&pipeline, &segs[1], later), Action::Reinject));

@@ -577,7 +577,8 @@ pub struct AutoConfig {
     pub dwell: u64,
     /// A RST shortly after our ClientHello counts as a failure.
     pub reset_is_failure: bool,
-    /// A retransmitted ClientHello counts as a failure.
+    /// A ClientHello (or request) retransmitted twice counts as a failure;
+    /// once is packet loss more often than censorship.
     pub retransmit_is_failure: bool,
     /// Seconds a host must go without failures, while collecting at least
     /// `decay-successes` successes, before its learned level drops by one

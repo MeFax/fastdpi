@@ -431,7 +431,7 @@ Auto mode watches how targeted connections end and climbs a host's chain
 | `window` | `120` | 1..=86400 s | how long failures are counted |
 | `dwell` | `5` | 0..=600 s | least time on a level before the host can move up again; doubled after each restart, at most four times (16 times as long) |
 | `reset-is-failure` | `true` | | a TCP reset before the server's answer (or before `success-bytes` came back) is a failure |
-| `retransmit-is-failure` | `true` | | a retransmitted ClientHello or request is a failure |
+| `retransmit-is-failure` | `true` | | a ClientHello or request sent a third time (retransmitted twice) is a failure |
 | `success-bytes` | `32768` | 0 or 1024..=16777216 | bytes a desynced TLS connection must receive, counted from the ServerHello, before it counts as a success; `0`: the ServerHello is enough |
 | `decay-after` | `86400` | 0 or 60..=31536000 s | quiet period after which a level drops by one |
 | `decay-successes` | `3` | 1..=1000 | successes needed during that period |
@@ -447,7 +447,14 @@ and freezes the connection after about 16 KB. Failures are:
 
 - no answer within 5 seconds;
 - a reset before the answer (`reset-is-failure`);
-- a retransmitted first packet (`retransmit-is-failure`);
+- a first packet the client sends a third time (`retransmit-is-failure`).
+  One retransmission is not enough: on a lossy link (Wi-Fi) a hello is
+  lost now and then, and two such connections within `window` would list
+  or escalate a site nobody blocks. A hello a DPI drops is sent again and
+  again, the second time about a second after the first, so the
+  connection still moves to the new level in flight. A connection whose
+  hello was sent again once and then got no answer still fails by the
+  timeout;
 - HTTP 451, and a redirect that leaves the site for something that looks
   like a block page (an IP address, a known block page host, a host or
   path that names the block);
@@ -514,7 +521,7 @@ longer TLS chain does not restart when its shorter HTTP chain runs out.
 **Automatic host list.** With `targets.auto-hostlist`, a host that is not
 targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
 Redirects and stalls alone never auto-list a host: at least one failure
-must be a timeout, a reset before the answer, a retransmission or HTTP
+must be a timeout, a reset before the answer, a second retransmission or HTTP
 451. Stalls and resets after the answer still count towards escalating a
 targeted host. Listing starts the host afresh, like reaching a new level:
 connections started while it was only observed (sent without any

@@ -299,8 +299,8 @@ passes it to the daemon.
 
 A host's **level** is its position in `[strategy, fallback...]`; 0 is the
 primary strategy. A failure is a reset before the ServerHello
-(`auto.reset-is-failure`), a retransmitted ClientHello
-(`auto.retransmit-is-failure`), no answer within 5 seconds, a ServerHello
+(`auto.reset-is-failure`), a ClientHello retransmitted twice
+(`auto.retransmit-is-failure`; once is often just packet loss), no answer within 5 seconds, a ServerHello
 that answers a fake (`fake reached the server`), a plaintext TLS alert from
 the server after a desync (`handshake alert from the server`, how a TLS 1.2
 server shows that it took a fake for the hello), or for plain HTTP a 451 or
