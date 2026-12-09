@@ -143,9 +143,20 @@ without plugins, the anti-cheat guard, or saved learning.
 3. **Candidates**, from the least invasive (plain splits and disorders)
    through fakes the server rejects, TTL-limited fakes and faked splits to
    IP fragmentation. Each blocked domain is probed `--attempts` times and a
-   candidate passes only if every probe succeeds. TLS probes send a
-   browser-sized ClientHello and count a ServerHello as success; HTTP
-   probes use the block-page rules of `check`.
+   candidate passes only if every probe succeeds. A TLS probe succeeds
+   when the connection works as auto mode judges it in the engine: a
+   browser-sized ClientHello with a fresh random session ID must get a
+   ServerHello that answers it, not a fake hello that reached the server
+   (a TLS 1.3 server echoes the session ID of the hello it answers, so an
+   `md5sig` fake taken by a Windows server is caught); then, unless that
+   echo proved it and the base profile's `[auto] success-bytes` is 0, a
+   full handshake on a second connection (which fails when a TLS 1.2
+   server answered a fake) and `GET /` must bring `success-bytes` from the
+   server (32 KiB by default, counted from its ServerHello), a complete
+   response, or the server's close. A connection that goes quiet below
+   that (`stalled after N bytes`, the DPI that freezes connections after
+   about 16 KB) or is reset fails. HTTP probes use the block-page rules of
+   `check`.
 4. By default the run stops at the first passing candidate and saves it:
    the least invasive strategy that works, not necessarily the fastest. A
    candidate is dropped at its first failed probe. With `--full` every

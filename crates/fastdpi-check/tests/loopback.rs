@@ -176,8 +176,8 @@ fn http_outcomes() {
 #[test]
 fn browser_sized_hello_probe() {
     use fastdpi_check::probe::{BROWSER_HELLO_LEN, probe_tls_browser};
-    // Reads the whole hello (it arrives in pieces) and answers with the
-    // start of a ServerHello record.
+    // Reads the whole hello (it arrives in pieces) and answers with a
+    // ServerHello that echoes its session id.
     let addr = serve(|mut stream| {
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut hello = Vec::new();
@@ -190,9 +190,9 @@ fn browser_sized_hello_probe() {
         }
         let info = fastdpi_proto::tls::parse_client_hello(&hello).unwrap();
         assert!(info.complete);
-        assert_eq!(info.sni.unwrap().host, "discord.com");
+        assert_eq!(info.sni.as_ref().unwrap().host, "discord.com");
         assert_eq!(hello.len(), BROWSER_HELLO_LEN);
-        let _ = stream.write_all(&[0x16, 0x03, 0x03, 0x00, 0x4a, 0x02, 0x00, 0x00, 0x46]);
+        let _ = stream.write_all(&server_hello(info.session_id.unwrap().as_bytes(), true));
         thread::sleep(Duration::from_millis(200));
     });
     assert!(probe_tls_browser(addr, "discord.com", TIMEOUT).outcome.is_ok());
@@ -215,4 +215,93 @@ fn browser_sized_hello_probe() {
         thread::sleep(Duration::from_secs(2));
     });
     assert_eq!(probe_tls_browser(silent, "discord.com", Duration::from_millis(500)).outcome, ProbeOutcome::Timeout);
+}
+
+/// A ServerHello record answering a hello with `session_id`; with `tls13`,
+/// it picks TLS 1.3 through supported_versions.
+fn server_hello(session_id: &[u8], tls13: bool) -> Vec<u8> {
+    let mut body = vec![0x03, 0x03];
+    body.extend_from_slice(&[0x5a; 32]);
+    body.push(session_id.len() as u8);
+    body.extend_from_slice(session_id);
+    body.extend_from_slice(&[0x13, 0x01, 0x00]);
+    let extensions: &[u8] = if tls13 { &[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04] } else { &[] };
+    body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+    body.extend_from_slice(extensions);
+    let mut message = vec![0x02, 0x00];
+    message.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    message.extend_from_slice(&body);
+    let mut record = vec![0x16, 0x03, 0x03];
+    record.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    record.extend_from_slice(&message);
+    record
+}
+
+/// Reads a whole browser-sized hello and answers it with what `answer`
+/// makes of the hello's session id.
+fn hello_server(answer: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static) -> SocketAddr {
+    use fastdpi_check::probe::BROWSER_HELLO_LEN;
+    serve(move |mut stream| {
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut hello = Vec::new();
+        let mut buf = [0u8; 4096];
+        while hello.len() < BROWSER_HELLO_LEN {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => hello.extend_from_slice(&buf[..n]),
+            }
+        }
+        let info = fastdpi_proto::tls::parse_client_hello(&hello).unwrap();
+        let _ = stream.write_all(&answer(info.session_id.unwrap().as_bytes()));
+        thread::sleep(Duration::from_millis(300));
+    })
+}
+
+/// A TLS 1.3 server echoes the session id of the hello it answers: a
+/// ServerHello with another one answers a fake that reached the server
+/// (an md5sig fake against a Windows server), which breaks the connection.
+#[test]
+fn browser_hello_probe_rejects_an_answer_to_another_hello() {
+    use fastdpi_check::probe::{probe_tls_browser, probe_tls_tuning};
+    let other = hello_server(|_| server_hello(&[0xee; 32], true));
+    let outcome = probe_tls_browser(other, "discord.com", TIMEOUT).outcome;
+    match &outcome {
+        ProbeOutcome::Other(why) => assert!(why.contains("fake"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let echoed = hello_server(|id| server_hello(id, true));
+    assert!(probe_tls_browser(echoed, "discord.com", TIMEOUT).outcome.is_ok());
+    // The tuner's probe: with success-bytes 0 an echoed TLS 1.3 ServerHello
+    // is enough, as for auto mode.
+    let echoed = hello_server(|id| server_hello(id, true));
+    assert!(probe_tls_tuning(echoed, "discord.com", TIMEOUT, 0).outcome.is_ok());
+    let other = hello_server(|_| server_hello(&[0xee; 32], true));
+    assert!(!probe_tls_tuning(other, "discord.com", TIMEOUT, 0).outcome.is_ok());
+    // A TLS 1.2 server sends a session id of its own, which says nothing:
+    // the tuner then needs a full handshake, which this server cannot do.
+    let tls12 = hello_server(|_| server_hello(&[0x77; 32], false));
+    assert!(probe_tls_browser(tls12, "discord.com", TIMEOUT).outcome.is_ok());
+    let tls12 = hello_server(|_| server_hello(&[0x77; 32], false));
+    assert!(!probe_tls_tuning(tls12, "discord.com", TIMEOUT, 0).outcome.is_ok());
+    // With success-bytes even an echoed TLS 1.3 ServerHello is not enough.
+    let echoed = hello_server(|id| server_hello(id, true));
+    assert!(!probe_tls_tuning(echoed, "discord.com", TIMEOUT, 32_768).outcome.is_ok());
+}
+
+/// Every probe sends a fresh random session id.
+#[test]
+fn browser_hello_session_ids_differ() {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..2 {
+        let tx = tx.clone();
+        let addr = hello_server(move |id| {
+            tx.send(id.to_vec()).unwrap();
+            server_hello(id, true)
+        });
+        assert!(fastdpi_check::probe::probe_tls_browser(addr, "discord.com", TIMEOUT).outcome.is_ok());
+    }
+    let (a, b) = (rx.recv().unwrap(), rx.recv().unwrap());
+    assert_eq!(a.len(), 32);
+    assert_ne!(a, b);
 }

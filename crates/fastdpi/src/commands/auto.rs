@@ -203,6 +203,9 @@ fn tune(
         timeout,
         stop_at_first: !args.full,
         check: CheckOptions { timeout, ..CheckOptions::default() },
+        // Accept what auto mode accepts: a candidate that lets the
+        // handshake through but freezes the connection does not work.
+        success_bytes: base.auto.success_bytes,
     };
     let json = ctx.json();
     if !json {

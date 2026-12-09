@@ -39,6 +39,19 @@ pub struct TuneOptions {
     pub stop_at_first: bool,
     /// Check options used for the baseline / address resolution.
     pub check: CheckOptions,
+    /// For TLS: bytes the server must send, counted from its ServerHello,
+    /// before a probe counts as a success; 0: the ServerHello is enough.
+    /// The profile's `[auto] success-bytes`, so that the tuner accepts what
+    /// auto mode accepts (see [`probe::probe_tls_tuning`]).
+    #[serde(default = "default_success_bytes")]
+    pub success_bytes: u32,
+}
+
+/// `[auto] success-bytes` of the default profile.
+pub const DEFAULT_SUCCESS_BYTES: u32 = 32 * 1024;
+
+fn default_success_bytes() -> u32 {
+    DEFAULT_SUCCESS_BYTES
 }
 
 /// Progress callbacks.
@@ -88,10 +101,13 @@ pub fn tune(ctrl: &mut dyn BypassController, opts: &TuneOptions, progress: &mut 
     let mut resolve = |domain: &str| resolve_trusted(domain, &check);
     let timeout = opts.timeout;
     let protocol = opts.protocol;
+    let success_bytes = opts.success_bytes;
     let mut probe = |ip: IpAddr, domain: &str| match protocol {
         // The hello a browser sends, not rustls's small one: DPI behaviour
-        // often depends on the size and segmentation of the hello.
-        TuneProtocol::Tls => probe::probe_tls_browser(SocketAddr::new(ip, 443), domain, timeout).outcome,
+        // often depends on the size and segmentation of the hello. Its
+        // ServerHello must answer it, not a fake, and the connection must
+        // then carry data as auto mode requires.
+        TuneProtocol::Tls => probe::probe_tls_tuning(SocketAddr::new(ip, 443), domain, timeout, success_bytes).outcome,
         TuneProtocol::Http => probe::probe_http(SocketAddr::new(ip, 80), domain, timeout).outcome,
     };
     tune_with(ctrl, opts, progress, &mut resolve, &mut probe)
@@ -230,6 +246,7 @@ mod tests {
             timeout: Duration::from_secs(1),
             stop_at_first,
             check: CheckOptions::default(),
+            success_bytes: DEFAULT_SUCCESS_BYTES,
         }
     }
 
