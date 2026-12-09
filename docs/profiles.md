@@ -53,7 +53,10 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
 | `universal` | every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third), DNS redirect to OpenDNS:5353 |
 
-A user file named like a built-in profile replaces it. Manage profiles
+A user file named like a built-in profile replaces it. Profile names are 1
+to 64 ASCII letters, digits, `-` and `_`, and not a name Windows reserves
+for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to
+`LPT9`, in any case), whose file would open the device. Manage profiles
 with:
 
 ```text

@@ -130,7 +130,7 @@ fn summary_comment(p: ui::Painter, profile: &fastdpi_config::Profile) -> String 
 fn new(ctx: &Ctx, name: &str, from: &str, description: &str) -> anyhow::Result<u8> {
     let store = ctx.store();
     if !is_valid_name(name) {
-        return Err(Failure::usage(format!("invalid profile name '{name}' (use letters, digits, '-' and '_')")).into());
+        return Err(Failure::usage(format!("invalid profile name '{name}' ({})", fastdpi_config::NAME_RULE)).into());
     }
     if builtin::get(name).is_some() {
         return Err(Failure::new(format!("'{name}' is the name of a built-in profile"))

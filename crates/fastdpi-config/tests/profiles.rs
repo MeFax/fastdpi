@@ -224,6 +224,49 @@ fn cycles_and_missing_bases() {
     assert!(matches!(store.load("../etc"), Err(ConfigError::InvalidName(_))));
 }
 
+/// `<name>.toml` with a device name opens the device, not a file: `NUL`
+/// reads as empty, `COM1` is a serial port.
+#[test]
+fn windows_device_names_are_not_names() {
+    for device in
+        ["CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "COM0", "LPT1", "lpt9", "CONIN$", "conout$", "COM¹", "LPT³"]
+    {
+        assert!(is_reserved_device_name(device), "{device}");
+        assert!(!is_valid_name(device), "{device}");
+    }
+    // With an extension, or spaces before it, too.
+    for device in ["nul.toml", "CON.txt", "aux.tar.gz", "com1 .lua", "NUL "] {
+        assert!(is_reserved_device_name(device), "{device}");
+    }
+    for fine in ["console", "nul1", "com10", "lpt", "com", "com-1", "auxiliary", "default", "my_con", "x.con"] {
+        assert!(!is_reserved_device_name(fine), "{fine}");
+    }
+    for fine in ["console", "nul1", "com10", "auxiliary", "default"] {
+        assert!(is_valid_name(fine), "{fine}");
+    }
+
+    let root = TempRoot::new("device-names");
+    let store = root.store();
+    for name in ["con", "NUL", "com1", "lpt2"] {
+        assert!(matches!(store.load(name), Err(ConfigError::InvalidName(_))), "{name}");
+        assert!(!store.exists(name), "{name}");
+        let message = ConfigError::InvalidName(name.into()).to_string();
+        assert!(message.contains("device name"), "{message}");
+    }
+    let mut profile = Profile { name: "nul".into(), ..Profile::default() };
+    assert!(matches!(profile.validate(), Err(ConfigError::InvalidName(_))));
+    profile.name = "mine".into();
+    profile.plugins.enabled = vec!["aux".into()];
+    match profile.validate() {
+        Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "plugins.enabled[0]"),
+        other => panic!("{other:?}"),
+    }
+    // Rule names never become file names.
+    profile.plugins.enabled.clear();
+    profile.rules = vec![HostRule { name: "aux".into(), domains: vec!["example.com".into()], ..HostRule::default() }];
+    profile.validate().unwrap();
+}
+
 #[test]
 fn errors_are_reported_with_context() {
     let root = TempRoot::new("errors");

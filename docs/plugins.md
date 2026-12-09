@@ -66,7 +66,9 @@ A plugin is the file `<data dir>\plugins\<name>.lua`. The data directory is
 `FASTDPI_HOME`.
 
 - `<name>` is 1 to 64 ASCII letters, digits, `-` and `_`. It is both the file stem
-  and the name that profiles use.
+  and the name that profiles use. Names Windows reserves for devices (`CON`,
+  `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, in any case) are
+  refused, as they are for profiles: such a file name opens the device.
 - The file must be UTF-8 text of at most 1 MiB. A UTF-8 byte order mark and a `#!`
   first line are ignored. Precompiled Lua bytecode is refused.
 - The `name` the file declares should match its file name. If they differ, a

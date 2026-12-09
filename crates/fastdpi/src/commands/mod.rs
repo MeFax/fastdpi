@@ -63,7 +63,7 @@ fn completions(shell: clap_complete::Shell) -> anyhow::Result<u8> {
 /// Fails unless `name` is a valid, existing profile.
 pub fn require_profile(store: &ProfileStore, name: &str) -> anyhow::Result<()> {
     if !is_valid_name(name) {
-        return Err(Failure::usage(format!("invalid profile name '{name}' (use letters, digits, '-' and '_')")).into());
+        return Err(Failure::usage(format!("invalid profile name '{name}' ({})", fastdpi_config::NAME_RULE)).into());
     }
     if !store.exists(name) {
         return Err(Failure::new(format!("profile '{name}' not found"))

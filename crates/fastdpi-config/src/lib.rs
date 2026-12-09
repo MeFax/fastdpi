@@ -46,7 +46,7 @@ pub enum ConfigError {
     NotFound(String),
     #[error("profile inheritance cycle: {0}")]
     Cycle(String),
-    #[error("invalid profile name '{0}' (use letters, digits, '-' and '_')")]
+    #[error("invalid profile name '{0}' ({NAME_RULE})")]
     InvalidName(String),
     #[error("{field}: {message}")]
     Invalid { field: String, message: String },
@@ -231,9 +231,41 @@ pub(crate) fn parse_error(origin: &str, e: toml::de::Error) -> ConfigError {
     ConfigError::Parse { origin: origin.to_string(), message }
 }
 
-/// Returns true for names made of ASCII letters, digits, '-' and '_' (1..=64).
+/// What [`is_valid_name`] accepts, for messages.
+pub const NAME_RULE: &str = "use letters, digits, '-' and '_', and not a Windows device name such as CON or NUL";
+
+/// Returns true for names made of ASCII letters, digits, '-' and '_'
+/// (1..=64) that Windows does not reserve for a device
+/// ([`is_reserved_device_name`]): profile, plugin and list names become
+/// file names (`<name>.toml`, `<name>.lua`, `<name>.txt`).
 pub fn is_valid_name(name: &str) -> bool {
+    is_valid_label(name) && !is_reserved_device_name(name)
+}
+
+/// [`is_valid_name`] without the device-name rule, for names that never
+/// become file names (`[[rules]]` names).
+pub(crate) fn is_valid_label(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// True for a file name that Windows may take for a device instead of a
+/// file: `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (and the
+/// superscript `COM¹` and so on), `CONIN$` and `CONOUT$`, in any case,
+/// also with an extension (`nul.toml`) or trailing spaces before it, which
+/// older Windows versions treat the same way. Opening such a name reaches
+/// the device (`NUL` reads as empty, `COM1` a serial port), not a file in
+/// the folder.
+pub fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&upper.as_str()) {
+        return true;
+    }
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    let rest: Vec<char> = chars.collect();
+    (prefix == "COM" || prefix == "LPT")
+        && matches!(rest.as_slice(), [digit] if digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³'))
 }
 
 /// Which processes are affected.

@@ -1,6 +1,6 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
-use crate::{ConfigError, DnsMode, IpRange, Profile, QuicAction, ScopeMode, is_valid_name};
+use crate::{ConfigError, DnsMode, IpRange, Profile, QuicAction, ScopeMode, is_valid_label, is_valid_name};
 use fastdpi_hostlist::HostPattern;
 use std::ops::RangeInclusive;
 
@@ -94,7 +94,7 @@ fn rules(p: &Profile, warnings: &mut Vec<String>) -> Result<(), ConfigError> {
     for (i, rule) in p.rules.iter().enumerate() {
         let at = format!("rules[{i}]");
         if !rule.name.is_empty() {
-            if !is_valid_name(&rule.name) {
+            if !is_valid_label(&rule.name) {
                 return Err(invalid(
                     format!("{at}.name"),
                     format!("'{}' is not a valid rule name (use letters, digits, '-' and '_')", rule.name),
@@ -249,7 +249,10 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
 
     for (i, name) in p.plugins.enabled.iter().enumerate() {
         if !is_valid_name(name) {
-            return Err(invalid(format!("plugins.enabled[{i}]"), format!("'{name}' is not a valid plugin name")));
+            return Err(invalid(
+                format!("plugins.enabled[{i}]"),
+                format!("'{name}' is not a valid plugin name ({})", crate::NAME_RULE),
+            ));
         }
     }
     for name in p.plugins.settings.keys() {

@@ -23,7 +23,7 @@ fn check_name(name: &str) -> anyhow::Result<()> {
     if is_valid_plugin_name(name) {
         Ok(())
     } else {
-        Err(Failure::usage(format!("invalid plugin name '{name}' (use letters, digits, '-' and '_')")).into())
+        Err(Failure::usage(format!("invalid plugin name '{name}' ({})", fastdpi_config::NAME_RULE)).into())
     }
 }
 
@@ -387,6 +387,34 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Profiles name plugins the engine then loads: both crates must agree
+    /// on what a plugin name is, device names included.
+    #[test]
+    fn plugin_and_profile_names_follow_one_rule() {
+        for name in [
+            "a",
+            "mine",
+            "youtube-boost",
+            "con",
+            "NUL",
+            "Aux",
+            "prn",
+            "com1",
+            "LPT9",
+            "com0",
+            "com10",
+            "console",
+            "lpt",
+            "has space",
+            "dot.name",
+            "",
+        ] {
+            assert_eq!(is_valid_plugin_name(name), fastdpi_config::is_valid_name(name), "{name}");
+        }
+        let err = check_name("nul").unwrap_err();
+        assert!(crate::error::report(&err).message.contains("device name"));
     }
 
     #[test]

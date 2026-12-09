@@ -185,11 +185,26 @@ const MAX_NAME_LEN: usize = 64;
 const MAX_INFO_LEN: usize = 1024;
 
 /// True for names plugins may declare and profiles may enable: 1 to 64
-/// ASCII letters, digits, `-` and `_`. The name is also the file stem in
-/// `<root>/plugins/<name>.lua`.
+/// ASCII letters, digits, `-` and `_`, and not a name Windows reserves for
+/// a device (`CON`, `NUL`, `COM1`, `LPT1` and so on), since the name is
+/// also the file stem in `<root>/plugins/<name>.lua`. The same rule as
+/// `fastdpi_config::is_valid_name`.
 pub fn is_valid_plugin_name(name: &str) -> bool {
     (1..=MAX_NAME_LEN).contains(&name.len())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !is_device_name(name)
+}
+
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9` and `LPT0`-`LPT9` in any case:
+/// the device names a plugin name (ASCII letters, digits, `-` and `_`)
+/// can spell.
+fn is_device_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_bytes() {
+        [b'C', b'O', b'N'] | [b'P', b'R', b'N'] | [b'A', b'U', b'X'] | [b'N', b'U', b'L'] => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => digit.is_ascii_digit(),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,7 +301,9 @@ impl PluginHost {
         if !is_valid_plugin_name(name) {
             return Err(PluginError::Invalid {
                 name: name.to_owned(),
-                message: "plugin names may only contain letters, digits, '-' and '_'".into(),
+                message: "plugin names may only contain letters, digits, '-' and '_', and may not be a Windows \
+                          device name such as CON or NUL"
+                    .into(),
             });
         }
         let file = format!("{name}.lua");
@@ -740,6 +757,13 @@ mod tests {
         }
         for bad in ["", "has space", "dot.name", "../evil", "slash/name", "ü", &"x".repeat(65)] {
             assert!(!is_valid_plugin_name(bad), "{bad}");
+        }
+        // `<name>.lua` would open the device, not a file.
+        for device in ["con", "NUL", "Aux", "prn", "com1", "COM9", "lpt0", "LPT3"] {
+            assert!(!is_valid_plugin_name(device), "{device}");
+        }
+        for fine in ["console", "nul1", "com10", "lpt", "com-1", "auxiliary"] {
+            assert!(is_valid_plugin_name(fine), "{fine}");
         }
     }
 
