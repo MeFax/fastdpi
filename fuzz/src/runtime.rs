@@ -150,7 +150,7 @@ pub fn engine_flights(data: &[u8]) {
         .map(|_| SegmentOp::arbitrary(&mut u).unwrap_or_default())
         .collect();
     let stream = u.take_rest();
-    let port = if tls::is_client_hello(stream) { 443 } else { 80 };
+    let port = if tls::client_hello_offset(stream).is_some() { 443 } else { 80 };
 
     let flights = Flights::default();
     let start = Instant::now();
@@ -341,9 +341,33 @@ fn check_deadline(flights: &Flights, holds: &HashMap<u8, Hold>, start: Instant) 
     assert_eq!(flights.next_deadline(), expected, "the hold deadline is not the first segment's");
 }
 
-/// Whether the reassembly takes `payload` for the start of a first flight.
+/// Whether the reassembly takes `payload` for the start of a first flight:
+/// a ClientHello (possibly behind ChangeCipherSpec records) or an HTTP
+/// request.
 fn starts_flight(payload: &[u8]) -> bool {
-    tls::is_client_hello(payload) || http::is_http_request(payload)
+    let engine = fuzzing::starts_flight(payload);
+    assert_eq!(engine, tls::client_hello_offset(payload).is_some() || http::is_http_request(payload));
+    engine
+}
+
+/// What the pipeline plans on for a first flight that `packet` carries
+/// whole, with the original segments ending at `bounds`: the packet, or
+/// the hello alone when records (ChangeCipherSpec) come in front of it.
+/// Those go out first, unchanged, in a segment of their own.
+fn behind_lead(packet: &Packet, bounds: &[usize]) -> (Packet, Vec<usize>) {
+    let lead = fuzzing::lead(packet.payload());
+    if lead == 0 {
+        return (packet.clone(), bounds.to_vec());
+    }
+    let (records, hello) = fuzzing::split_lead(packet, lead).expect("a hello follows the records in front");
+    assert_eq!(records.payload(), &packet.payload()[..lead], "the records in front are not sent unchanged");
+    assert_eq!(hello.payload(), &packet.payload()[lead..], "the hello is not the rest");
+    let seq = packet.tcp().expect("TCP").seq;
+    assert_eq!(records.tcp().expect("TCP").seq, seq);
+    assert_eq!(hello.tcp().expect("TCP").seq, seq.wrapping_add(lead as u32));
+    assert!(records.verify_checksums() && hello.verify_checksums());
+    let bounds = bounds.iter().filter(|&&b| b > lead).map(|&b| b - lead).collect();
+    (hello, bounds)
 }
 
 fn tcp_segment(h: &FlightsHeader, flow: u8, port: u16, seq: u32, payload: &[u8], id: u16, last: bool) -> Packet {
@@ -444,29 +468,35 @@ fn check_plan_flight(flight: &Flight, header: &FlightsHeader, port: u16) {
     let joined: Vec<u8> = pieces.iter().flat_map(|p| p.payload().iter().copied()).collect();
     assert_eq!(joined, flight.stream, "fit changed the bytes");
 
-    let l7 = fastdpi_proto::inspect(6, port, &flight.stream);
+    let (planned, bounds) = behind_lead(&combined, &flight.bounds);
+    let l7 = fastdpi_proto::inspect(6, port, planned.payload());
     let strategies = candidates(&l7);
     let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
-    let plan = fastdpi_desync::plan_packet(strategy, &combined, &l7, &context(header, flight.position));
+    let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, flight.position));
     if let Verdict::Replace(packets) = plan.verdict {
-        let out = fuzzing::fit(packets, &combined, &flight.bounds, flight.max_len);
-        let real = fastdpi_desync::real_packet(strategy, &combined, &l7);
-        check_cut_plan(strategy, &out, &real, &flight.bounds, flight.max_len);
+        let out = fuzzing::fit(packets, &planned, &bounds, flight.max_len);
+        let real = fastdpi_desync::real_packet(strategy, &planned, &l7);
+        check_cut_plan(strategy, &out, &real, &bounds, flight.max_len);
     }
 }
 
 /// A flight that came in one packet, planned and cut as the pipeline does.
 fn check_plan_single(packet: &Packet, header: &FlightsHeader) {
-    let l7 = fastdpi_proto::inspect(6, packet.dst().port(), packet.payload());
+    let (planned, bounds) = behind_lead(packet, &[packet.payload().len()]);
+    let l7 = fastdpi_proto::inspect(6, packet.dst().port(), planned.payload());
     let strategies = candidates(&l7);
     let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
     let position = fastdpi_desync::FlowPosition { data_packet: 1, rel_seq: 1 };
-    let plan = fastdpi_desync::plan_packet(strategy, packet, &l7, &context(header, position));
+    let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, position));
     if let Verdict::Replace(packets) = plan.verdict {
-        let out = fuzzing::fit_single(packets, packet);
-        let real = fastdpi_desync::real_packet(strategy, packet, &l7);
         let max_len = packet.len().max(fuzzing::MIN_PATH_MTU);
-        check_cut_plan(strategy, &out, &real, &[packet.payload().len()], max_len);
+        let out = if planned.len() == packet.len() {
+            fuzzing::fit_single(packets, packet)
+        } else {
+            fuzzing::fit(packets, &planned, &bounds, max_len)
+        };
+        let real = fastdpi_desync::real_packet(strategy, &planned, &l7);
+        check_cut_plan(strategy, &out, &real, &bounds, max_len);
     }
 }
 

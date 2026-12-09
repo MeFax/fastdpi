@@ -3,8 +3,9 @@ mod common;
 use common::*;
 use fastdpi_proto::ProtoError;
 use fastdpi_proto::tls::{
-    ClientHelloInfo, FakeClientHelloOptions, SessionId, SniInfo, build_client_hello, is_client_hello, is_server_hello,
-    parse_client_hello, parse_client_hello_handshake, parse_server_hello, replace_sni, split_record,
+    ClientHelloInfo, FakeClientHelloOptions, SessionId, SniInfo, build_client_hello, client_hello_offset,
+    is_change_cipher_spec, is_client_hello, is_server_hello, parse_client_hello, parse_client_hello_handshake,
+    parse_server_hello, replace_sni, split_record,
 };
 
 struct Expected {
@@ -300,6 +301,35 @@ fn rejects_non_hellos() {
         Err(ProtoError::NotMatching("TLS ClientHello"))
     );
     assert_eq!(parse_client_hello_handshake(&[0x02, 0, 0, 0]), Err(ProtoError::NotMatching("TLS ClientHello")));
+}
+
+const CCS: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+
+#[test]
+fn a_hello_is_found_behind_change_cipher_spec_records() {
+    let hello = TLS_EDGE_YOUTUBE;
+    assert_eq!(client_hello_offset(hello), Some(0));
+    assert!(is_change_cipher_spec(&CCS) && !is_change_cipher_spec(hello));
+    for records in 1..=4 {
+        let payload = [CCS.repeat(records).as_slice(), hello].concat();
+        let at = client_hello_offset(&payload).unwrap();
+        assert_eq!(at, 6 * records);
+        // Offsets parsed behind the records are the hello's own.
+        assert_eq!(parse_client_hello(&payload[at..]).unwrap(), parse_client_hello(hello).unwrap());
+    }
+    // The first segment of a hello cut behind its CCS is found as well.
+    assert_eq!(client_hello_offset(&[CCS.as_slice(), &hello[..600]].concat()), Some(6));
+    // Too many records, a record that is not a ChangeCipherSpec, or nothing
+    // behind them: no hello.
+    assert_eq!(client_hello_offset(&[CCS.repeat(5).as_slice(), hello].concat()), None);
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00];
+    assert_eq!(client_hello_offset(&[alert.as_slice(), hello].concat()), None);
+    let long_ccs = [0x14, 0x03, 0x03, 0x00, 0x02, 0x01, 0x01];
+    assert_eq!(client_hello_offset(&[long_ccs.as_slice(), hello].concat()), None);
+    assert_eq!(client_hello_offset(&CCS), None);
+    assert_eq!(client_hello_offset(&CCS[..4]), None);
+    assert_eq!(client_hello_offset(&[CCS.as_slice(), &[0x17, 0x03, 0x03, 0x00, 0x10, 0x01]].concat()), None);
+    assert_eq!(client_hello_offset(&[]), None);
 }
 
 #[test]

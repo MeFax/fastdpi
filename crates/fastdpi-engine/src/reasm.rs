@@ -38,6 +38,12 @@
 //! keep-alive connection, or a hello far away in sequence space (the port
 //! was reused) start a new flight.
 //!
+//! **Records in front.** A ClientHello can follow whole ChangeCipherSpec
+//! records in the same segment (that answer to a HelloRetryRequest, sent in
+//! one piece). The segment starts a flight all the same; the flight's bytes
+//! include the records ([`lead`] says how many), and the engine sends them
+//! first, unchanged, and decides and plans on the hello alone.
+//!
 //! **Position.** Every flow the table knows counts the client's data
 //! segments and remembers where its first flight started, so each flight
 //! comes with its [`FlowPosition`] for a strategy's `cutoff`.
@@ -97,7 +103,7 @@ const MEMORY_TTL: Duration = Duration::from_secs(30);
 const NEAR: usize = 1 << 20;
 /// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
 /// mode sends before its second ClientHello.
-const CHANGE_CIPHER_SPEC_LEN: usize = 6;
+const CHANGE_CIPHER_SPEC_LEN: usize = fastdpi_proto::tls::CHANGE_CIPHER_SPEC_RECORD_LEN;
 
 /// What starts a first flight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +132,7 @@ impl Segment<'_> {
 /// A complete first flight, ready to be decided on.
 #[derive(Debug)]
 pub(crate) struct Flight {
+    pub kind: Kind,
     /// Sequence number of the flight's first byte.
     pub start_seq: u32,
     /// The flight's bytes.
@@ -172,18 +179,58 @@ enum Progress {
     Invalid,
 }
 
-fn progress(kind: Kind, stream: &[u8]) -> Progress {
+/// The kind of first flight `payload` starts, by its bytes alone: a
+/// ClientHello (possibly behind ChangeCipherSpec records, see [`lead`]) or
+/// an HTTP request.
+pub(crate) fn kind_of(payload: &[u8]) -> Option<Kind> {
+    if fastdpi_proto::tls::client_hello_offset(payload).is_some() {
+        Some(Kind::Tls)
+    } else if fastdpi_proto::http::is_http_request(payload) {
+        Some(Kind::Http)
+    } else {
+        None
+    }
+}
+
+/// Bytes of `stream` ahead of the message that starts its first flight:
+/// the whole ChangeCipherSpec records in front of a ClientHello (a TLS 1.3
+/// client answering a HelloRetryRequest sends one with its second hello),
+/// 0 for anything else. They belong to the flight, so they are held and
+/// sent with it, but the hello is decided and planned on alone.
+pub(crate) fn lead(kind: Kind, stream: &[u8]) -> usize {
     match kind {
-        Kind::Tls => match fastdpi_proto::tls::parse_client_hello(stream) {
+        Kind::Tls => fastdpi_proto::tls::client_hello_offset(stream).unwrap_or(0),
+        Kind::Http => 0,
+    }
+}
+
+/// A first flight carried by `packet`, with `lead` bytes of records in
+/// front of its hello, taken apart: the records, unchanged, in a segment of
+/// their own, and the hello in another that starts `lead` bytes later in
+/// sequence space. Both have valid checksums; PSH and FIN stay with the
+/// hello, which ends the payload. None when there is nothing in front or
+/// nothing behind.
+pub(crate) fn split_lead(packet: &Packet, lead: usize) -> Option<(Packet, Packet)> {
+    let len = packet.payload().len();
+    if lead == 0 || lead >= len {
+        return None;
+    }
+    Some((packet.tcp_segment(0, lead).ok()?, packet.tcp_segment(lead, len).ok()?))
+}
+
+fn progress(kind: Kind, stream: &[u8]) -> Progress {
+    let message = stream.get(lead(kind, stream)..).unwrap_or_default();
+    match kind {
+        Kind::Tls => match fastdpi_proto::tls::parse_client_hello(message) {
             Ok(hello) if hello.complete => Progress::Complete,
             Ok(_) | Err(fastdpi_proto::ProtoError::Truncated) => Progress::Incomplete,
             Err(_) => Progress::Invalid,
         },
         // The Host value (complete once its line is) is all the policy and
         // the planner use; the end of the head settles a request without one.
-        Kind::Http => match fastdpi_proto::http::parse_request(stream) {
+        Kind::Http => match fastdpi_proto::http::parse_request(message) {
             Ok(request) if request.host.is_some() || request.headers_end.is_some() => Progress::Complete,
-            Ok(_) if names_http_version(stream) => Progress::Incomplete,
+            Ok(_) if names_http_version(message) => Progress::Incomplete,
             Ok(_) | Err(_) => Progress::Invalid,
         },
     }
@@ -419,6 +466,7 @@ impl Done {
         let mut bounds = vec![seg.payload.len()];
         bounds.extend(memory.bounds.iter().copied().filter(|&b| b > seg.payload.len()));
         Some(Flight {
+            kind: self.kind,
             start_seq: self.start_seq,
             stream: memory.stream.clone(),
             bounds,
@@ -529,6 +577,7 @@ impl Shard {
                 let len = hold.stream.len();
                 self.mark_done(key, hold.kind, hold.start_seq, len, hold.count, Some(memory), now);
                 Step::Complete(Flight {
+                    kind: hold.kind,
                     position: hold.count.position(hold.start_seq, hold.first_packet),
                     start_seq: hold.start_seq,
                     stream: hold.stream,

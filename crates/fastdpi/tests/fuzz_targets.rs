@@ -257,6 +257,16 @@ mod seeds {
                 let ops = [segment(0, first), segment(first, 6), segment(first + 6, 1460), segment(first + 1466, 2000)];
                 flights(11, 10, false, &ops, &stream)
             }),
+            // The same answer in one piece: the ChangeCipherSpec and the
+            // second hello in one segment, and in two.
+            seed("ccs_and_hello_in_one_segment", {
+                let stream = [&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], TLS_OPENSSL_IANA].concat();
+                flights(3, 12, false, &[segment(0, 2000), op(SegmentOp::AGAIN, 0)], &stream)
+            }),
+            seed("ccs_and_hello_over_two_segments", {
+                let stream = [&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01], TLS_CHROME_DISCORD].concat();
+                flights(30, 0, true, &[segment(0, 1460), segment(1460, 2000), op(SegmentOp::AGAIN, 0)], &stream)
+            }),
         ]
     }
 

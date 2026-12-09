@@ -139,6 +139,13 @@ pub fn tls_client_hello(data: &[u8]) {
         let _ = tls::parse_client_hello_handshake(msg);
     }
     let _ = tls::parse_client_hello_handshake(data);
+    // A hello behind ChangeCipherSpec records: only whole records in front.
+    if let Some(at) = tls::client_hello_offset(data) {
+        assert!(tls::is_client_hello(&data[at..]));
+        assert_eq!(at % tls::CHANGE_CIPHER_SPEC_RECORD_LEN, 0);
+        let records = &data[..at];
+        assert!(records.chunks(tls::CHANGE_CIPHER_SPEC_RECORD_LEN).all(tls::is_change_cipher_spec));
+    }
 }
 
 fn check_hello_offsets(data: &[u8], info: &tls::ClientHelloInfo) {

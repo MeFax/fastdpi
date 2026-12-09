@@ -10,6 +10,7 @@ use crate::ProtoError;
 use crate::rng::SplitMix64;
 use crate::wire::{Reader, get_u16, get_u24, put_u16, put_u24, write_varint};
 
+pub const CONTENT_TYPE_CHANGE_CIPHER_SPEC: u8 = 0x14;
 pub const CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 pub const HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 pub const HANDSHAKE_SERVER_HELLO: u8 = 0x02;
@@ -151,6 +152,43 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 /// Requires at least 6 bytes.
 pub fn is_client_hello(payload: &[u8]) -> bool {
     matches!(payload, [CONTENT_TYPE_HANDSHAKE, 3, _, _, _, HANDSHAKE_CLIENT_HELLO, ..])
+}
+
+/// Length of a ChangeCipherSpec record: a 5-byte header and the single
+/// byte 1 (RFC 8446 §5, RFC 5246 §7.1).
+pub const CHANGE_CIPHER_SPEC_RECORD_LEN: usize = 6;
+/// Most ChangeCipherSpec records [`client_hello_offset`] looks past.
+const MAX_LEADING_RECORDS: usize = 4;
+
+/// Whether `payload` starts with a whole ChangeCipherSpec record.
+pub fn is_change_cipher_spec(payload: &[u8]) -> bool {
+    matches!(payload, [CONTENT_TYPE_CHANGE_CIPHER_SPEC, 3, _, 0, 1, 1, ..])
+}
+
+/// Where a ClientHello record starts in `payload` (cheap header test, as
+/// [`is_client_hello`]): 0 when the payload starts with one, or the length
+/// of the whole ChangeCipherSpec records in front of it. A TLS 1.3 client in
+/// middlebox compatibility mode sends such a record right before its second
+/// ClientHello (the answer to a HelloRetryRequest, RFC 8446 §D.4), often in
+/// the same segment. At most a few records are looked past; None when no
+/// ClientHello follows them.
+///
+/// Offsets that [`parse_client_hello`] reports for `&payload[offset..]` are
+/// relative to that slice, so the hello's own positions count from its
+/// first byte, not from the payload's.
+pub fn client_hello_offset(payload: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    for _ in 0..=MAX_LEADING_RECORDS {
+        let rest = payload.get(at..)?;
+        if is_client_hello(rest) {
+            return Some(at);
+        }
+        if !is_change_cipher_spec(rest) {
+            return None;
+        }
+        at += CHANGE_CIPHER_SPEC_RECORD_LEN;
+    }
+    None
 }
 
 /// Cheap header test for a ServerHello record (type 0x16, version 3.x, hs 2).

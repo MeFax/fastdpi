@@ -110,6 +110,16 @@ name in the fake, the `seqovl` decoy): nothing goes out longer than that
 packet, or than 1280 bytes when that is more, so a small hello keeps the
 shape of its plan.
 
+A ClientHello can come behind a ChangeCipherSpec record in the same
+segment: a TLS 1.3 client in middlebox compatibility mode sends one right
+before its second hello, the answer to a HelloRetryRequest, and often in
+one piece with it. Such a hello is desynced too. The record (up to four of
+them) goes out first, unchanged, in a segment of its own, and the strategy
+is planned on the hello alone: positions count from the hello's first
+byte, not from the segment's, and fakes stand in for the hello at its own
+sequence number. A hello cut over several segments behind its record is
+held and put together the same way.
+
 ## Actions
 
 | Action | Arguments | Effect |
@@ -192,7 +202,7 @@ or `-N`.
 
 | Position | TLS ClientHello | HTTP request |
 |---|---|---|
-| `N` | byte `N` of the payload | same |
+| `N` | byte `N` of the hello record | byte `N` of the request |
 | `-N` | `N` bytes before the end | same |
 | `sni`, `host` | first byte of the server name | first byte of the Host value |
 | `midsni`, `midhost` | middle of the server name (`start + len/2`) | middle of the Host value |

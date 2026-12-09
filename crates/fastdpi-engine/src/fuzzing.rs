@@ -67,13 +67,7 @@ impl Flights {
             return None;
         }
         let payload = packet.payload();
-        let kind = if fastdpi_proto::tls::is_client_hello(payload) {
-            Some(reasm::Kind::Tls)
-        } else if fastdpi_proto::http::is_http_request(payload) {
-            Some(reasm::Kind::Http)
-        } else {
-            None
-        };
+        let kind = reasm::kind_of(payload);
         let segment = reasm::Segment { seq: tcp.seq, payload, bytes: packet.as_bytes(), addr: Address::default() };
         Some(match self.0.step(FlowKey::from_info(info, true), segment, kind, now) {
             reasm::Step::Pass => Step::Pass,
@@ -115,6 +109,24 @@ impl Flights {
     pub fn next_deadline(&self) -> Option<Instant> {
         self.0.next_deadline()
     }
+}
+
+/// Whether the reassembly takes `payload` for the start of a first flight
+/// (`reasm::kind_of`).
+pub fn starts_flight(payload: &[u8]) -> bool {
+    reasm::kind_of(payload).is_some()
+}
+
+/// `reasm::lead`: bytes of records in front of the hello that starts
+/// `stream` (0 for anything else).
+pub fn lead(stream: &[u8]) -> usize {
+    reasm::kind_of(stream).map_or(0, |kind| reasm::lead(kind, stream))
+}
+
+/// `reasm::split_lead`: the records in front of the hello that `packet`
+/// carries, and the hello, in segments of their own.
+pub fn split_lead(packet: &Packet, lead: usize) -> Option<(Packet, Packet)> {
+    reasm::split_lead(packet, lead)
 }
 
 /// `reasm::fit`: a plan made on `combined` cut back to the original sizes.

@@ -932,6 +932,170 @@ fn a_second_hello_right_after_the_first_is_a_new_flight() {
     assert_eq!(pipeline.counters.snapshot().reassembled, 2);
 }
 
+/// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
+/// mode sends before its second hello.
+const CCS: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+
+/// Offset of the server name in a hello.
+fn sni_offset(hello: &[u8]) -> usize {
+    fastdpi_proto::tls::parse_client_hello(hello).unwrap().sni.unwrap().offset
+}
+
+/// The records in front of a hello go out first, unchanged: `CCS` at the
+/// flight's first sequence number, in a segment of its own with valid
+/// checksums, the original TTL and without PSH.
+fn assert_records_first(packets: &[Packet], seq: u32) {
+    let records = &packets[0];
+    assert_eq!(records.payload(), CCS, "the ChangeCipherSpec goes out first, unchanged");
+    assert_eq!(records.tcp().unwrap().seq, seq);
+    assert!(records.verify_checksums());
+    assert_eq!(records.info().ttl, 128);
+    assert!(!records.tcp().unwrap().flags.psh());
+    assert!(packets[1..].iter().all(|p| p.payload() != CCS), "sent once");
+}
+
+/// A ClientHello behind a ChangeCipherSpec record in the same segment (an
+/// answer to a HelloRetryRequest sent in one piece) is desynced like one at
+/// the start of a segment: every position counts from the hello's first
+/// byte, fakes stand in for the hello at its sequence number, and the
+/// record goes out first, unchanged.
+#[test]
+fn a_hello_behind_a_change_cipher_spec_in_one_segment_is_desynced() {
+    let hello = hello("discord.com");
+    let hello = hello.payload();
+    let sni = sni_offset(hello);
+    let payload = [CCS.as_slice(), hello].concat();
+    // Real pieces, as offsets into the hello ("discord.com": the second-
+    // level domain is the first 7 bytes of the name).
+    for (strategy, cuts) in [
+        ("fake(fooling=badseq) split(sni)", vec![0, sni]),
+        ("disorder(1, midsld)", vec![0, 1, sni + 3]),
+        ("fakedsplit(endsni, fooling=badsum)", vec![0, sni + 11]),
+        ("fake(fooling=badseq, tlsrec=sni) split(-1)", vec![0, hello.len() - 1]),
+        ("ipfrag(midsni)", vec![0]),
+    ] {
+        let mut p = profile();
+        p.tls.strategy = strategy.into();
+        let pipeline = pipeline_with(p, None);
+        let events = pipeline.events.subscribe(16);
+        let original = &segments(&payload, &[], 1000, "162.159.135.232:443")[0];
+        let packets = sent(run(&pipeline, original, Instant::now()));
+        assert_records_first(&packets, 1000);
+
+        let reference = combined(hello, 1006, "162.159.135.232:443");
+        assert_eq!(stream_of(&packets[1..], &reference), hello, "{strategy}: byte stream");
+        let mut offsets: Vec<usize> = real_pieces(&packets[1..], &reference).into_iter().map(|(o, _)| o).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, cuts, "{strategy}: cut where the hello's positions are");
+        if let Some(fragment) = packets.iter().find(|p| p.info().is_fragment && p.tcp().is_some()) {
+            // midsni, rounded down to 8 bytes of the IP payload.
+            let at = fragment.info().payload_offset - fragment.info().transport_offset + fragment.payload().len();
+            assert_eq!(at, (20 + sni + 11 / 2) & !7, "{strategy}: fragmented at the hello's midsni");
+        }
+        let fakes: Vec<&Packet> = packets[1..].iter().filter(|p| !is_real(p, &reference)).collect();
+        if strategy.starts_with("fake(") {
+            let fake = fakes[0];
+            assert_eq!(fake.tcp().unwrap().seq, 1006u32.wrapping_sub(10_000), "{strategy}: badseq from the hello");
+            let parsed = fastdpi_proto::tls::parse_client_hello(fake.payload()).unwrap();
+            assert_eq!(parsed.sni.unwrap().host, "www.google.com", "{strategy}: a fake hello, not a fake record");
+            if strategy.contains("tlsrec") {
+                // Split into two records at the fake's own server name.
+                let fake_sni = sni_offset(&fastdpi_proto::tls::build_client_hello(&FakeClientHelloOptions {
+                    sni: "www.google.com".into(),
+                    seed: 1,
+                    pad_to: None,
+                }));
+                assert_eq!(u16::from_be_bytes([fake.payload()[3], fake.payload()[4]]) as usize, fake_sni - 5);
+            }
+        }
+
+        let desync = events_of(&events, EventKind::Desync);
+        assert_eq!(desync.len(), 1, "{strategy}");
+        assert_eq!(desync[0].host.as_deref(), Some("discord.com"), "{strategy}");
+        let stats = pipeline.counters.snapshot();
+        assert_eq!((stats.desynced, stats.tls, stats.fakes), (1, 1, fakes.len() as u64), "{strategy}");
+    }
+}
+
+/// The same, with the hello cut over two segments behind its
+/// ChangeCipherSpec: the flight is held and reassembled, and the plan is
+/// cut back at the client's segment edge, which lies 6 bytes earlier in the
+/// hello than in the payload.
+#[test]
+fn a_hello_behind_a_change_cipher_spec_split_over_two_segments_is_reassembled() {
+    let sni = sni_offset(TLS_EDGE_YOUTUBE);
+    let payload = [CCS.as_slice(), TLS_EDGE_YOUTUBE].concat();
+    let edge = MSS - CCS.len();
+    for (strategy, cuts) in [
+        ("fake(fooling=badseq) split(sni)", vec![0, edge, sni]),
+        ("fakeddisorder(midsld, fooling=badsum)", vec![0, edge, sni + 4 + 3]),
+        ("ipfrag(midsni)", vec![0, edge]),
+    ] {
+        let pipeline = pipeline_with(youtube(strategy), None);
+        let events = pipeline.events.subscribe(16);
+        let now = Instant::now();
+        let segs = segments(&payload, &[MSS], 1000, SERVER);
+        assert!(sni > edge, "the server name is in the second segment");
+
+        assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold), "{strategy}: first segment held");
+        let action = run(&pipeline, &segs[1], now);
+        assert_eq!(pipeline.flights.held(), 0);
+        let packets = sends(action, &segs[1]);
+        assert_records_first(&packets, 1000);
+
+        let reference = combined(TLS_EDGE_YOUTUBE, 1006, SERVER);
+        assert_eq!(stream_of(&packets[1..], &reference), TLS_EDGE_YOUTUBE, "{strategy}: byte stream");
+        let pieces = real_pieces(&packets[1..], &reference);
+        for (offset, data) in &pieces {
+            let end = offset + data.len();
+            assert!(!(*offset < edge && end > edge), "{strategy}: real data {offset}..{end} crosses the segment edge");
+        }
+        let mut offsets: Vec<usize> = pieces.into_iter().map(|(o, _)| o).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, cuts, "{strategy}: cut where the hello's positions are");
+        assert!(packets.iter().all(|p| p.len() <= segs[0].len()), "{strategy}: nothing outgrows the client's own");
+
+        let desync = events_of(&events, EventKind::Desync);
+        assert_eq!(desync.len(), 1, "{strategy}");
+        assert_eq!(desync[0].host.as_deref(), Some("www.youtube.com"), "{strategy}");
+        let stats = pipeline.counters.snapshot();
+        assert_eq!((stats.reassembled, stats.desynced, stats.tls), (1, 1, 1), "{strategy}");
+    }
+}
+
+/// The answer to a HelloRetryRequest in one piece: the ChangeCipherSpec
+/// and the second hello in the same segments, right after the first hello.
+#[test]
+fn a_second_hello_behind_its_change_cipher_spec_is_a_new_flight() {
+    let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(sni)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let _ = run(&pipeline, &segs[0], now);
+    let _ = run(&pipeline, &segs[1], now);
+    let payload = [CCS.as_slice(), TLS_EDGE_YOUTUBE].concat();
+    let retry = segments(&payload, &[MSS], 1000 + 1829, SERVER);
+    assert!(matches!(run(&pipeline, &retry[0], now), Action::Hold));
+    let packets = sends(run(&pipeline, &retry[1], now), &retry[1]);
+    assert_records_first(&packets, 1000 + 1829);
+    let reference = combined(TLS_EDGE_YOUTUBE, 1000 + 1829 + 6, SERVER);
+    assert_eq!(stream_of(&packets[1..], &reference), TLS_EDGE_YOUTUBE);
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.reassembled, stats.desynced), (2, 2));
+}
+
+/// A segment with a ChangeCipherSpec and no hello behind it starts nothing.
+#[test]
+fn change_cipher_spec_records_alone_start_nothing() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let now = Instant::now();
+    for payload in [CCS.to_vec(), CCS.repeat(2), [CCS.as_slice(), &[0x17, 0x03, 0x03, 0x00, 0x10, 0x01]].concat()] {
+        let packet = &segments(&payload, &[], 1000, SERVER)[0];
+        assert!(matches!(run(&pipeline, packet, now), Action::Reinject));
+    }
+    assert_eq!(pipeline.flights.held(), 0);
+    assert_eq!(pipeline.counters.snapshot().tls, 0);
+}
+
 #[test]
 fn nothing_is_held_that_cannot_complete() {
     let mut p = youtube("fake split(1)");

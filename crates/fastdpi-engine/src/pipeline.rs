@@ -132,6 +132,14 @@ impl Counters {
     }
 }
 
+/// What a first flight that was held (or came whole) gets: sent
+/// unchanged, dropped, or replaced by these packets.
+enum Planned {
+    Pass,
+    Drop,
+    Emit(Vec<Packet>),
+}
+
 /// Outcome of deciding and planning on one first flight.
 enum Judgement {
     Pass,
@@ -239,13 +247,7 @@ impl Pipeline {
     /// this port.
     fn flight_kind(&self, payload: &[u8], dst_port: u16) -> Option<Kind> {
         // Byte tests first: most segments are mid-stream data.
-        let kind = if fastdpi_proto::tls::is_client_hello(payload) {
-            Kind::Tls
-        } else if fastdpi_proto::http::is_http_request(payload) {
-            Kind::Http
-        } else {
-            return None;
-        };
+        let kind = crate::reasm::kind_of(payload)?;
         let profile = self.policy.profile();
         let rule = match kind {
             Kind::Tls => &profile.profile.tls,
@@ -257,11 +259,6 @@ impl Pipeline {
     fn outbound_tcp(&self, bytes: &[u8], info: &PacketInfo, tcp: &TcpHeader, addr: Address, now: Instant) -> Action {
         let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
         let kind = self.flight_kind(payload, info.dst_port);
-        let decide_alone = |position| {
-            let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-            let l7 = fastdpi_proto::inspect(PROTO_TCP, info.dst_port, payload);
-            self.single(&packet, &l7, addr, Some(position), now)
-        };
         if tcp.flags.syn() {
             // Data on a SYN (TCP Fast Open) goes out unchanged: split, every
             // piece would be a SYN, and a fake would be another connection
@@ -287,19 +284,47 @@ impl Pipeline {
             Step::Held | Step::Duplicate => Action::Hold,
             Step::Release(held) => Action::originals(held),
             Step::Complete(flight) => self.flight(flight, now),
-            Step::Whole(position) => decide_alone(position),
+            Step::Whole(position) => match kind {
+                Some(kind) => self.whole(bytes, kind, position, addr, now),
+                None => Action::Reinject,
+            },
+        }
+    }
+
+    /// A TCP first flight that came whole in one segment, `bytes`. The plan
+    /// is cut so that nothing in it outgrows the path, as
+    /// [`crate::reasm::fit_single`] does.
+    fn whole(&self, bytes: &[u8], kind: Kind, position: FlowPosition, addr: Address, now: Instant) -> Action {
+        let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
+        let lead = crate::reasm::lead(kind, packet.payload());
+        let bounds = [packet.payload().len()];
+        let max_len = packet.len().max(crate::reasm::MIN_PATH_MTU);
+        match self.plan_tcp(&packet, lead, &bounds, max_len, position, now) {
+            Planned::Pass => Action::Reinject,
+            Planned::Drop => Action::Drop,
+            Planned::Emit(packets) => Action::replace(packets, addr),
         }
     }
 
     /// Decides on a reassembled first flight and plans on one packet that
     /// carries all of it, then cuts the plan back to the original sizes.
     fn flight(&self, flight: Flight, now: Instant) -> Action {
-        let Some(lead) = flight.originals.first() else { return Action::Reinject };
-        let addr = lead.addr;
-        let Ok(lead) = Packet::from_slice(&lead.bytes) else { return Action::originals(flight.originals) };
-        let Ok(mut combined) = lead.try_with_payload(&flight.stream) else {
-            return Action::originals(flight.originals);
-        };
+        let Some(addr) = flight.originals.first().map(|h| h.addr) else { return Action::Reinject };
+        match self.plan_flight(&flight, now) {
+            Planned::Pass => Action::originals(flight.originals),
+            Planned::Drop => Action::Drop,
+            Planned::Emit(packets) => Action::Emit {
+                out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
+                fallback: flight.originals.into_iter().map(Out::Original).collect(),
+            },
+        }
+    }
+
+    /// [`Self::flight`] up to its plan.
+    fn plan_flight(&self, flight: &Flight, now: Instant) -> Planned {
+        let Some(first) = flight.originals.first() else { return Planned::Pass };
+        let Ok(first) = Packet::from_slice(&first.bytes) else { return Planned::Pass };
+        let Ok(mut combined) = first.try_with_payload(&flight.stream) else { return Planned::Pass };
         if let Some(tcp) = combined.tcp().copied() {
             // PSH (and a FIN) belong to the end of the flight, where the
             // last original segment had them.
@@ -313,26 +338,55 @@ impl Pipeline {
         if !flight.retransmission {
             bump(&self.counters.reassembled);
         }
-        let l7 = fastdpi_proto::inspect(PROTO_TCP, combined.info().dst_port, &flight.stream);
-        match self.judge(&combined, &l7, Some(flight.start_seq), Some(flight.position), now) {
-            Judgement::Pass => Action::originals(flight.originals),
-            Judgement::Drop => Action::Drop,
+        let lead = crate::reasm::lead(flight.kind, &flight.stream);
+        self.plan_tcp(&combined, lead, &flight.bounds, flight.max_len, flight.position, now)
+    }
+
+    /// Decides on a TCP first flight that `packet` carries whole, and plans
+    /// on it: `bounds` are the payload offsets where the client's own
+    /// segments end, `max_len` the length of the longest of them, and
+    /// `position` where the flight starts in its connection. The plan is cut
+    /// back to those sizes ([`crate::reasm::fit`]).
+    ///
+    /// `lead` bytes of records in front of a ClientHello (ChangeCipherSpec,
+    /// see [`crate::reasm::lead`]) go out first, unchanged, in a segment of
+    /// their own. The hello is decided and planned on alone, so that every
+    /// position of the strategy (split points, `sni` and `sld` markers,
+    /// `ipfrag`, the `tlsrec` of fakes) counts from its first byte and fakes
+    /// stand in for it, as for a hello at the start of a segment.
+    fn plan_tcp(
+        &self,
+        packet: &Packet,
+        lead: usize,
+        bounds: &[usize],
+        max_len: usize,
+        position: FlowPosition,
+        now: Instant,
+    ) -> Planned {
+        let (records, hello, bounds, position) = match crate::reasm::split_lead(packet, lead) {
+            _ if lead == 0 => (None, Cow::Borrowed(packet), Cow::Borrowed(bounds), position),
+            Some((records, hello)) => {
+                let bounds: Vec<usize> = bounds.iter().filter(|&&b| b > lead).map(|&b| b - lead).collect();
+                let position = FlowPosition { rel_seq: position.rel_seq.wrapping_add(lead as u32), ..position };
+                (Some(records), Cow::Owned(hello), Cow::Owned(bounds), position)
+            }
+            None => return Planned::Pass,
+        };
+        let l7 = fastdpi_proto::inspect(PROTO_TCP, hello.info().dst_port, hello.payload());
+        match self.judge(&hello, &l7, hello.tcp().map(|t| t.seq), Some(position), now) {
+            Judgement::Pass => Planned::Pass,
+            Judgement::Drop => Planned::Drop,
             Judgement::Desync(packets, desynced) => {
-                let packets = crate::reasm::fit(packets, &combined, &flight.bounds, flight.max_len);
-                self.report_desync(&l7, &desynced, &packets, &combined);
-                Action::Emit {
-                    out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
-                    fallback: flight.originals.into_iter().map(Out::Original).collect(),
-                }
+                let packets = crate::reasm::fit(packets, &hello, &bounds, max_len);
+                self.report_desync(&l7, &desynced, &packets, &hello);
+                Planned::Emit(records.into_iter().chain(packets).collect())
             }
         }
     }
 
-    /// A first flight that fits one packet; `position` is where it starts in
-    /// its TCP connection. The plan is cut so that nothing in it outgrows
-    /// the path ([`crate::reasm::fit_single`]).
-    fn single(&self, packet: &Packet, l7: &L7, addr: Address, position: Option<FlowPosition>, now: Instant) -> Action {
-        match self.judge(packet, l7, packet.tcp().map(|t| t.seq), position, now) {
+    /// A datagram decided on alone.
+    fn single(&self, packet: &Packet, l7: &L7, addr: Address, now: Instant) -> Action {
+        match self.judge(packet, l7, None, None, now) {
             Judgement::Pass => Action::Reinject,
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
@@ -350,7 +404,7 @@ impl Pipeline {
             return self.quic_initial(bytes, info, initial, addr, now);
         }
         let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-        self.single(&packet, &l7, addr, None, now)
+        self.single(&packet, &l7, addr, now)
     }
 
     /// A client Initial: decided alone when its hello is whole, otherwise
