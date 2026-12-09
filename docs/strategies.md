@@ -158,7 +158,8 @@ order.
 
 **`ipfrag(p)`** fragments the real segment that holds position `p` (the
 first one when there is no segmentation), measured from that segment's
-start. The fragment boundary counts the transport header and is rounded
+start; the `seqovl` decoy in front of the first segment does not count, so
+the cut lands `p` bytes into its real data. The fragment boundary counts the transport header and is rounded
 down to a multiple of 8 bytes; each fragment keeps at least 8 bytes, or the
 segment is sent whole. IPv4 and IPv6 are supported. Some networks drop IP
 fragments outright, so `ipfrag` strategies come last in the tuner.

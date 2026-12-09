@@ -154,6 +154,8 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         _ => Vec::new(),
     };
     let mut segments = segment(&real, &cuts);
+    // Decoy bytes `seqovl` put in front of the first segment's real data.
+    let mut overlap = 0;
     let seqovl = strategy.actions.iter().find_map(|a| match a {
         Action::SeqOvl(n) => Some(usize::from(*n)),
         _ => None,
@@ -164,6 +166,7 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         let decoy = fake_payload(&FakeOpts::default(), &l7, payload, action_seed(ctx.seed, usize::MAX));
         if let Some(overlapped) = seq_overlap(first, n, &decoy) {
             *first = overlapped;
+            overlap = n;
         }
     }
     let reverse =
@@ -216,11 +219,14 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         let (index, start) = real_at.iter().copied().rev().find(|&(_, start)| start <= at).unwrap_or((first_real, 0));
         let target = &out[index];
         let transport_header = target.info().payload_offset - target.info().transport_offset;
+        // The first segment's payload starts with the `seqovl` decoy: the
+        // position counts from its real data, behind the decoy.
+        let decoy = if start == 0 { overlap } else { 0 };
         // Fragments split at multiples of 8 bytes; a position close to the
         // segment's start would put the cut inside the TCP header, so the
         // first fragment always ends after it.
         let first_cut = (transport_header + 7) & !7;
-        if let Ok([a, b]) = target.ip_fragment((transport_header + (at - start)).max(first_cut)) {
+        if let Ok([a, b]) = target.ip_fragment((transport_header + decoy + (at - start)).max(first_cut)) {
             out.splice(index..=index, [a, b]);
         }
     }

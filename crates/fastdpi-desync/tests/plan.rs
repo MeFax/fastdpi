@@ -625,6 +625,33 @@ fn seqovl_prepends_decoy_bytes_before_the_window() {
 }
 
 #[test]
+fn ipfrag_counts_the_seqovl_decoy_in_front_of_the_first_segment() {
+    let (packet, l7) = tls_case();
+    let (sni_at, _) = sni(&l7);
+    let parts = plan_with("split(sni) seqovl(40) ipfrag(16)", &packet, &l7, Some(12));
+    // The overlapped first segment as two fragments, then the tail.
+    assert_eq!(parts.len(), 3);
+    assert!(parts[0].info().is_fragment && parts[1].info().is_fragment && !parts[2].info().is_fragment);
+    // IP payload of the first fragment: the TCP header (20), the 40 decoy
+    // bytes, then the real bytes up to position 16, rounded down to 8.
+    let ip_payload = &parts[0].as_bytes()[20..];
+    assert_eq!(ip_payload.len(), (20 + 40 + 16) & !7);
+    let real_bytes = ip_payload.len() - 20 - 40;
+    assert!(real_bytes > 0, "the first fragment carries real data, not only the decoy");
+    assert_eq!(&ip_payload[20 + 40..], &packet.payload()[..real_bytes]);
+    // The second fragment goes on with the rest of the first segment.
+    let rest = &parts[1].as_bytes()[20..];
+    assert_eq!(rest, &packet.payload()[real_bytes..sni_at]);
+    assert_eq!(parts[2].payload(), &packet.payload()[sni_at..]);
+
+    // A position at the very start still keeps the TCP header whole in the
+    // first fragment, now followed by (part of) the decoy.
+    let parts = plan_with("split(sni) seqovl(40) ipfrag(1)", &packet, &l7, Some(12));
+    assert!(parts[0].tcp().is_some());
+    assert_eq!(parts[0].len(), 20 + ((20 + 40 + 1) & !7));
+}
+
+#[test]
 fn seqovl_on_a_maximum_size_packet_is_skipped_not_a_panic() {
     let packet = tcp(&vec![b'x'; 65_535 - 40]);
     // The first segment keeps all but the last byte: no room for 1000 more.
