@@ -936,7 +936,14 @@ pub fn engine_dns(data: &[u8]) {
                         };
                         assert_eq!(redirected.dst(), to, "a query went to another server than the upstream");
                         assert_eq!(redirected.src(), query.src());
-                        assert_eq!(redirected.payload(), query.payload(), "a redirected query was changed");
+                        // Only the advertised EDNS UDP size may change: the
+                        // engine caps it (unsigned messages only) so that
+                        // answers are not fragmented.
+                        let mut expected = query.payload().to_vec();
+                        let _ = dns::clamp_udp_payload_size(&mut expected, fastdpi_engine::dns::EDNS_UDP_SIZE);
+                        assert_eq!(redirected.payload(), &expected[..], "a redirected query was changed");
+                        let changed = query.payload().iter().zip(redirected.payload()).filter(|(a, b)| a != b).count();
+                        assert!(changed <= 2, "a redirected query was changed beyond its EDNS size");
                         assert!(redirected.verify_checksums(), "a redirected query has a bad checksum");
                         assert_eq!(fastdpi_packet::parse(redirected.as_bytes()).as_ref(), Ok(redirected.info()));
                         pending.insert((client, op.id), (query.dst(), elapsed, question_of(query.payload())));
