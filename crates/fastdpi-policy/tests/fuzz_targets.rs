@@ -420,12 +420,22 @@ mod seeds {
         let looping = hex("0001 8180 0001 0001 0000 0000 c00c 0001 0001 c00c 0001 0001 00000001 0004 01020304");
         // A label with a dot and a byte outside printable ASCII.
         let escaped = hex("0002 0100 0001 0000 0000 0000 03 612e62 02 ff41 00 0001 0001");
+        // A query of 300 questions, each name a pointer to the one before
+        // it: question n is n jumps deep.
+        let mut chain = hex("0003 0100 012c 0000 0000 0000 00 0001 0001");
+        let mut last = 12;
+        for _ in 1..300 {
+            let here = chain.len();
+            chain.extend_from_slice(&[0xC0 | (last >> 8) as u8, last as u8, 0, 1, 0, 1]);
+            last = here;
+        }
         vec![
             seed("query_a", dns::build_query(1, "discord.com", dns::TYPE_A)),
             seed("query_https", dns::build_query(2, "www.youtube.com", dns::TYPE_HTTPS)),
             seed("query_escaped", escaped),
             seed("response_cname_a_aaaa", response),
             seed("response_pointer_loop", looping),
+            seed("query_pointer_chain", chain),
         ]
     }
 

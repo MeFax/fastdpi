@@ -673,6 +673,20 @@ pub fn dns(data: &[u8]) {
         // Every address needs at least a name byte and 14 bytes of record.
         assert!(addrs.len() * 15 <= data.len());
     }
+    // Every record is walked (the redirect does it twice per query): the
+    // clamp agrees with it and changes at most the OPT record's size field.
+    let found = dns::extensions(data);
+    let mut clamped = data.to_vec();
+    let size = dns::clamp_udp_payload_size(&mut clamped, 1232);
+    assert_eq!(size.is_ok(), found.is_ok(), "the clamp and extensions disagree");
+    match found {
+        Ok(found) if !found.signed && found.udp_size.is_some_and(|(size, _)| size > 1232) => {
+            let (_, at) = found.udp_size.unwrap();
+            assert_eq!(&clamped[at..at + 2], &1232u16.to_be_bytes());
+            assert_eq!((&clamped[..at], &clamped[at + 2..]), (&data[..at], &data[at + 2..]));
+        }
+        _ => assert_eq!(clamped, data, "the clamp changed a message it should leave alone"),
+    }
 }
 
 // ---------------------------------------------------------------------------

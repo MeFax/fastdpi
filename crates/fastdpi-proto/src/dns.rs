@@ -25,6 +25,9 @@ const HEADER_LEN: usize = 12;
 /// RFC 1035 §2.3.4: names are at most 255 octets on the wire.
 const MAX_NAME_LEN: usize = 255;
 const MAX_LABEL_LEN: usize = 63;
+/// Compression pointers one name may follow: as many as a name of
+/// [`MAX_NAME_LEN`] octets has labels, the root included.
+const MAX_JUMPS: usize = 128;
 
 /// First question of a DNS message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,13 +290,19 @@ impl Header {
 /// `start`.
 ///
 /// Every compression pointer must jump strictly before the start of the run
-/// of labels it ends. That bounds the walk without a hop counter: each jump
-/// lowers the position, so a loop is impossible.
+/// of labels it ends, so a loop is impossible; and a name follows at most
+/// [`MAX_JUMPS`] pointers. Without that limit a chain of pointers each
+/// jumping to the one before it could be thousands deep, and walking every
+/// record of a message whose names all end in such a chain took time
+/// quadratic in its size. With it, a name costs at most [`MAX_JUMPS`] jumps
+/// and [`MAX_NAME_LEN`] octets of labels, and a message time linear in its
+/// size.
 fn walk_name(msg: &[u8], start: usize, mut on_label: impl FnMut(&[u8])) -> Result<usize, ProtoError> {
     let mut pos = start;
     let mut run_start = start;
     let mut end = None;
     let mut wire_len = 0;
+    let mut jumps = 0;
     loop {
         let len = *msg.get(pos).ok_or(ProtoError::Truncated)?;
         match len & 0xC0 {
@@ -315,6 +324,10 @@ fn walk_name(msg: &[u8], start: usize, mut on_label: impl FnMut(&[u8])) -> Resul
                 let target = usize::from(len & 0x3F) << 8 | usize::from(low);
                 if target >= run_start {
                     return Err(ProtoError::Malformed("DNS compression pointer"));
+                }
+                jumps += 1;
+                if jumps > MAX_JUMPS {
+                    return Err(ProtoError::Malformed("DNS name with too many compression pointers"));
                 }
                 end.get_or_insert(pos + 2);
                 pos = target;
@@ -514,5 +527,55 @@ mod tests {
         let mut msg = vec![0, 1, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
         msg.extend_from_slice(&[1, b'a', 0xC0, 17, 0, 1, b'b', 0xC0, 12]);
         assert!(matches!(parse_response_addrs(&msg), Err(ProtoError::Malformed(_))));
+    }
+
+    /// A query of `questions` questions: the first is the root name, each
+    /// other one a pointer to the one before it, so that walking question
+    /// `n` takes `n` jumps, every one of them backwards; then questions
+    /// that point at the last one, up to `len` bytes.
+    fn pointer_chain(questions: usize, len: usize) -> Vec<u8> {
+        let mut msg = vec![0, 1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        msg.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let mut last = HEADER_LEN;
+        let pointer = |to: usize| [0xC0 | (to >> 8) as u8, to as u8, 0, 1, 0, 1];
+        for _ in 1..questions {
+            let here = msg.len();
+            msg.extend_from_slice(&pointer(last));
+            last = here;
+        }
+        while msg.len() + 6 <= len {
+            msg.extend_from_slice(&pointer(last));
+        }
+        let count = (msg.len() - HEADER_LEN - 5) / 6 + 1;
+        msg[4..6].copy_from_slice(&(count as u16).to_be_bytes());
+        msg
+    }
+
+    #[test]
+    fn pointer_chains_are_cut_short() {
+        // As many jumps as a name can have labels: fine.
+        let ok = pointer_chain(MAX_JUMPS + 1, 0);
+        assert_eq!(extensions(&ok), Ok(Extensions::default()));
+        let mut response = ok.clone();
+        response[2] |= 0x80;
+        assert_eq!(parse_response_addrs(&response), Ok(vec![]));
+        // One more is not a name any server writes.
+        let too_many = ProtoError::Malformed("DNS name with too many compression pointers");
+        assert_eq!(extensions(&pointer_chain(MAX_JUMPS + 2, 0)), Err(too_many.clone()));
+
+        // The longest chain pointers can reach (16 KB), then questions that
+        // point at its end, up to 64 KB: walking each one went down the
+        // whole chain, about 64 ms of CPU per packet in a release build.
+        let worst = pointer_chain((0x3FFF - 17) / 6 + 1, 65_535);
+        let started = std::time::Instant::now();
+        assert_eq!(extensions(&worst), Err(too_many.clone()));
+        let mut clamped = worst.clone();
+        assert_eq!(clamp_udp_payload_size(&mut clamped, 1232), Err(too_many));
+        // The most work the limit allows: every question of a 64 KB message
+        // takes the most jumps there may be.
+        let heaviest = pointer_chain(MAX_JUMPS, 65_535);
+        assert_eq!(extensions(&heaviest), Ok(Extensions::default()));
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(500), "{elapsed:?}");
     }
 }
