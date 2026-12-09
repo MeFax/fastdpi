@@ -181,14 +181,26 @@ impl Budget {
     /// `gsub`) share it, so their results cannot add up to more than one
     /// limit. Every reservation is given back with [`Budget::release`].
     pub(crate) fn reserve(&self, n: usize, limit: usize) -> mlua::Result<()> {
-        self.host_bytes
-            .fetch_update(Relaxed, Relaxed, |held| held.checked_add(n).filter(|&total| total <= limit))
-            .map(drop)
-            .map_err(|_| mlua::Error::MemoryError("not enough memory".into()))
+        // A compare-exchange loop rather than `fetch_update`, which newer
+        // toolchains deprecate in favour of `try_update` (not in the MSRV).
+        let mut held = self.host_bytes.load(Relaxed);
+        loop {
+            let total = held
+                .checked_add(n)
+                .filter(|&total| total <= limit)
+                .ok_or_else(|| mlua::Error::MemoryError("not enough memory".into()))?;
+            match self.host_bytes.compare_exchange_weak(held, total, Relaxed, Relaxed) {
+                Ok(_) => return Ok(()),
+                Err(now) => held = now,
+            }
+        }
     }
 
     pub(crate) fn release(&self, n: usize) {
-        let _ = self.host_bytes.fetch_update(Relaxed, Relaxed, |held| Some(held.saturating_sub(n)));
+        let mut held = self.host_bytes.load(Relaxed);
+        while let Err(now) = self.host_bytes.compare_exchange_weak(held, held.saturating_sub(n), Relaxed, Relaxed) {
+            held = now;
+        }
     }
 
     fn elapsed_nanos(&self) -> u64 {
