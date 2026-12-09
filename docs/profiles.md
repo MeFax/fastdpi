@@ -133,9 +133,13 @@ Which destinations are affected.
 | Key | Default | Meaning |
 |---|---|---|
 | `all` | `false` | every host name (`exclude` still applies) |
+| `all-intended` | `false` | `all` with `scope.mode = "global"` is meant to change every connection of every program: no warning about it (see below) |
 | `lists` | `["discord", "youtube", "twitter", "telegram"]` | built-in list names, or list files in `lists\` (`.txt` added when there is no extension) or absolute paths |
 | `domains` | `[]` | inline host patterns, same syntax as list files |
 | `exclude` | `[]` | host patterns that are never touched; they win over everything, rules included |
+| `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20` |
+| `ip-lists` | `[]` | files of such addresses in `lists\`, one per line |
+| `auto-hostlist` | `true` | add hosts that look blocked automatically (see [`[auto]`](#auto)) |
 
 Every entry of `domains` and `exclude` (here and in `[[rules]]`) must be a
 valid [host pattern](#host-lists-and-ip-lists): a host name, optionally
@@ -144,9 +148,6 @@ key and the pattern, and says what was probably meant: a URL
 (`https://bank.example`), a port (`bank.example:443`), a path or a `*`
 without its dot (`*bank.example`) is never silently ignored, so an
 `exclude` always protects what it names.
-| `ips` | `[]` | destination addresses: `203.0.113.7`, `203.0.113.0/24`, `2001:db8::/32`, `198.51.100.10-198.51.100.20` |
-| `ip-lists` | `[]` | files of such addresses in `lists\`, one per line |
-| `auto-hostlist` | `true` | add hosts that look blocked automatically (see [`[auto]`](#auto)) |
 
 A connection is targeted when its host name (TLS server name, HTTP Host,
 QUIC server name) matches `lists` or `domains`, when `all` is set, when auto
@@ -161,6 +162,13 @@ server goes by the request line, DPI boxes mostly by the Host header. It is
 targeted when either name is, and judged (and learned) by the targeted one;
 without a Host header the request line's name is used. The `host` markers
 and the Host header tricks still work on the Host header.
+
+`all = true` with the global scope changes every connection of every
+program, so validation warns about it (`profile validate`, `profile show`,
+`on`, `run`). Set `all-intended = true` next to it when that is the plan.
+The built-in profiles made for every site, `universal` and `aggressive`,
+set it, so they and profiles extending them start without the warning; a
+profile that sets `all` itself gets it until it sets `all-intended` too.
 
 A file that `lists` or `ip-lists` names by an absolute path outside the
 data directory must be a full path on a local drive (`C:\...`) that

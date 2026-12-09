@@ -274,10 +274,10 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
             ));
         }
     }
-    if p.targets.all && p.scope.mode == ScopeMode::Global {
+    if p.targets.all && !p.targets.all_intended && p.scope.mode == ScopeMode::Global {
         warnings.push(
             "targets.all with global scope modifies every connection of every application; \
-             consider scope mode \"apps\" or host lists"
+             consider scope mode \"apps\" or host lists, or set targets.all-intended = true if that is the plan"
                 .into(),
         );
     }

@@ -353,6 +353,12 @@ pub struct Scope {
 pub struct Targets {
     /// Apply to every hostname (minus `exclude`).
     pub all: bool,
+    /// `all` with the global scope is meant to change every connection of
+    /// every application: no warning about it. The built-in profiles that
+    /// target everything (`universal`, `aggressive`) set it, so profiles
+    /// extending them inherit it; a profile that sets `all` itself gets the
+    /// warning until it sets this too.
+    pub all_intended: bool,
     /// Built-in list names (`discord`) or paths to list files (absolute, or
     /// relative to `<root>/lists`).
     pub lists: Vec<String>,
@@ -377,6 +383,7 @@ impl Default for Targets {
     fn default() -> Self {
         Self {
             all: false,
+            all_intended: false,
             lists: vec!["discord".into()],
             domains: vec![],
             exclude: vec![],

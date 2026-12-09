@@ -8,6 +8,8 @@ extends = "default"
 
 [targets]
 all = true
+# Every site on purpose: no warning about modifying every connection.
+all-intended = true
 
 [tls]
 strategy = "fake(fooling=badseq|badsum, repeat=3) disorder(1, midsni)"

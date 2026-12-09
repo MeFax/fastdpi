@@ -115,7 +115,39 @@ fn builtin_profiles_have_their_documented_character() {
 
     let aggressive = store.load("aggressive").unwrap();
     assert!(aggressive.targets.all);
-    assert!(aggressive.validate().unwrap().iter().any(|w| w.contains("targets.all")));
+    assert_eq!(aggressive.scope.mode, ScopeMode::Global);
+}
+
+/// Built-in profiles that target every site on purpose do not warn about
+/// it (`targets.all-intended`), nor do profiles extending them; a profile
+/// that sets `all` itself does, until it says it is intended.
+#[test]
+fn targeting_everything_warns_unless_intended() {
+    let root = TempRoot::new("all-intended");
+    let store = root.store();
+    let warns = |name: &str| {
+        let profile = store.load(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        profile.validate().unwrap().iter().any(|w| w.contains("targets.all with global scope"))
+    };
+    for (name, _) in builtin::profiles() {
+        assert!(!warns(name), "{name}");
+    }
+    assert!(store.load("universal").unwrap().targets.all_intended);
+    assert!(store.load("aggressive").unwrap().targets.all_intended);
+
+    root.write_profile("mine", "extends = \"default\"\n[targets]\nall = true\n");
+    assert!(warns("mine"));
+    let warning = store.load("mine").unwrap().validate().unwrap().join("; ");
+    assert!(warning.contains("targets.all-intended = true"), "says how to silence it: {warning}");
+    root.write_profile("acknowledged", "extends = \"default\"\n[targets]\nall = true\nall-intended = true\n");
+    assert!(!warns("acknowledged"));
+    root.write_profile("my-universal", "extends = \"universal\"\n[tls]\nstrategy = \"split(1)\"\n");
+    assert!(!warns("my-universal"), "inherited from the built-in");
+    root.write_profile(
+        "apps-only",
+        "extends = \"default\"\n[targets]\nall = true\n[scope]\nmode = \"apps\"\napps = [\"chrome.exe\"]\n",
+    );
+    assert!(!warns("apps-only"), "not every application");
 }
 
 #[test]
