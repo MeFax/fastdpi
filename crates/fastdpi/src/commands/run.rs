@@ -40,9 +40,12 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
         }
     };
     if let Some(strategy) = &args.strategy {
-        strategy
+        let parsed = strategy
             .parse::<fastdpi_desync::Strategy>()
             .map_err(|e| Failure::usage(format!("invalid --strategy '{strategy}': {e}")))?;
+        if let Some(warning) = override_warning(&parsed) {
+            ui::warning(warning);
+        }
     }
 
     crate::install::warn_if_unsafe_location(ctx);
@@ -127,6 +130,18 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+/// The warning a forced `--strategy` deserves. It goes to every server,
+/// without the check auto mode makes (see `fastdpi_policy::server_os`), so
+/// a fake only an MD5 option protects reaches Windows servers too, which
+/// take it as stream data.
+fn override_warning(strategy: &fastdpi_desync::Strategy) -> Option<String> {
+    strategy.md5_only_fakes().then(|| {
+        "--strategy is forced on every server: its fakes protected only by md5sig break connections to Windows \
+         servers, which take them as data (add ttl or badseq to the fooling to make them safe there)"
+            .to_string()
+    })
+}
+
 fn print_header(profile: &Profile, host: &EngineHost, args: &RunArgs) {
     let p = ui::out();
     let row = |label: &str, value: String| println!("  {}  {value}", p.dim(format!("{label:<9}")));
@@ -178,5 +193,34 @@ fn print_summary(status: &EngineStatus) {
     );
     if s.errors > 0 || s.panics > 0 {
         println!("  {}", p.red(format!("{} errors · {} panics", c(s.errors), c(s.panics))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::override_warning;
+
+    fn warning(strategy: &str) -> Option<String> {
+        override_warning(&strategy.parse().unwrap())
+    }
+
+    #[test]
+    fn a_forced_md5_only_fake_comes_with_a_warning() {
+        for strategy in [
+            "fake(fooling=md5sig) split(1)",
+            "fakedsplit(midsld, fooling=md5sig)",
+            "fake(fooling=md5sig|ts) disorder(2)",
+        ] {
+            let warning = warning(strategy).unwrap_or_else(|| panic!("{strategy}"));
+            assert!(warning.contains("Windows"), "{warning}");
+        }
+        for strategy in [
+            "fake(ttl=auto, fooling=md5sig) split(1)",
+            "fake(fooling=md5sig|badseq) split(1)",
+            "fake(fooling=badseq) disorder(1, midsld)",
+            "split(1)",
+        ] {
+            assert_eq!(warning(strategy), None, "{strategy}");
+        }
     }
 }

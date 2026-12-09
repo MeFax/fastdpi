@@ -163,7 +163,9 @@ pub struct RunArgs {
     pub profile_file: Option<PathBuf>,
     /// Apply this one strategy to every TLS and HTTP first flight in scope,
     /// whatever the targets, exclusions, rules and auto mode say, and drop
-    /// the QUIC the profile intercepts (browsers fall back to TCP)
+    /// the QUIC the profile intercepts (browsers fall back to TCP). Forced
+    /// on Windows servers too: fakes fooled only by md5sig break them (a
+    /// warning says so)
     #[arg(long, value_name = "DSL")]
     pub strategy: Option<String>,
     /// Do not load plugins

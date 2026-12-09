@@ -306,7 +306,9 @@ with what it matches and the chains it sets, DNS redirect and auto mode
 (with `auto.success-bytes`). `--no-plugins` rules plugins out, `--compact` hides
 `success` events. `--strategy DSL` forces one strategy on every diverted TLS
 and HTTP first flight in scope, whatever the target lists, exclusions and
-rules say, and drops diverted QUIC. Ctrl+C prints a counter summary.
+rules say, and drops diverted QUIC; it goes to Windows servers too, so a
+fake fooled only by `md5sig` breaks them, and `run` warns about one.
+Ctrl+C prints a counter summary.
 
 **Log file.** The background engine, the service and an elevated `run`
 write `<data dir>\logs\fastdpi.log` (default `C:\ProgramData\fastdpi\logs`),

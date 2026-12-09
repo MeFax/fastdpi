@@ -782,6 +782,9 @@ impl Policy {
     /// Tuner support: when set, every in-scope TLS/HTTP packet is desynced
     /// with this strategy regardless of targets and learning (level 0), and
     /// in-scope QUIC Initials are dropped. `None` restores normal operation.
+    /// Forced on every server: MD5-only fakes are not kept from servers that
+    /// are not known to be Unix (see [`server_os`]); `fastdpi run
+    /// --strategy` warns about them.
     pub fn set_override(&self, strategy: Option<Strategy>) {
         self.override_strategy.store(strategy.map(Arc::new));
     }

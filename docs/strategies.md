@@ -524,7 +524,11 @@ where zapret would send them as written.
   the engine in the foreground with this strategy forced on every in-scope
   TLS and HTTP connection, regardless of targets and learning, and with QUIC
   Initials the profile intercepts dropped so browsers stay on TCP (with a
-  profile that passes QUIC, such as `minimal`, QUIC is left alone).
+  profile that passes QUIC, such as `minimal`, QUIC is left alone). The
+  strategy is forced on every server, without the check auto mode makes
+  for fakes that only `md5sig` protects: such a fake breaks connections to
+  Windows servers, which take it as data, and `run` warns when the
+  strategy has one.
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
   fakes every server rejects, then TTL fakes, MD5-only fakes, faked splits
   and IP fragmentation; MD5-only fakes are skipped when the site's server
