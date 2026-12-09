@@ -8,6 +8,11 @@ wikileaks.org
 torproject.org
 # Grindr
 grindr.com
+# Pastebin
+pastebin.com
+# VPN providers (blocked in the field test on a Türk Telekom line)
+protonvpn.com
+nordvpn.com
 
 # Discord: web app, API, gateway, CDN and media proxy, voice servers,
 # invites, gifts and server templates. Subdomains match automatically.

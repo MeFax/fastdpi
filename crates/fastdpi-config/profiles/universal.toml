@@ -1,7 +1,10 @@
-# Built-in profile "universal": every site, in any country, the way
-# GoodbyeDPI is usually run, with no host list to keep up to date. Auto
-# mode moves each host up the chain on its own when it keeps failing, and
-# remembers the level that worked.
+# Built-in profile "universal": every site, the way GoodbyeDPI is usually
+# run, with no host list to keep up to date and nothing tied to Turkish
+# lists. Its chain includes modes known to work on DPIs elsewhere
+# (GoodbyeDPI -5 and -9, fakeddisorder, sequence overlap), but it was only
+# measured on one Turkish line (docs/field-tests.md). Auto mode moves each
+# host up the chain on its own when it keeps failing, and remembers the
+# level that worked.
 #
 # The chain comes from a field test on a Turk Telekom line (December 2026)
 # over 57 sites, blocked and unblocked: Turkish banks, e-Devlet and other
@@ -33,7 +36,7 @@
 # are left alone. The anti-cheat pause from `default` stays on.
 
 name = "universal"
-description = "Every site, any country: GoodbyeDPI-style, auto mode finds the level per site, DNS redirect"
+description = "Every site, GoodbyeDPI-style: auto mode finds the level per site, DNS redirect (measured in Turkey only)"
 extends = "default"
 
 [targets]

@@ -13,7 +13,7 @@ use crate::{ConfigError, ProfileStore, fsutil, parse_error};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// The profile used when `config.toml` names none: every site, any country
+/// The profile used when `config.toml` names none: every site
 /// (`profiles/universal.toml`).
 pub const DEFAULT_PROFILE: &str = "universal";
 

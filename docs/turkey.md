@@ -46,7 +46,7 @@ changes:
 
 | Section | Setting | Why |
 |---|---|---|
-| `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
+| `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Pastebin, ProtonVPN, NordVPN, Discord, Roblox and Wattpad |
 | `[tls]` | for sites the automatic host list picks up: `fake(ttl=auto, fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, then MD5-signed fakes with different cuts, and GoodbyeDPI `-9` and a sequence overlap last | an MD5-signed fake alone breaks Windows servers that are not blocked (see below), and a slow one that timed out twice gets listed too: these sites get a fake that also has a low TTL first, and the MD5-only fake only after two levels failed; fakes the Turkish DPI ignored (`badseq`, `badsum`) only come at the end, for lines where the DPI differs |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
 | `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups and queries through a VPN adapter are left alone | see above |

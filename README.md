@@ -69,7 +69,10 @@ verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 `universal` is the default profile: plain `fastdpi on` starts it (or
 `fastdpi on -p universal`, to come back to it from another profile). It
 works the way GoodbyeDPI is usually run: every site, no lists to keep up to
-date, in any country. Each new connection gets
+date, and nothing tied to Turkish lists. Its chain includes modes known to
+work against DPIs elsewhere (GoodbyeDPI `-5` and `-9`, `fakeddisorder`,
+sequence overlap), but it has only been measured on one Turkish line (see
+[docs/field-tests.md](docs/field-tests.md)). Each new connection gets
 a fake hello with a low TTL and a TCP MD5 signature option, which expires
 before the server or is dropped by it, so sites that are not blocked are
 left working. When a site keeps failing, auto mode moves it up a chain of

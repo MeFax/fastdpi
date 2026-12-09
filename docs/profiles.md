@@ -53,7 +53,7 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | `minimal` | segmentation only, no fakes, QUIC untouched |
 | `aggressive` | every site, several fakes per connection, QUIC blocked |
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
-| `universal` | **the default profile**: every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third, and only for servers whose SYN-ACK says Linux or BSD), DNS redirect to OpenDNS:5353 |
+| `universal` | **the default profile**: every site, GoodbyeDPI-style, not tied to Turkish lists (its chain has modes known to work on other DPIs, GoodbyeDPI `-5`/`-9`, `fakeddisorder`, sequence overlap, but was only measured in Turkey, see [field-tests.md](field-tests.md)): a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third, and only for servers whose SYN-ACK says Linux or BSD), DNS redirect to OpenDNS:5353 |
 
 A user file named like a built-in profile replaces it. Profile names are 1
 to 64 ASCII letters, digits, `-` and `_`, and not a name Windows reserves

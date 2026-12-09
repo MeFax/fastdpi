@@ -88,6 +88,11 @@ fn well_known_hosts_match_their_lists() {
         ("cloudflare-ech", "cloudflare-ech.com"),
         ("tr-blocked", "discord.com"),
         ("tr-blocked", "eksisozluk.com"),
+        // Blocked in the Turkish field test (docs/field-tests.md).
+        ("tr-blocked", "pastebin.com"),
+        ("tr-blocked", "protonvpn.com"),
+        ("tr-blocked", "www.nordvpn.com"),
+        ("tr-blocked", "wikileaks.org"),
         ("ru-blocked", "www.instagram.com"),
         ("ru-blocked", "www.youtube.com"),
         ("common", "t.me"),
