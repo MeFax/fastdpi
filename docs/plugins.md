@@ -121,7 +121,7 @@ hosts = ["googlevideo.com", "*.ytimg.com"]
 |---|---|
 | `fastdpi plugin list` | Every `*.lua` file in the plugins folder, with its name, version, hooks, the profiles that enable it, and its description or load error |
 | `fastdpi plugin new NAME` | Writes the template to `<data dir>\plugins\NAME.lua`, creating the folder if needed; never overwrites a file |
-| `fastdpi plugin enable NAME [-p PROFILE]` | Appends `NAME` to `[plugins] enabled` of a user profile (default: `default-profile` from `config.toml`); the plugin file must exist |
+| `fastdpi plugin enable NAME [-p PROFILE]` | Appends `NAME` to `[plugins] enabled` of a user profile (default: the profile `fastdpi on` starts, see [`config.toml`](profiles.md#global-settings-configtoml)); the plugin file must exist |
 | `fastdpi plugin disable NAME [-p PROFILE]` | Removes `NAME` from that list |
 | `fastdpi plugin test NAME` | Loads the plugin and calls `on_connection` once (see [Testing](#testing-a-plugin)) |
 
@@ -488,7 +488,8 @@ the driver. It does the following:
 
 1. Loads `<data dir>\plugins\NAME.lua` alone, in a fresh sandbox with the engine's
    limits, and runs `on_load`. The settings come from `[plugins.settings.NAME]` of
-   the default profile (`default-profile` in `config.toml`), if that profile loads.
+   the profile `fastdpi on` would start (the last used one, else `default-profile`
+   in `config.toml`), if that profile loads.
    There is no `-p` option.
 2. Prints the name, version, description, author and hooks. It warns if the
    declared name differs from `NAME`.
@@ -498,7 +499,7 @@ the driver. It does the following:
    |---|---|
    | `protocol`, `host`, `app`, `pid` | `"tls"`, `"discord.com"`, `"Discord.exe"`, `4242` |
    | `remote_ip`, `remote_port`, `local_port` | `"162.159.135.232"`, `443`, `50123` |
-   | `strategy`, `level`, `payload_len` | the default profile's `tls.strategy` (nil if it does not load), `0`, `517` |
+   | `strategy`, `level`, `payload_len` | that profile's `tls.strategy` (nil if it does not load), `0`, `517` |
 
 4. Prints the decision. A returned strategy is parsed the way the engine parses
    it. An error inside `on_connection` (a Lua error, a return value of the wrong

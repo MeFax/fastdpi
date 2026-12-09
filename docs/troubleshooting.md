@@ -120,6 +120,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `quarantine` | Warning: a `quarantine-<date>-<time>` folder holds files a rebuild of the data directory left out, because another account could have planted them | Review them from an elevated terminal, copy back only what you recognize, then delete the folder (see [Links in the data directory](#links-in-the-data-directory)) |
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
+| `last profile` | Shown only when `fastdpi on` would resume a profile other than the default one (`last-profile` in `config.toml`). Warning: it no longer loads, so `on` starts the default profile | Fix it (`fastdpi profile validate NAME`), or forget it with `fastdpi profile default NAME` |
 | `engine` | Failure: the engine failed (its error follows); warning: stopped, not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on`; the engine log says why it failed |
 | `conflicts` | Warning: `also running: goodbyedpi.exe (pid N)` | Stop the other tool: two tools rewriting the same packets break each other |
 
@@ -548,6 +549,7 @@ If a game still complains:
 | Message | Fix |
 |---|---|
 | `fastdpi is not running` (exit 3) | `fastdpi on` |
+| `the last used profile 'X' does not load (...); starting the default profile 'Y'` (`on`, `run`), or `fastdpi on` starts another profile than you expected | Plain `fastdpi on` resumes the profile the engine ran last, else `default-profile` (see [`config.toml`](profiles.md#global-settings-configtoml)); `fastdpi profile list` marks which one. Fix the profile, name one with `-p`, or `fastdpi profile default NAME` to make `on` start `NAME` |
 | `the engine failed to start: ...`, `the engine exited while starting`, `the engine did not answer within 20s` | Read `<data dir>\logs` (elevated), or start with `fastdpi run` to see errors directly |
 | `refusing to talk to \\.\pipe\ProtectedPrefix\Administrators\fastdpi: the pipe was created by X, not by SYSTEM or an administrator` (or `the process serving it (pid N, ...) is not elevated`) | Another program holds fastdpi's control pipe and may be impersonating the engine: end that program (see the pid) or restart Windows, then start fastdpi again |
 | `refusing to use the data directory: ...`, `cannot secure the data directory ...` | A link or a permission problem in the data directory: see [Links in the data directory](#links-in-the-data-directory) |

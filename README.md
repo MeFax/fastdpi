@@ -45,12 +45,18 @@ them).
 ## Quick start
 
 ```text
+fastdpi on                     start the background engine: every site (profile universal)
+fastdpi off                    turn bypass off instantly (fastdpi on turns it back on)
 fastdpi check discord.com      diagnose how a site is blocked (no admin needed)
 fastdpi auto discord.com       find a strategy that works on your network and save it as profile "auto"
-fastdpi on -p auto             start the background engine
-fastdpi off                    turn bypass off instantly (fastdpi on turns it back on)
+fastdpi on -p auto             switch to (or start with) that profile; later plain `fastdpi on` keeps it
 fastdpi run -p turkey          run in the foreground with a live event log
 ```
+
+`fastdpi on` resumes the profile the engine ran last (`on -p NAME`,
+`use NAME`), after a restart too; the first time, and after `fastdpi
+profile default NAME`, it starts the default profile: `universal` unless
+you choose another. `fastdpi profile list` marks both.
 
 Commands that need administrator rights (`on`, `run`, `auto`) ask for them
 through UAC; `run` and `auto` continue in a new elevated window. The first
@@ -59,8 +65,10 @@ verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 
 ### Every site: `universal`
 
-`fastdpi on -p universal` works the way GoodbyeDPI is usually run: every
-site, no lists to keep up to date, in any country. Each new connection gets
+`universal` is the default profile: plain `fastdpi on` starts it (or
+`fastdpi on -p universal`, to come back to it from another profile). It
+works the way GoodbyeDPI is usually run: every site, no lists to keep up to
+date, in any country. Each new connection gets
 a fake hello with a low TTL and a TCP MD5 signature option, which expires
 before the server or is dropped by it, so sites that are not blocked are
 left working. When a site keeps failing, auto mode moves it up a chain of
@@ -167,7 +175,7 @@ rights, so keep it where only administrators can change it:
 
 | Command | What it does |
 |---|---|
-| `on [-p NAME]`, `off [--unload]`, `toggle` | start / enable, disable, toggle the background engine |
+| `on [-p NAME]`, `off [--unload]`, `toggle` | start / enable, disable, toggle the background engine (without `-p`: the profile it ran last, else the default profile) |
 | `status`, `logs [--kind K,...]` | engine state and counters; live event stream (elevated, or the account that started the engine) |
 | `use NAME`, `reload`, `stop` | switch profile, re-read profile and plugins, stop the engine |
 | `run` | foreground engine with live events (`--strategy`, `--profile-file`, `--compact`, `--no-plugins`) |
@@ -179,7 +187,7 @@ rights, so keep it where only administrators can change it:
 | `learned [--forget HOST [--rule RULE] \| --all]` | what auto mode learned per host and rule |
 | `driver status\|install\|unload\|remove` | the WinDivert driver (`install --from-zip` for offline installs) |
 | `service install\|uninstall\|start\|stop\|status` | run fastdpi as a Windows service at boot |
-| `doctor` | checks elevation, driver, data directory, config, default profile, engine and conflicting tools |
+| `doctor` | checks elevation, driver, data directory, config, default and last used profile, engine and conflicting tools |
 | `completions SHELL` | shell completion script |
 
 Global flags: `--home DIR` (or `FASTDPI_HOME`) for the data directory
@@ -191,8 +199,9 @@ running (control commands), `130` interrupted with Ctrl+C (`auto`).
 
 ## Profiles and strategies
 
-Built-in profiles: `default`, `universal`, `turkey`, `discord`, `browsers`, `minimal`,
-`aggressive`, `game-safe`. User profiles live in `%ProgramData%\fastdpi\profiles`
+Built-in profiles: `universal` (the default profile), `default` (balanced,
+list-based), `turkey`, `discord`, `browsers`, `minimal`, `aggressive`,
+`game-safe`. User profiles live in `%ProgramData%\fastdpi\profiles`
 and only need the keys they change:
 
 ```toml

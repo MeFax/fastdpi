@@ -3,7 +3,9 @@
 A profile is a TOML file that says which programs and sites fastdpi
 touches, which [strategies](strategies.md) it uses for them, and how it
 learns. The engine runs one profile at a time (`fastdpi on -p NAME`,
-`fastdpi use NAME`).
+`fastdpi use NAME`); plain `fastdpi on` resumes the one it ran last, or
+starts the default profile, `universal` unless `config.toml` names another
+(see [Global settings](#global-settings-configtoml)).
 
 - [Where profiles live](#where-profiles-live)
 - [Inheritance](#inheritance)
@@ -44,14 +46,14 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 
 | Profile | Purpose |
 |---|---|
-| `default` | all programs; Discord, YouTube, Twitter and Telegram lists plus automatic detection; GoodbyeDPI `-5` style TLS chain |
+| `default` | balanced and list-based: all programs; Discord, YouTube, Twitter and Telegram lists plus automatic detection; GoodbyeDPI `-5` style TLS chain. Every profile's keys default to this one's |
 | `turkey` | Turkish ISPs: DNS redirect, `tr-blocked` + `discord` + `roblox` with chains of their own, the listed sites starting with an MD5-signed fake (`fake(fooling=md5sig) split(1)`), sites auto mode lists with a low-TTL MD5-signed one; GoodbyeDPI `-5`/`-9` as fallbacks ([turkey.md](turkey.md)) |
 | `discord` | only Discord and browsers, Discord list, voice enabled |
 | `browsers` | only common browsers, every site |
 | `minimal` | segmentation only, no fakes, QUIC untouched |
 | `aggressive` | every site, several fakes per connection, QUIC blocked |
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
-| `universal` | every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third), DNS redirect to OpenDNS:5353 |
+| `universal` | **the default profile**: every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third), DNS redirect to OpenDNS:5353 |
 
 A user file named like a built-in profile replaces it. Profile names are 1
 to 64 ASCII letters, digits, `-` and `_`, and not a name Windows reserves
@@ -60,13 +62,15 @@ for a device (`CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to
 with:
 
 ```text
-fastdpi profile list                   built-in and user profiles
+fastdpi profile list                   built-in and user profiles; * marks the default profile, >
+                                       the last used one when `fastdpi on` resumes it
 fastdpi profile show NAME              the resolved profile, with inheritance applied, after a summary
                                        in comments (targets, chains, each rule with its chains, auto)
 fastdpi profile new NAME --from BASE   a new profile that extends BASE, with common keys as comments
 fastdpi profile edit NAME              open it in an editor
 fastdpi profile validate NAME          check it; prints warnings
-fastdpi profile default NAME           the profile `on` and `run` use without -p
+fastdpi profile default NAME           the profile `on` and `run` use without -p (forgets the
+                                       last used one)
 fastdpi profile delete NAME
 ```
 
@@ -699,7 +703,37 @@ UTF-16 with BOM.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `default-profile` | `"default"` | profile for `on` and `run` without `-p` (`fastdpi profile default NAME`) |
+| `default-profile` | `"universal"` | profile for `on`, `run` and the service without `-p`, when `last-profile` does not apply (`fastdpi profile default NAME`) |
+| `last-profile` | none | the profile the background engine ran last; written by fastdpi, see below |
 | `hotkey` | none | global toggle hotkey such as `"ctrl+alt+f12"` (interactive engine only) |
 | `log-level` | `"info"` | log filter, e.g. `"info"` or `"fastdpi_engine=debug"` |
 | `log-to-file` | `true` | write rotating log files to `logs\` |
+
+Which profile starts when none is named (`fastdpi on`, `fastdpi run`, a
+service installed without `-p`):
+
+1. `last-profile`, when it is set and the profile still exists and loads;
+2. otherwise `default-profile`.
+
+The background engine (the daemon `fastdpi on` starts, and the service)
+writes `last-profile` when it starts and whenever it switches profiles
+(`fastdpi on -p NAME`, `fastdpi use NAME`, `fastdpi auto --apply`), so
+after a reboot or `fastdpi stop` the next `fastdpi on` resumes where it
+was. It is only kept while it differs from `default-profile`. Only that line
+of the file changes; comments and other keys stay. When the file cannot be
+written (or does not parse) the engine logs a warning and runs on.
+
+- `fastdpi profile default NAME` sets `default-profile` and removes
+  `last-profile`: the explicit choice wins, until the engine is switched to
+  another profile again.
+- `fastdpi profile delete NAME` of the remembered profile removes
+  `last-profile`; a remembered profile that no longer loads is passed over
+  with a warning (`profile list`, `doctor` and the engine log say so).
+- `fastdpi run` in the foreground and `run --profile-file FILE` never change
+  it: a profile file is not resumed by name.
+- A service installed with `-p NAME` always starts `NAME`.
+
+`fastdpi status` (when the engine is not running) and `fastdpi profile
+list` say which profile `fastdpi on` would start. A `config.toml` written
+before `universal` became the default and that names `default-profile`
+keeps its choice.
