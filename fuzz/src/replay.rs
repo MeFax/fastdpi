@@ -122,10 +122,16 @@ impl Replay {
     }
 
     /// Replaces the seeds of `name` with `seeds`.
+    /// Inputs that once crashed a target (`crash-*`, kept from the fuzzer's
+    /// artifacts) are regression seeds no fixture produces: they stay.
     pub fn write_corpus(&self, name: &str, seeds: Vec<(String, Vec<u8>)>) {
         let dir = self.fuzz_dir.join("corpus").join(name);
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("crash-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         for (file, bytes) in seeds {
             std::fs::write(dir.join(file), bytes).unwrap();
         }

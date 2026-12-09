@@ -79,12 +79,25 @@ strategy = "fake(repeat=6, ttl=auto)"
 mode = "off"               # "redirect" sends plain DNS to `upstream`
 upstream = "77.88.8.8:1253"
 only-targets = true
+# Local names (single labels, .local, .lan, .home.arpa, .internal, ...) and
+# reverse lookups of private addresses always go to the system's resolver.
+exclude-suffixes = []      # more such suffixes, e.g. ["corp.example.com"]
+exclude-servers = []       # resolvers never redirected, e.g. ["10.8.0.1", "fd00::/8"]
+exclude-tunnels = true     # leave queries sent through a VPN or tunnel adapter alone
+# Queries to a resolver at a private address: "gateway" redirects them only
+# when it is the network's gateway (a home router passing them on to the
+# ISP), "all" always, "none" never.
+private-resolvers = "gateway"
 
 [auto]
 enabled = true
 learn = true
 fail-threshold = 2
 window = 120
+dwell = 5                  # seconds a host stays on a level before it can
+                           # move up again; only a failure after that moves
+                           # it on, so a burst of parallel connections climbs
+                           # one level, not the whole chain
 reset-is-failure = true
 retransmit-is-failure = true
 # Learning fades, so one bad evening does not pin a host to an aggressive
