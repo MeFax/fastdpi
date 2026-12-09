@@ -425,8 +425,16 @@ fn auto_listed_hosts_expire_and_return_on_one_failure() {
     // still need two.
     let out = failing_connection(&policy, 5, "other.example", t + 2 * MINUTES);
     assert!(out.iter().all(|o| o.kind != OutcomeKind::AutoListed), "{out:?}");
+    let stale = flow(8, "203.0.113.5:443");
+    policy.decide(&meta(stale, 1, t + 2 * MINUTES + SECOND), &tls(host));
     let out = failing_connection(&policy, 6, host, t + 2 * MINUTES);
     assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+    // A connection started before it was listed again fails after: its
+    // retransmission and timeout do not escalate it.
+    assert_eq!(level_of(&policy.decide(&meta(stale, 1, t + 2 * MINUTES + 6 * SECOND), &tls(host))), Some(0));
+    let out = policy.tick(t + 2 * MINUTES + 12 * SECOND);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert!(escalations(&out).is_empty(), "{out:?}");
     assert_eq!(level_of(&succeeding_connection(&policy, 7, host, t + 3 * MINUTES)), Some(0));
     let (_, state) = policy.learned_detailed().into_iter().find(|(e, _)| e.host == host).unwrap();
     assert_eq!((state.was_listed, state.backoff), (false, 1));
@@ -1435,6 +1443,56 @@ fn connections_in_flight_during_a_reload_do_not_count() {
     let out = policy.tick(now + 6 * SECOND);
     assert_eq!(out.len(), 2, "both fail: {out:?}");
     assert!(policy.learned().is_empty(), "but say nothing about the reloaded chain");
+}
+
+/// Connections that started while a host was only observed tested no
+/// strategy: when they fail after it was auto-listed (a retransmitted hello
+/// now desynced at level 0, then a timeout), the failure says nothing
+/// about level 0 and must not escalate it. Fresh failures after the listing
+/// escalate it like any listed host.
+#[test]
+fn an_auto_listed_host_escalates_on_fresh_failures_only() {
+    let policy = policy_with(base_profile());
+    let host = "newly-blocked.example";
+    let level = || policy.learned().into_iter().find(|e| e.host == host).map(|e| e.level);
+    let timeout = policy.options.handshake_timeout;
+    let t = Instant::now();
+    // Four connections while the host is only observed: the first two time
+    // out and list it, the other two are still waiting.
+    for port in 1..=2 {
+        assert_eq!(
+            pass_reason(&policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, t), &tls(host))),
+            PassReason::Observing
+        );
+    }
+    for port in 3..=4 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, t + 2 * SECOND), &tls(host));
+    }
+    let out = policy.tick(t + timeout);
+    assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+    assert_eq!(level(), Some(0));
+
+    // Those two retransmit their hello after the listing (desynced at level
+    // 0 now), then time out: nothing escalates.
+    for port in 3..=4 {
+        let d = policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, t + timeout + SECOND), &tls(host));
+        assert_eq!(level_of(&d), Some(0));
+    }
+    let mut out = policy.tick(t + timeout + SECOND);
+    out.extend(policy.tick(t + 2 * timeout + 2 * SECOND));
+    assert_eq!(out.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).count(), 4, "{out:?}");
+    assert!(escalations(&out).is_empty(), "{out:?}");
+    assert_eq!(level(), Some(0));
+    assert_eq!(policy.stats().escalations, 0);
+
+    // One fresh failure is below the threshold, however many stale ones
+    // came before it; two escalate at once (no dwell after a listing).
+    let later = t + 3 * timeout;
+    let out = failing_connection(&policy, 10, host, later);
+    assert!(escalations(&out).is_empty(), "{out:?}");
+    let out = failing_connection(&policy, 11, host, later + SECOND);
+    assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
+    assert_eq!(level(), Some(1));
 }
 
 fn policy_with_store(profile: Profile, store: LearnedStore) -> Policy {

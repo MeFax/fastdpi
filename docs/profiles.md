@@ -492,7 +492,11 @@ targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
 Redirects and stalls alone never auto-list a host: at least one failure
 must be a timeout, a reset before the answer, a retransmission or HTTP
 451. Stalls and resets after the answer still count towards escalating a
-targeted host.
+targeted host. Listing starts the host afresh, like reaching a new level:
+connections started while it was only observed (sent without any
+strategy) do not count towards escalating it even when they fail after
+it was listed, so it takes `fail-threshold` new failures at level 0 to
+move it on. There is no `dwell` before that first step.
 
 **Decay.** One bad evening should not pin a host to an aggressive strategy
 or the automatic list forever:

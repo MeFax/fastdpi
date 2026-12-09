@@ -308,7 +308,8 @@ ServerHello alone. Details in [profiles.md](profiles.md#auto).
   16 times) until a connection succeeds.
 - **Auto-listed**: with `targets.auto-hostlist`, a host that is not targeted
   but fails the same way becomes targeted at level 0. Redirects and stalls
-  alone never list a host.
+  alone never list a host. Connections started before the listing never
+  escalate it: only `auto.fail-threshold` failures of new ones do.
 - **Decay**: after `auto.decay-after` (a day) without failures and with
   `auto.decay-successes` (3) successes, the level drops by one. A failure at
   the lower level returns at once (logged as `escalated`) and doubles the

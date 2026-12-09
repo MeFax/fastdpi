@@ -47,7 +47,9 @@
 //! for keeps being retried, ever more slowly, instead of staying on a level
 //! that keeps failing. A non-targeted host that fails while
 //! `targets.auto-hostlist` is on becomes *auto-listed* at level 0; redirects
-//! and stalls alone never auto-list a host. Successes reset the failure
+//! and stalls alone never auto-list a host. Listing counts as a level
+//! change: connections started while the host was only observed are not
+//! fresh, and never count towards escalating it. Successes reset the failure
 //! counter. Learned state persists in a [`LearnedStore`], each level with
 //! the strategy it stands for: when a profile's chain is reordered or
 //! edited, a level follows its strategy (see [`Policy::swap_profile`]).
@@ -466,10 +468,11 @@ struct Learning {
     maintained_at: Option<Instant>,
     /// Changes made by decay, until [`Policy::take_decay_events`].
     decay_events: Vec<DecayEvent>,
-    /// Hosts whose level changed in the last [`RUN_MEMORY`]: since when,
-    /// and the epoch that opened. A flow remembers its host's epoch when
-    /// it starts; its failures count towards escalating only while that
-    /// epoch is still the host's.
+    /// Hosts whose level changed (or that were auto-listed) in the last
+    /// [`RUN_MEMORY`]: since when, and the epoch that opened. A flow
+    /// remembers its host's epoch when it starts; its failures count
+    /// towards escalating or listing only while that epoch is still the
+    /// host's.
     runs: HashMap<String, Run>,
     /// The epoch of hosts without a run.
     base_epoch: u64,
@@ -506,8 +509,9 @@ impl Learning {
         self.runs.get(host).map_or(self.base_epoch, |run| run.epoch)
     }
 
-    /// Records that `host`'s level changed at `now`: flows started before
-    /// tested another level. `dwell` when it escalated.
+    /// Records that `host`'s level changed at `now`, or that it was
+    /// auto-listed: flows started before tested another level, or none.
+    /// `dwell` when it escalated.
     fn level_changed(&mut self, host: &str, now: Instant, dwell: bool) {
         self.last_epoch += 1;
         self.runs.insert(host.to_string(), Run { epoch: self.last_epoch, at: now, dwell });
@@ -1305,9 +1309,9 @@ impl Policy {
     /// (auto-listing also needs one failure that is not a redirect).
     ///
     /// Escalating needs fresh evidence: only flows started at the host's
-    /// current level after it got there count, and the host must have
-    /// stayed `auto.dwell` seconds on the level (doubled per restart) before
-    /// a failure moves it on. When the last level fails like that, the host
+    /// current level after it got there (or was auto-listed) count, and the
+    /// host must have stayed `auto.dwell` seconds on the level (doubled per
+    /// restart) before a failure moves it on. When the last level fails like that, the host
     /// starts over at level 0.
     ///
     /// Hosts on probation skip the threshold: a host that fails right below
@@ -1342,13 +1346,16 @@ impl Policy {
             // `on_signal`); the strategy keeps its level.
             return outcomes;
         }
-        if !observing && state.epoch != learning.epoch_of(host) {
+        if state.epoch != learning.epoch_of(host) {
             // The host's level changed since this flow started (another
             // flow escalated it, decay lowered it, the chain changed): the
             // flow tested another level. That includes a flow moved up by a
             // retransmission: the DPI may already have flagged it at the
             // level it started at, so its failure says nothing about the
-            // new one.
+            // new one. Likewise a flow that started while the host was only
+            // observed and failed after it was auto-listed (desynced from a
+            // retransmission on, or not at all): it says nothing about
+            // level 0.
             return outcomes;
         }
 
@@ -1389,6 +1396,8 @@ impl Policy {
             && !entry.auto_listed
         {
             learning.windows.remove(host);
+            // Only connections started from now on test its level.
+            learning.level_changed(host, now, false);
             entry.auto_listed = true;
             entry.failures = 0;
             entry.last_failure = Some(unix);
@@ -1414,6 +1423,10 @@ impl Policy {
         if observing {
             if reached && strong > 0 && !entry.as_ref().is_some_and(|e| e.auto_listed) {
                 learning.windows.remove(host);
+                // A fresh epoch: failures of connections started while the
+                // host was only observed never count towards escalating
+                // it. No dwell: it is new on the list, not on a level.
+                learning.level_changed(host, now, false);
                 decay.was_listed = false;
                 decay.restart(unix);
                 learning.store.upsert_with(
