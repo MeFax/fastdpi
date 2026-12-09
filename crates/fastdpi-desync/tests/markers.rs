@@ -196,3 +196,47 @@ fn sni_markers_across_a_record_boundary() {
         }
     }
 }
+
+/// A hello split into two TLS records at every offset of its first record:
+/// a marker moved by `+N` or `-N` counts hello bytes, stepping over the
+/// record header, so it cuts the hello where it would without the split and
+/// never lands inside the header.
+#[test]
+fn marker_offsets_step_over_record_headers() {
+    let markers = [
+        Marker::Sni,
+        Marker::MidSni,
+        Marker::EndSni,
+        Marker::Host,
+        Marker::MidHost,
+        Marker::EndHost,
+        Marker::SniExt,
+        Marker::Sld,
+        Marker::MidSld,
+        Marker::EndSld,
+    ];
+    let host = "www.youtube.com";
+    let hello = tls::build_client_hello(&FakeClientHelloOptions { sni: host.into(), seed: 1, pad_to: Some(517) });
+    let whole = L7::Tls(tls::parse_client_hello(&hello).unwrap());
+    let record_end = 5 + usize::from(u16::from_be_bytes([hello[3], hello[4]]));
+    // Hello bytes in front of a position: the payload bytes minus those of
+    // the record headers after the first.
+    let hello_prefix =
+        |headers: &[usize], p: usize| (0..p).filter(|&i| !headers.iter().any(|&h| (h..h + 5).contains(&i))).count();
+    for at in 6..record_end {
+        let split = tls::split_record(&hello, at).unwrap();
+        let l7 = L7::Tls(tls::parse_client_hello(&split).unwrap());
+        for marker in markers {
+            for offset in -12..=12 {
+                let pos = Pos::marker(marker, offset);
+                let expected = resolve_pos(&pos, &whole, hello.len());
+                let got = resolve_pos(&pos, &l7, split.len());
+                let what = format!("{marker:?}{offset:+} with a record header at {at}");
+                assert_eq!(got.is_some(), expected.is_some(), "{what}");
+                let (Some(got), Some(expected)) = (got, expected) else { continue };
+                assert!(!(at + 1..at + 5).contains(&got), "{what}: {got} is inside the header");
+                assert_eq!(hello_prefix(&[at], got), expected, "{what}: cuts the hello elsewhere");
+            }
+        }
+    }
+}

@@ -245,6 +245,8 @@ it.
   If no cut is left, the segmentation action sends the payload whole.
 - `+N` and `-N` move the marker: `sni+1` cuts after the first letter of
   the name, `endsld-1` before the last letter of the second-level domain.
+  They count bytes of the hello: in a ClientHello spread over several TLS
+  records they step over the record headers, so no cut lands inside one.
 - `tlsrec=` positions (below) are resolved against the fake, not the real
   packet.
 

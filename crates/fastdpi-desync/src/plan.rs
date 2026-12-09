@@ -444,14 +444,48 @@ fn action_seed(seed: u64, index: usize) -> u64 {
 /// Resolves a position for a payload of `payload_len` bytes classified as
 /// `l7`. Returns None when the marker does not apply or the result falls
 /// outside `0..=payload_len`.
+///
+/// The `+N`/`-N` of a named marker counts bytes of the ClientHello: in a
+/// hello spread over several TLS records it steps over the record headers
+/// in between, so the position never lands inside one.
 pub fn resolve_pos(pos: &Pos, l7: &L7, payload_len: usize) -> Option<usize> {
     let base = match pos.marker {
         Marker::Abs if pos.offset < 0 => payload_len,
         Marker::Abs => 0,
         marker => marker_offset(marker, l7)?,
     };
-    let resolved = i64::try_from(base).ok()? + i64::from(pos.offset);
-    usize::try_from(resolved).ok().filter(|&r| r <= payload_len)
+    let headers: &[usize] = match l7 {
+        L7::Tls(hello) if pos.marker != Marker::Abs => &hello.record_headers,
+        _ => &[],
+    };
+    let resolved = i64::try_from(hello_offset(headers, base)).ok()? + i64::from(pos.offset);
+    let resolved = payload_pos(headers, usize::try_from(resolved).ok()?);
+    Some(resolved).filter(|&r| r <= payload_len)
+}
+
+/// Length of a TLS record header.
+const RECORD_HEADER_LEN: usize = 5;
+
+/// Bytes of the hello in front of payload position `at`: the payload bytes
+/// minus those of the record headers in `headers` (ascending payload
+/// offsets of the headers after the first record's).
+fn hello_offset(headers: &[usize], at: usize) -> usize {
+    headers.iter().take_while(|&&h| h < at).fold(at, |n, &h| n - (at - h).min(RECORD_HEADER_LEN))
+}
+
+/// The payload position in front of hello byte `n`, the inverse of
+/// [`hello_offset`]. A position just past a record's last byte stays in
+/// front of the next record's header, as [`tls::ClientHelloInfo::sni_pos`]
+/// does.
+fn payload_pos(headers: &[usize], n: usize) -> usize {
+    let mut at = n;
+    for &h in headers {
+        if h >= at {
+            break;
+        }
+        at += RECORD_HEADER_LEN;
+    }
+    at
 }
 
 /// Payload offset a named marker points at, before its `+N`/`-N`.
