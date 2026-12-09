@@ -7,7 +7,11 @@ use fastdpi_config::{DnsConfig, DnsMode, GeneralConfig, PrivateResolvers};
 use fastdpi_engine::dns::scope::private_resolver;
 use fastdpi_engine::{EngineState, EngineStatus};
 use serde::Serialize;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+/// How long a test query to a DNS upstream waits for its answer.
+pub const DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -215,6 +219,7 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         // this machine has a route to the IPv6 upstream.
         let v6 = profile.dns.upstream_v6.is_some_and(fastdpi_engine::dns::route_exists);
         findings.extend(private_resolvers_finding(&started, &profile.dns, v6, &system_resolvers()));
+        findings.push(dns_upstream_finding(&started, &profile.dns, DNS_PROBE_TIMEOUT));
     }
 
     findings.push(match Client::connect(&ctx.pipe) {
@@ -334,6 +339,49 @@ fn private_resolvers_finding(name: &str, dns: &DnsConfig, v6: bool, resolvers: &
             ),
         )
     })
+}
+
+/// Sends a test query to each DNS upstream the engine would redirect to
+/// with profile `name` (the IPv6 one only with a route to it), as the
+/// engine does when it starts, and waits up to `timeout` for the answers.
+/// Needs no rights. An upstream that does not answer would lose every
+/// lookup until the engine pauses its redirect.
+pub fn dns_upstream_finding(name: &str, dns: &DnsConfig, timeout: Duration) -> Finding {
+    let mut upstreams = vec![dns.upstream];
+    upstreams.extend(dns.upstream_v6.filter(|&upstream| fastdpi_engine::dns::route_exists(upstream)));
+    let answered: Vec<(SocketAddr, bool)> = std::thread::scope(|scope| {
+        let probes: Vec<_> = upstreams
+            .iter()
+            .map(|&upstream| scope.spawn(move || fastdpi_engine::dns::probe(upstream, timeout).is_ok()))
+            .collect();
+        upstreams.iter().zip(probes).map(|(&upstream, probe)| (upstream, probe.join().unwrap_or(false))).collect()
+    });
+    let list = |answers: bool| {
+        let list: Vec<String> = answered.iter().filter(|(_, a)| *a == answers).map(|(u, _)| u.to_string()).collect();
+        list.join(", ")
+    };
+    let silent = list(false);
+    if silent.is_empty() {
+        return finding(
+            "dns upstream",
+            Level::Ok,
+            format!("{} (profile '{name}') answers a test query", list(true)),
+            None,
+        );
+    }
+    finding(
+        "dns upstream",
+        Level::Warn,
+        format!(
+            "{silent} (profile '{name}') does not answer a test query from this network: redirected, lookups would \
+             fail"
+        ),
+        Some(
+            "UDP to it may be blocked here (a hotel, captive-portal or company network, or a filtering ISP); the \
+             engine notices and sends queries to the system's resolver until it answers. To keep DNS away from it, \
+             set dns.mode = \"off\" or another dns.upstream in your own profile",
+        ),
+    )
 }
 
 const HINT_LOCATION: &str =
@@ -501,6 +549,50 @@ mod tests {
             assert!(private_resolvers_finding("turkey", &other, true, &office).is_none());
         }
         assert!(private_resolvers_finding("default", &DnsConfig::default(), true, &office).is_none());
+    }
+
+    /// A UDP socket on the loopback that answers every DNS query with
+    /// "no such name", or never.
+    fn loopback_upstream(answers: bool) -> std::net::SocketAddr {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                if answers {
+                    buf[2] |= 0x80;
+                    buf[3] |= 3;
+                    socket.send_to(&buf[..n], from).unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn dns_upstreams_that_do_not_answer_are_reported() {
+        let timeout = std::time::Duration::from_millis(400);
+        let answering = loopback_upstream(true);
+        let mut dns = DnsConfig { mode: DnsMode::Redirect, upstream: answering, ..DnsConfig::default() };
+        let ok = dns_upstream_finding("universal", &dns, timeout);
+        assert_eq!(ok.level, Level::Ok, "{ok:?}");
+        assert!(ok.detail.contains(&format!("{answering}")) && ok.detail.contains("answers"), "{ok:?}");
+
+        // A hotel Wi-Fi that lets UDP out to port 53 only.
+        let silent = loopback_upstream(false);
+        dns.upstream = silent;
+        let warn = dns_upstream_finding("universal", &dns, timeout);
+        assert_eq!(warn.level, Level::Warn, "{warn:?}");
+        assert!(warn.detail.contains(&format!("{silent} (profile 'universal') does not answer")), "{warn:?}");
+        let hint = warn.hint.unwrap();
+        assert!(hint.contains("system's resolver") && hint.contains("dns.mode"), "{hint}");
+
+        // An IPv6 upstream without a route is not asked: the engine does
+        // not use it either.
+        dns.upstream = answering;
+        dns.upstream_v6 = Some("[::1]:5353".parse().unwrap());
+        assert_eq!(dns_upstream_finding("universal", &dns, timeout).level, Level::Ok);
     }
 
     #[test]

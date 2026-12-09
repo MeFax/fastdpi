@@ -198,6 +198,14 @@ pub struct Stats {
     /// `dns.exclude-*` (see [`dns::scope`]).
     #[serde(default)]
     pub dns_skipped: u64,
+    /// DNS upstreams whose redirect is paused because they stopped
+    /// answering (see [`dns`]): their queries go to the server the system
+    /// asked until they answer again.
+    #[serde(default)]
+    pub dns_paused: Vec<std::net::SocketAddr>,
+    /// Times a DNS redirect paused since the `[dns]` settings were applied.
+    #[serde(default)]
+    pub dns_pauses: u64,
     pub tls: u64,
     pub http: u64,
     pub quic: u64,

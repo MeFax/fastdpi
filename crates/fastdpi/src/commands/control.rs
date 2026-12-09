@@ -1,5 +1,6 @@
 //! Control commands: on, off, toggle, status, use, reload, stop, logs.
 
+use super::doctor::{DNS_PROBE_TIMEOUT, Level, dns_upstream_finding};
 use super::{ensure_driver, print_status, require_profile, show_warnings};
 use crate::cli::{LogsArgs, OffArgs, OnArgs};
 use crate::client::Client;
@@ -8,6 +9,7 @@ use crate::error::Failure;
 use crate::host;
 use crate::ipc::{Request, Response};
 use crate::ui;
+use fastdpi_config::DnsMode;
 use fastdpi_engine::{EngineState, EngineStatus, EventKind};
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,7 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
             client.expect_status(&Request::Use { profile: name.clone() })?;
         }
         let status = client.expect_status(&Request::Enable)?;
-        return report_state(ctx, &status);
+        return report_state(ctx, &status).inspect(|_| warn_silent_upstream(ctx, &status));
     }
 
     // Nothing is running: start the background daemon, with the profile
@@ -66,7 +68,7 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         if let Ok(Some(mut client)) = Client::connect(&ctx.pipe)
             && let Ok(status) = client.status()
         {
-            return report_state(ctx, &status);
+            return report_state(ctx, &status).inspect(|_| warn_silent_upstream(ctx, &status));
         }
         if let Some(error) = host::read_start_failure(&ctx.paths.root, since) {
             return Err(Failure::new(format!("the engine failed to start: {error}")).hint(log_hint).into());
@@ -117,6 +119,27 @@ fn report_state(ctx: &Ctx, status: &EngineStatus) -> anyhow::Result<u8> {
         _ => {
             warn_quarantine(ctx);
             Ok(0)
+        }
+    }
+}
+
+/// Warns when the running profile redirects DNS to an upstream that does
+/// not answer a test query from this network (UDP to it blocked: a hotel or
+/// captive-portal Wi-Fi). The engine sends one too, and passes queries to
+/// the system's resolver while the upstream does not answer.
+fn warn_silent_upstream(ctx: &Ctx, status: &EngineStatus) {
+    if ctx.json() || status.state != EngineState::Running {
+        return;
+    }
+    let Ok(profile) = ctx.store().load(&status.profile) else { return };
+    if profile.dns.mode != DnsMode::Redirect {
+        return;
+    }
+    let check = dns_upstream_finding(&status.profile, &profile.dns, DNS_PROBE_TIMEOUT);
+    if check.level != Level::Ok {
+        ui::warning(format!("DNS upstream {}", check.detail));
+        if let Some(hint) = check.hint {
+            ui::tip(hint);
         }
     }
 }

@@ -8,11 +8,31 @@
 //!
 //! IPv6 queries go to the IPv6 upstream only while it is reachable: the
 //! engine checks that this machine has a route to it ([`route_exists`]) when
-//! the redirector is made and every half minute after, and the redirector
-//! stops using it for a while after several redirected queries in a row got
-//! no answer. Otherwise IPv6 queries pass untouched, to the server the
-//! system asked. (On a machine without global IPv6 every redirected query
-//! was lost, and every lookup waited for the resolver's IPv4 fallback.)
+//! the redirector is made and every half minute after. Otherwise IPv6
+//! queries pass untouched, to the server the system asked. (On a machine
+//! without global IPv6 every redirected query was lost, and every lookup
+//! waited for the resolver's IPv4 fallback.)
+//!
+//! **Upstream health.** Either upstream may stop answering: a hotel or
+//! captive-portal Wi-Fi, a company firewall or an ISP may let UDP out only
+//! to port 53, or only to its own resolver. Redirected, every lookup would
+//! then fail, the captive portal's own included. So each upstream's
+//! redirect pauses, and its queries pass untouched to the server the system
+//! asked, when
+//!
+//! - [`STRIKES`] redirected queries in a row expire unanswered with nothing
+//!   at all heard from the upstream since they left (a query that expires
+//!   after the upstream answered a later or earlier-sent one does not
+//!   count: some queries of a burst may be lost, one answer may be slow);
+//! - or a test query ([`probe`]) gets no answer: the engine sends one when
+//!   an upstream comes into use (see [`DnsRedirector::probes_due`]).
+//!
+//! The pause lasts [`PAUSE`]; while it lasts the engine sends a test query
+//! every [`PROBE_EVERY`], and one that goes unanswered makes it last
+//! [`PAUSE`] from then, so a network that blocks the upstream never sees a
+//! lookup wait on it again. Any answer from the upstream, whatever its
+//! rcode (a "no such name" too), to a query or a test query, ends the
+//! pause.
 //!
 //! Queries only a LAN, company or VPN resolver can answer are not
 //! redirected at all: see [`scope`].
@@ -39,17 +59,25 @@ use fastdpi_packet::{Packet, UdpPacketBuilder};
 use fastdpi_proto::dns::DnsQuestion;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Outstanding queries are few (one per lookup in flight); the cap only
 /// guards against a flood of queries that never get answered.
 const MAX_PENDING: usize = 8192;
-/// Redirected IPv6 queries in a row that may go unanswered before the IPv6
-/// upstream is given up on for [`V6_PAUSE`].
-const V6_STRIKES: u32 = 3;
-const V6_PAUSE: Duration = Duration::from_secs(600);
+/// Redirected queries in a row that may be lost, with no answer from the
+/// upstream since they left, before its redirect pauses for [`PAUSE`].
+pub const STRIKES: u32 = 3;
+/// How long the redirect to an upstream that stopped answering pauses.
+pub const PAUSE: Duration = Duration::from_secs(600);
+/// How often a paused upstream is sent a test query.
+pub const PROBE_EVERY: Duration = Duration::from_secs(60);
+/// The name a test query asks for (its A record): a stable name every
+/// resolver can answer.
+pub const PROBE_NAME: &str = "example.com";
 /// The largest UDP payload a redirected query asks for: answers of up to
 /// 1232 bytes fit an IPv6 minimum-MTU packet (1280 bytes with the headers),
 /// so they are never fragmented (DNS Flag Day 2020).
@@ -81,9 +109,43 @@ pub enum Query {
     Redirected(Packet),
     /// Left to the server it was sent to by the redirect's scope.
     Skipped(Skip),
-    /// Not for the redirect: no usable upstream for its address family, or
-    /// not a query.
+    /// Not for the redirect: no usable upstream for its address family
+    /// (none, unreachable, or paused because it stopped answering), or not
+    /// a query.
     Untouched,
+}
+
+/// Index of the address family of `addr` in [`DnsRedirector::health`].
+fn family(addr: &SocketAddr) -> usize {
+    usize::from(addr.is_ipv6())
+}
+
+/// Whether an upstream answers (see the module docs).
+#[derive(Debug, Default)]
+struct Health {
+    /// Queries lost in a row: expired unanswered, with nothing heard from
+    /// the upstream since they left.
+    lost: u32,
+    /// The upstream's last answer (any rcode).
+    answered: Option<Instant>,
+    /// No redirection before this.
+    paused_until: Option<Instant>,
+    /// When it was last sent a test query.
+    probed: Option<Instant>,
+    /// Pauses so far.
+    pauses: u64,
+}
+
+impl Health {
+    fn paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|until| now < until)
+    }
+
+    fn pause(&mut self, now: Instant) {
+        self.lost = 0;
+        self.paused_until = Some(now + PAUSE);
+        self.pauses += 1;
+    }
 }
 
 /// Redirect table.
@@ -94,10 +156,8 @@ pub struct DnsRedirector {
     /// This machine has a route to `upstream_v6` (see [`route_exists`]).
     /// False until someone says otherwise.
     v6_route: AtomicBool,
-    /// Redirected IPv6 queries that expired unanswered since the last answer.
-    v6_unanswered: AtomicU32,
-    /// No IPv6 redirection before this, after [`V6_STRIKES`] lost queries.
-    v6_paused_until: Mutex<Option<Instant>>,
+    /// Of `upstream` and `upstream_v6`, by [`family`].
+    health: [Mutex<Health>; 2],
     pending: Mutex<Pending>,
     scope: Scope,
 }
@@ -117,6 +177,53 @@ pub fn route_exists(upstream: SocketAddr) -> bool {
     let any: SocketAddr = if upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().expect("literal");
     let Ok(socket) = UdpSocket::bind(any).and_then(|s| s.connect(upstream).map(|()| s)) else { return false };
     socket.local_addr().is_ok_and(|local| usable_source(local.ip()))
+}
+
+/// Sends a DNS query for [`PROBE_NAME`] to `upstream` from an ordinary UDP
+/// socket (no rights needed, and not to port 53, so the engine does not
+/// divert it) and waits up to `timeout` for the answer, sending the query
+/// again halfway. Returns the answer's rcode: any answer shows the upstream
+/// can be reached and answers, "no such name" too.
+pub fn probe(upstream: SocketAddr, timeout: Duration) -> io::Result<u8> {
+    let any: SocketAddr = if upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }.parse().expect("literal");
+    let socket = UdpSocket::bind(any)?;
+    socket.connect(upstream)?;
+    let id = RandomState::new().hash_one(Instant::now()) as u16;
+    let query = fastdpi_proto::dns::build_query(id, PROBE_NAME, fastdpi_proto::dns::TYPE_A);
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let mut resend = Some(start + timeout / 2);
+    socket.send(&query)?;
+    let mut buf = [0u8; 2048];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
+        }
+        if resend.is_some_and(|at| now >= at) {
+            socket.send(&query)?;
+            resend = None;
+        }
+        let wait = resend.unwrap_or(deadline).saturating_duration_since(now);
+        socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                if let Some((got, true, rcode)) = fastdpi_proto::dns::parse_header(&buf[..n])
+                    && got == id
+                {
+                    return Ok(rcode);
+                }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            // An ICMP "port unreachable", for one.
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// "IPv4" or "IPv6", for a [`family`].
+fn ip_version(family: usize) -> &'static str {
+    if family == 0 { "IPv4" } else { "IPv6" }
 }
 
 /// A source address that can talk to the Internet.
@@ -139,8 +246,7 @@ impl DnsRedirector {
             upstream_v6,
             ttl,
             v6_route: AtomicBool::new(false),
-            v6_unanswered: AtomicU32::new(0),
-            v6_paused_until: Mutex::new(None),
+            health: Default::default(),
             pending: Mutex::new(HashMap::new()),
             scope: Scope::default(),
         }
@@ -163,18 +269,141 @@ impl DnsRedirector {
         self.v6_route.swap(route, Ordering::Relaxed) != route
     }
 
+    /// Whether IPv4 queries are redirected at `now`.
+    pub fn v4_active(&self, now: Instant) -> bool {
+        self.active(0, now)
+    }
+
     /// Whether IPv6 queries are redirected at `now`.
     pub fn v6_active(&self, now: Instant) -> bool {
-        self.upstream_v6.is_some()
-            && self.v6_route.load(Ordering::Relaxed)
-            && self.v6_paused_until.lock().is_none_or(|until| now >= until)
+        self.active(1, now)
+    }
+
+    /// The upstream of a [`family`], if there is a usable one.
+    fn upstream_of(&self, family: usize) -> Option<SocketAddr> {
+        match family {
+            0 => Some(self.upstream).filter(SocketAddr::is_ipv4),
+            _ => self.upstream_v6.filter(SocketAddr::is_ipv6),
+        }
+    }
+
+    /// The upstream of `family` exists, can be reached (IPv6: has a route)
+    /// and is not paused.
+    fn reachable(&self, family: usize) -> Option<SocketAddr> {
+        self.upstream_of(family).filter(|_| family == 0 || self.v6_route.load(Ordering::Relaxed))
+    }
+
+    fn active(&self, family: usize, now: Instant) -> bool {
+        self.reachable(family).is_some() && !self.health[family].lock().paused(now)
     }
 
     fn upstream_for(&self, packet: &Packet, now: Instant) -> Option<SocketAddr> {
-        match packet.dst() {
-            SocketAddr::V4(_) => Some(self.upstream).filter(SocketAddr::is_ipv4),
-            SocketAddr::V6(_) => self.upstream_v6.filter(|u| u.is_ipv6() && self.v6_active(now)),
+        let family = family(&packet.dst());
+        self.upstream_of(family).filter(|_| self.active(family, now))
+    }
+
+    /// The upstream of `family` answered at `now`: it is there.
+    fn alive(&self, family: usize, now: Instant) {
+        let mut health = self.health[family].lock();
+        health.lost = 0;
+        health.answered = Some(health.answered.map_or(now, |at| at.max(now)));
+        if health.paused_until.take().is_some_and(|until| now < until) {
+            tracing::info!(
+                upstream = ?self.upstream_of(family),
+                "the DNS upstream answers again: {} queries are redirected to it again",
+                ip_version(family)
+            );
         }
+    }
+
+    /// `lost` redirected queries to the upstream of `family` expired
+    /// unanswered at `now`, with nothing heard from it since they left.
+    fn lose(&self, family: usize, lost: u32, now: Instant) {
+        if lost == 0 {
+            return;
+        }
+        let mut health = self.health[family].lock();
+        if health.paused(now) {
+            return;
+        }
+        health.lost = health.lost.saturating_add(lost);
+        if health.lost >= STRIKES {
+            let lost = health.lost;
+            health.pause(now);
+            tracing::warn!(
+                upstream = ?self.upstream_of(family),
+                "{lost} DNS queries in a row got no answer from the DNS upstream: {} queries go to the system's \
+                 resolver until it answers a test query (UDP to it may be blocked on this network: a hotel, \
+                 captive-portal or company network, or a filtering ISP)",
+                ip_version(family)
+            );
+        }
+    }
+
+    /// Upstreams to send a test query to at `now` ([`probe`]), to report
+    /// the outcome with [`Self::probed`]: each upstream once, when it
+    /// comes into use (IPv6: once it has a route), then every
+    /// [`PROBE_EVERY`] while it is paused. A returned upstream is not
+    /// returned again before then.
+    pub fn probes_due(&self, now: Instant) -> Vec<SocketAddr> {
+        (0..2)
+            .filter_map(|family| {
+                let upstream = self.reachable(family)?;
+                let mut health = self.health[family].lock();
+                let due = health
+                    .probed
+                    .is_none_or(|at| health.paused(now) && now.saturating_duration_since(at) >= PROBE_EVERY);
+                due.then(|| {
+                    health.probed = Some(now);
+                    upstream
+                })
+            })
+            .collect()
+    }
+
+    /// The outcome of a test query to `upstream` ([`Self::probes_due`]):
+    /// an answer ends a pause; no answer starts one, or makes it last
+    /// [`PAUSE`] from `now`, unless the upstream answered something else
+    /// since the test query left (then the test query was what got lost).
+    pub fn probed(&self, upstream: SocketAddr, answered: bool, now: Instant) {
+        let family = family(&upstream);
+        if self.upstream_of(family) != Some(upstream) {
+            return;
+        }
+        if answered {
+            self.alive(family, now);
+            return;
+        }
+        let mut health = self.health[family].lock();
+        if health.answered.is_some_and(|at| health.probed.is_some_and(|probed| at >= probed)) {
+            return;
+        }
+        if health.paused(now) {
+            health.paused_until = Some(now + PAUSE);
+            tracing::debug!(%upstream, "the paused DNS upstream still does not answer");
+            return;
+        }
+        health.pause(now);
+        tracing::warn!(
+            %upstream,
+            "the DNS upstream did not answer a test query: {} queries go to the system's resolver until it \
+             does (UDP to it may be blocked on this network: a hotel, captive-portal or company network, or a \
+             filtering ISP)",
+            ip_version(family)
+        );
+    }
+
+    /// Upstreams whose redirect is paused at `now` because they stopped
+    /// answering.
+    pub fn paused_upstreams(&self, now: Instant) -> Vec<SocketAddr> {
+        (0..2)
+            .filter_map(|family| self.upstream_of(family).filter(|_| self.health[family].lock().paused(now)))
+            .collect()
+    }
+
+    /// How many times a redirect paused, both upstreams together.
+    pub fn pauses(&self) -> u64 {
+        self.health.iter().map(|health| health.lock().pauses).sum()
     }
 
     /// An outbound query for `question`, sent through interface `if_idx`:
@@ -236,6 +465,10 @@ impl DnsRedirector {
             return None;
         }
         let (id, is_response, _) = fastdpi_proto::dns::parse_header(packet.payload())?;
+        if is_response {
+            // Whatever it says and whatever it answers: the upstream is there.
+            self.alive(family(&packet.src()), now);
+        }
         let sent = {
             let mut pending = self.pending.lock();
             let key = (packet.dst(), id);
@@ -252,9 +485,6 @@ impl DnsRedirector {
             }
             pending.remove(&key)?
         };
-        if sent.server.is_ipv6() {
-            self.v6_unanswered.store(0, Ordering::Relaxed);
-        }
         if packet.info().is_fragment {
             // The first fragment of an answer too large for one packet (see
             // the module docs): send the client to TCP instead.
@@ -275,28 +505,23 @@ impl DnsRedirector {
         packet.info().is_udp() && (packet.src() == self.upstream || Some(packet.src()) == self.upstream_v6)
     }
 
-    /// Forgets queries older than the TTL. When IPv6 queries keep going
-    /// unanswered, IPv6 redirection pauses for a while.
+    /// Forgets queries older than the TTL. When queries to an upstream keep
+    /// going unanswered, its redirect pauses (see the module docs).
     pub fn expire(&self, now: Instant) {
         self.scope.expire(now);
-        let mut lost_v6 = 0;
+        let answered = [0, 1].map(|family| self.health[family].lock().answered);
+        let mut lost = [0u32; 2];
         self.pending.lock().retain(|_, sent| {
             let keep = now.saturating_duration_since(sent.at) <= self.ttl;
-            lost_v6 += u32::from(!keep && sent.server.is_ipv6());
+            if !keep {
+                // Lost only when the upstream has said nothing since it left.
+                let family = family(&sent.server);
+                lost[family] += u32::from(answered[family].is_none_or(|at| at < sent.at));
+            }
             keep
         });
-        if lost_v6 == 0 {
-            return;
-        }
-        let lost = self.v6_unanswered.fetch_add(lost_v6, Ordering::Relaxed) + lost_v6;
-        if lost >= V6_STRIKES {
-            self.v6_unanswered.store(0, Ordering::Relaxed);
-            *self.v6_paused_until.lock() = Some(now + V6_PAUSE);
-            tracing::warn!(
-                upstream = ?self.upstream_v6,
-                "{lost} IPv6 DNS queries in a row got no answer: IPv6 queries go to the system's server for {} minutes",
-                V6_PAUSE.as_secs() / 60
-            );
+        for (family, lost) in lost.into_iter().enumerate() {
+            self.lose(family, lost, now);
         }
     }
 
@@ -385,8 +610,9 @@ mod tests {
         dns.expire(t + ttl);
         assert!(!dns.v6_active(t + ttl));
         assert!(dns.redirect_query(&query("[2001:db8::2]:7000", "[fe80::1]:53", 1), t + ttl).is_none());
-        assert!(dns.v6_active(t + ttl + V6_PAUSE), "tried again later");
-        // Lost IPv4 queries do not count.
+        assert!(dns.v4_active(t + ttl), "IPv4 goes on");
+        assert!(dns.v6_active(t + ttl + PAUSE), "tried again later");
+        // Lost IPv4 queries do not count for IPv6.
         let dns = redirector();
         dns.set_v6_route(true);
         for port in 0..5 {
@@ -394,6 +620,231 @@ mod tests {
         }
         dns.expire(now + ttl);
         assert!(dns.v6_active(now + ttl));
+    }
+
+    /// A network that lets UDP/53 out only to its own resolver (a hotel or
+    /// captive-portal Wi-Fi, a company firewall): every redirected query is
+    /// lost. After three in a row, queries pass to the server the system
+    /// asked, until the upstream answers again.
+    #[test]
+    fn lost_ipv4_queries_pause_ipv4_redirection() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(11);
+        assert!(dns.v4_active(now));
+        for port in 0..2 {
+            dns.redirect_query(&query(&format!("10.0.0.2:{}", 6000 + port), "192.168.1.1:53", 9), now).unwrap();
+        }
+        dns.expire(now + ttl);
+        assert!(dns.v4_active(now + ttl), "two lost: not yet");
+        dns.redirect_query(&query("10.0.0.2:6002", "192.168.1.1:53", 9), now + ttl).unwrap();
+        let t = now + 2 * ttl;
+        dns.expire(t);
+        assert!(!dns.v4_active(t));
+        assert_eq!(dns.paused_upstreams(t), ["77.88.8.8:1253".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(dns.pauses(), 1);
+        // Queries pass untouched, to the server the system asked.
+        let ask = |packet: &Packet, at: Instant| {
+            let question = fastdpi_proto::dns::parse_query(packet.payload()).unwrap();
+            dns.query(packet, &question, 2, at)
+        };
+        let public = edns_query("10.0.0.2:5000", "192.168.1.1:53", 1, "discord.com", None);
+        assert!(matches!(ask(&public, t), Query::Untouched));
+        assert!(dns.redirect_query(&public, t).is_none());
+        assert_eq!(dns.pending(), 0);
+        // IPv6 goes on.
+        assert!(dns.v6_active(t));
+        assert!(dns.redirect_query(&query("[2001:db8::2]:5000", "[fe80::1]:53", 1), t).is_some());
+        // Queries already lost while paused do not pause it again.
+        dns.expire(t + ttl);
+        assert_eq!(dns.pauses(), 1);
+        // Without a probe, the upstream is tried again after the pause.
+        assert!(dns.v4_active(t + PAUSE));
+        assert!(matches!(ask(&public, t + PAUSE), Query::Redirected(p) if p.dst() == dns.upstream));
+        assert!(dns.paused_upstreams(t + PAUSE).is_empty());
+    }
+
+    /// Answers of any kind show the upstream is there: a burst of queries
+    /// for names that do not exist (NXDOMAIN), a few of them lost, or one
+    /// slow answer never pause the redirect.
+    #[test]
+    fn answers_of_any_kind_keep_the_upstream_in_use() {
+        let dns = redirector();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(11);
+        let client = |i: u16| format!("10.0.0.2:{}", 6000 + i);
+        let nxdomain = |i: u16| {
+            let mut answer = fastdpi_proto::dns::build_query(i, "a.example", 1);
+            answer[2] |= 0x80;
+            answer[3] |= 3;
+            UdpPacketBuilder::new("77.88.8.8:1253".parse().unwrap(), client(i).parse().unwrap()).payload(answer).build()
+        };
+        for i in 0..20 {
+            dns.redirect_query(&query(&client(i), "192.168.1.1:53", i), now).unwrap();
+        }
+        // All but three answered, as "no such name".
+        for i in 3..20 {
+            assert!(dns.restore_reply(&nxdomain(i), now + Duration::from_millis(40)).is_some());
+        }
+        dns.expire(now + ttl);
+        assert_eq!(dns.pending(), 0);
+        assert!(dns.v4_active(now + ttl), "answered after the lost ones left");
+
+        // One slow answer: its query is lost, then the answer comes.
+        let t = now + 2 * ttl;
+        dns.redirect_query(&query(&client(1), "192.168.1.1:53", 1), t).unwrap();
+        dns.redirect_query(&query(&client(2), "192.168.1.1:53", 2), t + ttl).unwrap();
+        dns.expire(t + ttl);
+        // Too late to be given back, but the upstream is there.
+        let late = t + 2 * ttl + Duration::from_secs(1);
+        assert!(dns.restore_reply(&nxdomain(2), late).is_none());
+        // Two more lost: the slow answer started the count again.
+        let t = late + Duration::from_secs(1);
+        for i in 3..5 {
+            dns.redirect_query(&query(&client(i), "192.168.1.1:53", i), t).unwrap();
+        }
+        dns.expire(t + ttl);
+        assert!(dns.v4_active(t + ttl));
+        assert_eq!(dns.pauses(), 0);
+        // A third one in a row does.
+        dns.redirect_query(&query(&client(5), "192.168.1.1:53", 5), t + ttl).unwrap();
+        dns.expire(t + 2 * ttl);
+        assert!(!dns.v4_active(t + 2 * ttl));
+    }
+
+    /// While paused, an answer from the upstream (a late one, or the reply
+    /// to a test query) or a test query it answers resumes the redirect;
+    /// one it does not answer keeps it paused.
+    #[test]
+    fn an_answer_or_a_probe_resumes_a_paused_upstream() {
+        let dns = redirector();
+        let upstream: SocketAddr = "77.88.8.8:1253".parse().unwrap();
+        let upstream_v6: SocketAddr = "[2a02:6b8::feed:ff]:1253".parse().unwrap();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(11);
+        // Three queries sent a second after `at`, lost: returns when the
+        // redirect is paused.
+        let lose_three = |at: Instant| {
+            let at = at + Duration::from_secs(1);
+            for i in 0..3 {
+                dns.redirect_query(&query(&format!("10.0.0.2:{}", 6000 + i), "192.168.1.1:53", i), at).unwrap();
+            }
+            dns.expire(at + ttl);
+            assert!(!dns.v4_active(at + ttl));
+            at + ttl
+        };
+        // Each upstream in use is probed once (IPv6 only with a route)...
+        assert_eq!(dns.probes_due(now), [upstream]);
+        assert!(dns.probes_due(now).is_empty());
+        dns.set_v6_route(true);
+        assert_eq!(dns.probes_due(now), [upstream_v6]);
+        dns.probed(upstream, true, now);
+        dns.probed(upstream_v6, true, now);
+        assert!(dns.v4_active(now) && dns.v6_active(now));
+        // ... then again every minute while paused only.
+        assert!(dns.probes_due(now + 2 * PROBE_EVERY).is_empty());
+        let t = lose_three(now);
+        assert!(dns.probes_due(t).is_empty(), "probed less than a minute ago");
+        let t = t + PROBE_EVERY;
+        assert_eq!(dns.probes_due(t), [upstream]);
+        assert!(dns.probes_due(t).is_empty());
+        // No answer: the pause lasts.
+        dns.probed(upstream, false, t);
+        assert!(!dns.v4_active(t + PAUSE - Duration::from_secs(1)), "paused for ten minutes from the probe");
+        assert_eq!(dns.pauses(), 1);
+        // An answer: queries are redirected again.
+        let t = t + PROBE_EVERY;
+        assert_eq!(dns.probes_due(t), [upstream]);
+        dns.probed(upstream, true, t);
+        assert!(dns.v4_active(t));
+        assert!(dns.redirect_query(&query("10.0.0.2:7000", "192.168.1.1:53", 1), t).is_some());
+
+        // Any answer from the upstream resumes it as well, even one no
+        // query waits for.
+        let t = lose_three(t);
+        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:9000", 77), t).is_none());
+        assert!(dns.v4_active(t));
+        assert_eq!(dns.pauses(), 2);
+        // Not a packet from another server, nor a query.
+        let t = lose_three(t);
+        assert!(dns.restore_reply(&reply("9.9.9.9:53", "10.0.0.2:9000", 77), t).is_none());
+        let not_an_answer = UdpPacketBuilder::new(upstream, "10.0.0.2:9000".parse().unwrap())
+            .payload(fastdpi_proto::dns::build_query(77, "a.example", 1))
+            .build();
+        assert!(dns.restore_reply(&not_an_answer, t).is_none());
+        assert!(!dns.v4_active(t));
+        // Probes for an address that is not an upstream are ignored.
+        dns.probed("1.1.1.1:53".parse().unwrap(), true, t);
+        assert!(!dns.v4_active(t));
+    }
+
+    /// The first test query goes unanswered: the redirect pauses at once,
+    /// before any lookup waits on it. Unless the upstream answered
+    /// something after the test query left: then the probe was lost.
+    #[test]
+    fn an_unanswered_first_probe_pauses_the_redirect() {
+        let dns = redirector();
+        let upstream: SocketAddr = "77.88.8.8:1253".parse().unwrap();
+        let now = Instant::now();
+        assert_eq!(dns.probes_due(now), [upstream]);
+        dns.probed(upstream, false, now + Duration::from_secs(2));
+        assert!(!dns.v4_active(now + Duration::from_secs(2)));
+        assert_eq!(dns.paused_upstreams(now + Duration::from_secs(2)), [upstream]);
+        assert_eq!(dns.pauses(), 1);
+
+        let dns = redirector();
+        assert_eq!(dns.probes_due(now), [upstream]);
+        dns.redirect_query(&query("10.0.0.2:5000", "192.168.1.1:53", 1), now).unwrap();
+        let answered = now + Duration::from_millis(30);
+        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:5000", 1), answered).is_some());
+        dns.probed(upstream, false, now + Duration::from_secs(2));
+        assert!(dns.v4_active(now + Duration::from_secs(2)));
+        assert_eq!(dns.pauses(), 0);
+    }
+
+    /// A stand-in upstream on the loopback: answers every second query it
+    /// gets (the first copy of each is "lost") with `rcode`, after a reply
+    /// with another id; or never. Returns how many copies it got.
+    fn fake_upstream(rcode: Option<u8>) -> (SocketAddr, std::thread::JoinHandle<usize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut got = 0;
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                got += 1;
+                if got % 2 == 1 {
+                    continue;
+                }
+                let Some(rcode) = rcode else { break };
+                let mut answer = buf[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[3] = (answer[3] & 0xF0) | rcode;
+                let mut stray = answer.clone();
+                stray[1] ^= 0xFF;
+                socket.send_to(&stray, from).unwrap();
+                socket.send_to(&answer, from).unwrap();
+                break;
+            }
+            got
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn a_probe_is_a_real_query() {
+        // "No such name" is an answer; the query is sent again halfway.
+        let (addr, server) = fake_upstream(Some(3));
+        assert_eq!(probe(addr, Duration::from_secs(1)).unwrap(), 3);
+        assert_eq!(server.join().unwrap(), 2);
+        // Silence: an error once the time is up.
+        let (addr, server) = fake_upstream(None);
+        let start = Instant::now();
+        assert!(probe(addr, Duration::from_millis(300)).is_err());
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert_eq!(server.join().unwrap(), 2, "sent twice");
     }
 
     #[test]

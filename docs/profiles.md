@@ -470,11 +470,32 @@ IPv6 queries go to `upstream-v6` only while it is reachable. When the
 engine starts or the `[dns]` settings change, and every 30 seconds after,
 the engine checks that this machine has a route to it from a global IPv6
 address (a link-local or unique-local one does not count); the check sends
-nothing. After three redirected IPv6 queries in a row get no answer within
-10 seconds, IPv6 queries go to the system's server for ten minutes.
-Whenever IPv6 redirection is off, IPv6 queries pass untouched to the
-server the system asked, so a machine without IPv6 Internet access does
+nothing. Whenever IPv6 redirection is off, IPv6 queries pass untouched to
+the server the system asked, so a machine without IPv6 Internet access does
 not wait for lost answers.
+
+**An upstream that does not answer.** A network may let UDP out only to
+port 53, or only to its own resolver: a hotel or captive-portal Wi-Fi (the
+portal's own page could not load), a company firewall, an ISP that filters
+the upstream's port. Redirected, every lookup would fail. So the engine
+pauses the redirect to an upstream (IPv4 and IPv6 each on their own), and
+its queries pass untouched to the server the system asked, when
+
+- the test query it sends the upstream when the engine starts or the
+  `[dns]` settings change (an `A` query for `example.com`, sent again after
+  a second and a half) gets no answer within three seconds;
+- or three redirected queries in a row get no answer within 10 seconds,
+  with nothing at all heard from the upstream since they left.
+
+Any answer counts, a "no such name" too: a burst of lookups for names
+that do not exist, a few queries lost among answered ones or one slow
+answer do not pause it. While paused, the engine sends a test query every
+minute; the first answer (or any answer from the upstream) resumes the
+redirect, and without one the pause lasts until ten minutes after the last
+test query. Each pause is logged once as a warning, and `fastdpi status`
+shows it (`dns: upstream … not answering`; `dns_paused` and `dns_pauses`
+in `--json`). `fastdpi on` and `fastdpi doctor` send a test query of their
+own (no administrator rights needed) and warn when it goes unanswered.
 
 ## `[auto]`
 

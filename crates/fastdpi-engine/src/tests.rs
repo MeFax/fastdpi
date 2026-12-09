@@ -409,6 +409,46 @@ fn dns_queries_are_redirected_and_replies_restored() {
     assert_eq!(pipeline.counters.snapshot().dns_redirected, 1);
 }
 
+/// The `universal` case on a network that lets UDP out only to port 53 (a
+/// hotel or captive-portal Wi-Fi): every redirected query is lost. After
+/// three, queries go to the server the system asked, and the status says so,
+/// until the upstream answers again.
+#[test]
+fn an_upstream_that_does_not_answer_is_given_up_on() {
+    let mut p = profile();
+    p.dns.only_targets = false;
+    let pipeline = pipeline_with(p, None);
+    let dns = pipeline.dns.load_full().unwrap();
+    let now = Instant::now();
+    let status = |at: Instant| {
+        let mut stats = pipeline.counters.snapshot();
+        crate::runtime::dns_stats(&mut stats, Some(&dns), at);
+        stats
+    };
+    for id in 1..=3 {
+        let redirected = sent(run(&pipeline, &dns_query("portal.example.net", id), now));
+        assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    }
+    assert!(status(now).dns_paused.is_empty());
+    let later = now + Duration::from_secs(11);
+    dns.expire(later);
+    // Lookups work again, through the system's resolver.
+    let query = dns_query("portal.example.net", 4);
+    assert!(matches!(run(&pipeline, &query, later), Action::Reinject));
+    let stats = status(later);
+    assert_eq!(stats.dns_redirected, 3);
+    assert_eq!(stats.dns_paused, [addr("77.88.8.8:1253")]);
+    assert_eq!(stats.dns_pauses, 1);
+    // The upstream answers a test query: queries are redirected again.
+    dns.probed(addr("77.88.8.8:1253"), true, later);
+    assert_eq!(sent(run(&pipeline, &query, later))[0].dst(), addr("77.88.8.8:1253"));
+    let stats = status(later);
+    assert!(stats.dns_paused.is_empty());
+    assert_eq!(stats.dns_pauses, 1);
+    let json = serde_json::to_value(&stats).unwrap();
+    assert_eq!((json["dns_paused"].as_array().map(Vec::len), json["dns_pauses"].as_u64()), (Some(0), Some(1)));
+}
+
 #[test]
 fn dns_redirector_rules() {
     let dns = DnsRedirector::new(addr("77.88.8.8:1253"), None, Duration::from_secs(10));

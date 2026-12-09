@@ -428,6 +428,48 @@ mod seeds {
                     &aaaa,
                 ),
             ),
+            // UDP to the IPv4 upstream blocked (a hotel Wi-Fi): three lost
+            // queries pause IPv4 redirection; a late answer resumes it.
+            seed(
+                "v4_lost_queries",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 0, 0, 1, 0),
+                        dns_op(q, 1, 1, 2, 0),
+                        dns_op(q, 0, 1, 3, 0),
+                        dns_op(q, 2, 0, 4, 0),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 10_500),
+                        dns_op(q, 0, 0, 5, 0),
+                        dns_op(q, 2, 0, 6, 0),
+                        dns_op(r, 1, 0, 2, 0),
+                        dns_op(q, 1, 0, 7, 0),
+                    ],
+                    &a,
+                ),
+            ),
+            // Test queries: the first one unanswered pauses IPv4, one a
+            // minute later still unanswered keeps it paused, the next one
+            // answered resumes it.
+            seed(
+                "probes",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 2),
+                        dns_op(q, 0, 0, 1, 0),
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 2 | 4 | 1),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 60_000),
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 2),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 60_000),
+                        dns_op(DnsOp::ROUTE, 0, 0, 0, 2 | 1),
+                        dns_op(q, 1, 1, 2, 0),
+                    ],
+                    &a,
+                ),
+            ),
             seed(
                 "response_as_query",
                 dns_input(false, false, &[dns_op(q | 0x10, 0, 0, 1, 0)], &{

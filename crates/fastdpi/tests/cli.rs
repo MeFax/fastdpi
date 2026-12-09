@@ -608,6 +608,7 @@ fn doctor_runs() {
         "default profile",
         // The default profile, universal, redirects DNS.
         "dns resolvers",
+        "dns upstream",
         "engine",
         "conflicts",
     ] {
@@ -617,7 +618,7 @@ fn doctor_runs() {
     let findings = home.run(&["doctor", "--json"]).json();
     // Elevated, doctor also reports on the data directory's security.
     let elevated = fastdpi_sys::admin::is_elevated();
-    assert_eq!(findings.as_array().unwrap().len(), 11 + usize::from(elevated), "{findings:#}");
+    assert_eq!(findings.as_array().unwrap().len(), 12 + usize::from(elevated), "{findings:#}");
     assert_eq!(findings.as_array().unwrap().iter().any(|f| f["check"] == "data security"), elevated, "{findings:#}");
     // The test binary is built into the user's own target folder.
     let location = findings.as_array().unwrap().iter().find(|f| f["check"] == "install location").unwrap();

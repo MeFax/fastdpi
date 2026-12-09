@@ -81,6 +81,16 @@ other kinds of fakes and cuts and remembers what worked. DNS goes to
 OpenDNS on port 5353, around ISPs that hijack DNS. A blocked site may need a
 reload or two the first time.
 
+Every DNS query goes to that one resolver, so a network that lets UDP out
+only to its own resolver (a hotel or captive-portal Wi-Fi, a company
+firewall, an ISP that filters port 5353) would lose every lookup. The
+engine sends the resolver a test query when it starts and pauses the
+redirect when it gets no answer, or when three queries in a row go
+unanswered: queries then go to the system's resolver, and the redirect
+resumes once a test query (one a minute) is answered. `fastdpi on` and
+`fastdpi doctor` warn when the resolver does not answer, and `fastdpi
+status` shows a paused redirect. See [`[dns]`](docs/profiles.md#dns).
+
 ### Turkey
 
 The built-in `turkey` profile was tuned on a Türk Telekom line, where DNS

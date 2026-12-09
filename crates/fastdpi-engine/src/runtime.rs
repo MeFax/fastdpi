@@ -4,7 +4,7 @@ use crate::dns::{DnsRedirector, Scope, route_exists};
 use crate::guard::{Guard, GuardAction, SystemProcesses};
 use crate::pipeline::{Action, Held, Out, Pipeline};
 use crate::plugins::Plugins;
-use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind};
+use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind, Stats};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender};
 use fastdpi_config::{DnsMode, Paths, Profile};
@@ -23,6 +23,8 @@ const DNS_ENTRY_TTL: Duration = Duration::from_secs(10);
 /// How often the route to the IPv6 DNS upstream is checked again (the
 /// machine may have joined or left a network with IPv6).
 const DNS_ROUTE_EVERY: Duration = Duration::from_secs(30);
+/// How long a test query to a DNS upstream waits for its answer.
+const DNS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 const GUARD_EVERY: Duration = Duration::from_secs(2);
 const DRIVER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -128,6 +130,33 @@ fn check_v6_route(dns: &DnsRedirector) {
         } else {
             tracing::debug!(%upstream, "no route to the IPv6 DNS upstream: IPv6 queries pass untouched");
         }
+    }
+}
+
+/// Sends the test queries `dns` wants now (see
+/// [`DnsRedirector::probes_due`]), each from a thread of its own, and
+/// reports their outcome.
+fn probe_dns(dns: &Arc<DnsRedirector>, now: Instant) {
+    for upstream in dns.probes_due(now) {
+        let redirector = dns.clone();
+        let probe = move || {
+            let answered = crate::dns::probe(upstream, DNS_PROBE_TIMEOUT);
+            if let Err(e) = &answered {
+                tracing::debug!(%upstream, "DNS test query: {e}");
+            }
+            redirector.probed(upstream, answered.is_ok(), Instant::now());
+        };
+        if let Err(e) = std::thread::Builder::new().name("fastdpi-dns-probe".into()).spawn(probe) {
+            tracing::warn!("cannot start a DNS test query: {e}");
+        }
+    }
+}
+
+/// The DNS redirect's health, into `stats`.
+pub(crate) fn dns_stats(stats: &mut Stats, dns: Option<&DnsRedirector>, now: Instant) {
+    if let Some(dns) = dns {
+        stats.dns_paused = dns.paused_upstreams(now);
+        stats.dns_pauses = dns.pauses();
     }
 }
 
@@ -459,6 +488,7 @@ impl Inner {
         stats.learning_held = policy.learning_held;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
+        dns_stats(&mut stats, self.pipeline.dns.load().as_deref(), Instant::now());
         let plugins = self.pipeline.plugins.load_full().map(|p| p.names().to_vec());
         EngineStatus {
             state: self.state(),
@@ -684,6 +714,7 @@ impl Inner {
                 pipeline.report_decay(pipeline.policy.take_decay_events());
                 if let Some(dns) = pipeline.dns.load().as_ref() {
                     dns.expire(now);
+                    probe_dns(dns, now);
                 }
                 pipeline.owners.expire(now);
                 pipeline.expire_done(now);

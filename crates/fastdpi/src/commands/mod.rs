@@ -235,6 +235,20 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
         ]
         .join(&dot),
     ));
+    if !s.dns_paused.is_empty() || s.dns_pauses > 0 {
+        // An upstream that stopped answering (UDP to it blocked on this
+        // network): its queries go to the system's resolver meanwhile.
+        let state = if s.dns_paused.is_empty() {
+            "upstream answering".to_string()
+        } else {
+            let paused: Vec<String> = s.dns_paused.iter().map(ToString::to_string).collect();
+            p.tone(
+                Tone::Warn,
+                format!("upstream {} not answering: its queries go to the system's resolver", paused.join(", ")),
+            )
+        };
+        rows.push(("dns", [state, warn("paused", s.dns_pauses)].join(&dot)));
+    }
     if s.reassembled > 0 || s.hold_timeouts > 0 {
         // First flights split over several packets, and those whose rest
         // never came (sent on unchanged).
@@ -316,6 +330,7 @@ mod tests {
         assert!(quiet.contains("injected 0"));
         assert!(quiet.contains("dns redirected 0 · dns skipped 0"), "{quiet}");
         assert!(!quiet.contains("reassembly") && !quiet.contains("passive") && !quiet.contains("errors"));
+        assert!(!quiet.contains("dns:") && !quiet.contains("upstream"), "{quiet}");
 
         let s = &mut status.stats;
         (s.fakes_reached, s.stalls, s.reassembled, s.hold_timeouts, s.passive_dropped) = (3, 4, 5, 6, 7);
@@ -332,13 +347,32 @@ mod tests {
         let portal = text(&status);
         assert!(portal.contains("outages 1") && portal.contains("learning held"), "{portal}");
 
+        // A DNS upstream that stopped answering, and one that answers again.
+        status.stats.dns_paused = vec!["208.67.222.222:5353".parse().unwrap()];
+        status.stats.dns_pauses = 1;
+        let blocked = text(&status);
+        assert!(
+            blocked.contains(
+                "dns: upstream 208.67.222.222:5353 not answering: its queries go to the system's resolver · paused 1"
+            ),
+            "{blocked}"
+        );
+        status.stats.dns_paused.clear();
+        let back = text(&status);
+        assert!(back.contains("dns: upstream answering · paused 1"), "{back}");
+
         // `status --json` prints the status as it is: every counter, by name.
         status.stats.dns_skipped = 10;
         assert!(text(&status).contains("dns skipped 10"));
         let json = serde_json::to_value(&status).unwrap();
-        for (key, value) in
-            [("fakes_reached", 3), ("stalls", 4), ("hold_timeouts", 6), ("deescalations", 0), ("dns_skipped", 10)]
-        {
+        for (key, value) in [
+            ("fakes_reached", 3),
+            ("stalls", 4),
+            ("hold_timeouts", 6),
+            ("deescalations", 0),
+            ("dns_skipped", 10),
+            ("dns_pauses", 1),
+        ] {
             assert_eq!(json["stats"][key], value, "{key}: {json}");
         }
     }
