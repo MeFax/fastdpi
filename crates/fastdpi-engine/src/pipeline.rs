@@ -23,6 +23,7 @@ use fastdpi_proto::quic::QuicInitialInfo;
 use fastdpi_proto::{L7, Protocol};
 use fastdpi_windivert::Address;
 use std::borrow::Cow;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -171,6 +172,9 @@ pub(crate) struct Pipeline {
     pub events: EventBus,
     pub flights: Flights,
     pub initials: Initials,
+    /// Tests: makes deciding on a first flight panic.
+    #[cfg(test)]
+    pub fail_judge: AtomicBool,
 }
 
 impl Pipeline {
@@ -193,6 +197,8 @@ impl Pipeline {
             events: EventBus::default(),
             flights: Flights::default(),
             initials: Initials::default(),
+            #[cfg(test)]
+            fail_judge: AtomicBool::new(false),
         }
     }
 
@@ -308,9 +314,17 @@ impl Pipeline {
 
     /// Decides on a reassembled first flight and plans on one packet that
     /// carries all of it, then cuts the plan back to the original sizes.
+    ///
+    /// The reassembly has handed the held originals over and holds them no
+    /// more, so a panic while deciding must not lose them: the runtime's
+    /// guard would re-inject only the packet being processed, the last of
+    /// them. It is caught here instead, counted like the runtime counts its
+    /// own, and the originals go out unchanged and in order.
     fn flight(&self, flight: Flight, now: Instant) -> Action {
         let Some(addr) = flight.originals.first().map(|h| h.addr) else { return Action::Reinject };
-        match self.plan_flight(&flight, now) {
+        let planned = std::panic::catch_unwind(AssertUnwindSafe(|| self.plan_flight(&flight, now)))
+            .unwrap_or_else(|_| self.caught_panic("a reassembled TCP first flight"));
+        match planned {
             Planned::Pass => Action::originals(flight.originals),
             Planned::Drop => Action::Drop,
             Planned::Emit(packets) => Action::Emit {
@@ -384,6 +398,15 @@ impl Pipeline {
         }
     }
 
+    /// Counts a panic caught while deciding on packets the reassembly had
+    /// handed over (as the runtime counts the ones it catches), so that they
+    /// can go out unchanged.
+    fn caught_panic(&self, what: &str) -> Planned {
+        bump(&self.counters.panics);
+        tracing::error!("panic while deciding on {what}: its packets go out unchanged");
+        Planned::Pass
+    }
+
     /// A datagram decided on alone.
     fn single(&self, packet: &Packet, l7: &L7, addr: Address, now: Instant) -> Action {
         match self.judge(packet, l7, None, None, now) {
@@ -450,10 +473,28 @@ impl Pipeline {
 
     /// One decision for a group of Initials: drop them all, send fakes
     /// before the first and the group after them, or send it unchanged.
+    /// Like a reassembled TCP flight ([`Self::flight`]), the group is held
+    /// nowhere else any more: on a panic it goes out unchanged.
     fn quic_group(&self, flow: FlowKey, datagrams: Vec<Held>, info: QuicInitialInfo, now: Instant) -> Action {
-        let Some(first) = datagrams.first() else { return Action::Reinject };
-        let addr = first.addr;
-        let Ok(lead) = Packet::from_slice(&first.bytes) else { return Action::originals(datagrams) };
+        let Some(addr) = datagrams.first().map(|d| d.addr) else { return Action::Reinject };
+        let planned = std::panic::catch_unwind(AssertUnwindSafe(|| self.plan_group(flow, &datagrams, info, now)))
+            .unwrap_or_else(|_| self.caught_panic("a group of QUIC Initials"));
+        match planned {
+            Planned::Pass => Action::originals(datagrams),
+            Planned::Drop => Action::Drop,
+            Planned::Emit(packets) => {
+                let mut out: Vec<Out> = packets.into_iter().map(|p| Out::Built(p, addr)).collect();
+                out.extend(datagrams.iter().skip(1).cloned().map(Out::Original));
+                Action::Emit { out, fallback: datagrams.into_iter().map(Out::Original).collect() }
+            }
+        }
+    }
+
+    /// [`Self::quic_group`] up to its plan: the packets to send in place of
+    /// the first datagram.
+    fn plan_group(&self, flow: FlowKey, datagrams: &[Held], info: QuicInitialInfo, now: Instant) -> Planned {
+        let Some(first) = datagrams.first() else { return Planned::Pass };
+        let Ok(lead) = Packet::from_slice(&first.bytes) else { return Planned::Pass };
         bump(&self.counters.reassembled);
         let dcid = info.dcid.clone();
         let l7 = L7::Quic(info);
@@ -461,18 +502,16 @@ impl Pipeline {
         match self.judge(&lead, &l7, None, None, now) {
             Judgement::Pass => {
                 self.initials.record(flow, &dcid, Outcome::Pass, host, now);
-                Action::originals(datagrams)
+                Planned::Pass
             }
             Judgement::Drop => {
                 self.initials.record(flow, &dcid, Outcome::Drop, host, now);
-                Action::Drop
+                Planned::Drop
             }
             Judgement::Desync(packets, desynced) => {
                 self.initials.record(flow, &dcid, Outcome::Desync, host, now);
                 self.report_desync(&l7, &desynced, &packets, &lead);
-                let mut out: Vec<Out> = packets.into_iter().map(|p| Out::Built(p, addr)).collect();
-                out.extend(datagrams.iter().skip(1).cloned().map(Out::Original));
-                Action::Emit { out, fallback: datagrams.into_iter().map(Out::Original).collect() }
+                Planned::Emit(packets)
             }
         }
     }
@@ -488,6 +527,10 @@ impl Pipeline {
         position: Option<FlowPosition>,
         now: Instant,
     ) -> Judgement {
+        #[cfg(test)]
+        if self.fail_judge.load(Ordering::Relaxed) {
+            panic!("deciding on a first flight failed on purpose (test)");
+        }
         let info = packet.info();
         match l7.protocol() {
             Protocol::Tls => bump(&self.counters.tls),

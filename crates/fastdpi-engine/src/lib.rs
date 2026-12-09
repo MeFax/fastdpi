@@ -12,9 +12,12 @@
 //!   `fastdpi_desync::apply`, and `send` the result. Every packet is
 //!   processed inside `catch_unwind`; on panic or any error the original
 //!   packet is re-injected unchanged, so the engine can never black hole
-//!   traffic. Outbound DNS queries / inbound DNS replies are handled by the
-//!   DNS redirector instead of the policy; inbound resets and redirects
-//!   forged by passive DPI are dropped when `advanced.drop-passive-dpi` is on.
+//!   traffic. Deciding on a first flight the reassembly held (below) has
+//!   its own guard, so that on a panic all of its held packets go out
+//!   unchanged, not only the last one. Outbound DNS queries / inbound DNS
+//!   replies are handled by the DNS redirector instead of the policy;
+//!   inbound resets and redirects forged by passive DPI are dropped when
+//!   `advanced.drop-passive-dpi` is on.
 //!   Inbound SYN-ACKs from TLS/HTTP ports are diverted too: they go to
 //!   `Policy::record_synack` before they are re-injected, so the client
 //!   cannot send its hello (and `ttl=auto` plan it) before the distance to

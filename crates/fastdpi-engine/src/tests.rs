@@ -1096,6 +1096,26 @@ fn change_cipher_spec_records_alone_start_nothing() {
     assert_eq!(pipeline.counters.snapshot().tls, 0);
 }
 
+/// Once the reassembly hands a complete flight over, its held segments are
+/// held nowhere else: a panic while deciding on it sends them all,
+/// unchanged and in order, rather than only the last one.
+#[test]
+fn a_panic_after_reassembly_sends_the_held_segments_unchanged() {
+    let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(1)"), None);
+    let now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[700, MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    assert!(matches!(run(&pipeline, &segs[1], now), Action::Hold));
+    pipeline.fail_judge.store(true, Ordering::Relaxed);
+    let action = run(&pipeline, &segs[2], now);
+    let Action::Emit { out, .. } = &action else { panic!("expected the originals, got {action:?}") };
+    assert!(out.iter().all(|o| matches!(o, Out::Original(_))), "{out:?}");
+    assert_eq!(sends(action, &segs[2]), segs, "every held segment, unchanged and in order");
+    assert_eq!(pipeline.counters.snapshot().panics, 1);
+    assert_eq!(pipeline.flights.held(), 0);
+    assert_eq!(pipeline.flush(&mut |_| panic!("nothing is left held")), 0);
+}
+
 #[test]
 fn nothing_is_held_that_cannot_complete() {
     let mut p = youtube("fake split(1)");
@@ -1279,6 +1299,23 @@ fn edge_quic_pair_gets_fakes_before_the_first_datagram() {
     assert!(out[..3].iter().all(|p| p.payload() != first.payload() && p.info().ttl != first.info().ttl));
     assert_eq!(out[3..], [first, second]);
     assert_eq!(events_of(&events, EventKind::Desync)[0].host.as_deref(), Some("discord.com"));
+}
+
+/// As for TCP (`a_panic_after_reassembly_sends_the_held_segments_unchanged`):
+/// a group of Initials handed over for a decision is not lost to a panic.
+#[test]
+fn a_panic_deciding_on_a_quic_group_sends_it_unchanged() {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["google.com".into()];
+    p.quic.action = QuicAction::Block;
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let (first, second) = (quic(QUIC_CHROME_GOOGLE_1), quic(QUIC_CHROME_GOOGLE_2));
+    assert!(matches!(run(&pipeline, &first, now), Action::Hold));
+    pipeline.fail_judge.store(true, Ordering::Relaxed);
+    assert_eq!(sends(run(&pipeline, &second, now), &second), vec![first, second]);
+    assert_eq!(pipeline.counters.snapshot().panics, 1);
+    assert_eq!(pipeline.initials.held(), 0);
 }
 
 #[test]

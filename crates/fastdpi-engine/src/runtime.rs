@@ -514,6 +514,10 @@ impl Inner {
 
     fn handle_packet(&self, handle: &Handle, bytes: &[u8], addr: Address) {
         let counters = &self.pipeline.counters;
+        // Re-injecting the current packet is all this guard can do. Packets
+        // the reassembly held before it are re-injected by the pipeline's
+        // own guard (`Pipeline::flight`, `Pipeline::quic_group`) once they
+        // have left the tables, so a panic loses none of them either.
         let action = std::panic::catch_unwind(AssertUnwindSafe(|| self.pipeline.process(bytes, addr, Instant::now())))
             .unwrap_or_else(|_| {
                 counters.panics.fetch_add(1, Ordering::Relaxed);
