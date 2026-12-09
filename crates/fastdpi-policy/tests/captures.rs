@@ -415,18 +415,24 @@ fn a_ttl_limited_md5_fake_that_reaches_the_server_only_lowers_its_ttl() {
 fn a_windows_server_gets_no_md5_only_fake_from_universal() {
     // Discord is on `universal`'s `known` rule, which starts on the MD5-only
     // fake: right for Discord's Linux front ends, but a server whose SYN-ACK
-    // says Windows would take that fake as the hello. It gets the next
-    // level, and nothing planned for it carries data Windows would accept
-    // other than the real hello's.
+    // says Windows would take that fake as the hello, and so might one
+    // whose system is not known (no confirmed SYN-ACK, or a front end
+    // starting at TTL 255 with Windows behind it). They get the next level,
+    // and nothing planned for them carries data Windows would accept other
+    // than the real hello's.
     let paths = Paths::with_root(std::env::temp_dir().join("fastdpi-policy-captures-unused"));
     let universal = fastdpi_config::ProfileStore::new(paths).load("universal").unwrap();
     let policy = policy(universal);
     let now = Instant::now();
     let linux = SocketAddr::from(([203, 0, 113, 10], 443));
     let windows = SocketAddr::from(([203, 0, 113, 11], 443));
+    let unseen = SocketAddr::from(([203, 0, 113, 12], 443));
+    let gear = SocketAddr::from(([203, 0, 113, 13], 443));
     policy.record_synack_ttl(linux.ip(), 64 - 12);
     policy.record_synack_ttl(windows.ip(), 128 - 17);
-    for (port, remote, md5_only) in [(50300u16, linux, true), (50301, windows, false)] {
+    policy.record_synack_ttl(gear.ip(), 255 - 9);
+    let servers = [(50300u16, linux, true), (50301, windows, false), (50302, unseen, false), (50303, gear, false)];
+    for (port, remote, md5_only) in servers {
         let p = packet(TCP, port, &remote.to_string(), TLS_CHROME_DISCORD);
         let Decision::Desync { strategy, level, .. } = decide(&policy, &p, now) else { panic!("targeted") };
         assert_eq!((strategy.md5_only_fakes(), level), (md5_only, usize::from(!md5_only)), "{remote}: {strategy}");
@@ -439,8 +445,8 @@ fn a_windows_server_gets_no_md5_only_fake_from_universal() {
             .ttl(128)
             .payload(TLS_CHROME_DISCORD)
             .build();
-        let hops = policy.hops(remote.ip()).unwrap();
-        let ctx = DesyncContext { hops: Some(hops), fallback_ttl: 5, seed: 3, ..DesyncContext::default() };
+        let hops = policy.hops(remote.ip());
+        let ctx = DesyncContext { hops, fallback_ttl: 5, seed: 3, ..DesyncContext::default() };
         let Verdict::Replace(packets) = fastdpi_desync::plan_packet(&strategy, &real, &p.l7, &ctx).verdict else {
             panic!("desynced")
         };
@@ -448,7 +454,11 @@ fn a_windows_server_gets_no_md5_only_fake_from_universal() {
         for q in &packets {
             let tcp = q.tcp().unwrap();
             let offset = tcp.seq.wrapping_sub(1000) as usize;
-            if q.info().ttl > hops && q.verify_checksums() && tcp.flags.ack() && offset < TLS_CHROME_DISCORD.len() {
+            if q.info().ttl > hops.unwrap_or(0)
+                && q.verify_checksums()
+                && tcp.flags.ack()
+                && offset < TLS_CHROME_DISCORD.len()
+            {
                 assert_eq!(q.payload(), &TLS_CHROME_DISCORD[offset..offset + q.payload().len()], "{strategy}");
             }
         }

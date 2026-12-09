@@ -14,7 +14,9 @@
 # default) may well be: a slow government server that timed out twice gets
 # listed too. They use the [tls] chain below, which starts with a fake that
 # also has a low TTL and broke none of those servers, and reaches the
-# MD5-only fake only after two levels failed.
+# MD5-only fake only after two levels failed. Auto mode never sends an
+# MD5-only fake to a server unless its SYN-ACK says Linux or BSD (TTL 64
+# or less); for any other it skips those levels.
 
 name = "turkey"
 description = "Turkish ISPs: DNS redirect, MD5-signed and low-TTL fakes, GoodbyeDPI-style fallbacks"

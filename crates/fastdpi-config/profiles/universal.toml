@@ -19,9 +19,11 @@
 #   content host), but broke a fifth of the unblocked sites, all of them
 #   Windows servers (banks, government sites, Outlook, Office, Netflix),
 #   which accept segments with an MD5 option. So it only comes third:
-#   auto mode reaches it for a host only after two levels failed there.
-#   Should it break the server anyway, auto mode sees that (the server
-#   answers the fake, or gives up on the handshake) and moves on.
+#   auto mode reaches it for a host only after two levels failed there,
+#   and skips it for every server whose SYN-ACK does not say Linux or BSD
+#   (TTL 64 or less). Should it break a server anyway, auto mode sees that
+#   (the server answers the fake, or gives up on the handshake) and moves
+#   on.
 # - Then MD5-signed fakes with another cut, and the modes that work on
 #   DPIs elsewhere (wrong sequence number or checksum fakes, faked
 #   segments, sequence overlap).
@@ -72,7 +74,9 @@ only-targets = false
 # never reaches the server: Discord, Roblox, Wattpad, YouTube, Twitter,
 # Telegram and the Turkish list. They start on the MD5-only fake, which
 # opened all of them at once in the field test, instead of climbing to it
-# through two failing levels. Learned levels are kept per rule.
+# through two failing levels; a server whose SYN-ACK does not say Linux
+# or BSD starts on the second level instead. Learned levels are kept per
+# rule.
 [[rules]]
 name = "known"
 lists = ["tr-blocked", "common"]

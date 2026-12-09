@@ -1423,6 +1423,9 @@ fn the_md5_only_level_of_universal_is_not_pinned_by_a_server_it_breaks() {
         let mut store = LearnedStore::in_memory("universal");
         store.upsert(pinned(host, md5_only, tls_strategy(&chain[md5_only])));
         let policy = policy_with_store(universal.clone(), store);
+        // Its SYN-ACK said Unix (a Linux load balancer that passes
+        // segments on to it), so the fake went out.
+        see_unix_server(&policy);
         let successes = |policy: &Policy| policy.learned().into_iter().find(|e| e.host == host).unwrap().successes;
         let before = successes(&policy);
         let mut out = Vec::new();
@@ -2075,6 +2078,13 @@ fn escalating_records_the_strategy_of_the_level() {
     assert_eq!(policy.learned()[0].strategy, Some(pin));
 }
 
+/// Records a SYN-ACK from 203.0.113.5, the server of `level_and_strategy`
+/// and `failing_connection`, that says Unix: MD5-only fakes may go there
+/// (see `server_os`).
+fn see_unix_server(policy: &Policy) {
+    policy.record_synack_ttl([203, 0, 113, 5].into(), 64 - 12);
+}
+
 fn level_and_strategy(policy: &Policy, port: u16, host: &str) -> (Option<usize>, String) {
     let d = policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, Instant::now()), &tls(host));
     (level_of(&d), strategy_of(&d))
@@ -2134,6 +2144,7 @@ fn levels_follow_their_strategy_when_the_engine_starts() {
     store.upsert(LearnedEntry { auto_listed: true, ..pinned("listed.example", 0, tls_strategy(&md5)) });
     let compiled = CompiledProfile::compile(&turkey, &paths()).unwrap();
     let policy = Policy::new(compiled, store, PolicyOptions::default());
+    see_unix_server(&policy);
     assert_eq!(level_and_strategy(&policy, 1, "www.wattpad.com"), (Some(1), ttl));
     assert_eq!(level_and_strategy(&policy, 2, "listed.example"), (Some(2), md5));
 }
@@ -2159,6 +2170,7 @@ fn turkey_lists_a_slow_unlisted_server_on_a_ttl_limited_fake() {
     // Windows server accepts MD5-signed segments).
     let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();
     let policy = policy_with(turkey.clone());
+    see_unix_server(&policy);
     let host = "www.turkiye.gov.tr";
     let now = Instant::now();
     failing_connection(&policy, 1, host, now);
@@ -2193,6 +2205,7 @@ fn universal_moves_a_slow_server_off_level_0_onto_a_ttl_limited_fake() {
     // from level 0; level 1 used to be the MD5-only fake.
     let universal = fastdpi_config::ProfileStore::new(paths()).load("universal").unwrap();
     let policy = policy_with(universal);
+    see_unix_server(&policy);
     let host = "www.turkiye.gov.tr";
     let now = Instant::now();
     assert!(!md5_only(&level_and_strategy(&policy, 1, host).1));
@@ -2341,18 +2354,24 @@ fn md5_only_fakes_never_go_to_a_windows_server_in_universal() {
     see_servers(&policy);
     let now = Instant::now();
 
-    // `known` starts on the MD5-only fake: kept for Linux front ends and
-    // servers nothing is known about, skipped for Windows.
-    for remote in [LINUX, UNSEEN, GEAR] {
-        assert_eq!(decided(&policy, 1, remote, "www.wattpad.com", now), (0, known[0].clone()), "{remote}");
+    // `known` starts on the MD5-only fake: kept for Linux front ends,
+    // skipped for Windows and for servers whose system is not known (no
+    // confirmed SYN-ACK, or one from a stack that starts at 255), which
+    // may be Windows behind a front end.
+    assert_eq!(decided(&policy, 1, LINUX, "www.wattpad.com", now), (0, known[0].clone()));
+    for remote in [WINDOWS, UNSEEN, GEAR] {
+        assert_eq!(decided(&policy, 2, remote, "www.wattpad.com", now), (1, known[1].clone()), "{remote}");
     }
-    assert_eq!(decided(&policy, 2, WINDOWS, "www.wattpad.com", now), (1, known[1].clone()));
     // The profile-level chain starts TTL-limited: no change.
     assert_eq!(decided(&policy, 3, WINDOWS, "example.org", now), (0, chain[0].clone()));
-    // Hosts learned at the MD5-only levels move past them on Windows.
+    assert_eq!(decided(&policy, 3, UNSEEN, "example.org", now), (0, chain[0].clone()));
+    // Hosts learned at the MD5-only levels move past them unless the
+    // server is known to be Unix.
     assert_eq!(decided(&policy, 4, LINUX, "example.com", now), (2, chain[2].clone()));
-    assert_eq!(decided(&policy, 5, WINDOWS, "example.com", now), (4, chain[4].clone()));
-    assert_eq!(decided(&policy, 6, WINDOWS, "example.net", now), (4, chain[4].clone()));
+    for remote in [WINDOWS, UNSEEN, GEAR] {
+        assert_eq!(decided(&policy, 5, remote, "example.com", now), (4, chain[4].clone()), "{remote}");
+        assert_eq!(decided(&policy, 6, remote, "example.net", now), (4, chain[4].clone()), "{remote}");
+    }
 
     // Skipping is no failure, and the learned levels stay as they were.
     assert_eq!((policy.stats().failures, policy.stats().escalations), (0, 0));
@@ -2401,6 +2420,9 @@ fn md5_only_fakes_never_go_to_a_windows_server_in_turkey() {
     // Levels 2, 3 and 4 all have MD5-only fakes.
     assert_eq!(decided(&policy, 5, LINUX, "example.com", now), (2, chain[2].clone()));
     assert_eq!(decided(&policy, 6, WINDOWS, "example.com", now), (5, chain[5].clone()));
+    // A server whose system is not known is treated as Windows.
+    assert_eq!(decided(&policy, 7, UNSEEN, "roblox.com", now), (1, roblox[1].clone()));
+    assert_eq!(decided(&policy, 8, GEAR, "example.com", now), (5, chain[5].clone()));
     assert_eq!((policy.stats().failures, policy.stats().escalations), (0, 0));
 }
 
@@ -2414,8 +2436,10 @@ fn a_chain_of_md5_only_fakes_leaves_a_windows_server_alone() {
     see_servers(&policy);
     let now = Instant::now();
     let decide = |port, remote: &str, l7: &L7| policy.decide(&meta(flow(port, &format!("{remote}:443")), 1, now), l7);
-    assert_eq!(pass_reason(&decide(1, WINDOWS, &tls("discord.com"))), PassReason::WindowsServer);
-    assert_eq!(pass_reason(&decide(2, WINDOWS, &tls_without_sni())), PassReason::WindowsServer);
+    for remote in [WINDOWS, UNSEEN, GEAR] {
+        assert_eq!(pass_reason(&decide(1, remote, &tls("discord.com"))), PassReason::NotUnixServer, "{remote}");
+        assert_eq!(pass_reason(&decide(2, remote, &tls_without_sni())), PassReason::NotUnixServer, "{remote}");
+    }
     assert_eq!(level_of(&decide(3, LINUX, &tls("discord.com"))), Some(0));
     assert_eq!(level_of(&decide(4, LINUX, &tls_without_sni())), Some(0));
     // The level below when none above is safe.

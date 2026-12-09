@@ -53,7 +53,7 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | `minimal` | segmentation only, no fakes, QUIC untouched |
 | `aggressive` | every site, several fakes per connection, QUIC blocked |
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
-| `universal` | **the default profile**: every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third, and skipped for servers whose SYN-ACK says Windows), DNS redirect to OpenDNS:5353 |
+| `universal` | **the default profile**: every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, then GoodbyeDPI `-5`, auto mode climbs a chain of the other kinds per site (the MD5-only fake, which breaks Windows servers, third, and only for servers whose SYN-ACK says Linux or BSD), DNS redirect to OpenDNS:5353 |
 
 A user file named like a built-in profile replaces it. Profile names are 1
 to 64 ASCII letters, digits, `-` and `_`, and not a name Windows reserves
@@ -562,13 +562,16 @@ auto-list a host, and a listed host is targeted on both.
 
 **Windows servers.** A fake that only an MD5 option protects
 (`fake(fooling=md5sig)` without `ttl`, `badseq`, `badsum` or `datanoack`)
-breaks a Windows server, which accepts such segments. When the server's
-SYN-ACK TTL says Windows (65..=128), a level with such a fake is skipped
-for that connection: the next level up without one is used, else the
-nearest one below, else the connection passes untouched. Rules are
-covered too: `universal`'s `known` rule and `turkey`'s rules start on the
-MD5-only fake, and a Windows server behind one of their sites gets the
-second level. The skip is no failure, and the learned level stays; a
+breaks a Windows server, which accepts such segments. Unless the
+server's last confirmed SYN-ACK TTL says Linux or BSD (64 or less), a
+level with such a fake is skipped for that connection: for Windows
+(65..=128), a TTL above 128 and a server with no confirmed SYN-ACK
+alike. The next level up without one is used, else the nearest one
+below, else the connection passes untouched. Rules are covered too:
+`universal`'s `known` rule and `turkey`'s rules start on the MD5-only
+fake, which their sites' Linux front ends get from the first connection
+on (the SYN-ACK is confirmed before the hello is decided); any other
+server behind one of their sites gets the second level. The skip is no failure, and the learned level stays; a
 failure on the level skipped to escalates from there (see
 [strategies.md](strategies.md#fooling-methods-and-when-a-fake-is-sent)).
 

@@ -388,16 +388,24 @@ would corrupt the stream, so fastdpi sends a TCP fake only when the server
 is expected to reject it. The gap is `md5sig` against a server on
 Windows, which takes the fake as data. The engine guesses the server's
 system from its SYN-ACK: a TTL of 65..=128 (initial 128) is Windows, 64
-or less Linux, BSD or a CDN front end, above 128 unknown. For an address
-that looks like Windows, auto mode skips the levels whose strategy has a
-fake that only `md5sig` protects (no `ttl`, `badseq`, `badsum` or
-`datanoack`): the host gets the next level up without one, else the
-nearest one below, else the connection passes untouched. The skip is no
-failure and changes no learned level; a failure on the level skipped to
-moves the host on from there. A server whose system is not known yet (no
-confirmed SYN-ACK) can still get such a fake: for TLS 1.3 the [session
-ID check](#session-ids) reports it as `fake reached the server`, for TLS
-1.2 the server's alert does, and auto mode moves the host on. The rule:
+or less Linux, BSD or a CDN front end, above 128 unknown. A fake that
+only `md5sig` protects (no `ttl`, `badseq`, `badsum` or `datanoack`)
+goes only to an address whose last confirmed SYN-ACK says Linux or BSD
+(TTL 64 or less). For any other address (Windows, a stack that starts
+at 255 and may front a Windows server, or no confirmed SYN-ACK, as after
+the hop table overflowed) the levels whose strategy has such a fake are
+skipped: the host gets the next level up without one, else the nearest
+one below, else the connection passes untouched. The engine holds a
+SYN-ACK until the client's hello confirms it, and the hello is decided
+after that, so the first connection to a Linux front end already
+qualifies. The skip is no failure and changes no learned level; a
+failure on the level skipped to moves the host on from there. A server
+behind a Linux front end that passes segments on rather than ending TCP
+there can still take such a fake: for TLS 1.3 the [session ID
+check](#session-ids) reports it as `fake reached the server`, for TLS
+1.2 the server's alert does, and auto mode moves the host on. A strategy
+forced with `fastdpi run --strategy` skips none of this (see [Trying a
+strategy](#trying-a-strategy)). The rule:
 
 - A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
   not larger than the hop count. A packet with TTL `t` crosses `t - 1`
@@ -502,9 +510,11 @@ Rough equivalents; the built-in profiles use the first group.
 | zapret `--dpi-desync=ipfrag2` | `ipfrag(...)` |
 | zapret `--new` profiles | `[[rules]]` in a profile, see [profiles.md](profiles.md#rules) |
 
-fastdpi never sends a TCP fake it cannot prove the server will drop (see the
-safety rule above), so a TTL-only fake may go out with `badseq` added or be
-left out where zapret would send it as written.
+fastdpi sends a TCP fake only where the [safety
+rule](#fooling-methods-and-when-a-fake-is-sent) expects the server to drop
+it, so a TTL-only fake may go out with `badseq` added or be left out, and
+an MD5-only fake is left out for a server not known to run Linux or BSD,
+where zapret would send them as written.
 
 ## Trying a strategy
 

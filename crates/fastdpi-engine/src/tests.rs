@@ -313,6 +313,7 @@ fn near_mss_hello_alone_is_cut_to_its_own_size() {
         let events = pipeline.events.subscribe(16);
         let original = hello_of(MSS);
         assert_eq!(original.len(), 1500);
+        see_unix_synack(&pipeline, &original);
         let packets = sent(run(&pipeline, &original, Instant::now()));
         for p in &packets {
             assert!(p.len() <= original.len(), "{strategy}: a {}-byte packet", p.len());
@@ -337,6 +338,7 @@ fn small_hello_alone_keeps_its_plan() {
     p.tls.strategy = "fake(fooling=md5sig) split(1)".into();
     let pipeline = pipeline_with(p, None);
     let original = hello_of(517);
+    see_unix_synack(&pipeline, &original);
     let packets = sent(run(&pipeline, &original, Instant::now()));
     assert_eq!(packets.len(), 3, "fake + two segments");
     // A 20-byte TCP option, and www.google.com for discord.com.
@@ -652,6 +654,9 @@ fn edge_hello_split_across_two_segments_is_reassembled_and_desynced() {
         let now = Instant::now();
         let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
         assert!(fastdpi_proto::tls::parse_client_hello(segs[0].payload()).unwrap().sni.is_none());
+        if strategy.contains("md5sig") {
+            see_unix_synack(&pipeline, &segs[0]);
+        }
 
         assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold), "{strategy}: first segment held");
         assert_eq!(pipeline.flights.held(), 1);
@@ -1686,6 +1691,14 @@ fn synack(original: &Packet, ttl: u8) -> Packet {
         .build()
 }
 
+/// The SYN-ACK that `first`, the client's first data segment, answers,
+/// from a Unix server (initial TTL 64, 12 hops), diverted: MD5-only fakes
+/// may go to it once `first` confirms it.
+fn see_unix_synack(pipeline: &Pipeline, first: &Packet) {
+    let reply = synack(first, 64 - 12);
+    assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), Instant::now()), Action::Reinject));
+}
+
 fn session_of(payload: &[u8]) -> Vec<u8> {
     fastdpi_proto::tls::parse_client_hello(payload).unwrap().session_id.unwrap().as_bytes().to_vec()
 }
@@ -1737,6 +1750,44 @@ fn synacks_take_the_ordered_path_and_set_the_fake_ttl() {
     // A SYN-ACK from an unknown distance leaves the estimate alone.
     let odd = synack(&hello("x.example"), 250);
     assert!(matches!(pipeline.process(odd.as_bytes(), inbound(), now), Action::Reinject));
+}
+
+#[test]
+fn md5_only_fakes_go_only_to_servers_whose_synack_says_unix() {
+    // The first connection to a server: its SYN-ACK is diverted and
+    // recorded, the hello confirms it and is decided only then, so a Unix
+    // server gets the MD5-only fake from the start. A Windows server, and
+    // one whose SYN-ACK was not seen, gets the next level.
+    let md5 = "fake(fooling=md5sig) split(1)";
+    let mut p = profile();
+    p.tls.strategy = md5.into();
+    p.tls.fallback = vec!["fake(fooling=badseq) split(1)".into()];
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    let hello_to = |server: &str| {
+        let mut p = hello("discord.com");
+        p.set_dst(addr(server)).unwrap();
+        p
+    };
+    for (server, synack_ttl, md5_only) in [
+        ("162.159.135.232:443", Some(64 - 12), true),
+        ("162.159.135.233:443", Some(128 - 17), false),
+        ("162.159.135.234:443", None, false),
+    ] {
+        let original = hello_to(server);
+        if let Some(ttl) = synack_ttl {
+            let reply = synack(&original, ttl);
+            assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
+        }
+        let packets = sent(run(&pipeline, &original, now));
+        let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+        let signed = fake.tcp().unwrap().header_len == 40;
+        let desync = events_of(&events, EventKind::Desync);
+        assert_eq!(desync.len(), 1, "{server}");
+        let strategy = desync[0].strategy.clone().unwrap();
+        assert_eq!((signed, strategy == md5), (md5_only, md5_only), "{server}: {strategy}");
+    }
 }
 
 #[test]
