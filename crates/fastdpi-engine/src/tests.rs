@@ -189,7 +189,10 @@ fn real_pieces(packets: &[Packet], reference: &Packet) -> Vec<(usize, Vec<u8>)> 
             let second = &packets[i + 1];
             assert!(second.info().is_fragment && second.tcp().is_none(), "fragments come in pairs");
             let data = [p.payload(), second.payload()].concat();
-            pieces.push((p.tcp().unwrap().seq.wrapping_sub(start) as usize, data));
+            // The fragments of a seqovl segment start with its decoy.
+            let offset = p.tcp().unwrap().seq.wrapping_sub(start) as i32;
+            let decoy = if offset < 0 { offset.unsigned_abs() as usize } else { 0 };
+            pieces.push((offset.max(0) as usize, data[decoy..].to_vec()));
             i += 2;
             continue;
         }
@@ -1594,6 +1597,34 @@ fn fit_cuts_a_seqovl_segment_at_segment_edges() {
     assert_eq!(real, vec![(0, 10), (10, host + 1), (host + 1, payload.len())]);
     assert_eq!(out[0].tcp().unwrap().seq, 1000 - 20, "the decoy stays in front of the first piece");
     assert_eq!(out[0].payload().len(), 20 + 10);
+    assert_eq!(stream_of(&out, &whole), payload);
+}
+
+#[test]
+fn fit_cuts_the_ip_fragments_of_a_seqovl_segment_at_segment_edges() {
+    // As above, with the first real segment also IP-fragmented: the pair
+    // starts 20 decoy bytes before the flight, and must still be cut where
+    // the client's first segment ended, then fragmented again at its byte.
+    let payload = b"GET / HTTP/1.1\r\nHost: blocked.example.org\r\nAccept: */*\r\n\r\n";
+    let host = payload.windows(6).position(|w| w == b"Host: ").unwrap() + 6;
+    let whole = combined(payload, 1000, "93.184.216.34:80");
+    let bounds = [20, payload.len()];
+    let strategy: fastdpi_desync::Strategy = "split(host+1) seqovl(20) ipfrag(8)".parse().unwrap();
+    let l7 = fastdpi_proto::inspect(6, 80, payload);
+    let ctx = fastdpi_desync::DesyncContext { hops: None, fallback_ttl: 5, seed: 1, position: None, nearby_hops: None };
+    let fastdpi_desync::Verdict::Replace(plan) = fastdpi_desync::apply(&strategy, &whole, &l7, &ctx) else {
+        panic!("the strategy applies")
+    };
+    assert!(plan[0].info().is_fragment && plan[0].tcp().unwrap().seq == 1000 - 20, "a fragmented seqovl segment");
+    let out = crate::reasm::fit(plan, &whole, &bounds, 40 + MSS);
+    let real: Vec<(usize, usize)> = real_pieces(&out, &whole).into_iter().map(|(o, d)| (o, o + d.len())).collect();
+    assert_eq!(real, vec![(0, 20), (20, host + 1), (host + 1, payload.len())]);
+    // The decoy stays in front, and the cut is still 8 bytes into the real
+    // data: TCP header, decoy, 8 bytes in the first fragment.
+    assert!(out[0].info().is_fragment && out[1].info().is_fragment && !out[2].info().is_fragment);
+    assert_eq!(out[0].tcp().unwrap().seq, 1000 - 20);
+    assert_eq!(out[0].payload().len(), 20 + 8);
+    assert_eq!(out[1].payload(), &payload[8..20]);
     assert_eq!(stream_of(&out, &whole), payload);
 }
 

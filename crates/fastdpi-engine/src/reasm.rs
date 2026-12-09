@@ -797,34 +797,41 @@ fn fit_fragments(
     let Some(tcp) = first.tcp().copied() else { return vec![first, second] };
     let at = first.payload().len();
     let total = at + second.payload().len();
-    let off = tcp.seq.wrapping_sub(start) as usize;
-    let crosses = bounds.iter().any(|&b| b > off && b < off.saturating_add(total));
+    // Where a packet starts in the flight: negative for a `seqovl` segment,
+    // whose decoy comes before the flight's first byte.
+    let offset = |p: &Packet| p.tcp().map_or(0, |t| i64::from(t.seq.wrapping_sub(start) as i32));
+    let off = offset(&first);
+    let end = off + total as i64;
+    let crosses = bounds.iter().any(|&b| (b as i64) > off && (b as i64) < end);
     if first.len() <= max_len && second.len() <= max_len && !crosses {
         return vec![first, second];
     }
     // The fragments carry a real segment, possibly with an HTTP transform
-    // applied: rebuild it from their bytes.
-    let Ok(mut whole) = combined.tcp_segment(off, off + total) else { return vec![first, second] };
-    let payload = whole.payload_mut();
-    payload[..at].copy_from_slice(first.payload());
-    payload[at..].copy_from_slice(second.payload());
-    whole.recompute_checksums();
+    // applied or a `seqovl` decoy in front: rebuild it from their bytes,
+    // with the headers of the flight's segment and the pair's sequence
+    // number.
+    let (Ok(from), Ok(to)) = (usize::try_from(off.max(0)), usize::try_from(end)) else { return vec![first, second] };
+    let bytes = [first.payload(), second.payload()].concat();
+    let Ok(mut whole) = combined.tcp_segment(from, to).and_then(|real| real.try_with_payload(&bytes)) else {
+        return vec![first, second];
+    };
+    whole.set_tcp_seq(tcp.seq);
 
     let stream_len = combined.payload().len();
     let mut pieces = cut(whole, start, stream_len, bounds, max_len);
-    let split = off + at;
+    let split = off + at as i64;
     if let Some(i) = pieces.iter().position(|p| {
-        let from = p.tcp().map_or(0, |t| t.seq.wrapping_sub(start) as usize);
-        from < split && split < from + p.payload().len()
+        let from = offset(p);
+        from < split && split < from + p.payload().len() as i64
     }) {
         let piece = &pieces[i];
-        let from = piece.tcp().map_or(0, |t| t.seq.wrapping_sub(start) as usize);
+        let from = offset(piece);
         let header = piece.info().payload_offset - piece.info().transport_offset;
         // As in the planner: fragments split at multiples of 8 bytes, and a
         // split near the piece's start must not cut its TCP header (found by
         // fuzzing), so the first fragment always ends after it.
         let first_cut = (header + 7) & !7;
-        if let Ok([a, b]) = piece.ip_fragment((header + split - from).max(first_cut))
+        if let Ok([a, b]) = piece.ip_fragment((header + (split - from) as usize).max(first_cut))
             && a.len() <= max_len
             && b.len() <= max_len
         {
