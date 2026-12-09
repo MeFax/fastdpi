@@ -163,9 +163,16 @@ without a Host header the request line's name is used. The `host` markers
 and the Host header tricks still work on the Host header.
 
 A file that `lists` or `ip-lists` names by an absolute path outside the
-data directory must be changeable by administrators only when the engine
-uses the default data directory or runs as a service; otherwise the engine
-refuses the profile (`the list ... can be changed by other accounts`). Keep
+data directory must be a full path on a local drive (`C:\...`) that
+exists, is reached without junctions or symbolic links, and that only
+administrators can change, when the engine uses the default data
+directory or runs as a service; otherwise the engine refuses the profile
+(`refusing to load the list ...`). Network paths (`\\server\share\...`)
+and device paths are refused by validation: the engine runs with
+administrator rights, as SYSTEM for the service, and opening a file on
+another computer hands that computer its credentials. Names in `lists\`
+may not use `..`, `:` or a Windows device name (`NUL`, `COM1`, ...). The
+engine opens each list once, checks that handle and reads from it. Keep
 list files in `lists\`.
 
 Built-in lists: `discord`, `youtube`, `twitter`, `telegram`, `roblox`,

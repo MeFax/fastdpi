@@ -80,6 +80,9 @@ fn check_selectors(
             if name.trim().is_empty() {
                 return Err(invalid(format!("{prefix}.{field}[{i}]"), "empty list name"));
             }
+            if let Err(problem) = crate::check_list_reference(name) {
+                return Err(invalid(format!("{prefix}.{field}[{i}]"), format!("'{name}': {problem}")));
+            }
         }
     }
     for (i, entry) in ips.iter().enumerate() {

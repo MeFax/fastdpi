@@ -209,6 +209,27 @@ pub fn audit(root: &Path, layout: &Layout<'_>) -> io::Result<Vec<Finding>> {
     imp::audit(root, layout, &imp::Principals::administrators())
 }
 
+/// The contents of the file `path` outside the data directory (a list a
+/// profile names by its full path), for elevated code: read from a handle
+/// that is checked first, so nothing swapped in after the check is read.
+///
+/// Refused, before anything is opened, unless `path` is a full path on a
+/// local drive: a network (UNC) or device path, or a drive that is a
+/// network share, would hand the credentials of the account running the
+/// engine (the machine's, for the service) to whoever runs that server.
+/// Then every folder from the volume root down is opened without
+/// following it and judged by its handle, like the file: nothing on the
+/// way may be a link or other reparse point (so none is ever followed),
+/// and only SYSTEM, Administrators and TrustedInstaller may be able to
+/// change the file, add to its folder, or rename, delete or re-permission
+/// any folder above (the rules of [`crate::fsacl::writable_by_non_admins`]).
+/// The file must exist (`NotFound` otherwise), be a plain file, opened
+/// while denying writers, and be found where its path says. Off Windows a
+/// plain read.
+pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+    imp::read_outside(path)
+}
+
 /// Checked access to the files of a data directory (see the module docs).
 #[derive(Debug, Clone)]
 pub struct DataRoot {
@@ -1571,6 +1592,115 @@ mod imp {
         Ok(final_path(&file)?.to_lowercase())
     }
 
+    pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+        use std::path::{Component, Prefix};
+        let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display()));
+        let absolute = std::path::absolute(path)?;
+        let mut components = absolute.components();
+        let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) = (components.next(), components.next()) else {
+            return Err(refuse("is not a full path on a drive"));
+        };
+        let Prefix::Disk(letter) = prefix.kind() else {
+            return Err(refuse("is a network or device path; only files on local drives are read"));
+        };
+        if !is_local_drive(letter) {
+            return Err(refuse(
+                "is not on a local drive (a network drive, or none); only files on local drives are read",
+            ));
+        }
+        let mut names = Vec::new();
+        for component in components {
+            match component {
+                Component::Normal(name) => names.push(name),
+                _ => return Err(refuse("is not a plain full path")),
+            }
+        }
+        if names.is_empty() {
+            return Err(refuse("is not a file"));
+        }
+        // From the volume root down, every folder is opened without
+        // following it (a link is never followed, least of all to another
+        // computer) and judged by its handle: nobody but the trusted
+        // accounts may rename it, or, for the file's own folder, add to it.
+        let mut current = PathBuf::from(format!("{}:\\", char::from(letter)));
+        let meta = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        let judge = |file: &File, at: &Path, role: Role| -> io::Result<()> {
+            let security = Security::of_handle(file.as_raw_handle())?;
+            match evaluate_with(security.owner, security.dacl, role, Rules::default())? {
+                None => Ok(()),
+                Some((sid, account, what)) => {
+                    let exposure = Exposure { path: at.to_path_buf(), sid, account, what };
+                    Err(refuse(&format!("can be changed by other accounts: {exposure}")))
+                }
+            }
+        };
+        let root = open_no_follow(&current, meta, SHARE_ALL).map_err(|e| with_path(&current, "cannot open", e))?;
+        judge(&root, &current, Role::Root)?;
+        let mut folders = vec![root];
+        let last = names.len() - 1;
+        for (index, name) in names.iter().enumerate() {
+            current.push(name);
+            let (access, share) =
+                if index == last { (GENERIC_READ | meta, FILE_SHARE_READ) } else { (meta, SHARE_ALL) };
+            let file = match open_no_follow(&current, access, share) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())));
+                }
+                Err(e) => return Err(with_path(&current, "cannot open", e)),
+            };
+            let info = handle_info(&file)?;
+            if is_reparse(&info) {
+                return Err(if is_link(&file)? { link_error(&current) } else { reparse_error(&current) });
+            }
+            if is_dir(&info) != (index != last) {
+                let what = if index == last { "is a directory" } else { "is not a directory" };
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} {what}", current.display())));
+            }
+            let role = match last - index {
+                0 => Role::File,
+                1 => Role::Dir,
+                _ => Role::Ancestor,
+            };
+            judge(&file, &current, role)?;
+            if index != last {
+                folders.push(file);
+                continue;
+            }
+            // Other names of the file (System32 shares its files with WinSxS)
+            // change nothing: its own permissions, judged above, decide who
+            // may write it, and nobody else could have made one.
+            //
+            // Whatever the folders were when they were opened, this is where
+            // the file really is.
+            let actual = final_path(&file)?.to_lowercase();
+            let expected = format!(r"\\?\{}", absolute.display()).to_lowercase();
+            if actual != expected {
+                return Err(refuse(&format!("leads to {actual}; give the file's real full path")));
+            }
+            let mut file = file;
+            let mut contents = Vec::new();
+            file.read_to_end(&mut contents).map_err(|e| with_path(path, "cannot read", e))?;
+            return Ok(contents);
+        }
+        Err(refuse("is not a file"))
+    }
+
+    /// True when the drive `letter` (`b'C'`) is a local one: not a network
+    /// share, and there at all. Asked of the system without opening
+    /// anything on the drive.
+    fn is_local_drive(letter: u8) -> bool {
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_FIXED: u32 = 3;
+        const DRIVE_CDROM: u32 = 5;
+        const DRIVE_RAMDISK: u32 = 6;
+        let root: Vec<u16> = format!("{}:\\", char::from(letter)).encode_utf16().chain([0]).collect();
+        // SAFETY: `root` is NUL-terminated.
+        let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
+        matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM | DRIVE_RAMDISK)
+    }
+
     pub(super) fn read(data: &DataRoot, path: &Path) -> io::Result<Option<Vec<u8>>> {
         let Some(mut file) = open_checked(data, path, Want::File)? else { return Ok(None) };
         let mut contents = Vec::new();
@@ -2496,6 +2626,43 @@ mod imp {
         }
 
         #[test]
+        fn outside_reads_stay_on_local_files_only_administrators_change() {
+            // Refused before anything is opened: nothing reaches the network.
+            for path in [
+                r"\\attacker.invalid\share\list.txt",
+                r"\\?\UNC\attacker.invalid\share\list.txt",
+                r"\\?\C:\Windows\System32\svchost.exe",
+                r"\\.\C:\Windows\System32\svchost.exe",
+            ] {
+                let err = super::super::read_outside(Path::new(path)).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{path}: {err}");
+                assert!(err.to_string().contains("network or device path"), "{path}: {err}");
+            }
+            assert!(is_local_drive(b'C') || !Path::new(r"C:\").exists());
+            assert!((b'A'..=b'Z').any(|letter| !is_local_drive(letter)), "some drive letter is unused");
+
+            // Only administrators can change System32.
+            let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+            let svchost = system32.join("svchost.exe");
+            assert_eq!(super::super::read_outside(&svchost).unwrap(), fs::read(&svchost).unwrap());
+            let err = super::super::read_outside(&system32.join("fastdpi-no-such-list.txt")).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+            assert!(super::super::read_outside(&system32).is_err(), "a folder is not a list");
+
+            // A file of the account running the tests: it could change it
+            // after any check, so it is refused.
+            let home = TempDir::new("outside");
+            let mine = home.0.join("mine.txt");
+            fs::write(&mine, b"example.com").unwrap();
+            let err = super::super::read_outside(&mine).unwrap_err();
+            assert!(err.to_string().contains("can be changed by other accounts"), "{err}");
+            // A link is never followed, wherever it leads.
+            junction(&home.0.join("link"), &system32);
+            assert!(super::super::read_outside(&home.0.join("link").join("svchost.exe")).is_err());
+            fs::remove_dir(home.0.join("link")).unwrap();
+        }
+
+        #[test]
         fn quarantine_folders_are_named_by_the_time() {
             assert_eq!(quarantine_name(0), "quarantine-19700101-000000");
             assert_eq!(quarantine_name(1_796_860_798), "quarantine-20261209-235958");
@@ -2865,6 +3032,10 @@ mod imp {
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not a directory", root.display())));
         }
         Ok(String::new())
+    }
+
+    pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+        std::fs::read(path)
     }
 
     pub(super) fn read(data: &DataRoot, path: &Path) -> io::Result<Option<Vec<u8>>> {

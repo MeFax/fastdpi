@@ -248,6 +248,63 @@ pub(crate) fn is_valid_label(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Why a list reference of a profile (`targets.lists`, `ip-lists` and those
+/// of `[[rules]]`: a built-in name, a file in `lists\`, or an absolute
+/// path) cannot be used, if it cannot. The engine reads these files with
+/// administrator rights, as SYSTEM for the service, so a reference must
+/// not lead it to the network or to a device:
+///
+/// * no network (UNC) or device path (`\\server\share\x.txt`,
+///   `\\?\...`, `\\.\...`, `\??\...`): opening one would hand the
+///   machine's or the administrator's credentials to that server (NTLM);
+/// * on Windows an absolute path is a full drive path (`C:\...`), never
+///   relative to a drive's current folder (`C:x.txt`) or to the current
+///   drive (`\x.txt`);
+/// * no `..` (a name in `lists\` stays there), no `:` beyond the drive
+///   (alternate data streams), no device name ([`is_reserved_device_name`])
+///   and no control characters.
+///
+/// Whether an absolute path is on a local drive, and who may change it, is
+/// checked when the engine reads it.
+pub fn check_list_reference(reference: &str) -> Result<(), String> {
+    if reference.chars().any(char::is_control) {
+        return Err("control characters are not allowed".into());
+    }
+    let text = reference.replace('/', "\\");
+    if text.starts_with("\\\\") || text.starts_with("\\??\\") {
+        return Err("network (UNC) and device paths are not allowed; keep the list in the lists folder or on a \
+                    local drive"
+            .into());
+    }
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let rest = if drive {
+        if bytes.get(2) != Some(&b'\\') {
+            return Err(format!("write the full path ({}:\\...)", char::from(bytes[0])));
+        }
+        &text[3..]
+    } else if let Some(rest) = text.strip_prefix('\\') {
+        if cfg!(windows) {
+            return Err("write the full path with its drive (C:\\...)".into());
+        }
+        rest
+    } else {
+        &text[..]
+    };
+    if rest.contains(':') {
+        return Err("':' is only allowed after a drive letter".into());
+    }
+    for part in rest.split('\\') {
+        if part == ".." {
+            return Err("'..' is not allowed; name a file in the lists folder or give its full path".into());
+        }
+        if is_reserved_device_name(part) {
+            return Err(format!("'{part}' is a Windows device name, not a file"));
+        }
+    }
+    Ok(())
+}
+
 /// True for a file name that Windows may take for a device instead of a
 /// file: `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (and the
 /// superscript `COM¹` and so on), `CONIN$` and `CONOUT$`, in any case,

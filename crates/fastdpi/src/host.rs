@@ -229,7 +229,8 @@ impl EngineHost {
             }
         };
 
-        let mut options = EngineOptions::new(opts.profile, ctx.paths.clone());
+        // Lists are read through checked handles, at start and on reloads.
+        let mut options = EngineOptions::new(opts.profile, opts.files.engine_paths());
         options.plugins = opts.plugins;
         options.strategy_override = opts.strategy_override;
         let engine = match Engine::start(options) {

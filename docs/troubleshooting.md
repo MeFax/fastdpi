@@ -688,9 +688,15 @@ User lists live in `<data dir>\lists`; profiles name them by file name
 (`.txt` added when there is no extension) or absolute path. `profile
 validate` and `doctor` do not open list files, so a missing one first shows
 when the engine starts: `host list 'NAME': failed to read host list ...`
-(or `IP list 'NAME': ...`). A list outside the data directory that other
-accounts can change is refused with `the list ... can be changed by other
-accounts` (see [profiles.md](profiles.md#targets)). `fastdpi list show`
+(or `IP list 'NAME': ...`). A network path (`\\server\share\x.txt`), a
+device path, a path relative to a drive (`C:x.txt`), `..` or `:` in a
+list name, or a Windows device name such as `NUL` is a validation error
+(`targets.lists[0]: '...': network (UNC) and device paths are not
+allowed ...`). With administrator rights, a list outside the data
+directory is refused unless it exists on a local drive, is reached
+without links and only administrators can change it: `refusing to load
+the list X can be changed by other accounts: ...`, `... does not exist`,
+`... is not on a local drive ...` (see [profiles.md](profiles.md#targets)). `fastdpi list show`
 marks unreadable files `error: ...`; `fastdpi list match HOST` marks
 unreadable lists, of `[targets]` and of the rules, with `!`.
 

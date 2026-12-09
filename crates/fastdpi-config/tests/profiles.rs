@@ -224,6 +224,66 @@ fn cycles_and_missing_bases() {
     assert!(matches!(store.load("../etc"), Err(ConfigError::InvalidName(_))));
 }
 
+/// The engine reads list files with administrator rights (as SYSTEM for
+/// the service): a reference must not lead it to another computer, which
+/// would get its credentials (NTLM), nor to a device or outside `lists\`.
+#[test]
+fn list_references_stay_on_local_files() {
+    let refused = [
+        r"\\attacker\share\list.txt",
+        "//attacker/share/list.txt",
+        r"\\?\UNC\attacker\share\list.txt",
+        r"\\?\C:\lists\x.txt",
+        r"\\.\pipe\x",
+        r"\??\C:\x.txt",
+        "../profiles/default.toml",
+        "sub/../../x",
+        "mine.txt:hidden",
+        "con",
+        "sub/NUL.txt",
+        "line\nbreak",
+    ];
+    for reference in refused {
+        assert!(check_list_reference(reference).is_err(), "{reference}");
+        for (field, edit) in [
+            (
+                "targets.lists[0]",
+                (|p: &mut Profile, r: &str| p.targets.lists = vec![r.into()]) as fn(&mut Profile, &str),
+            ),
+            ("targets.ip-lists[0]", |p, r| p.targets.ip_lists = vec![r.into()]),
+            ("rules[0].lists[0]", |p, r| p.rules = vec![HostRule { lists: vec![r.into()], ..HostRule::default() }]),
+            ("rules[0].ip-lists[0]", |p, r| {
+                p.rules = vec![HostRule { ip_lists: vec![r.into()], ..HostRule::default() }]
+            }),
+        ] {
+            let mut profile = Profile::default();
+            edit(&mut profile, reference);
+            match profile.validate() {
+                Err(ConfigError::Invalid { field: got, message }) => {
+                    assert_eq!(got, field, "{reference}");
+                    assert!(message.contains(reference), "{message}");
+                }
+                other => panic!("{reference}: {other:?}"),
+            }
+        }
+    }
+    let message = check_list_reference(r"\\attacker\share\x.txt").unwrap_err();
+    assert!(message.contains("network"), "{message}");
+    for fine in ["discord", "mine", "mine.lst", "sub/mine", r"sub\mine.txt", "my-list_2"] {
+        assert_eq!(check_list_reference(fine), Ok(()), "{fine}");
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(check_list_reference(r"C:\lists\mine.txt"), Ok(()));
+        assert_eq!(check_list_reference("D:/lists/mine.txt"), Ok(()));
+        // Relative to a drive's current folder, or to the current drive.
+        assert!(check_list_reference("C:mine.txt").is_err());
+        assert!(check_list_reference(r"\lists\mine.txt").is_err());
+    }
+    #[cfg(not(windows))]
+    assert_eq!(check_list_reference("/etc/fastdpi/mine.txt"), Ok(()));
+}
+
 /// `<name>.toml` with a device name opens the device, not a file: `NUL`
 /// reads as empty, `COM1` is a serial port.
 #[test]

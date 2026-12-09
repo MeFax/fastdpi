@@ -112,7 +112,12 @@ pub fn parse_list(text: &str) -> (Vec<IpRange>, IpListStats) {
 /// Reads a list file (UTF-8 with or without BOM, or UTF-16 with BOM).
 pub fn load_list(path: &Path) -> std::io::Result<(Vec<IpRange>, IpListStats)> {
     let bytes = std::fs::read(path)?;
-    Ok(parse_list(&decode(&bytes)))
+    Ok(parse_bytes(&bytes))
+}
+
+/// The contents of a list file already read, decoded like [`load_list`].
+pub fn parse_bytes(bytes: &[u8]) -> (Vec<IpRange>, IpListStats) {
+    parse_list(&decode(bytes))
 }
 
 /// The entry on one line, or None for blank and comment lines.

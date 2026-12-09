@@ -15,7 +15,11 @@
 //! `--profile-file` (outside the data directory: only administrators may be
 //! able to change it, its folder or any folder above), the plugins and host
 //! lists the profile names, the learned state and the folders for logs and
-//! the driver.
+//! the driver. The engine reads list files through
+//! [`EngineFiles::engine_paths`], which opens each once, checks that handle
+//! and reads from it: nothing swapped in after a check is read, and a list
+//! outside the data directory must be on a local drive (no network path,
+//! which would hand the engine's credentials to that server).
 //! Nothing may be reached through a link or another reparse point, and in
 //! an elevated process (or the service) nothing may be changeable by other
 //! accounts either.
@@ -224,27 +228,63 @@ impl EngineFiles {
         })
     }
 
-    /// A list file: inside the data directory like any other file; outside
-    /// it (an absolute path in the profile), only administrators may be
-    /// able to change it when the data directory is protected.
+    /// A list file, checked before the engine starts, as
+    /// [`read_list`](Self::read_list) reads it then.
     fn check_list(&self, path: &Path) -> anyhow::Result<()> {
         if self.data.relative(path).is_some() {
+            // A missing list is the engine's error to report, by its name.
             self.check_file(path)?;
             return Ok(());
         }
-        if !self.data.protected() || !path.exists() {
+        if !self.data.protected() {
             return Ok(());
         }
-        match fastdpi_sys::fsacl::writable_by_non_admins(path) {
-            Ok(None) => Ok(()),
-            Ok(Some(exposure)) => {
-                Err(Failure::new(format!("the list {} can be changed by other accounts: {exposure}", path.display()))
-                    .hint("move it into the lists folder of the data directory, or limit it to administrators")
-                    .into())
-            }
-            Err(e) => Err(unusable(path, &e)),
-        }
+        fastdpi_sys::datadir::read_outside(path).map(drop).map_err(|e| outside_list(path, &e))
     }
+
+    /// The contents of the list file `path` (resolved from a profile), read
+    /// from a handle that was checked first: inside the data directory like
+    /// any other file there ([`DataRoot::read`]); outside it, when the data
+    /// directory is protected (always for the elevated engine and the
+    /// service), only a file on a local drive that exists, is reached
+    /// without links and that only administrators can change
+    /// ([`fastdpi_sys::datadir::read_outside`]). Unprotected (a run without
+    /// elevation on a directory of its own) a plain read.
+    pub fn read_list(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if self.data.relative(path).is_some() {
+            return self.data.read(path)?.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} does not exist", path.display()))
+            });
+        }
+        if !self.data.protected() {
+            return std::fs::read(path);
+        }
+        fastdpi_sys::datadir::read_outside(path)
+    }
+
+    /// The data directory's paths, with list files read through
+    /// [`read_list`](Self::read_list): what the engine compiles profiles
+    /// with, at start and on every reload.
+    pub fn engine_paths(&self) -> Paths {
+        let files = self.clone();
+        self.paths.clone().with_list_reader(Arc::new(move |path: &Path| files.read_list(path)))
+    }
+}
+
+/// The refusal of a list file outside the data directory.
+fn outside_list(path: &Path, error: &std::io::Error) -> anyhow::Error {
+    let message = if error.to_string().contains(&path.display().to_string()) {
+        error.to_string()
+    } else {
+        format!("{}: {error}", path.display())
+    };
+    Failure::new(format!("refusing to load the list {message}"))
+        .hint(
+            "fastdpi runs with administrator rights and only reads lists outside its data directory that are on a \
+             local drive, reached without links, and that other accounts cannot change: move the file into the \
+             lists folder of the data directory and name it there",
+        )
+        .into()
 }
 
 /// Why a file outside the data directory may not be trusted by elevated
@@ -433,6 +473,82 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The engine compiles profiles with [`EngineFiles::engine_paths`]: list
+    /// files come from checked handles, so a link swapped in after
+    /// `check_profile` is refused when the list is read, not followed.
+    #[cfg(windows)]
+    #[test]
+    fn the_engine_reads_lists_through_checked_handles() {
+        let home = temp_home("engine-lists");
+        let root = home.join("fastdpi");
+        let paths = Paths::with_root(&root);
+        paths.ensure().unwrap();
+        std::fs::write(paths.lists_dir().join("mine.txt"), "example.com\n").unwrap();
+        std::fs::write(paths.lists_dir().join("cidrs.txt"), "203.0.113.0/24\n").unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let engine_paths = files.engine_paths();
+        assert_eq!(engine_paths, paths, "the same layout");
+        let mut profile = ProfileStore::new(Paths::with_root(home.join("none"))).load("minimal").unwrap();
+        profile.targets.lists = vec!["mine".into()];
+        profile.targets.ip_lists = vec!["cidrs".into()];
+        files.check_profile(&profile).unwrap();
+        let compiled = fastdpi_policy::CompiledProfile::compile(&profile, &engine_paths).unwrap();
+        assert!(compiled.hosts.include.matches("example.com"));
+
+        // Swapped for a link after the check: the engine's read refuses it.
+        let attacker = home.join("attacker");
+        std::fs::create_dir_all(&attacker).unwrap();
+        std::fs::write(attacker.join("mine.txt"), "*\n").unwrap();
+        std::fs::write(attacker.join("cidrs.txt"), "0.0.0.0/0\n").unwrap();
+        std::fs::remove_dir_all(paths.lists_dir()).unwrap();
+        junction(&paths.lists_dir(), &attacker);
+        let err = fastdpi_policy::CompiledProfile::compile(&profile, &engine_paths).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        profile.targets.lists.clear();
+        let err = fastdpi_policy::CompiledProfile::compile(&profile, &engine_paths).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        // Plain paths still read what the link leads to: that is the point.
+        assert!(fastdpi_policy::CompiledProfile::compile(&profile, &paths).is_ok());
+        std::fs::remove_dir(paths.lists_dir()).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Elevated, a list outside the data directory must be a local file
+    /// only administrators can change; a missing one is refused too, rather
+    /// than read once someone creates it. Needs a protected data directory,
+    /// so only when the tests run elevated.
+    #[cfg(windows)]
+    #[test]
+    fn protected_engines_refuse_lists_outside_they_cannot_trust() {
+        if !fastdpi_sys::admin::is_elevated() {
+            eprintln!("skipped: needs elevation");
+            return;
+        }
+        let base = fastdpi_sys::install::program_data().unwrap().join("fastdpi-tests");
+        let root = base.join(format!("engine-lists-{}", std::process::id()));
+        let paths = Paths::with_root(&root);
+        std::fs::create_dir_all(&base).unwrap();
+        fastdpi_sys::datadir::secure(&root, &LAYOUT).unwrap();
+        let files = EngineFiles::open_at(&paths, true).unwrap();
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let missing = system32.join("fastdpi-no-such-list.txt");
+        let err = crate::error::report(&files.check_list(&missing).unwrap_err());
+        assert!(err.message.contains("does not exist"), "{}", err.message);
+        assert!(files.read_list(&missing).is_err());
+        let user_file = std::env::temp_dir().join(format!("fastdpi-user-list-{}.txt", std::process::id()));
+        std::fs::write(&user_file, "*\n").unwrap();
+        let err = crate::error::report(&files.check_list(&user_file).unwrap_err());
+        assert!(err.message.contains("can be changed by other accounts"), "{}", err.message);
+        let err = crate::error::report(&files.check_list(Path::new(r"\\attacker.invalid\share\x.txt")).unwrap_err());
+        assert!(err.message.contains("network"), "{}", err.message);
+        files.check_list(&system32.join("drivers").join("etc").join("hosts")).unwrap_or_else(|e| {
+            // Some systems let other accounts change the hosts file.
+            eprintln!("{}", crate::error::report(&e).message);
+        });
+        let _ = std::fs::remove_file(&user_file);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

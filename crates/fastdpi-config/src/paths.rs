@@ -23,10 +23,32 @@
 //! [`Paths::check_no_links`] refuses such paths before they are used.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Reads a list file named by a profile (see [`Paths::read_list`]).
+pub type ListReader = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
+    /// How list files are read; plain reads when `None`.
+    list_reader: Option<ListReader>,
+}
+
+/// Two layouts are equal when their roots are: the list reader is how
+/// files are read, not where they are.
+impl PartialEq for Paths {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+    }
+}
+
+impl Eq for Paths {}
+
+impl std::fmt::Debug for Paths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Paths").field("root", &self.root).field("checked_lists", &self.list_reader.is_some()).finish()
+    }
 }
 
 impl Paths {
@@ -62,7 +84,27 @@ impl Paths {
     }
 
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self { root: root.into(), list_reader: None }
+    }
+
+    /// These paths, with list files read by `reader` ([`read_list`](Self::read_list)):
+    /// the elevated engine passes one that opens each file once, checks
+    /// that handle (no link, inside the data directory or only changeable
+    /// by administrators) and reads from it, so nothing can be swapped in
+    /// between the check and the read.
+    pub fn with_list_reader(mut self, reader: ListReader) -> Self {
+        self.list_reader = Some(reader);
+        self
+    }
+
+    /// The contents of the list file `path` (from [`resolve_list`](Self::resolve_list)),
+    /// through the reader given with [`with_list_reader`](Self::with_list_reader),
+    /// else read plainly.
+    pub fn read_list(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match &self.list_reader {
+            Some(reader) => reader(path),
+            None => std::fs::read(path),
+        }
     }
     pub fn config_file(&self) -> PathBuf {
         self.root.join("config.toml")

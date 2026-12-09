@@ -185,7 +185,9 @@ fn tune(
     domains: &[String],
     cancel: &AtomicBool,
 ) -> anyhow::Result<TuneReport> {
-    let mut options = EngineOptions::new(base.clone(), ctx.paths.clone());
+    // Lists are read through checked handles, as by the engine of `on`.
+    let paths = crate::datadir::EngineFiles::open(ctx)?.engine_paths();
+    let mut options = EngineOptions::new(base.clone(), paths);
     options.pid_scope = Some(std::process::id());
     options.plugins = false;
     options.enabled = false;
@@ -485,7 +487,11 @@ fn placement_lines(placements: &[Placement], protocol: TuneProto) -> (Vec<String
 fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report: &TuneReport) -> anyhow::Result<u8> {
     let unresolved: Vec<&str> = report.targets.iter().filter(|(_, ip)| ip.is_none()).map(|(d, _)| d.as_str()).collect();
     let nothing_blocked = report.results.is_empty() && unresolved.len() < report.targets.len();
-    let placements = if report.best.is_some() { placements(base, &ctx.paths, report)? } else { Vec::new() };
+    let placements = if report.best.is_some() {
+        placements(base, &crate::datadir::EngineFiles::open(ctx)?.engine_paths(), report)?
+    } else {
+        Vec::new()
+    };
     let profile = tuned_profile(base, &args.save_as, args.protocol, report, domains, &placements);
 
     let mut saved = None;

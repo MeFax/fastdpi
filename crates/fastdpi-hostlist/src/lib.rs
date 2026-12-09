@@ -211,7 +211,13 @@ impl HostList {
     pub fn load_file(&mut self, path: &Path) -> Result<LoadStats, HostListError> {
         let bytes =
             std::fs::read(path).map_err(|source| HostListError::Io { path: path.display().to_string(), source })?;
-        Ok(self.extend_from_str(&decode_list(&bytes)))
+        Ok(self.load_bytes(&bytes))
+    }
+
+    /// Adds the contents of a list file already read, decoded like
+    /// [`load_file`](Self::load_file) does.
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> LoadStats {
+        self.extend_from_str(&decode_list(bytes))
     }
 
     /// Adds a built-in list by name (see [`builtin::all`]).

@@ -222,7 +222,13 @@ fn load_list(list: &mut HostList, name: &str, paths: &Paths, field: &str) -> Res
     let result = if fastdpi_hostlist::builtin::get(name).is_some() {
         list.load_builtin(name)
     } else {
-        list.load_file(&paths.resolve_list(name))
+        // Through the reader of `paths`: the engine's opens the file once,
+        // checks that handle and reads from it.
+        let path = paths.resolve_list(name);
+        paths
+            .read_list(&path)
+            .map(|bytes| list.load_bytes(&bytes))
+            .map_err(|source| fastdpi_hostlist::HostListError::Io { path: path.display().to_string(), source })
     };
     let stats = result.map_err(|e| PolicyError::HostList { name: name.to_string(), message: e.to_string() })?;
     if let Some(summary) = stats.rejected_summary() {
@@ -249,7 +255,9 @@ fn compile_ips(targets: &fastdpi_config::Targets, paths: &Paths) -> Result<IpSet
     }
     for name in &targets.ip_lists {
         let path = paths.resolve_list(name);
-        let (list, stats) = ipset::load_list(&path)
+        let (list, stats) = paths
+            .read_list(&path)
+            .map(|bytes| ipset::parse_bytes(&bytes))
             .map_err(|e| PolicyError::IpList { name: name.clone(), message: format!("{}: {e}", path.display()) })?;
         if stats.rejected > 0 {
             tracing::warn!(list = %name, rejected = stats.rejected, "IP list has lines that are not addresses; skipped");

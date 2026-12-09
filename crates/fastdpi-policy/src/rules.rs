@@ -151,7 +151,9 @@ fn compile_ips(at: &str, rule: &HostRule, paths: &Paths) -> Result<IpSet, Policy
     }
     for name in &rule.ip_lists {
         let path = paths.resolve_list(name);
-        let (list, stats) = ipset::load_list(&path)
+        let (list, stats) = paths
+            .read_list(&path)
+            .map(|bytes| ipset::parse_bytes(&bytes))
             .map_err(|e| PolicyError::IpList { name: name.clone(), message: format!("{}: {e}", path.display()) })?;
         if stats.rejected > 0 {
             let rejected = stats.rejected;
