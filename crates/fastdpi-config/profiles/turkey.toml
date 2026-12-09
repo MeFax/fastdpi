@@ -1,8 +1,9 @@
-# Built-in profile "turkey": tuned for Turkish ISPs (Turk Telekom,
-# Superonline, Vodafone, TurkNet, ...). They combine DNS hijacking with
-# SNI-based DPI, so DNS is sent to a resolver on a non-standard port. The TLS
-# chains start with what worked in field tests on a Turk Telekom line
-# (December 2026): fakes carrying a TCP MD5 signature option, which the DPI
+# Built-in profile "turkey": tuned on a Turk Telekom line, and expected to
+# suit other Turkish ISPs that use the same kind of DPI (only that line was
+# measured, see docs/field-tests.md). Turk Telekom combines DNS hijacking
+# with SNI-based DPI, so DNS is sent to a resolver on a non-standard port.
+# The TLS chains start with what worked there in field tests (December
+# 2026): fakes carrying a TCP MD5 signature option, which the DPI
 # reads and servers drop, and low-TTL fakes (GoodbyeDPI -5). Fakes fooled
 # only by a bad sequence number were ignored by the DPI there. The listed
 # sites have chains of their own (see [[rules]] below).

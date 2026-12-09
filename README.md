@@ -5,17 +5,18 @@ Fast, profile-driven, pluggable DPI circumvention engine for Windows, written in
 fastdpi works around deep packet inspection (DPI) that blocks sites by their
 name, in the same family as [zapret](https://github.com/bol-van/zapret) and
 [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI). It runs locally and
-needs no server or VPN. Its kernel filter diverts to it every outbound TCP
-segment that carries data to the profile's TLS and HTTP ports (443 and 80
-by default) and the SYN-ACKs that answer them, plus outbound QUIC Initials
-(blocked by default), and DNS queries, voice-chat probes or forged resets
-when the profile turns those features on. Only the first flight of each
-connection (its ClientHello or HTTP request head) is parsed and, for the
-hosts the profile targets, desynced; every other diverted segment goes back
-unchanged after one flow-table lookup. Inbound data, other ports, other UDP
-traffic and loopback stay in the kernel fast path (auto mode reads copies
-of a few server packets, such as resets and ServerHellos, without holding
-them).
+needs no server or VPN.
+
+Its kernel filter diverts outbound TCP segments that carry data to the
+profile's TLS and HTTP ports (443 and 80 by default), the SYN-ACKs that
+answer them and outbound QUIC Initials (blocked by default), plus DNS
+queries, voice-chat probes or forged resets when the profile turns those
+features on. fastdpi parses only the first flight of each connection (its
+ClientHello or HTTP request head) and desyncs it for the hosts the profile
+targets; every other diverted segment goes back unchanged after one
+flow-table lookup. Inbound data, other ports, other UDP traffic and
+loopback stay in the kernel fast path. Auto mode reads copies of a few
+server packets, such as resets and ServerHellos, without holding them.
 
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
   silent drops, IP blocks and (with `--http`) HTTP block pages apart,
@@ -82,13 +83,16 @@ reload or two the first time.
 
 ### Turkey
 
-The built-in `turkey` profile is tuned for Turkish ISPs, which combine DNS
-hijacking with SNI-based DPI: it sends plain DNS to a resolver on a
-non-standard port (`77.88.8.8:1253`), starts with MD5-signed and low-TTL
-fakes (the two kinds that got through in field tests on a Turk Telekom
-line), keeps GoodbyeDPI's modes as fallbacks and gives its listed sites
-chains of their own; sites it detects on its own start with a fake whose
-low TTL keeps it from the Windows servers an MD5-signed fake alone breaks. `fastdpi on -p turkey` is a good first try; see
+The built-in `turkey` profile was tuned on a Türk Telekom line, where DNS
+hijacking and SNI-based DPI work together, and is expected to suit other
+Turkish ISPs that use the same kind of DPI (only that line was measured,
+see [docs/field-tests.md](docs/field-tests.md)). It sends plain DNS to a
+resolver on a non-standard port (`77.88.8.8:1253`) and starts with
+MD5-signed and low-TTL fakes, the two kinds that got through in the field
+tests. GoodbyeDPI's modes are its fallbacks, and its listed sites have
+chains of their own. Sites auto mode finds on its own start with a fake
+whose low TTL keeps it from Windows servers, which an MD5-signed fake alone
+breaks. `fastdpi on -p turkey` is a good first try; see
 [docs/turkey.md](docs/turkey.md).
 
 ### Windows Defender
@@ -107,73 +111,75 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 rights, so keep it where only administrators can change it:
 
 - Put `fastdpi.exe` in `C:\Program Files\fastdpi\` (from an elevated
-  terminal) and add that folder to `PATH`. Run as administrator from
-  `Downloads` or another folder your account can write, any program running
-  as you could replace it, or drop a DLL next to it, and take over those
-  rights. `fastdpi doctor` and the elevated commands warn about this.
-- `fastdpi service install` copies the running binary (the file it runs,
-  held so it cannot be swapped meanwhile, which needs an NTFS drive) into
-  `%ProgramFiles%\fastdpi`, restricts that folder to administrators, checks
-  the permissions of the copy and every folder above it, and only then
-  registers it to run as SYSTEM. `fastdpi service uninstall` removes the
-  service and the copy.
+  terminal) and add that folder to `PATH`. In `Downloads` or any other
+  folder your account can write, any program running as you could replace
+  it or drop a DLL next to it, and so take over those rights. `fastdpi
+  doctor` and the elevated commands warn about this.
+- `fastdpi service install` copies the running binary into
+  `%ProgramFiles%\fastdpi`, holding the file so it cannot be swapped
+  meanwhile (this needs an NTFS drive). It restricts that folder to
+  administrators, checks the permissions of the copy and of every folder
+  above it, and only then registers the service to run as SYSTEM.
+  `fastdpi service uninstall` removes the service and the copy.
 - Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
   which elevated commands restrict to administrators. It is the
   `ProgramData` folder Windows defines: a `ProgramData` or `SystemDrive`
-  variable in your environment does not move it. Other users can read
-  it, except `state` (learned hosts) and `logs`, which name the sites people
+  variable in your environment does not move it. Other users can read it,
+  except `state` (learned hosts) and `logs`, which name the sites people
   visit and are readable by administrators only. Junctions and symbolic
   links in it are removed or refused, never followed (see
   [troubleshooting](docs/troubleshooting.md#links-in-the-data-directory)).
 - Any user can create that folder before fastdpi first runs elevated, and
   a program that opened it then keeps its access after the permissions
-  change. So when another account owns something in it, or could change
-  one of its folders or files, the elevated start rebuilds it: new folders
-  and files take its place, and the old ones are deleted, so a handle
-  opened earlier only reaches the deleted copy. Only files that SYSTEM,
-  Administrators or TrustedInstaller own, and that no other account could
-  have written, keep their place. Anything else may have been planted (a
-  `profiles\default.toml` that sends your DNS elsewhere, say) and goes to
-  a `quarantine-<date>-<time>` folder in the data directory that only
-  administrators can open and fastdpi never loads; the start goes on
-  without it, says so on the console and, at error level, in the log, and
+  change. So the elevated start rebuilds the folder when another account
+  owns something in it or could change one of its folders or files: new
+  folders and files take its place and the old ones are deleted, so a
+  handle opened earlier only reaches the deleted copy. Only files that
+  SYSTEM, Administrators or TrustedInstaller own, and that no other account
+  could have written, keep their place. Files your own account made without
+  elevation count as another account's too: your unelevated programs must
+  not decide what the elevated engine loads. If a program has something in
+  the folder open, Windows does not let it be replaced, and the start fails
+  until that program closes or Windows restarts.
+- Any other file there may have been planted (say, a
+  `profiles\default.toml` that sends your DNS elsewhere). It goes to a
+  `quarantine-<date>-<time>` folder in the data directory that only
+  administrators can open and fastdpi never loads. The start goes on
+  without it and says so on the console and, at error level, in the log;
   `fastdpi status` and `fastdpi doctor` point at the folder until you
-  delete it. Files your own account made without elevation count as
-  another account's too: your unelevated programs must not decide what
-  the elevated engine loads. Review them and copy back (from an elevated
-  terminal) only what you recognize. Windows does not let a folder be
-  replaced while a program has something in it open, so the start then
-  fails until that program closes or Windows restarts.
-- The engine loads `WinDivert.dll` and `WinDivert64.sys` only
-  if they match the pinned SHA-256 hashes and sit in a folder non-administrators
-  cannot change; copies next to the executable in a user folder are ignored.
-  WinDivert starts a driver service that is already registered, whatever file
-  it names, so the engine only opens it when that service names such a file;
-  one another program registered is refused (`fastdpi driver remove` clears
-  it).
+  delete it. Review what is in it and copy back (from an elevated
+  terminal) only what you recognize.
+- The engine loads `WinDivert.dll` and `WinDivert64.sys` only if they match
+  the pinned SHA-256 hashes and sit in a folder non-administrators cannot
+  change; copies next to the executable in a user folder are ignored.
+  WinDivert starts a driver service that is already registered, whatever
+  file it names, so the engine opens it only when that service names such a
+  file. A service another program registered is refused (`fastdpi driver
+  remove` clears it).
 - `--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
   you choose. Elevated commands treat it like the default one: they lock it
-  down (or rebuild it) before they use it, so afterwards your own account
-  changes it from an elevated terminal too. They refuse it, without
-  changing anything, when a folder above it lets other accounts delete or
-  rename what is in it, since they could then put another folder in its
-  place (any folder in your user profile does), or when it holds anything
-  besides fastdpi's own files. `FASTDPI_HOME` in your user environment
-  reaches the programs you elevate, too.
+  down (or rebuild it) before they use it, so afterwards even your own
+  account needs an elevated terminal to change it. They refuse it, without
+  changing anything, when it holds anything besides fastdpi's own files, or
+  when a folder above it lets other accounts delete or rename what is in it
+  (any folder in your user profile does), since they could then put
+  another folder in its place. `FASTDPI_HOME` in your user environment
+  also reaches the programs you elevate.
 - Every write to the data directory, including the learned state the
-  engine saves every 30 seconds, goes to a new file with a random name
-  that then replaces the old one through checked handles, and deletes go
+  engine saves every 30 seconds, goes to a new file with a random name,
+  which then replaces the old one through checked handles. Deletes go
   through checked handles too: a link that appears in the meantime is
   refused, never followed.
 - Every user signed in to the PC can see `status`. Seeing which hosts the
   engine handles (`logs`, and `learned` while it runs) and changing it
   (`on`, `off` with or without `--unload`, `toggle`, `use`, `reload`,
   `stop`, `learned --forget`) takes an elevated terminal or the account
-  that started it; `driver unload` always takes an elevated terminal. Only SYSTEM and elevated administrators can create the control pipe,
+  that started it; `driver unload` always takes an elevated terminal.
+- Only SYSTEM and elevated administrators can create the control pipe,
   `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
-  checks who serves it before it believes an answer. Those authorized
-  clients use a second pipe, `...\fastdpi-authorized`, which Windows opens
-  for nobody else, so other users cannot lock them out by opening many
+  checks who serves it before it believes an answer. Authorized clients
+  use a second pipe, `...\fastdpi-authorized`, which Windows opens for
+  nobody else, so other users cannot lock them out by opening many
   connections; on the main pipe each account may hold 4 at once.
 
 ## Commands

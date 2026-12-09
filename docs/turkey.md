@@ -2,9 +2,12 @@
 
 Sites are blocked in Turkey under law 5651, by court orders and by
 decisions of the Information and Communication Technologies Authority
-(BTK), which the ISPs carry out on their own networks. Discord, Roblox and Wattpad have
-been blocked since 2024, alongside long-standing blocks such as Ekşi
-Sözlük. fastdpi's built-in `turkey` profile is made for this setup.
+(BTK), which the ISPs carry out on their own networks. Discord, Roblox
+and Wattpad have been blocked since 2024, alongside long-standing blocks
+such as Ekşi Sözlük. fastdpi's built-in `turkey` profile was tuned on a
+Türk Telekom line and is expected to suit other ISPs that use the same
+kind of DPI; no other ISP was measured (see
+[field-tests.md](field-tests.md)).
 
 ```text
 fastdpi check discord.com      see how the site is blocked on your line (no admin needed)
@@ -14,9 +17,8 @@ fastdpi logs                   watch what it does
 
 ## How the blocking works
 
-Turkish ISPs (Türk Telekom, Superonline, Vodafone, TurkNet and others)
-combine several techniques, and a blocked site is usually caught by more
-than one:
+Turkish ISPs combine several techniques, and a blocked site is usually
+caught by more than one. What follows was seen on Türk Telekom:
 
 | Technique | What you see | What fastdpi does |
 |---|---|---|
