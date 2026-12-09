@@ -3,9 +3,9 @@
 //! changes with the engine.
 //!
 //! Thin wrappers that hand [`crate::reasm`] and [`crate::initials`] whole
-//! packets the way the pipeline does, and return plain data instead of the
-//! crate's own types. The DNS redirector is public already
-//! ([`crate::dns::DnsRedirector`]).
+//! packets the way the pipeline does, and the per-packet processing itself
+//! ([`Pipeline`]), and return plain data instead of the crate's own types.
+//! The DNS redirector is public already ([`crate::dns::DnsRedirector`]).
 
 use crate::pipeline::Held;
 use crate::{initials, reasm};
@@ -238,5 +238,118 @@ impl Initials {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         self.0.next_deadline()
+    }
+}
+
+/// What the pipeline does with a packet (see `pipeline::Action`).
+#[derive(Debug)]
+pub enum Action {
+    /// The packet goes out unchanged.
+    Reinject,
+    /// Dropped on purpose (counted in `Stats::dropped` or
+    /// `Stats::passive_dropped`).
+    Drop,
+    /// Nothing goes out now: the packet is held, or repeats held bytes.
+    Hold,
+    /// These go out, in order.
+    Emit(Vec<Sent>),
+}
+
+/// One packet of [`Action::Emit`] (see `pipeline::Out`).
+#[derive(Debug)]
+pub enum Sent {
+    /// The packet being processed, unchanged.
+    Current,
+    /// A held original, unchanged.
+    Original(Vec<u8>),
+    /// A packet the engine built. Its checksums are final, and broken on
+    /// purpose for `badsum` fakes.
+    Built(Packet),
+}
+
+/// The engine's per-packet processing (`pipeline::Pipeline`) for one
+/// profile, built as the engine builds it, less what needs the system: no
+/// plugins, the global scope (no process lookups), learning in memory, and
+/// the DNS redirect (when the profile has it) with the built-in scope rules
+/// only.
+pub struct Pipeline(crate::pipeline::Pipeline);
+
+impl Pipeline {
+    /// Errors when the profile does not compile (a list file it names
+    /// cannot be read, say).
+    pub fn new(profile: &fastdpi_config::Profile) -> Result<Self, String> {
+        let mut profile = profile.clone();
+        profile.scope = fastdpi_config::Scope::default();
+        let paths = fastdpi_config::Paths::with_root(std::env::temp_dir().join("fastdpi-fuzz-unused"));
+        let compiled = fastdpi_policy::CompiledProfile::compile(&profile, &paths).map_err(|e| e.to_string())?;
+        let learned = fastdpi_policy::LearnedStore::in_memory(&profile.name);
+        let policy = fastdpi_policy::Policy::new(compiled, learned, fastdpi_policy::PolicyOptions::default());
+        let dns = (profile.dns.mode == fastdpi_config::DnsMode::Redirect).then(|| {
+            std::sync::Arc::new(crate::dns::DnsRedirector::new(
+                profile.dns.upstream,
+                profile.dns.upstream_v6,
+                Duration::from_secs(10),
+            ))
+        });
+        Ok(Self(crate::pipeline::Pipeline::new(
+            std::sync::Arc::new(policy),
+            None,
+            dns,
+            crate::flows::OwnerTable::new(1024, Duration::from_secs(60)),
+            fastdpi_sys::process::NameCache::new(Duration::from_secs(1), 16),
+            false,
+        )))
+    }
+
+    /// A diverted packet.
+    pub fn process(&self, bytes: &[u8], outbound: bool, now: Instant) -> Action {
+        let mut addr = Address::default();
+        addr.set_outbound(outbound);
+        match self.0.process(bytes, addr, now) {
+            crate::pipeline::Action::Reinject => Action::Reinject,
+            crate::pipeline::Action::Drop => Action::Drop,
+            crate::pipeline::Action::Hold => Action::Hold,
+            crate::pipeline::Action::Emit { out, .. } => Action::Emit(
+                out.into_iter()
+                    .map(|o| match o {
+                        crate::pipeline::Out::Current => Sent::Current,
+                        crate::pipeline::Out::Original(held) => Sent::Original(held.bytes),
+                        crate::pipeline::Out::Built(packet, _) => Sent::Built(packet),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The flights and groups held past their deadline, released.
+    pub fn expire(&self, now: Instant) -> Vec<Originals> {
+        let mut out = Vec::new();
+        let count = self.0.expire(now, &mut |held| out.push(bytes(held)));
+        debug_assert_eq!(count, out.len());
+        out
+    }
+
+    /// Everything held, released.
+    pub fn flush(&self) -> Vec<Originals> {
+        let mut out = Vec::new();
+        self.0.flush(&mut |held| out.push(bytes(held)));
+        out
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.0.next_deadline()
+    }
+
+    pub fn expire_done(&self, now: Instant) {
+        self.0.expire_done(now);
+    }
+
+    pub fn stats(&self) -> crate::Stats {
+        self.0.counters.snapshot()
+    }
+
+    /// Events from now on (lossy past `capacity`).
+    pub fn subscribe(&self, capacity: usize) -> crossbeam_channel::Receiver<crate::EngineEvent> {
+        self.0.events.subscribe(capacity)
     }
 }

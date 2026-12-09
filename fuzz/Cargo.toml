@@ -131,6 +131,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "engine_pipeline"
+path = "fuzz_targets/engine_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "control_pipe"
 path = "fuzz_targets/control_pipe.rs"
 test = false

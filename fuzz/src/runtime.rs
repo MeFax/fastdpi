@@ -1,10 +1,11 @@
-//! Fuzz targets for the runtime: the engine's first-flight tables and DNS
-//! redirector (`fastdpi-engine`, through its hidden `fuzzing` module) and
-//! the control-pipe protocol of the `fastdpi` command. The conventions are
-//! those of `targets.rs`: one plain function per target, panic free on any
-//! input with overflow checks on, asserts for what the engine relies on,
-//! and a fixed-size header decoded with `arbitrary` in front of structured
-//! inputs. `crates/fastdpi/tests/fuzz_targets.rs` replays them on stable.
+//! Fuzz targets for the runtime: the engine's first-flight tables, DNS
+//! redirector and whole per-packet processing (`fastdpi-engine`, through
+//! its hidden `fuzzing` module) and the control-pipe protocol of the
+//! `fastdpi` command. The conventions are those of `targets.rs`: one plain
+//! function per target, panic free on any input with overflow checks on,
+//! asserts for what the engine relies on, and a fixed-size header decoded
+//! with `arbitrary` in front of structured inputs.
+//! `crates/fastdpi/tests/fuzz_targets.rs` replays them on stable.
 //!
 //! The table targets feed operations (segments or datagrams in any order,
 //! repeats, time passing, expiry) and keep a model of what should be held,
@@ -36,6 +37,7 @@ pub const ALL: &[(&str, Target)] = &[
     ("engine_flights", engine_flights),
     ("engine_initials", engine_initials),
     ("engine_dns", engine_dns),
+    ("engine_pipeline", engine_pipeline),
     ("control_pipe", control_pipe),
 ];
 
@@ -1120,6 +1122,503 @@ pub fn engine_dns(data: &[u8]) {
             .collect();
         assert_eq!(dns_redirector.paused_upstreams(now), paused, "other upstreams are paused");
         assert_eq!(dns_redirector.pauses(), health.iter().map(|h| h.pauses).sum::<u64>(), "pauses miscounted");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The whole packet path (`pipeline`)
+
+/// The built-in profiles [`engine_pipeline`] runs under: every kind of plan
+/// at their first level (fakes by TTL, MD5 signature, bad sequence and
+/// checksum, splits and disorder, HTTP Host tampering, QUIC blocking, the
+/// DNS redirect), all in the global scope.
+pub const PIPELINE_PROFILES: &[&str] = &["default", "turkey", "aggressive", "minimal", "universal"];
+
+/// Header of [`engine_pipeline`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PipelineHeader {
+    /// Which of [`PIPELINE_PROFILES`].
+    pub profile: u8,
+    /// Operations after the header (modulo [`MAX_OPS`] + 1).
+    pub ops: u8,
+    pub ipv6: bool,
+}
+
+impl PipelineHeader {
+    pub fn to_bytes(self) -> Vec<u8> {
+        vec![self.profile, self.ops, u8::from(self.ipv6)]
+    }
+}
+
+/// One operation of [`engine_pipeline`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PacketOp {
+    /// Low nibble: what to do (see [`engine_pipeline`]). Bits 4-5: which
+    /// of four connections of the kind. Bit 6: TLS or HTTP connection, the
+    /// first or second QUIC datagram, another DNS server; for a raw packet,
+    /// inbound.
+    pub kind: u8,
+    pub at: u16,
+    pub len: u16,
+}
+
+impl PacketOp {
+    pub const TLS: u8 = 0;
+    pub const HTTP: u8 = 2;
+    pub const AGAIN: u8 = 4;
+    pub const SYN_ACK: u8 = 5;
+    pub const FROM_SERVER: u8 = 6;
+    pub const QUIC: u8 = 7;
+    pub const DNS_QUERY: u8 = 8;
+    pub const DNS_ANSWER: u8 = 9;
+    pub const RAW: u8 = 10;
+    pub const EXPIRE: u8 = 11;
+    pub const EXPIRE_DONE: u8 = 12;
+    pub const WAIT: u8 = 13;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = vec![self.kind];
+        out.extend_from_slice(&self.at.to_le_bytes());
+        out.extend_from_slice(&self.len.to_le_bytes());
+        out
+    }
+}
+
+/// The client's first sequence number on every connection, and the
+/// server's (its SYN-ACK acknowledges the one, the client's segments the
+/// other).
+const CLIENT_ISN: u32 = 0x1000_0000;
+const SERVER_ISN: u32 = 0x7000_0000;
+const CLIENT_TTL: u8 = 128;
+/// Longest segment or datagram the operations send.
+const MAX_SEGMENT: usize = 60_000;
+/// Real data of a planned packet at least this long cannot be a fake by
+/// chance (a fake hello starts like the real one).
+const SURELY_REAL: usize = 64;
+
+/// A client TCP connection as the model sees it.
+struct Connection {
+    client: SocketAddr,
+    server: SocketAddr,
+    stream: Vec<u8>,
+    /// Bytes the client sent, at least once.
+    sent: Vec<bool>,
+    /// Bytes that went out in a packet the server takes.
+    delivered: Vec<bool>,
+    /// Bytes a strategy may change: the Host header lines of a request.
+    loose: Vec<bool>,
+    /// A packet of it was dropped on purpose.
+    dropped: bool,
+    /// A raw packet of the operations claimed to be of this connection:
+    /// what it carries is not the model's.
+    tainted: bool,
+}
+
+/// A client QUIC (UDP) flow as the model sees it.
+struct Datagrams {
+    client: SocketAddr,
+    server: SocketAddr,
+    /// Payloads sent, and whether each went out.
+    sent: Vec<(Vec<u8>, bool)>,
+    dropped: bool,
+    tainted: bool,
+}
+
+/// Bytes of the Host header lines in `stream` (from `host:` to the end of
+/// its line), which `hostcase`, `hostmixcase` and `hostspace` change.
+fn host_lines(stream: &[u8]) -> Vec<bool> {
+    let mut loose = vec![false; stream.len()];
+    let mut i = 0;
+    while i + 5 <= stream.len() {
+        if stream[i..i + 5].eq_ignore_ascii_case(b"host:") {
+            let end = stream[i..].iter().position(|&b| b == b'\n').map_or(stream.len(), |n| i + n);
+            loose[i..end].iter_mut().for_each(|b| *b = true);
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    loose
+}
+
+fn load_profiles() -> &'static [fastdpi_config::Profile] {
+    static PROFILES: OnceLock<Vec<fastdpi_config::Profile>> = OnceLock::new();
+    PROFILES.get_or_init(|| {
+        let root = std::env::temp_dir().join("fastdpi-fuzz-unused");
+        let store = fastdpi_config::ProfileStore::new(fastdpi_config::Paths::with_root(root));
+        PIPELINE_PROFILES.iter().map(|name| store.load(name).expect("a built-in profile loads")).collect()
+    })
+}
+
+/// Raw packets in both directions through the engine's whole per-packet
+/// processing (`Pipeline::process`) under a built-in profile: TCP
+/// connections carrying a TLS and an HTTP first flight in segments of any
+/// size, in any order, repeated; the server's SYN-ACKs and other packets
+/// (resets, redirects); QUIC Initials; DNS queries and answers; arbitrary
+/// packets; time passing. Input: a [`PipelineHeader`], `ops`
+/// [`PacketOp`]s, then six chunks (each but the last after a little-endian
+/// `u16` length): the TLS stream, the HTTP stream, two QUIC datagrams, a
+/// DNS message, and bytes for raw packets.
+///
+/// Operations (low nibble of `kind`): 0-1 and 14-15 send `stream[at..at +
+/// len]` of a TLS connection, 2-3 of an HTTP one, at its place; 4 sends an
+/// earlier outbound segment again; 5 a SYN-ACK of a connection (TTL `at`);
+/// 6 a packet from its server (TCP flags `len`, the first `at` raw bytes as
+/// payload); 7 a QUIC datagram; 8 the DNS message as a query, 9 as an
+/// answer from the profile's upstream; 10 `raw[at..at + len]` as a packet;
+/// 11 lets `at` ms pass and expires what is held; 12 lets `at` seconds pass
+/// (modulo 300) and expires finished flows; 13 lets `at` ms pass.
+///
+/// Checked: nothing panics; every packet the engine builds parses as what
+/// it is; a drop is counted; nothing inbound is held; what the engine holds
+/// goes out by its deadline and on a flush; no packet that the server would
+/// take (the client's TTL and TCP header, valid checksums, in sequence)
+/// carries other bytes than the client's at their place (but for the Host
+/// lines of HTTP, which strategies may tamper with), or bytes the client
+/// has not sent; a planned packet with real data has valid checksums; every
+/// byte the client sent on a connection, and every QUIC datagram, goes out
+/// in such a packet unless something of the connection was dropped on
+/// purpose; a redirected DNS query or a restored answer is the same message
+/// with valid checksums.
+pub fn engine_pipeline(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let header = PipelineHeader::arbitrary(&mut u).unwrap_or_default();
+    let ops: Vec<PacketOp> =
+        (0..usize::from(header.ops) % (MAX_OPS + 1)).map(|_| PacketOp::arbitrary(&mut u).unwrap_or_default()).collect();
+    let [tls_stream, http_stream, quic_one, quic_two, dns_message, raw] = chunks(&mut u, 6)[..] else {
+        unreachable!("six chunks")
+    };
+
+    let profiles = load_profiles();
+    let profile = &profiles[usize::from(header.profile) % profiles.len()];
+    let pipeline = fuzzing::Pipeline::new(profile).expect("a built-in profile compiles");
+    let events = pipeline.subscribe(4096);
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+
+    let ip = |v4: &str, v6: &str, port: u16| -> SocketAddr {
+        let ip = if header.ipv6 { v6 } else { v4 };
+        SocketAddr::new(ip.parse().unwrap(), port)
+    };
+    let stream_of = |http: bool| if http { http_stream } else { tls_stream };
+    let mut connections: Vec<Connection> = (0..8)
+        .map(|i| {
+            let http = i >= 4;
+            let stream = stream_of(http)[..stream_of(http).len().min(MAX_SEGMENT)].to_vec();
+            let port = if http { 80 } else { 443 };
+            Connection {
+                client: ip("10.0.0.2", "2001:db8::2", 50_000 + i as u16),
+                server: ip("203.0.113.9", "2001:db8::9", port),
+                sent: vec![false; stream.len()],
+                delivered: vec![false; stream.len()],
+                loose: if http { host_lines(&stream) } else { vec![false; stream.len()] },
+                stream,
+                dropped: false,
+                tainted: false,
+            }
+        })
+        .collect();
+    let mut quic_flows: Vec<Datagrams> = (0..4)
+        .map(|i| Datagrams {
+            client: ip("10.0.0.2", "2001:db8::2", 51_000 + i),
+            server: ip("142.250.1.1", "2001:db8::443", 443),
+            sent: Vec::new(),
+            dropped: false,
+            tainted: false,
+        })
+        .collect();
+    let mut outbound: Vec<Packet> = Vec::new();
+
+    for op in &ops {
+        let which = usize::from((op.kind >> 4) & 3);
+        let other = op.kind & 0x40 != 0;
+        let now = start + elapsed;
+        let (packet, is_outbound) = match op.kind & 0x0f {
+            PacketOp::EXPIRE => {
+                elapsed += Duration::from_millis(u64::from(op.at));
+                let now = start + elapsed;
+                for originals in pipeline.expire(now) {
+                    let released: Vec<Packet> = originals.iter().filter_map(|o| Packet::from_slice(o).ok()).collect();
+                    deliver(&released, &[], &mut connections, &mut quic_flows);
+                }
+                assert!(pipeline.next_deadline().is_none_or(|due| due > now), "held past its deadline");
+                continue;
+            }
+            PacketOp::EXPIRE_DONE => {
+                elapsed += Duration::from_secs(u64::from(op.at) % 300);
+                pipeline.expire_done(start + elapsed);
+                continue;
+            }
+            PacketOp::WAIT => {
+                elapsed += Duration::from_millis(u64::from(op.at));
+                continue;
+            }
+            PacketOp::AGAIN => match outbound.get(usize::from(op.at) % outbound.len().max(1)) {
+                Some(p) => (p.clone(), true),
+                None => continue,
+            },
+            PacketOp::SYN_ACK | PacketOp::FROM_SERVER => {
+                let c = &connections[which + if other { 4 } else { 0 }];
+                let (flags, ttl, payload) = if op.kind & 0x0f == PacketOp::SYN_ACK {
+                    (TcpFlags::SYN | TcpFlags::ACK, op.at as u8, &[][..])
+                } else {
+                    (op.len as u8, 64, take_at(raw, 0, usize::from(op.at)))
+                };
+                let packet = TcpPacketBuilder::new(c.server, c.client)
+                    .seq(SERVER_ISN)
+                    .ack(CLIENT_ISN)
+                    .ttl(ttl)
+                    .ip_id(op.len)
+                    .flags(TcpFlags(flags))
+                    .payload(payload)
+                    .build();
+                (packet, false)
+            }
+            PacketOp::QUIC => {
+                let datagram = if other { quic_two } else { quic_one };
+                let flow = &mut quic_flows[which];
+                let payload = &datagram[..datagram.len().min(MAX_SEGMENT)];
+                flow.sent.push((payload.to_vec(), false));
+                let packet = UdpPacketBuilder::new(flow.client, flow.server)
+                    .ttl(CLIENT_TTL)
+                    .ip_id(op.at)
+                    .payload(payload)
+                    .build();
+                (packet, true)
+            }
+            PacketOp::DNS_QUERY | PacketOp::DNS_ANSWER => {
+                let client = ip("10.0.0.2", "2001:db8::2", 53_000 + which as u16);
+                let server =
+                    if other { ip("8.8.8.8", "2001:4860:4860::8888", 53) } else { ip("192.168.1.1", "fe80::1", 53) };
+                let message = &dns_message[..dns_message.len().min(1400)];
+                if op.kind & 0x0f == PacketOp::DNS_QUERY {
+                    let query = UdpPacketBuilder::new(client, server).payload(message).build();
+                    let action = pipeline.process(query.as_bytes(), true, now);
+                    check_dns(&action, &query, "query");
+                    outbound.push(query);
+                } else {
+                    let upstream = if header.ipv6 { profile.dns.upstream_v6 } else { Some(profile.dns.upstream) };
+                    let Some(upstream) = upstream else { continue };
+                    let mut answer = message.to_vec();
+                    if let Some(flags) = answer.get_mut(2) {
+                        *flags |= 0x80;
+                    }
+                    let answer = UdpPacketBuilder::new(upstream, client).payload(answer).build();
+                    let action = pipeline.process(answer.as_bytes(), false, now);
+                    check_dns(&action, &answer, "answer");
+                }
+                continue;
+            }
+            PacketOp::RAW => {
+                let bytes = take_at(raw, usize::from(op.at), usize::from(op.len));
+                if let Ok(p) = Packet::from_slice(bytes) {
+                    // A raw packet of a modelled flow makes the model's
+                    // bytes of it unreliable.
+                    for c in connections.iter_mut() {
+                        if (p.src(), p.dst()) == (c.client, c.server) || (p.src(), p.dst()) == (c.server, c.client) {
+                            c.tainted = true;
+                        }
+                    }
+                    for f in quic_flows.iter_mut() {
+                        if (p.src(), p.dst()) == (f.client, f.server) {
+                            f.tainted = true;
+                        }
+                    }
+                }
+                let stats = pipeline.stats();
+                let action = pipeline.process(bytes, !other, now);
+                check_action(&action, &stats, &pipeline, !other);
+                // What a raw packet makes the engine send is checked like
+                // the rest.
+                if let (fuzzing::Action::Emit(sent), Ok(current)) = (action, Packet::from_slice(bytes)) {
+                    let (out, built) = resolve(sent, &current);
+                    deliver(&out, &built, &mut connections, &mut quic_flows);
+                }
+                continue;
+            }
+            _ => {
+                let http = matches!(op.kind & 0x0f, PacketOp::HTTP | 3);
+                let c = &mut connections[which + if http { 4 } else { 0 }];
+                let from = usize::from(op.at) % (c.stream.len() + 1);
+                let to = c.stream.len().min(from + usize::from(op.len).max(1));
+                if from == to {
+                    continue;
+                }
+                c.sent[from..to].iter_mut().for_each(|s| *s = true);
+                let flags = if to == c.stream.len() { TcpFlags::ACK | TcpFlags::PSH } else { TcpFlags::ACK };
+                let packet = TcpPacketBuilder::new(c.client, c.server)
+                    .seq(CLIENT_ISN.wrapping_add(from as u32))
+                    .ack(SERVER_ISN.wrapping_add(1))
+                    .ttl(CLIENT_TTL)
+                    .ip_id(from as u16)
+                    .flags(TcpFlags(flags))
+                    .payload(&c.stream[from..to])
+                    .build();
+                (packet, true)
+            }
+        };
+        if is_outbound {
+            outbound.push(packet.clone());
+        }
+        let stats = pipeline.stats();
+        let action = pipeline.process(packet.as_bytes(), is_outbound, now);
+        check_action(&action, &stats, &pipeline, is_outbound);
+        match action {
+            fuzzing::Action::Reinject => deliver(&[packet], &[], &mut connections, &mut quic_flows),
+            fuzzing::Action::Drop => {
+                let flow = (packet.src(), packet.dst());
+                connections.iter_mut().filter(|c| (c.client, c.server) == flow).for_each(|c| c.dropped = true);
+                quic_flows.iter_mut().filter(|f| (f.client, f.server) == flow).for_each(|f| f.dropped = true);
+            }
+            fuzzing::Action::Hold => {}
+            fuzzing::Action::Emit(sent) => {
+                let (out, built) = resolve(sent, &packet);
+                deliver(&out, &built, &mut connections, &mut quic_flows);
+            }
+        }
+    }
+
+    for originals in pipeline.flush() {
+        let released: Vec<Packet> = originals.iter().filter_map(|o| Packet::from_slice(o).ok()).collect();
+        deliver(&released, &[], &mut connections, &mut quic_flows);
+    }
+    assert!(pipeline.next_deadline().is_none(), "a flush kept something held");
+
+    for c in connections.iter().filter(|c| !c.dropped && !c.tainted) {
+        let lost = c.sent.iter().zip(&c.delivered).position(|(&sent, &delivered)| sent && !delivered);
+        assert!(lost.is_none(), "{} -> {}: byte {lost:?} of the client's never went out", c.client, c.server);
+    }
+    for f in quic_flows.iter().filter(|f| !f.dropped && !f.tainted) {
+        assert!(f.sent.iter().all(|(_, out)| *out), "{} -> {}: a QUIC datagram never went out", f.client, f.server);
+    }
+    let stats = pipeline.stats();
+    let events: Vec<EngineEvent> = events.try_iter().collect();
+    let count = |kind| events.iter().filter(|e| e.kind == kind).count() as u64;
+    assert!(count(fastdpi_engine::EventKind::Drop) <= stats.dropped, "a drop event for no drop");
+    assert!(count(fastdpi_engine::EventKind::Desync) <= stats.desynced, "a desync event for no desync");
+}
+
+/// `len` bytes of `bytes` from `at` (fewer at the end).
+fn take_at(bytes: &[u8], at: usize, len: usize) -> &[u8] {
+    let at = at.min(bytes.len());
+    &bytes[at..bytes.len().min(at + len)]
+}
+
+/// The packets an [`fuzzing::Action::Emit`] sends, and which of them the
+/// engine built.
+fn resolve(sent: Vec<fuzzing::Sent>, current: &Packet) -> (Vec<Packet>, Vec<bool>) {
+    sent.into_iter()
+        .filter_map(|s| match s {
+            fuzzing::Sent::Current => Some((current.clone(), false)),
+            fuzzing::Sent::Original(bytes) => Packet::from_slice(&bytes).ok().map(|p| (p, false)),
+            fuzzing::Sent::Built(p) => Some((p, true)),
+        })
+        .unzip()
+}
+
+/// What holds for any action: built packets parse as what they are, a
+/// drop is counted, nothing inbound is held.
+fn check_action(
+    action: &fuzzing::Action,
+    before: &fastdpi_engine::Stats,
+    pipeline: &fuzzing::Pipeline,
+    outbound: bool,
+) {
+    match action {
+        fuzzing::Action::Drop => {
+            let after = pipeline.stats();
+            assert!(
+                after.dropped + after.passive_dropped > before.dropped + before.passive_dropped,
+                "a packet dropped without counting it"
+            );
+        }
+        fuzzing::Action::Hold => assert!(outbound, "an inbound packet held"),
+        fuzzing::Action::Emit(sent) => {
+            for s in sent {
+                if let fuzzing::Sent::Built(p) = s {
+                    assert_eq!(fastdpi_packet::parse(p.as_bytes()).as_ref(), Ok(p.info()), "a malformed packet");
+                }
+            }
+        }
+        fuzzing::Action::Reinject => {}
+    }
+}
+
+/// A DNS query goes out unchanged or redirected, an answer unchanged or
+/// restored: the same message (but for the EDNS size a redirect may cap),
+/// with valid checksums.
+fn check_dns(action: &fuzzing::Action, original: &Packet, what: &str) {
+    match action {
+        fuzzing::Action::Reinject => {}
+        fuzzing::Action::Emit(sent) => {
+            let [fuzzing::Sent::Built(p)] = &sent[..] else { panic!("a DNS {what} became {sent:?}") };
+            assert!(p.verify_checksums(), "a DNS {what} with a bad checksum");
+            assert_eq!(p.payload().len(), original.payload().len(), "a DNS {what} changed its length");
+            let changed = p.payload().iter().zip(original.payload()).filter(|(a, b)| a != b).count();
+            assert!(changed <= 2, "a DNS {what} was changed beyond its EDNS size");
+        }
+        other => panic!("a DNS {what} was {other:?}"),
+    }
+}
+
+/// Accounts for packets that go out (`built` says which the engine built):
+/// the bytes of a modelled TCP connection that the server would take, the
+/// QUIC datagrams.
+fn deliver(out: &[Packet], built: &[bool], connections: &mut [Connection], quic_flows: &mut [Datagrams]) {
+    let mut i = 0;
+    while i < out.len() {
+        let p = &out[i];
+        let was_built = built.get(i).copied().unwrap_or(false);
+        i += 1;
+        let flow = (p.src(), p.dst());
+        if let Some(tcp) = p.tcp() {
+            let Some(c) = connections.iter_mut().find(|c| (c.client, c.server) == flow) else { continue };
+            // A fragment pair carries one segment.
+            let second = out.get(i).filter(|q| p.info().is_fragment && q.info().is_fragment && q.tcp().is_none());
+            let (data, checksums) = match second {
+                Some(second) => {
+                    i += 1;
+                    ([p.payload(), second.payload()].concat(), p.verify_checksums() && second.verify_checksums())
+                }
+                None => (p.payload().to_vec(), p.verify_checksums()),
+            };
+            if c.tainted || data.is_empty() {
+                continue;
+            }
+            let offset = i64::from(tcp.seq.wrapping_sub(CLIENT_ISN) as i32);
+            let decoy = usize::try_from(-offset).unwrap_or(0);
+            let from = usize::try_from(offset).unwrap_or(0);
+            let Some(real) = data.get(decoy..).filter(|r| !r.is_empty()) else { continue };
+            let to = from + real.len();
+            let shaped = p.info().ttl == CLIENT_TTL && tcp.header_len == 20 && tcp.flags.ack() && !tcp.flags.syn();
+            let matches = to <= c.stream.len()
+                && real.iter().zip(&c.stream[from..to]).zip(&c.loose[from..to]).all(|((a, b), &loose)| a == b || loose);
+            if was_built && shaped && matches && real.len() >= SURELY_REAL {
+                assert!(checksums, "{flow:?}: a real segment ({from}..{to}) with bad checksums");
+            }
+            if shaped && checksums {
+                // The server takes it.
+                assert!(matches, "{flow:?}: the server takes bytes {from}..{to} that are not the client's");
+                assert!(
+                    c.sent[from..to].iter().all(|&s| s),
+                    "{flow:?}: bytes {from}..{to} before the client sent them"
+                );
+                c.delivered[from..to].iter_mut().for_each(|d| *d = true);
+            }
+        } else if p.info().is_udp() {
+            let Some(f) = quic_flows.iter_mut().find(|f| (f.client, f.server) == flow) else { continue };
+            if f.tainted || p.info().ttl != CLIENT_TTL {
+                continue;
+            }
+            let mut real = false;
+            for (_, out) in f.sent.iter_mut().filter(|(payload, _)| payload == p.payload()) {
+                *out = true;
+                real = true;
+            }
+            if real && was_built {
+                assert!(p.verify_checksums(), "{flow:?}: a real QUIC datagram with a bad checksum");
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! The runtime fuzz targets of `fuzz/` (`fuzz/src/runtime.rs`: the
-//! engine's first-flight tables and DNS redirect, the control-pipe
-//! protocol), on the stable toolchain, with the harness of
+//! engine's first-flight tables, DNS redirect and whole packet path, the
+//! control-pipe protocol), on the stable toolchain, with the harness of
 //! `crates/fastdpi-policy/tests/fuzz_targets.rs` (`fuzz/src/replay.rs`):
 //! every target runs over its seed corpus and a few thousand deterministic
 //! mutations of every seed.
@@ -23,7 +23,7 @@ mod runtime;
 
 use arbitrary::{Arbitrary, Unstructured};
 use replay::Replay;
-use runtime::{DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, SegmentOp};
+use runtime::{DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, PacketOp, PipelineHeader, SegmentOp};
 use std::path::Path;
 
 /// Mutations per seed, before `FASTDPI_FUZZ_SCALE`.
@@ -43,6 +43,7 @@ replay_tests! {
     engine_flights: 1500,
     engine_initials: 1500,
     engine_dns: 2000,
+    engine_pipeline: 1000,
     control_pipe: 2000,
 }
 
@@ -77,6 +78,10 @@ fn seed_headers_decode_as_written() {
     assert_eq!(DnsHeader::arbitrary(&mut Unstructured::new(&dns.to_bytes())).unwrap(), dns);
     let op = DnsOp { kind: 0x23, client: 2, server: 1, id: 0x1a2b, arg: 11_000 };
     assert_eq!(DnsOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
+    let pipeline = PipelineHeader { profile: 3, ops: 9, ipv6: true };
+    assert_eq!(PipelineHeader::arbitrary(&mut Unstructured::new(&pipeline.to_bytes())).unwrap(), pipeline);
+    let op = PacketOp { kind: 0x5a, at: 1460, len: 0x1234 };
+    assert_eq!(PacketOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
 }
 
 /// Rewrites these targets' seeds in `fuzz/corpus/`. Ignored: run it after
@@ -90,9 +95,13 @@ fn write_seed_corpus() {
 }
 
 mod seeds {
-    use super::runtime::{DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, SegmentOp};
+    use super::runtime::{
+        DnsHeader, DnsOp, FlightsHeader, InitialOp, InitialsHeader, PIPELINE_PROFILES, PacketOp, PipelineHeader,
+        SegmentOp,
+    };
     use fastdpi::ipc::{self, PROTOCOL_VERSION, Request, Response};
     use fastdpi_engine::{EngineEvent, EngineState, EngineStatus, EventKind, Stats};
+    use fastdpi_packet::{TcpFlags, TcpPacketBuilder};
     use fastdpi_policy::{LearnedEntry, LearnedStrategy, RuleKind};
     use fastdpi_proto::dns;
 
@@ -119,6 +128,7 @@ mod seeds {
             "engine_flights" => engine_flights(),
             "engine_initials" => engine_initials(),
             "engine_dns" => engine_dns(),
+            "engine_pipeline" => engine_pipeline(),
             "control_pipe" => control_pipe(),
             other => panic!("no seeds for {other}"),
         }
@@ -477,6 +487,186 @@ mod seeds {
                     m[2] |= 0x80;
                     m
                 }),
+            ),
+        ]
+    }
+
+    // engine_pipeline ---------------------------------------------------
+
+    fn pop(kind: u8, which: u8, at: usize, len: usize) -> PacketOp {
+        PacketOp { kind: kind | (which << 4), at: at as u16, len: len as u16 }
+    }
+
+    /// Material of [`engine_pipeline`]: the TLS and HTTP streams, two QUIC
+    /// datagrams, a DNS message, raw bytes.
+    struct Material<'a> {
+        tls: &'a [u8],
+        http: &'a [u8],
+        quic: [&'a [u8]; 2],
+        dns: &'a [u8],
+        raw: &'a [u8],
+    }
+
+    fn pipeline_input(profile: &str, ipv6: bool, ops: &[PacketOp], m: &Material) -> Vec<u8> {
+        let profile = PIPELINE_PROFILES.iter().position(|p| *p == profile).expect("a profile of the target") as u8;
+        let mut out = PipelineHeader { profile, ops: ops.len() as u8, ipv6 }.to_bytes();
+        ops.iter().for_each(|op| out.extend(op.to_bytes()));
+        for chunk in [m.tls, m.http, m.quic[0], m.quic[1], m.dns] {
+            out.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(m.raw);
+        out
+    }
+
+    fn engine_pipeline() -> Seeds {
+        let discord = dns::build_query(7, "discord.com", dns::TYPE_A);
+        let youtube = dns::build_query(9, "www.youtube.com", dns::TYPE_A);
+        let chrome = Material {
+            tls: TLS_CHROME_DISCORD,
+            http: HTTP_CURL_IANA,
+            quic: [QUIC_CHROME_GOOGLE_1, QUIC_CHROME_GOOGLE_2],
+            dns: &discord,
+            raw: &[],
+        };
+        let edge = Material {
+            tls: TLS_EDGE_YOUTUBE,
+            http: HTTP_CURL_IANA,
+            quic: [QUIC_EDGE_DISCORD_1, QUIC_EDGE_DISCORD_2],
+            dns: &youtube,
+            raw: &[],
+        };
+        let (tls, http, again) = (PacketOp::TLS, PacketOp::HTTP, PacketOp::AGAIN);
+        let (quic, query, answer) = (PacketOp::QUIC, PacketOp::DNS_QUERY, PacketOp::DNS_ANSWER);
+        let other = 0x40;
+        // A reset and a redirect forged by passive DPI, the second from raw
+        // bytes; a hello of a connection the operations know nothing of.
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/\r\nContent-Length: 0\r\n\r\n";
+        let stranger = TcpPacketBuilder::new("10.0.0.3:40000".parse().unwrap(), "93.184.216.34:443".parse().unwrap())
+            .seq(5)
+            .ack(9)
+            .ttl(128)
+            .flags(TcpFlags(TcpFlags::ACK | TcpFlags::PSH))
+            .payload(TLS_OPENSSL_IANA)
+            .build();
+        let raw = [&redirect[..], stranger.as_bytes(), &[0x45, 0, 0, 20, 0xff, 0xff]].concat();
+        let raw_ops = Material { raw: &raw, ..chrome };
+        vec![
+            // The SYN-ACK first (auto TTL), the hello in two segments, a QUIC
+            // pair, an HTTP request cut before its Host header, DNS.
+            seed(
+                "default_chrome",
+                pipeline_input(
+                    "default",
+                    false,
+                    &[
+                        pop(PacketOp::SYN_ACK, 0, 52, 0),
+                        pop(tls, 0, 0, 1460),
+                        pop(tls, 0, 1460, 4000),
+                        pop(quic, 0, 0, 0),
+                        pop(quic | other, 0, 0, 0),
+                        pop(http, 0, 0, 10),
+                        pop(http, 0, 10, 4000),
+                        pop(query, 0, 0, 0),
+                    ],
+                    &chrome,
+                ),
+            ),
+            // IPv6, Edge's hello in three segments, its QUIC pair reversed.
+            seed(
+                "default_edge_v6",
+                pipeline_input(
+                    "default",
+                    true,
+                    &[
+                        pop(PacketOp::SYN_ACK, 1, 60, 0),
+                        pop(tls, 1, 0, 600),
+                        pop(tls, 1, 600, 600),
+                        pop(tls, 1, 1200, 4000),
+                        pop(quic | other, 1, 0, 0),
+                        pop(quic, 1, 0, 0),
+                    ],
+                    &edge,
+                ),
+            ),
+            // MD5-signed fakes and the DNS redirect: a query, its answer.
+            seed(
+                "turkey_dns_and_md5",
+                pipeline_input(
+                    "turkey",
+                    false,
+                    &[
+                        pop(query, 2, 0, 0),
+                        pop(answer, 2, 0, 0),
+                        pop(PacketOp::SYN_ACK, 0, 50, 0),
+                        pop(tls, 0, 0, 1460),
+                        pop(tls, 0, 1460, 4000),
+                        pop(http, 1, 0, 2000),
+                    ],
+                    &edge,
+                ),
+            ),
+            // Host tampering on HTTP, QUIC blocked, a repeat of held bytes
+            // and a retransmission of the first segment.
+            seed(
+                "aggressive_http_quic_repeats",
+                pipeline_input(
+                    "aggressive",
+                    false,
+                    &[
+                        pop(http, 2, 0, 20),
+                        pop(http, 2, 20, 4000),
+                        pop(quic, 2, 0, 0),
+                        pop(quic | other, 2, 0, 0),
+                        pop(quic, 2, 0, 0),
+                        pop(tls, 3, 0, 1460),
+                        pop(again, 0, 4, 0),
+                        pop(tls, 3, 1000, 4000),
+                        pop(PacketOp::WAIT, 0, 1000, 0),
+                        pop(again, 0, 4, 0),
+                    ],
+                    &chrome,
+                ),
+            ),
+            // A held segment times out; finished flows expire.
+            seed(
+                "minimal_timeout",
+                pipeline_input(
+                    "minimal",
+                    false,
+                    &[
+                        pop(tls, 0, 0, 1460),
+                        pop(PacketOp::EXPIRE, 0, 200, 0),
+                        pop(tls, 0, 1460, 4000),
+                        pop(PacketOp::EXPIRE_DONE, 0, 200, 0),
+                        pop(tls, 0, 0, 4000),
+                    ],
+                    &chrome,
+                ),
+            ),
+            // The second segment first; the server's reset and a redirect
+            // forged by passive DPI; raw packets.
+            seed(
+                "universal_reordered_and_raw",
+                pipeline_input(
+                    "universal",
+                    false,
+                    &[
+                        pop(tls, 0, 1460, 4000),
+                        pop(tls, 0, 0, 1460),
+                        pop(PacketOp::FROM_SERVER, 0, 0, usize::from(TcpFlags::RST | TcpFlags::ACK)),
+                        pop(
+                            PacketOp::FROM_SERVER | other,
+                            1,
+                            redirect.len(),
+                            usize::from(TcpFlags::PSH | TcpFlags::ACK),
+                        ),
+                        pop(PacketOp::RAW, 0, redirect.len(), stranger.len()),
+                        pop(PacketOp::RAW | other, 0, redirect.len() + stranger.len(), 6),
+                        pop(PacketOp::RAW, 0, 0, 3),
+                    ],
+                    &raw_ops,
+                ),
             ),
         ]
     }
