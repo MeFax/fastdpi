@@ -1,0 +1,254 @@
+//! fastdpi's data directory as elevated code may trust it.
+//!
+//! The engine runs as SYSTEM or as an elevated administrator and loads
+//! profiles, plugins, host lists, learned state and driver files from the
+//! data directory (`%ProgramData%\fastdpi`), and writes logs and state into
+//! it. `%ProgramData%` lets every user create folders, so before the first
+//! elevated run the directory, or anything in it, may have been made by a
+//! standard user. Two things keep that user out afterwards:
+//!
+//! * [`secure`] locks the tree down. Every entry ends up with Administrators
+//!   as owner and an explicit DACL: SYSTEM and Administrators full control,
+//!   Users read for the public part, nobody else at all for the private
+//!   subdirectories (`state` and `logs`, which name the hosts users connect
+//!   to). Junctions, symbolic links and mount points go (only the link:
+//!   what it points to is never touched), and so do extra names of
+//!   hard-linked files; any other reparse point (a cloud placeholder, say,
+//!   whose contents a program supplies) is refused.
+//!
+//!   Access is checked when a handle is opened, so a handle opened while
+//!   the user still had access keeps it after any change of permissions.
+//!   Every file is therefore rewritten as a new file, and when the tree
+//!   shows that another account could have held such a handle to a
+//!   *folder* (it owns an entry, a folder lets it change the folder, or an
+//!   entry cannot be checked at all), the whole tree is rebuilt instead of
+//!   repaired: new folders that nobody else could open from the moment they
+//!   exist, new files with the contents copied through handles that are
+//!   checked to lie inside the tree, then the old tree is renamed away, the
+//!   new one takes its name, and the old one is deleted. Windows refuses to
+//!   rename a folder while anything inside it is open, so that either
+//!   fails, and the lockdown with it, or leaves the old handles on the
+//!   renamed tree. Until it is in place, only administrators may open
+//!   anything in the new tree (a handle opened there would block the
+//!   rename in turn); if it cannot be put in place, the old tree is put
+//!   back. A missing root is created with its final permissions. The tree
+//!   is audited again afterwards. A directory that is already secure is
+//!   left alone.
+//!
+//!   A rebuild only carries over files that SYSTEM, Administrators or
+//!   TrustedInstaller own and that no other account could have written
+//!   (their data or their permissions). The others were possibly planted:
+//!   a standard user may create `profiles\default.toml` before the first
+//!   elevated run, and the elevated engine must not adopt it. They are
+//!   copied into a quarantine folder at the top of the tree
+//!   (`quarantine-<date>-<time>`, [`is_quarantine`]) that only SYSTEM and
+//!   administrators may open, and that nothing loads, for an administrator
+//!   to review ([`Secured::quarantined`]). A file that other accounts could
+//!   write also makes the tree count as one to rebuild, so it never keeps
+//!   its contents through an in-place repair either.
+//!
+//!   Whether repaired or rebuilt, every entry is changed, deleted or read
+//!   only through a handle shown to be at its place in the tree, and the
+//!   folders being walked stay open (the root without sharing deletion), so
+//!   nothing swapped in meanwhile leads the privileged walk outside the
+//!   tree.
+//!
+//! * [`DataRoot`] checks each file before it is used: inside the root by
+//!   its path, no link or other reparse point on the way, a single name,
+//!   opened while denying writers, actually located where its path says
+//!   (the final path of the handle), and, for a protected root, owned by
+//!   and changeable by administrators only (readable too, when private).
+//!   [`DataRoot::read`] returns the contents of the very handle that was
+//!   checked.
+//!
+//! * [`DataRoot::write`], [`create`](DataRoot::create),
+//!   [`remove`](DataRoot::remove) and [`rename`](DataRoot::rename) change
+//!   files without trusting a path either: the folders on the way are held
+//!   open (so none can be renamed and replaced by a link) after showing they
+//!   are plain directories at their places, new contents go to a new file
+//!   with a random name created with `CREATE_NEW` without following the
+//!   name, and renames and deletions go through handles whose final path is
+//!   checked, the new name looked up from the folder's handle. A link in the
+//!   way is refused, or, where the file itself should be, replaced or
+//!   deleted itself. That keeps an elevated write in a folder other
+//!   accounts could change from landing anywhere else.
+//!
+//! Off Windows there is no elevated engine: [`secure`] and [`audit`] do
+//! nothing and [`DataRoot`] reads and writes plain files.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+mod root;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as imp;
+#[cfg(not(windows))]
+mod portable;
+#[cfg(not(windows))]
+use self::portable as imp;
+
+pub use root::DataRoot;
+pub(crate) use root::temp_name;
+
+/// What the data directory contains, as [`secure`] needs to know it.
+#[derive(Debug, Clone, Copy)]
+pub struct Layout<'a> {
+    /// Subdirectories created when missing.
+    pub dirs: &'a [&'a str],
+    /// Subdirectories that only SYSTEM and administrators may read.
+    pub private: &'a [&'a str],
+}
+
+impl Layout<'_> {
+    /// The private subdirectories of the layout, and the quarantine
+    /// folders ([`is_quarantine`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn is_private(&self, name: &OsStr) -> bool {
+        self.private.iter().any(|p| name.eq_ignore_ascii_case(p)) || is_quarantine(name)
+    }
+}
+
+/// How the folders that hold what a rebuild left out start
+/// (`quarantine-<date>-<time>`).
+pub const QUARANTINE_PREFIX: &str = "quarantine-";
+
+/// True for the name of a quarantine folder at the top of the data
+/// directory: what [`secure`] left out of a rebuilt tree because another
+/// account could have written it. Only SYSTEM and administrators may open
+/// them, and nothing in them is ever loaded.
+pub fn is_quarantine(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.len() > QUARANTINE_PREFIX.len()
+        && name.get(..QUARANTINE_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(QUARANTINE_PREFIX))
+}
+
+/// `quarantine-YYYYMMDD-HHMMSS` for the moment `secs` (seconds since the
+/// Unix epoch, already shifted to local time when known).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quarantine_name(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (rest / 3_600, rest % 3_600 / 60, rest % 60);
+    format!("{QUARANTINE_PREFIX}{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+/// What [`secure`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Secured {
+    /// False when the directory was already secure and nothing changed.
+    pub changed: bool,
+    /// Junctions, symbolic links and mount points removed (the links only).
+    pub removed_links: Vec<PathBuf>,
+    /// Names of hard-linked files removed (the other names stay).
+    pub removed_hard_links: Vec<PathBuf>,
+    /// Files rewritten (or copied into a rebuilt tree) so that older handles
+    /// no longer reach them.
+    pub refreshed: usize,
+    /// The whole tree was rebuilt as new folders and files (see the module
+    /// docs): another account owned part of it or could change a folder in
+    /// it.
+    pub rebuilt: bool,
+    /// Files a rebuild left out because another account owned them or could
+    /// change what they hold: copied, for review, into the quarantine
+    /// folder ([`quarantine`](Self::quarantine)) instead of their places.
+    pub quarantined: Vec<Quarantined>,
+    /// The quarantine folder those went to (`<root>\quarantine-<date>-<time>`),
+    /// when there are any.
+    pub quarantine: Option<PathBuf>,
+}
+
+/// A file that a rebuild did not carry over (see [`Secured::quarantined`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quarantined {
+    /// Where it was.
+    pub path: PathBuf,
+    /// Where its copy is now, in the quarantine folder.
+    pub moved_to: PathBuf,
+    /// Why, e.g. `PC\bob owns it` or `BUILTIN\Users can modify it`.
+    pub reason: String,
+}
+
+/// Something that keeps the data directory from being trusted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub path: PathBuf,
+    /// What is wrong, e.g. "is a junction or symbolic link".
+    pub problem: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.path.display(), self.problem)
+    }
+}
+
+/// Locks `root` (a real directory, reached without links; created when
+/// missing) down for elevated use, as described in the module docs,
+/// creating the missing `layout.dirs`. Requires elevation; returns quickly,
+/// changing nothing, when [`audit`] finds nothing. A rebuild renames the
+/// root within its parent, which must allow that.
+///
+/// Files another account owns or could have written are not carried over
+/// by a rebuild but quarantined ([`Secured::quarantined`]).
+///
+/// Fails rather than leave a directory that may not be trusted: when the
+/// root or a folder above it is a link, when an entry is a reparse point
+/// other than a link, when a file is held open by another program (or,
+/// for a rebuild, anything in the tree is), or when the audit afterwards
+/// still finds a problem. No-op off Windows.
+pub fn secure(root: &Path, layout: &Layout<'_>) -> io::Result<Secured> {
+    imp::secure(root, layout, &imp::Principals::administrators())
+}
+
+/// Everything under `root` (included) that [`secure`] would have to repair:
+/// links and other reparse points, hard-linked files, missing `layout.dirs`,
+/// owners other than SYSTEM, Administrators and TrustedInstaller, and
+/// entries that let other accounts change (or, in a private directory,
+/// read) something now or in files created later. Empty off Windows.
+pub fn audit(root: &Path, layout: &Layout<'_>) -> io::Result<Vec<Finding>> {
+    imp::audit(root, layout, &imp::Principals::administrators())
+}
+
+/// The contents of the file `path` outside the data directory (a list a
+/// profile names by its full path), for elevated code: read from a handle
+/// that is checked first, so nothing swapped in after the check is read.
+///
+/// Refused, before anything is opened, unless `path` is a full path on a
+/// local drive: a network (UNC) or device path, or a drive that is a
+/// network share, would hand the credentials of the account running the
+/// engine (the machine's, for the service) to whoever runs that server.
+/// Then every folder from the volume root down is opened without
+/// following it and judged by its handle, like the file: nothing on the
+/// way may be a link or other reparse point (so none is ever followed),
+/// and only SYSTEM, Administrators and TrustedInstaller may be able to
+/// change the file, add to its folder, or rename, delete or re-permission
+/// any folder above (the rules of [`crate::fsacl::writable_by_non_admins`]).
+/// The file must exist (`NotFound` otherwise), be a plain file, opened
+/// while denying writers, and be found where its path says. Off Windows a
+/// plain read.
+pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+    imp::read_outside(path)
+}
+
+/// Why elevated code must not open `path` at all, if it must not: it is
+/// not a full path on a local drive, but a network (UNC) or device path, or
+/// on a drive that is a network share, so opening it would hand the
+/// credentials of the account running the engine to whoever runs that
+/// server. Decided from the path alone, as [`read_outside`] decides it;
+/// nothing is opened. Completes "`path` ...". `None` off Windows.
+pub fn why_not_local(path: &Path) -> Option<&'static str> {
+    imp::why_not_local(path)
+}
