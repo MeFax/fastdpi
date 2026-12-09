@@ -36,6 +36,8 @@ extends = "default"
 
 [targets]
 all = true
+# Every site on purpose: no warning about modifying every connection.
+all-intended = true
 
 [tls]
 strategy = "fake(ttl=auto, fooling=md5sig) split(1)"
