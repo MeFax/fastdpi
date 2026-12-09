@@ -550,6 +550,13 @@ and freezes the connection after about 16 KB. Failures are:
   at once; in the field a government site's server went silent right
   there after a fake reached the firewall in front of it.
 
+Only what the client's own TCP stack would take counts: a reset whose
+sequence number is outside the server's receive window, or an answer
+(alert, ServerHello, HTTP response, data) entirely outside it, is ignored
+(a middlebox's, or one sent from off the path by someone who guessed the
+addresses and ports). The connection carries on regardless, so such
+resets never list or escalate a host.
+
 A connection that is merely *idle* below `success-bytes` is not stuck: the
 server finished its last write and owes the client nothing, as an HTTP/2
 or WebSocket connection that fetched a small file and stays open for

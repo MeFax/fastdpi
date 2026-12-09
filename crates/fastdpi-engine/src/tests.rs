@@ -1534,6 +1534,72 @@ fn forged_resets_are_no_feedback() {
     assert_eq!(pipeline.policy.stats().failures, 1);
 }
 
+#[test]
+fn only_resets_in_the_servers_window_are_feedback() {
+    // The client's hello acknowledges the server's SYN, so the server's
+    // next byte is 7_000_001. A reset the client's stack ignores (a
+    // middlebox's, or one an off-path spoofer sent knowing only the
+    // addresses) must not escalate the host, however many there are.
+    let mut p = profile();
+    p.tls.fallback = vec!["split(2)".into()];
+    let pipeline = pipeline_with(p, None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let next = 7_000_001u32;
+    let connection = |port: u16| {
+        let mut packet = hello("discord.com");
+        packet.set_src(SocketAddr::new(addr(CLIENT).ip(), port)).unwrap();
+        packet.set_tcp_ack(next);
+        let _ = run(&pipeline, &packet, now);
+        packet
+    };
+    let reset = |original: &Packet, seq: u32| from_server(original, seq, TcpFlags::RST | TcpFlags::ACK, &[]);
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+
+    for (port, seq) in [(50020u16, next - 1), (50021, next.wrapping_add(0x4000_0000)), (50022, next - 70_000)] {
+        let conn = connection(port);
+        pipeline.on_sniffed(reset(&conn, seq).as_bytes(), false, now);
+        // Nor is a plaintext alert outside the window the server's.
+        let forged = from_server(&conn, seq.wrapping_sub(alert.len() as u32), TcpFlags::ACK | TcpFlags::PSH, &alert);
+        pipeline.on_sniffed(forged.as_bytes(), false, now);
+    }
+    assert_eq!(pipeline.policy.stats().failures, 0, "out of the window: ignored");
+    assert!(events_of(&events, EventKind::Escalated).is_empty());
+
+    // A reset at the next expected byte, or further into the window, is
+    // the server's or the DPI's: the client's stack takes it.
+    let first = connection(50023);
+    pipeline.on_sniffed(reset(&first, next).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 1);
+    let second = connection(50024);
+    pipeline.on_sniffed(reset(&second, next + 3000).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 2);
+    assert_eq!(events_of(&events, EventKind::Escalated).len(), 1, "two genuine resets escalate");
+}
+
+#[test]
+fn the_servers_window_follows_its_data() {
+    // The server's hello moves the window on; a reset far beyond the hello
+    // the client acknowledged is still in it, one before it is not.
+    let mut p = profile();
+    p.auto.success_bytes = 16 * 1024 * 1024;
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let next = 7_000_001u32;
+    let mut conn = hello("discord.com");
+    conn.set_tcp_ack(next);
+    let _ = run(&pipeline, &conn, now);
+    let answer = from_server(&conn, next, TcpFlags::ACK | TcpFlags::PSH, &server_hello_echoing(&[0x77; 32]));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    let far = next + 16_000_000;
+    pipeline.on_sniffed(from_server(&conn, far, TcpFlags::ACK | TcpFlags::PSH, &[0; 1000]).as_bytes(), false, now);
+    let reset = |seq: u32| from_server(&conn, seq, TcpFlags::RST | TcpFlags::ACK, &[]);
+    pipeline.on_sniffed(reset(next - 1).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 0);
+    pipeline.on_sniffed(reset(far + 16_000_000).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 1, "{:?}", pipeline.policy.stats());
+}
+
 // ----------------------------------------------------------------------
 // Cutting plans back to the original sizes.
 // ----------------------------------------------------------------------

@@ -32,6 +32,9 @@
 //!   ServerHello (with the session id it echoes), HTTP response, a sample of
 //!   the server's segments and its FIN (how far its answer got, for
 //!   `auto.success-bytes`), and the client's FIN or RST → `Policy::on_signal`.
+//!   The server's segments count only inside its receive window, bounded
+//!   by what the client's first flight acknowledged (`seqs`): an
+//!   out-of-window reset or answer is ignored, as the client's stack does.
 //! * **socket tracker** – only when `needs_process_info`: SOCKET layer
 //!   CONNECT/BIND/CLOSE events → `(protocol, local port) → pid` table. Misses
 //!   fall back to `fastdpi_sys::netstat`.
@@ -108,6 +111,7 @@ mod pipeline;
 mod plugins;
 mod reasm;
 mod runtime;
+mod seqs;
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]

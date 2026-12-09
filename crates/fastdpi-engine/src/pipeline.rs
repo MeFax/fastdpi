@@ -13,6 +13,7 @@ use crate::flows::OwnerTable;
 use crate::initials::{Datagram, InitialStep, Initials, Outcome};
 use crate::plugins::Plugins;
 use crate::reasm::{Flight, Flights, Kind, Segment, Step};
+use crate::seqs::ServerSeqs;
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
 use fastdpi_desync::{DesyncContext, FlowPosition, Strategy, Verdict};
@@ -172,6 +173,9 @@ pub(crate) struct Pipeline {
     pub events: EventBus,
     pub flights: Flights,
     pub initials: Initials,
+    /// Where the server's resets and answers may fall on the connections
+    /// auto mode watches (see [`crate::seqs`]).
+    pub server_seqs: ServerSeqs,
     /// Tests: makes deciding on a first flight panic.
     #[cfg(test)]
     pub fail_judge: AtomicBool,
@@ -197,6 +201,7 @@ impl Pipeline {
             events: EventBus::default(),
             flights: Flights::default(),
             initials: Initials::default(),
+            server_seqs: ServerSeqs::default(),
             #[cfg(test)]
             fail_judge: AtomicBool::new(false),
         }
@@ -283,6 +288,11 @@ impl Pipeline {
             // does its TTL count for the hop estimate, just in time for this
             // hello's plan.
             self.policy.confirm_synack(&key, tcp.seq, tcp.ack, now);
+            // And says where the server's next byte is: its resets and
+            // answers on this connection are checked against that.
+            if tcp.flags.ack() {
+                self.server_seqs.acked(key, tcp.ack, now);
+            }
         }
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };
         match self.flights.step(key, segment, kind, now) {
@@ -677,6 +687,7 @@ impl Pipeline {
     pub(crate) fn expire_done(&self, now: Instant) {
         self.flights.expire_done(now);
         self.initials.expire_done(now);
+        self.server_seqs.expire(now);
     }
 
     // ------------------------------------------------------------------
@@ -774,6 +785,13 @@ impl Pipeline {
         }
         let flow = packet.flow(false);
         let payload = packet.payload();
+        // Nor what the client's stack ignores: a reset or data outside the
+        // server's window is a middlebox's or an off-path guess.
+        let fin = tcp.flags.fin() && !tcp.flags.rst();
+        if !self.server_seqs.admit(&flow, tcp.seq, payload.len() as u32, fin, now) {
+            tracing::debug!(%flow, seq = tcp.seq, rst = tcp.flags.rst(), "sniffed segment outside the server's window: ignored");
+            return;
+        }
         let signal = if tcp.flags.rst() {
             Some(Signal::Reset)
         } else if is_plain_tls_alert(payload) {
