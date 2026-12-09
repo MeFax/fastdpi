@@ -262,10 +262,17 @@ rule a level was learned under to the detail
 
 **Foreground mode.** `fastdpi run [-p NAME | --profile-file FILE]` prints
 every event and start-up errors in the terminal; it refuses to start while a
-background engine runs. Its header summarizes the profile: scope, targets,
-the `tls`, `http` and `quic` chains, each `[[rules]]` entry with what it
-matches and the chains it sets, DNS redirect and auto mode (with
-`auto.success-bytes`). `--no-plugins` rules plugins out, `--compact` hides
+background engine runs. Like everything the elevated engine reads, a
+`--profile-file` outside the data directory must be a file that only
+administrators can change, in a folder only they can change (as under
+`%ProgramFiles%`), and reached without junctions or symbolic links;
+otherwise `run` refuses it (`refusing to load the profile file ...`): save
+it as a profile with `fastdpi profile new NAME` and `fastdpi profile edit
+NAME`, then `fastdpi run -p NAME`. `fastdpi profile validate FILE` needs no
+rights and checks any file. The header of `run` summarizes the profile:
+scope, targets, the `tls`, `http` and `quic` chains, each `[[rules]]` entry
+with what it matches and the chains it sets, DNS redirect and auto mode
+(with `auto.success-bytes`). `--no-plugins` rules plugins out, `--compact` hides
 `success` events. `--strategy DSL` forces one strategy on every diverted TLS
 and HTTP first flight in scope, whatever the target lists, exclusions and
 rules say, and drops diverted QUIC. Ctrl+C prints a counter summary.

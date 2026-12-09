@@ -248,6 +248,33 @@ fn profile_lifecycle() {
     assert!(run.stderr.contains("built-in"), "{run:#?}");
 }
 
+/// `run --profile-file`: the elevated engine refuses a profile file that
+/// other accounts can change, before it loads anything else (no driver is
+/// touched). Needs administrator rights: without them `run` would ask for
+/// elevation, so the test only runs elevated (as on GitHub's runners).
+#[cfg(windows)]
+#[test]
+fn elevated_run_refuses_a_profile_file_others_can_change() {
+    if !fastdpi_sys::admin::is_elevated() {
+        eprintln!("skipped: needs administrator rights");
+        return;
+    }
+    let home = Home::new("run-profile-file");
+    let files = Home::new("run-profile-file-src");
+    let file = files.path("mine.toml");
+    std::fs::write(&file, "extends = \"minimal\"\n").unwrap();
+    // Let standard users change it, whatever the folder already allows.
+    let status =
+        Command::new("icacls").arg(&file).args(["/grant", "*S-1-5-32-545:(M)"]).stdout(Stdio::null()).status().unwrap();
+    assert!(status.success());
+    // Validating it needs no rights and stays allowed.
+    home.run(&["profile", "validate", file.to_str().unwrap()]).ok();
+    let run = home.run(&["run", "--profile-file", file.to_str().unwrap()]);
+    assert_ne!(run.code, 0, "{run:#?}");
+    assert!(run.stderr.contains("refusing to load the profile file"), "{run:#?}");
+    assert!(run.stderr.contains("can be changed by other accounts"), "{run:#?}");
+}
+
 #[test]
 fn plugin_lifecycle() {
     let home = Home::new("plugin");

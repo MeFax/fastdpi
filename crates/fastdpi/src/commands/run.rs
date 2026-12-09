@@ -51,8 +51,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     // directory was secured, only reported mistakes early.
     let files = EngineFiles::open(ctx)?;
     crate::logging::attach_file(&files);
-    let profile = origin.load(&files.store()?)?;
-    files.check_profile(&profile)?;
+    let profile = origin.load_checked(&files)?;
     show_warnings(&profile.validate()?);
     ensure_driver(ctx)?;
     let config = files.config()?;

@@ -11,8 +11,11 @@
 //! directory's files ([`foreign_entries`]).
 //!
 //! [`EngineFiles`] then checks every file before the engine gets it: the
-//! configuration, every user profile, the plugins and host lists the
-//! profile names, the learned state and the folders for logs and the driver.
+//! configuration, every user profile, a profile file given with
+//! `--profile-file` (outside the data directory: only administrators may be
+//! able to change it, its folder or any folder above), the plugins and host
+//! lists the profile names, the learned state and the folders for logs and
+//! the driver.
 //! Nothing may be reached through a link or another reparse point, and in
 //! an elevated process (or the service) nothing may be changeable by other
 //! accounts either.
@@ -156,6 +159,34 @@ impl EngineFiles {
         self.data.check_dir(path).map_err(|e| unusable(path, &e))
     }
 
+    /// A profile file named by path (`run --profile-file`), checked before
+    /// it is read: inside the data directory like any other file there;
+    /// outside it, when the data directory is protected (always for an
+    /// elevated engine and the service), it must exist, nothing on its path
+    /// may be a link, and only SYSTEM, Administrators and TrustedInstaller
+    /// may be able to change it, its folder or any folder above
+    /// ([`outside_file_is_admin_only`]). Unprotected (a non-elevated run on
+    /// a directory of its own) it is not checked, as the store is not.
+    pub fn check_profile_file(&self, path: &Path) -> anyhow::Result<()> {
+        if self.data.relative(path).is_some() {
+            self.check_file(path)?;
+            return Ok(());
+        }
+        if !self.data.protected() {
+            return Ok(());
+        }
+        outside_file_is_admin_only(path).map_err(|problem| {
+            Failure::new(format!("refusing to load the profile file {}: {problem}", path.display()))
+                .hint(
+                    "fastdpi runs with administrator rights and only loads files that other accounts cannot change: \
+                     save it as a profile in the data directory (`fastdpi profile new NAME`, then paste it in with \
+                     `fastdpi profile edit NAME`) and run it with `-p NAME`, or move it to a folder only \
+                     administrators can change",
+                )
+                .into()
+        })
+    }
+
     /// A list file: inside the data directory like any other file; outside
     /// it (an absolute path in the profile), only administrators may be
     /// able to change it when the data directory is protected.
@@ -176,6 +207,31 @@ impl EngineFiles {
             }
             Err(e) => Err(unusable(path, &e)),
         }
+    }
+}
+
+/// Why a file outside the data directory may not be trusted by elevated
+/// code, if it may not: it is missing, it or a folder above it is a link
+/// (whoever controls the link decides what is read), or an account other
+/// than SYSTEM, Administrators and TrustedInstaller could change it or put
+/// another file in its place ([`fastdpi_sys::fsacl::writable_by_non_admins`]).
+pub fn outside_file_is_admin_only(path: &Path) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    match fastdpi_sys::fsacl::is_reparse_point(&path) {
+        Ok(false) => {}
+        Ok(true) => return Err("it is a junction, symbolic link or other reparse point".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("it does not exist".into()),
+        Err(e) => return Err(e.to_string()),
+    }
+    match fastdpi_sys::fsacl::link_above(&path) {
+        Ok(None) => {}
+        Ok(Some(link)) => return Err(format!("{} on its path is a junction or symbolic link", link.display())),
+        Err(e) => return Err(e.to_string()),
+    }
+    match fastdpi_sys::fsacl::writable_by_non_admins(&path) {
+        Ok(None) => Ok(()),
+        Ok(Some(exposure)) => Err(format!("it can be changed by other accounts: {exposure}")),
+        Err(e) => Err(format!("cannot check who may change it: {e}")),
     }
 }
 
@@ -315,6 +371,47 @@ mod tests {
             std::fs::remove_dir(&path).unwrap();
             std::fs::create_dir(&path).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn unprotected_runs_take_any_profile_file() {
+        let home = temp_home("profile-file-open");
+        let paths = Paths::with_root(home.join("data"));
+        paths.ensure().unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let outside = home.join("mine.toml");
+        std::fs::write(&outside, "extends = \"minimal\"\n").unwrap();
+        files.check_profile_file(&outside).unwrap();
+        let inside = paths.profile_file("mine");
+        std::fs::write(&inside, "extends = \"minimal\"\n").unwrap();
+        files.check_profile_file(&inside).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `run --profile-file`: elevated code refuses a profile file other
+    /// accounts could change (the temp folder belongs to the user running
+    /// the tests), a missing one, and one reached through a link.
+    #[cfg(windows)]
+    #[test]
+    fn profile_files_outside_must_be_limited_to_administrators() {
+        let home = temp_home("profile-file-acl");
+        let file = home.join("mine.toml");
+        std::fs::write(&file, "extends = \"minimal\"\n").unwrap();
+        let problem = outside_file_is_admin_only(&file).unwrap_err();
+        assert!(problem.contains("can be changed by other accounts"), "{problem}");
+        let problem = outside_file_is_admin_only(&home.join("missing.toml")).unwrap_err();
+        assert!(problem.contains("does not exist"), "{problem}");
+
+        // Only administrators can change System32; the link to it cannot be
+        // trusted, since whoever owns the link's folder can repoint it.
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        assert_eq!(outside_file_is_admin_only(&system32.join("svchost.exe")), Ok(()));
+        let link = home.join("link");
+        junction(&link, &system32);
+        let problem = outside_file_is_admin_only(&link.join("svchost.exe")).unwrap_err();
+        assert!(problem.contains("junction"), "{problem}");
+        std::fs::remove_dir(&link).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 

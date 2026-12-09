@@ -29,6 +29,19 @@ impl ProfileOrigin {
             }
         }
     }
+
+    /// Loads the profile for the engine: a profile file is checked before
+    /// it is read ([`EngineFiles::check_profile_file`]: an elevated engine
+    /// refuses one that other accounts could change), bases come from the
+    /// checked store, and what the profile names is checked afterwards.
+    pub fn load_checked(&self, files: &EngineFiles) -> anyhow::Result<Profile> {
+        if let ProfileOrigin::File(path) = self {
+            files.check_profile_file(path)?;
+        }
+        let profile = self.load(&files.store()?)?;
+        files.check_profile(&profile)?;
+        Ok(profile)
+    }
 }
 
 /// The real engine behind the control protocol.
@@ -49,9 +62,7 @@ impl EngineBackend {
 
     /// Loads a profile from checked files, and checks what it will load.
     fn checked_profile(&self, origin: &ProfileOrigin) -> anyhow::Result<Profile> {
-        let profile = origin.load(&self.files.store()?)?;
-        self.files.check_profile(&profile)?;
-        Ok(profile)
+        origin.load_checked(&self.files)
     }
 }
 
@@ -380,5 +391,19 @@ mod tests {
         assert_eq!(ProfileOrigin::File(file).load(&store).unwrap().name, "mine");
         assert!(ProfileOrigin::Name("nope".into()).load(&store).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_origins_load_unprotected_profile_files() {
+        let home = crate::server::tests::temp_home("origin-checked");
+        let paths = fastdpi_config::Paths::with_root(home.join("data"));
+        paths.ensure().unwrap();
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let file = home.join("mine.toml");
+        std::fs::write(&file, "extends = \"minimal\"\n").unwrap();
+        assert_eq!(ProfileOrigin::File(file).load_checked(&files).unwrap().name, "mine");
+        let missing = ProfileOrigin::File(home.join("missing.toml"));
+        assert!(missing.load_checked(&files).is_err());
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
