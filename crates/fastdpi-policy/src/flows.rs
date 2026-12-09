@@ -37,8 +37,8 @@ pub(crate) struct FlowState {
     pub strategy: Option<Arc<Strategy>>,
     /// Level of the strategy last applied; a retransmission can move it up.
     pub level: Option<usize>,
-    /// The host's level epoch when the flow started (see `Learning` in the
-    /// crate root): its failures count towards escalating only while the
+    /// The host's level epoch when the flow started (see `Learning` in
+    /// `learning`): its failures count towards escalating only while the
     /// host is still on the level the flow started at.
     pub epoch: u64,
     /// Sequence number of the first ClientHello / request segment.
@@ -52,7 +52,7 @@ pub(crate) struct FlowState {
     /// stalled connection is not counted once per retransmission.
     pub failed_at_level: Option<usize>,
     /// Retransmissions of the first segment not counted as a failure yet
-    /// (see `RETRANSMISSIONS_FOR_FAILURE` in the crate root).
+    /// (see `RETRANSMISSIONS_FOR_FAILURE` in `decide`).
     pub retransmissions: u8,
     pub last_seen: Instant,
     /// Session id of the real ClientHello.

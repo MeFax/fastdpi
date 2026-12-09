@@ -1,0 +1,272 @@
+//! In-memory auto-mode state ([`Learning`]), successes, decay and
+//! [`rebase`]. Failures are in `escalation`; the persisted levels are the
+//! [`LearnedStore`].
+
+use crate::flows::FlowState;
+use crate::{
+    CompiledProfile, DecayEvent, DecayRules, LearnedStore, LearnedStrategy, Outcome, OutcomeKind, Policy, RuleKind,
+    decay, outage, rules,
+};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+/// How often `tick` applies the decay rules.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Decay events kept for [`Policy::take_decay_events`]; the oldest go first
+/// when nobody collects them.
+const MAX_DECAY_EVENTS: usize = 1024;
+
+/// How long a level change is remembered in memory (beyond the longest
+/// dwell). Far longer than a flow waits for its verdict.
+const RUN_MEMORY: Duration = Duration::from_secs(600);
+
+/// Mutable auto-mode state.
+pub(crate) struct Learning {
+    pub(crate) store: LearnedStore,
+    /// Failures per host inside the current `auto.window`. Kept in memory
+    /// only, so a single timeout never reaches the state file.
+    pub(crate) windows: HashMap<String, FailWindow>,
+    /// Outcomes produced inside `decide` (retransmissions), handed out by
+    /// the next `tick`.
+    pub(crate) pending: Vec<Outcome>,
+    /// When `tick` last applied the decay rules.
+    maintained_at: Option<Instant>,
+    /// Changes made by decay, until [`Policy::take_decay_events`].
+    pub(crate) decay_events: Vec<DecayEvent>,
+    /// Hosts whose level changed (or that were auto-listed) in the last
+    /// [`RUN_MEMORY`]: since when, and the epoch that opened. A flow
+    /// remembers its host's epoch when it starts; its failures count
+    /// towards escalating or listing only while that epoch is still the
+    /// host's.
+    runs: HashMap<String, Run>,
+    /// The epoch of hosts without a run.
+    base_epoch: u64,
+    /// The last epoch handed out; epochs are never reused.
+    last_epoch: u64,
+    /// Holds learning during broad outages.
+    pub(crate) outage: outage::OutageGuard,
+}
+
+/// A host's stay on its current level.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    epoch: u64,
+    /// When the level changed.
+    at: Instant,
+    /// The level was reached by escalating: `auto.dwell` applies.
+    dwell: bool,
+}
+
+impl Learning {
+    pub(crate) fn new(store: LearnedStore) -> Self {
+        Learning {
+            store,
+            windows: HashMap::new(),
+            pending: Vec::new(),
+            maintained_at: None,
+            decay_events: Vec::new(),
+            runs: HashMap::new(),
+            base_epoch: 0,
+            last_epoch: 0,
+            outage: outage::OutageGuard::default(),
+        }
+    }
+
+    /// Whether `host` (a plain name) is auto-listed, by its TLS or its
+    /// plain-HTTP connections: either targets it.
+    pub(crate) fn auto_listed(&self, host: &str) -> bool {
+        let listed = |key: &str| self.store.get(key).is_some_and(|e| e.auto_listed);
+        listed(host) || listed(&format!("{}{host}", rules::HTTP_KEY_PREFIX))
+    }
+
+    /// The epoch of `host`'s current level.
+    pub(crate) fn epoch_of(&self, host: &str) -> u64 {
+        self.runs.get(host).map_or(self.base_epoch, |run| run.epoch)
+    }
+
+    /// Records that `host`'s level changed at `now`, or that it was
+    /// auto-listed: flows started before tested another level, or none.
+    /// `dwell` when it escalated.
+    pub(crate) fn level_changed(&mut self, host: &str, now: Instant, dwell: bool) {
+        self.last_epoch += 1;
+        self.runs.insert(host.to_string(), Run { epoch: self.last_epoch, at: now, dwell });
+    }
+
+    /// Records that any level may have changed (another profile, or the
+    /// whole store forgotten): every flow in flight tested an old one.
+    pub(crate) fn all_changed(&mut self) {
+        self.last_epoch += 1;
+        self.base_epoch = self.last_epoch;
+        self.runs.clear();
+    }
+
+    /// Whether `host` has stayed long enough on its level to move on:
+    /// `dwell` since it escalated there.
+    pub(crate) fn dwelt(&self, host: &str, now: Instant, dwell: Duration) -> bool {
+        self.runs.get(host).is_none_or(|run| !run.dwell || now.saturating_duration_since(run.at) >= dwell)
+    }
+
+    /// Counts a failure of `host` at `now` in its `window`, which starts
+    /// over when the last one ran out. `strong` when the failure is
+    /// [`Evidence::Strong`](crate::Evidence::Strong). Returns the window.
+    pub(crate) fn count_failure(&mut self, host: &str, strong: bool, now: Instant, window: Duration) -> FailWindow {
+        let fresh = FailWindow { count: 0, strong: 0, since: now };
+        let w = self.windows.entry(host.to_string()).or_insert(fresh);
+        if now.saturating_duration_since(w.since) > window {
+            *w = fresh;
+        }
+        w.count += 1;
+        w.strong += u32::from(strong);
+        *w
+    }
+}
+
+/// Failures of a host inside its current `auto.window`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailWindow {
+    pub(crate) count: u32,
+    /// Failures in `count` backed by more than a redirect.
+    pub(crate) strong: u32,
+    since: Instant,
+}
+
+impl Policy {
+    /// `host` is the flow's host name (or its learning key, see [`rules`]),
+    /// or the remote address for flows without one.
+    pub(crate) fn outcome(state: &FlowState, host: String, kind: OutcomeKind) -> Outcome {
+        Outcome {
+            host: rules::host_of(&host).to_string(),
+            app: state.app.clone(),
+            strategy: state.strategy.as_ref().map(|s| s.to_string()),
+            level: state.level,
+            kind,
+        }
+    }
+
+    pub(crate) fn record_success(&self, learning: &mut Learning, state: &FlowState, now: Instant) -> Vec<Outcome> {
+        let Some(host) = state.host.as_deref() else { return Vec::new() };
+        learning.outage.success(rules::host_of(host), now);
+        learning.windows.remove(host);
+        if state.observing() {
+            // The host works without help: nothing to report or learn.
+            return Vec::new();
+        }
+        self.successes.fetch_add(1, Ordering::Relaxed);
+        let fresh = state.epoch == learning.epoch_of(host);
+        if let Some(mut entry) = learning.store.get(host).cloned() {
+            let mut decay = learning.store.decay(host).copied().unwrap_or_default();
+            let now = self.unix_now();
+            entry.successes = entry.successes.saturating_add(1);
+            entry.failures = 0;
+            entry.last_success = Some(now);
+            entry.updated = now;
+            // Only a success at (or below) the current level shows that the
+            // current level is enough.
+            if state.level.is_some_and(|l| l <= entry.level) {
+                decay.streak = decay.streak.saturating_add(1);
+                // Something works: the next climb need not be slower.
+                decay.restarts = 0;
+            }
+            // An entry written before levels kept their strategy learns it
+            // from a connection that started at its level.
+            if entry.strategy.is_none()
+                && fresh
+                && state.level == Some(entry.level)
+                && let Some(strategy) = &state.strategy
+            {
+                entry.strategy = Some(LearnedStrategy::new(state.rule, strategy));
+            }
+            learning.store.upsert_with(entry, decay);
+        }
+        vec![Self::outcome(state, host.to_string(), OutcomeKind::Success)]
+    }
+
+    /// The periodic part of [`Policy::tick`]: drops failure windows that
+    /// ran out, and once every [`MAINTENANCE_INTERVAL`] applies the decay
+    /// rules and forgets old level changes.
+    pub(crate) fn maintain(&self, profile: &CompiledProfile, learning: &mut Learning, now: Instant) {
+        let window = Duration::from_secs(profile.profile.auto.window);
+        learning.windows.retain(|_, w| now.saturating_duration_since(w.since) <= window);
+        if learning.maintained_at.is_none_or(|at| now.saturating_duration_since(at) >= MAINTENANCE_INTERVAL) {
+            learning.maintained_at = Some(now);
+            self.apply_decay(profile, learning, now);
+            let longest = profile.profile.auto.dwell.saturating_mul(1 << decay::MAX_BACKOFF);
+            let memory = RUN_MEMORY.max(Duration::from_secs(longest));
+            learning.runs.retain(|_, run| now.saturating_duration_since(run.at) <= memory);
+        }
+    }
+
+    fn apply_decay(&self, profile: &CompiledProfile, learning: &mut Learning, now: Instant) {
+        let rules = DecayRules::from_config(&profile.profile.auto);
+        let events = learning.store.maintain(self.unix_now(), &rules);
+        for event in &events {
+            learning.level_changed(event.host(), now, false);
+            match event {
+                DecayEvent::Deescalated { host, from, to } => {
+                    self.deescalations.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(host = %host, from, to, "quiet period without failures: level lowered");
+                    // The lower level stands for the strategy there now.
+                    if let Some(mut entry) = learning.store.get(host).cloned()
+                        && let Some(chain) = entry.strategy.as_ref().map(|s| s.chain)
+                    {
+                        let strategy = profile.learned_chain(chain, host).and_then(|c| c.get(*to));
+                        entry.strategy = strategy.map(|s| LearnedStrategy::new(chain, s));
+                        let decay = learning.store.decay(host).copied().unwrap_or_default();
+                        learning.store.upsert_with(entry, decay);
+                    }
+                }
+                DecayEvent::Unlisted { host } => {
+                    self.unlisted.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(host = %host, "no failures for a while: removed from the automatic host list");
+                }
+                DecayEvent::Forgotten { host, stale } => {
+                    self.forgotten.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(host = %host, stale, "learned entry forgotten");
+                }
+            }
+        }
+        learning.decay_events.extend(events);
+        let excess = learning.decay_events.len().saturating_sub(MAX_DECAY_EVENTS);
+        learning.decay_events.drain(..excess);
+    }
+}
+
+/// Moves every learned level to where its strategy is in `profile`'s
+/// chains: it stays when the chain still has the strategy at that level,
+/// follows it when it moved, and starts again at level 0 when it is gone.
+/// A moved or reset level forgets its proven level, which indexed the old
+/// chain. Entries without a strategy (written before levels kept one) and
+/// entries of rules the profile does not have are left alone.
+pub(crate) fn rebase(profile: &CompiledProfile, store: &mut LearnedStore, unix: u64) {
+    // Chains as text, by rule label and kind.
+    let mut texts: HashMap<(Option<String>, RuleKind), Vec<String>> = HashMap::new();
+    store.update_each(|entry, decay| {
+        let Some(pin) = entry.strategy.clone() else { return false };
+        let Some(chain) = profile.learned_chain(pin.chain, &entry.host) else { return false };
+        let label = rules::rule_of(&entry.host).map(str::to_string);
+        let texts = texts.entry((label, pin.chain)).or_insert_with(|| chain.iter().map(ToString::to_string).collect());
+        if texts.get(entry.level) == Some(&pin.text) {
+            return false;
+        }
+        let (host, from) = (entry.host.as_str(), entry.level);
+        match texts.iter().position(|t| *t == pin.text) {
+            Some(to) => {
+                tracing::info!(host, from, to, strategy = %pin.text, "the learned strategy moved in its chain: the level follows it");
+                entry.level = to;
+            }
+            None => {
+                tracing::info!(host, from, strategy = %pin.text, "the learned strategy left its chain: back to level 0");
+                entry.level = 0;
+                entry.strategy = chain.first().map(|s| LearnedStrategy::new(pin.chain, s));
+                decay.restart(unix);
+                decay.restarts = 0;
+            }
+        }
+        decay.proven = None;
+        entry.failures = 0;
+        entry.updated = unix;
+        true
+    });
+}
