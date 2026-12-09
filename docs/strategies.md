@@ -342,13 +342,14 @@ for the real hello. Then:
   (with `(ttl N)` when the fake was *TTL-limited*: sent with a TTL that
   the measured hop count says expires before the server);
 - if the fake was TTL-limited, with or without other fooling, the engine
-  lowers its hop estimate for that address below that TTL, so later
+  lowers its hop estimate for that address below that TTL for an hour
+  (routes change; a fake that gets through again renews it), so later
   automatic TTLs to it are smaller. That is a measuring error, not a
   failing strategy, so auto mode does not escalate the host for it. This
   includes `fake(ttl=auto, fooling=md5sig)`: a Windows server accepts the
   MD5 option, so the fake reaches it only when its TTL got too far, and
-  escalating would move the host onto fakes that only `md5sig` protects,
-  which break every such server. Below 3 hops no TTL is trusted, so the
+  escalating would move the host off a level that works once the TTL is
+  right (in Turkey, onto fakes the DPI ignores). Below 3 hops no TTL is trusted, so the
   fakes are no longer TTL-limited (they carry `badseq`, or only their
   other fooling);
 - a fake that was not TTL-limited (no `ttl`, a hop count that is only a
@@ -363,8 +364,11 @@ which answer with a session ID of their own. A TLS 1.2 server that took a
 fake for the hello shows it another way: the real hello's extra bytes, or
 the client's Finished, which does not match the hello the server saw, make
 it give up on the handshake with a plaintext alert. Auto mode counts that
-alert as a failure (`handshake alert from the server`), or lowers the hop
-estimate when every fake of the connection was TTL-limited. A server that
+alert as a failure (`handshake alert from the server`), even when every
+fake of the connection was TTL-limited: servers send such alerts for
+reasons of their own too (`unrecognized_name`, `handshake_failure`), and
+the hop estimate, which every site on the address shares, is lowered only
+on the proof of an echoed session ID. A server that
 just hangs up on the client's Finished fails as `closed after N bytes
 without an answer`; one that closes after answering counts neither way.
 

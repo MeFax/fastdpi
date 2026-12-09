@@ -507,8 +507,10 @@ and freezes the connection after about 16 KB. Failures are:
   from the server`): it gave up on the handshake, most often because it
   took a fake for the hello. A TLS 1.2 server answers with a session ID of
   its own, so this is how a fake that reached it shows (see
-  [strategies.md](strategies.md#session-ids)). When every fake of the
-  connection was TTL-limited, the hop estimate is lowered instead;
+  [strategies.md](strategies.md#session-ids)). It counts like any other
+  failure, even when every fake of the connection was TTL-limited: an
+  alert is no proof that a fake got there, so it never lowers the hop
+  estimate that every site on the address shares;
 - with `success-bytes`: a connection that is stuck below it for 15 seconds
   while still open (`stalled after N bytes`), or that is reset after the
   answer (`connection reset after N bytes`, with `reset-is-failure`). It

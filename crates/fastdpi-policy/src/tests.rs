@@ -1353,23 +1353,21 @@ fn a_handshake_alert_after_a_desync_shows_a_fake_got_through() {
         }
         policy.on_signal(&f, Signal::Alert, now + SECOND)
     };
-    // TTL-limited fakes (`fake(ttl=auto, fooling=md5sig)`): the TTL got too
-    // far. Calibration, however often, never escalation.
-    for (port, ttl) in [(1u16, 10u8), (2, 9), (3, 8)] {
-        let out = alerted(port, &[fake(0xF1, Some(ttl))], true);
-        assert_eq!(failure_reason(&out), format!("handshake alert from the server (ttl {ttl})"));
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(policy.hops(ip), Some(ttl - 1));
-    }
-    // An MD5-only fake (or no fake at all): a failure like any other; the
-    // second one escalates. Before the answer too.
-    let out = alerted(4, &[fake(0xF2, None), fake(0xF3, Some(5))], true);
+    // An alert proves nothing about the fakes: a server rejects hellos for
+    // reasons of its own too (`unrecognized_name`, `handshake_failure`). So
+    // even after TTL-limited fakes it is a failure like any other, and the
+    // hop estimate, which every host on the address shares, stays: only an
+    // echoed fake lowers it. The second failure escalates.
+    let out = alerted(1, &[fake(0xF1, Some(13))], true);
     assert_eq!(failure_reason(&out), "handshake alert from the server");
     assert!(escalations(&out).is_empty(), "{out:?}");
-    let out = alerted(5, &[], false);
+    let out = alerted(2, &[fake(0xF2, None), fake(0xF3, Some(13))], true);
     assert_eq!(failure_reason(&out), "handshake alert from the server");
     assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
-    assert_eq!(policy.hops(ip), Some(7));
+    // Before the answer too, and with no fake at all.
+    let out = alerted(3, &[], false);
+    assert_eq!(failure_reason(&out), "handshake alert from the server");
+    assert_eq!(policy.hops(ip), Some(17), "never calibrated by an alert");
     assert_eq!(policy.stats().fakes_reached, 0, "only an echo proves a fake was answered");
 
     // An observed connection the server rejects is no censorship: no
@@ -1378,6 +1376,34 @@ fn a_handshake_alert_after_a_desync_shows_a_fake_got_through() {
     assert_eq!(pass_reason(&policy.decide(&meta(f, 1, now), &tls("fine.example"))), PassReason::Observing);
     assert!(policy.on_signal(&f, Signal::Alert, now).is_empty());
     assert!(policy.tick(now + 60 * SECOND).iter().all(|o| o.host != "fine.example"));
+}
+
+#[test]
+fn alerts_on_a_shared_address_never_strip_its_fakes_of_their_ttl_limit() {
+    // A CDN address four hops away serves many sites; some reject hellos
+    // with `unrecognized_name` or `handshake_failure` whatever fastdpi does.
+    // Each alert used to lower the address's estimate below the fakes' TTL,
+    // down below 3 hops, where no TTL is trusted: then every site there got
+    // fakes at full TTL.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    policy.record_synack_ttl(ip, 64 - 4);
+    let ttl = fastdpi_desync::auto_ttl(4).unwrap();
+    for (i, host) in ["blocked.test", "a.blocked.test", "b.blocked.test", "c.blocked.test"].into_iter().enumerate() {
+        let f = flow(1 + i as u16, "203.0.113.5:443");
+        assert!(matches!(policy.decide(&meta(f, 1, now), &tls_with_session(host, 0xAA)), Decision::Desync { .. }));
+        policy.note_fakes(&f, &[fake(0xF1, Some(ttl))]);
+        policy.on_signal(&f, echo(0x77), now);
+        assert_eq!(failure_reason(&policy.on_signal(&f, Signal::Alert, now)), "handshake alert from the server");
+        assert_eq!(policy.hops(ip), Some(4), "{host}");
+    }
+    // Only an echoed fake is proof that the TTL got too far.
+    let f = flow(9, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+    policy.note_fakes(&f, &[fake(0xF1, Some(ttl))]);
+    assert_eq!(failure_reason(&policy.on_signal(&f, echo(0xF1), now)), format!("fake reached the server (ttl {ttl})"));
+    assert_eq!(policy.hops(ip), Some(ttl - 1));
 }
 
 #[test]

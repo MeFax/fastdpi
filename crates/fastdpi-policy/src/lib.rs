@@ -28,7 +28,9 @@
 //!   estimate for that address is lowered below that TTL instead of
 //!   escalating ([`Policy::hops`]); a plaintext TLS alert from the server
 //!   after a desync ([`Signal::Alert`]), which is how a TLS 1.2 server that
-//!   took a fake for the hello shows it (its session id echo cannot).
+//!   took a fake for the hello shows it (its session id echo cannot). Only
+//!   the echo is proof enough to lower the estimate, which every host on
+//!   the address shares; an alert is a failure like any other.
 //! * **Successes**: an HTTP response that is no block page; for TLS, the
 //!   ServerHello when `auto.success-bytes` is 0. Otherwise a desynced TLS
 //!   connection must also *receive* `success-bytes` from the server,
@@ -392,7 +394,7 @@ pub enum Signal {
     ClientData,
     /// A plaintext TLS alert from the server (a 2-byte alert record): it
     /// gave up on the handshake. After a desync, most often because a fake
-    /// reached it (see `alert_verdict`); TLS 1.3 servers encrypt their
+    /// reached it (see `ALERT_FAILURE`); TLS 1.3 servers encrypt their
     /// alerts once they sent the ServerHello.
     Alert,
     /// The client closed or reset the connection.
@@ -659,17 +661,16 @@ enum Evidence {
     /// sample of the server's packets, weaker evidence than no answer at
     /// all.
     Stall,
-    /// A TTL-limited fake (see [`FakeHello::ttl`]) reached the server: the
-    /// hop estimate was too high, not the strategy wrong. That holds when
-    /// it carried other fooling too: `fake(ttl=auto, fooling=md5sig)`
-    /// reaches a Windows server, which accepts MD5-signed segments, only
-    /// when its TTL got too far. Reported, and the server's estimate is
-    /// lowered, but it never escalates: escalating there moves a host off a
-    /// working strategy (in Turkey, onto badseq fakes the DPI ignores, or
-    /// from a TTL-limited MD5 fake to an MD5-only one, which every Windows
-    /// server takes). Once the estimate is below 3 hops no TTL is trusted
-    /// and the fakes are not TTL-limited any more, so a fake that still
-    /// gets through counts as [`Evidence::Strong`].
+    /// A TTL-limited fake (see [`FakeHello::ttl`]) reached the server, as
+    /// its echo in the ServerHello proves: the hop estimate was too high,
+    /// not the strategy wrong. That holds when it carried other fooling
+    /// too: `fake(ttl=auto, fooling=md5sig)` reaches a Windows server, which
+    /// accepts MD5-signed segments, only when its TTL got too far. Reported,
+    /// and the server's estimate is lowered, but it never escalates:
+    /// escalating there moves a host off a working strategy (in Turkey,
+    /// onto badseq fakes the DPI ignores). Once the estimate is below 3
+    /// hops no TTL is trusted and the fakes are not TTL-limited any more,
+    /// so a fake that still gets through counts as [`Evidence::Strong`].
     Calibration,
     /// A desynced plain-HTTP request without a response head within the
     /// timeout. A long poll or a slow upload looks just the same, while a
@@ -684,25 +685,19 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// What a plaintext TLS alert from the server says about a desynced flow:
-/// the reason, the evidence and the TTL to calibrate with.
+/// The failure a plaintext TLS alert from the server is after a desync.
 ///
 /// A plaintext alert ends a handshake the server gave up on. After a
 /// desync that is most often a fake the server took for the client's
 /// hello: a Windows server accepts MD5-signed fakes, answers the fake's
 /// hello, and rejects what the real one appends (or a Finished that does
 /// not match), and a TLS 1.2 server, which answers with a session id of
-/// its own, gives no other sign of it. When every fake sent on the flow
-/// was TTL-limited, a fake that got there means the TTL was too high: the
-/// estimate is lowered below the largest one instead of escalating, as for
-/// an echoed fake. Otherwise it is a failure like any other.
-fn alert_verdict(state: &FlowState) -> (String, Evidence, Option<u8>) {
-    let limited = !state.fakes.is_empty() && state.fakes.iter().all(|f| f.ttl.is_some());
-    match state.fakes.iter().filter_map(|f| f.ttl).max().filter(|_| limited) {
-        Some(ttl) => (format!("handshake alert from the server (ttl {ttl})"), Evidence::Calibration, Some(ttl)),
-        None => ("handshake alert from the server".to_string(), Evidence::Strong, None),
-    }
-}
+/// its own, gives no other sign of it. But it proves nothing: servers
+/// reject hellos for reasons of their own too (`unrecognized_name`,
+/// `handshake_failure`). So it is a failure like any other, even when
+/// every fake was TTL-limited, and never lowers the hop estimate, which
+/// every host on the address shares (see `hops`).
+const ALERT_FAILURE: &str = "handshake alert from the server";
 
 /// Turns the strategy chosen for a packet into a decision.
 fn strategy_decision(strategy: Arc<Strategy>, level: usize, host: Option<Arc<str>>) -> Decision {
@@ -848,8 +843,8 @@ impl Policy {
         }
         // A fake answered the server's ServerHello (proven by its echo).
         let mut reached = false;
-        // A TTL-limited fake got (or most likely got) to the server: the
-        // hop estimate is lowered below this TTL.
+        // A TTL-limited fake was echoed by the server: the hop estimate is
+        // lowered below this TTL.
         let mut calibrate = None;
         let verdict: Result<(), (String, Evidence)> = if let Some(confirm) = state.confirm.as_mut() {
             // Answered; waiting for enough data to call it a success.
@@ -879,11 +874,7 @@ impl Policy {
                         return Vec::new();
                     }
                 }
-                Signal::Alert => {
-                    let (reason, evidence, ttl) = alert_verdict(state);
-                    calibrate = ttl;
-                    Err((reason, evidence))
-                }
+                Signal::Alert => Err((ALERT_FAILURE.to_string(), Evidence::Strong)),
                 Signal::Reset if auto.reset_is_failure => {
                     Err((format!("connection reset after {} bytes", confirm.progress), Evidence::Stall))
                 }
@@ -940,9 +931,7 @@ impl Policy {
                     return Vec::new();
                 }
                 (Signal::Alert, RuleKind::Tls) if !state.observing() => {
-                    let (reason, evidence, ttl) = alert_verdict(state);
-                    calibrate = ttl;
-                    Err((reason, evidence))
+                    Err((ALERT_FAILURE.to_string(), Evidence::Strong))
                 }
                 (Signal::Alert, RuleKind::Tls) => {
                     // The server rejected a hello nothing touched: it is
@@ -965,7 +954,7 @@ impl Policy {
         }
         match calibrate {
             Some(ttl) => {
-                let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
+                let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl, now);
                 tracing::info!(
                     host,
                     remote = %flow.remote.ip(),

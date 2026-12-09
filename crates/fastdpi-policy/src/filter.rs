@@ -106,7 +106,7 @@
 //! **TLS alerts.** A plaintext alert record (2 bytes of alert) ends a
 //! handshake the server gave up on. After a desync that usually means a
 //! fake reached it, and for a TLS 1.2 server, which does not echo the
-//! fake's session id, it is the only sign (see `alert_verdict` in the
+//! fake's session id, it is the only sign (see `ALERT_FAILURE` in the
 //! crate root). Encrypted alerts are longer and do not match. Servers send
 //! them rarely, so they are copied with `success-bytes` off too.
 //!

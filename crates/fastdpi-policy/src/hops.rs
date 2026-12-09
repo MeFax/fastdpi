@@ -6,6 +6,16 @@
 //! see [`crate::Signal::ServerHello`]), the fake's TTL is an upper bound on
 //! the distance, and later estimates for that address stay below it.
 //!
+//! **Only proof lowers the estimate.** The bound is learned only from a
+//! ServerHello that echoes a fake's session id, which nobody but a server
+//! that took the fake can send. A plaintext alert is no proof: servers
+//! reject hellos for reasons of their own (`unrecognized_name`,
+//! `handshake_failure`), and since every host on an address shares its
+//! estimate, alerts for one of them would drive it below 3 hops, where no
+//! TTL is trusted and fakes to every host there lose their TTL limit.
+//! Routes change, so a bound lasts [`BOUND_TTL`] from the latest proof;
+//! the first SYN-ACK confirmed after that is taken as it is again.
+//!
 //! **Only confirmed SYN-ACKs count.** Anyone can send a SYN-ACK that
 //! claims to come from a server, with any TTL, and the estimate steers the
 //! TTL of every fake to that address: too high and TTL-only fakes reach
@@ -39,8 +49,8 @@ struct Entry {
     /// Last SYN-ACK TTL seen from the address.
     ttl: u8,
     /// A fake sent with a TTL of `bound + 1` reached the server, so it is at
-    /// most `bound` routers away.
-    bound: Option<u8>,
+    /// most `bound` routers away; and when that was proven.
+    bound: Option<(u8, Instant)>,
 }
 
 /// A SYN-ACK waiting for the client's first data segment to confirm it.
@@ -76,6 +86,11 @@ const PENDING_CAPACITY: usize = 4096;
 /// hello right after the handshake; one that does not is not worth a
 /// sample.
 const PENDING_TTL: Duration = Duration::from_secs(10);
+/// How long a bound learned from an echoed fake holds: routes change, and a
+/// stale bound would keep fakes short of a DPI that moved further away.
+/// Long enough that the connection a renewed proof costs (one fake that
+/// gets through again) is rare.
+pub(crate) const BOUND_TTL: Duration = Duration::from_secs(3600);
 
 impl HopCache {
     /// A SYN-ACK for `flow` (`local` is the client) with sequence number
@@ -103,17 +118,26 @@ impl HopCache {
         if !answers || now.saturating_duration_since(pending.at) >= PENDING_TTL {
             return false;
         }
-        self.record(flow.remote.ip(), pending.ttl);
+        self.record_at(flow.remote.ip(), pending.ttl, now);
         true
     }
 
-    /// Takes `ttl` as a genuine SYN-ACK TTL from `remote`.
+    /// Takes `ttl` as a genuine SYN-ACK TTL from `remote`, now.
     pub(crate) fn record(&mut self, remote: IpAddr, ttl: u8) {
+        self.record_at(remote, ttl, Instant::now());
+    }
+
+    /// Takes `ttl` as a genuine SYN-ACK TTL from `remote`, seen at `now`. A
+    /// bound older than [`BOUND_TTL`] is forgotten.
+    pub(crate) fn record_at(&mut self, remote: IpAddr, ttl: u8, now: Instant) {
         if ttl == 0 {
             return;
         }
         self.make_room(remote);
-        self.entries.entry(remote).and_modify(|e| e.ttl = ttl).or_insert(Entry { ttl, bound: None });
+        self.entries
+            .entry(remote)
+            .and_modify(|e| *e = Entry { ttl, bound: live(e.bound, now) })
+            .or_insert(Entry { ttl, bound: None });
         if let Some(hops) = self.hops(remote) {
             if self.nearby.len() >= CAPACITY {
                 self.nearby.clear();
@@ -141,15 +165,17 @@ impl HopCache {
     pub(crate) fn hops(&self, remote: IpAddr) -> Option<u8> {
         let entry = self.entries.get(&remote)?;
         let hops = hops_from_ttl(entry.ttl)?;
-        Some(entry.bound.map_or(hops, |bound| hops.min(bound)))
+        Some(entry.bound.map_or(hops, |(bound, _)| hops.min(bound)))
     }
 
-    /// A fake sent to `remote` with TTL `ttl` reached it: from now on the
-    /// estimate stays below `ttl`. Returns the new estimate.
-    pub(crate) fn fake_reached(&mut self, remote: IpAddr, ttl: u8) -> Option<u8> {
+    /// The server at `remote` echoed a fake sent with TTL `ttl`, at `now`:
+    /// for the next [`BOUND_TTL`] the estimate stays below `ttl`. Only for
+    /// that proof, never for weaker signs (see the module docs). Returns the
+    /// new estimate.
+    pub(crate) fn fake_reached(&mut self, remote: IpAddr, ttl: u8, now: Instant) -> Option<u8> {
         let bound = ttl.saturating_sub(1);
         if let Some(entry) = self.entries.get_mut(&remote) {
-            entry.bound = Some(entry.bound.map_or(bound, |b| b.min(bound)));
+            entry.bound = Some((live(entry.bound, now).map_or(bound, |(b, _)| b.min(bound)), now));
         }
         self.hops(remote)
     }
@@ -159,6 +185,11 @@ impl HopCache {
             self.entries.clear();
         }
     }
+}
+
+/// `bound` unless it is older than [`BOUND_TTL`] at `now`.
+fn live(bound: Option<(u8, Instant)>, now: Instant) -> Option<(u8, Instant)> {
+    bound.filter(|&(_, at)| now.saturating_duration_since(at) < BOUND_TTL)
 }
 
 /// The network `ip` is in, for [`HopCache::nearby`]: its /24 (IPv4) or
@@ -290,20 +321,39 @@ mod tests {
     fn a_fake_that_reached_the_server_bounds_the_estimate() {
         let mut cache = HopCache::default();
         let ip: IpAddr = "128.116.13.3".parse().unwrap();
-        assert_eq!(cache.fake_reached(ip, 9), None, "nothing known about the address");
+        assert_eq!(cache.fake_reached(ip, 9, Instant::now()), None, "nothing known about the address");
         // The return path says 17 hops; a fake with TTL 10 got through, so
         // the way there is at most 9.
         cache.record(ip, 111);
         assert_eq!(cache.hops(ip), Some(17));
-        assert_eq!(cache.fake_reached(ip, 10), Some(9));
+        assert_eq!(cache.fake_reached(ip, 10, Instant::now()), Some(9));
         assert_eq!(cache.hops(ip), Some(9));
         // A later SYN-ACK does not forget it; a higher TTL does not raise it.
         cache.record(ip, 111);
-        assert_eq!(cache.fake_reached(ip, 12), Some(9));
-        assert_eq!(cache.fake_reached(ip, 6), Some(5));
+        assert_eq!(cache.fake_reached(ip, 12, Instant::now()), Some(9));
+        assert_eq!(cache.fake_reached(ip, 6, Instant::now()), Some(5));
         // An estimate already below the bound stays as it is.
         cache.record(ip, 125);
         assert_eq!(cache.hops(ip), Some(3));
-        assert_eq!(cache.fake_reached(ip, 0), Some(0));
+        assert_eq!(cache.fake_reached(ip, 0, Instant::now()), Some(0));
+    }
+
+    #[test]
+    fn a_learned_bound_ages_out() {
+        let mut cache = HopCache::default();
+        let ip: IpAddr = "128.116.13.3".parse().unwrap();
+        let now = Instant::now();
+        cache.record_at(ip, 111, now);
+        assert_eq!(cache.fake_reached(ip, 10, now), Some(9));
+        cache.record_at(ip, 111, now + BOUND_TTL - Duration::from_secs(1));
+        assert_eq!(cache.hops(ip), Some(9), "still in force");
+        // Routes change: the next SYN-ACK after the bound's lifetime is
+        // taken as it is, and a fake that gets too far again bounds it again.
+        cache.record_at(ip, 111, now + BOUND_TTL);
+        assert_eq!(cache.hops(ip), Some(17));
+        let later = now + 2 * BOUND_TTL;
+        assert_eq!(cache.fake_reached(ip, 12, later), Some(11));
+        cache.record_at(ip, 111, later + BOUND_TTL - Duration::from_secs(1));
+        assert_eq!(cache.hops(ip), Some(11), "counted from the latest proof");
     }
 }
