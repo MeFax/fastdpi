@@ -31,7 +31,8 @@ never sees a DPI failure to react to. That is why the `turkey` profile
 redirects every DNS query, not only those for listed sites. Queries the
 public resolver cannot answer stay with your router or VPN: local names
 (`.local`, `.lan`, `.home.arpa`, single labels such as `nas`), reverse
-lookups of private addresses, and queries sent through a VPN adapter (see
+lookups of private addresses, queries sent through a VPN adapter, and
+queries to a DNS server at a private address other than your router (see
 [profiles.md](profiles.md#dns)).
 
 `fastdpi check SITE` tells these cases apart: it compares the system DNS
@@ -49,7 +50,7 @@ changes:
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Pastebin, ProtonVPN, NordVPN, Discord, Roblox and Wattpad |
 | `[tls]` | for sites the automatic host list picks up: `fake(ttl=auto, fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, then MD5-signed fakes with different cuts, and GoodbyeDPI `-9` and a sequence overlap last | an MD5-signed fake alone breaks Windows servers that are not blocked (see below), and a slow one that timed out twice gets listed too: these sites get a fake that also has a low TTL first, and the MD5-only fake only after two levels failed; fakes the Turkish DPI ignored (`badseq`, `badsum`) only come at the end, for lines where the DPI differs |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
-| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups and queries through a VPN adapter are left alone | see above |
+| `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups, queries through a VPN adapter and queries to private DNS servers other than the router are left alone | see above |
 | `[[rules]]` | `discord`, `roblox` and `tr-blocked` with chains of their own; `tr-blocked` starts with `fake(fooling=md5sig) split(1)` | the MD5-signed fake got through every time in the field tests (see below) |
 
 Inherited from `default`: every program is in scope, QUIC to targeted
@@ -202,9 +203,13 @@ of Yandex.
   resolver that answers plain DNS on a non-standard port.
 - If names of your workplace or a VPN stop resolving while fastdpi runs,
   add its DNS server to `[dns] exclude-servers` (or the domain to
-  `exclude-suffixes`) in your own profile. Your home router's address does
-  not belong there: it passes queries on to the ISP's resolver, which is
-  the one that hijacks them.
+  `exclude-suffixes`) in your own profile. A DNS server at a private
+  address that is not your network's gateway (an office server, a Pi-hole)
+  is already left alone. Your home router's address does not belong there:
+  it passes queries on to the ISP's resolver, which is the one that hijacks
+  them, and as the gateway it stays redirected. Behind a second router or a
+  mesh node whose DNS server is the main router, `fastdpi doctor` warns
+  that its queries are left alone; set `[dns] private-resolvers = "all"`.
 - ISPs, and mobile and fixed lines of the same operator, filter
   differently. A chain that works on one line may need a few escalations
   on another; auto mode keeps what it learns per profile.

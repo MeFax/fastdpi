@@ -84,6 +84,10 @@ only-targets = true
 exclude-suffixes = []      # more such suffixes, e.g. ["corp.example.com"]
 exclude-servers = []       # resolvers never redirected, e.g. ["10.8.0.1", "fd00::/8"]
 exclude-tunnels = true     # leave queries sent through a VPN or tunnel adapter alone
+# Queries to a resolver at a private address: "gateway" redirects them only
+# when it is the network's gateway (a home router passing them on to the
+# ISP), "all" always, "none" never.
+private-resolvers = "gateway"
 
 [auto]
 enabled = true

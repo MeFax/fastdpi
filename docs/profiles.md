@@ -384,6 +384,7 @@ Redirect sends plain DNS to a resolver on another port instead.
 | `exclude-suffixes` | `[]` | more name suffixes left to the system's resolver, e.g. `["corp.example.com"]` (the name and every name under it) |
 | `exclude-servers` | `[]` | resolvers whose queries are never redirected: addresses, CIDR blocks or ranges as in `targets.ips`, e.g. `["10.8.0.1", "fd00::/8"]` |
 | `exclude-tunnels` | `true` | leave queries sent through a VPN or tunnel adapter alone |
+| `private-resolvers` | `"gateway"` | queries to a resolver at a private address: `"gateway"` redirects them only when it is the gateway of the network the query leaves through, `"all"` always, `"none"` never (see below) |
 
 `upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
 one. Programs that use DNS-over-HTTPS (browsers can) are not affected.
@@ -416,6 +417,8 @@ asked, even with `only-targets = false`:
   `2001:db8::/32`. A lookup of `192.168.1.20` asks the router for the
   device's name;
 - names under `exclude-suffixes` and queries to `exclude-servers`;
+- queries to a private resolver that is not the network's gateway (see
+  **Private resolvers** below);
 - with `exclude-tunnels`, queries Windows routes into a tunnel adapter.
   Those are for the tunnel's resolver (Tailscale's MagicDNS, a company
   VPN's internal names), not the ISP's; behind a full-tunnel VPN the
@@ -428,11 +431,31 @@ asked, even with `only-targets = false`:
   whose adapter looks like an Ethernet card (Cisco, Fortinet,
   GlobalProtect).
 
-Queries to private addresses are redirected: a home router at
-`192.168.1.1` or `fe80::1` forwards them to the ISP's resolver, which is
-the one that hijacks answers. A LAN resolver that answers names of its own
-(a company DNS server, Pi-hole with local records) belongs in
-`exclude-servers`. `fastdpi status` counts the queries left alone as
+**Private resolvers.** A resolver at a private address (`10/8`,
+`172.16/12`, `192.168/16`, `169.254/16`, `fc00::/7`, `fe80::/10`) is
+either the home router, which passes queries on to the ISP's resolver (the
+one that hijacks answers), or a resolver of the local network that answers
+names of its own: a company DNS server with the intranet's names, a
+Pi-hole that filters on purpose. With `private-resolvers = "gateway"` (the
+default) the redirect tells them apart by the routing table: a query to
+the default gateway of the interface it leaves through (the router at
+`192.168.1.1` or `fe80::1`) is redirected, a query to any other private
+address is not. The gateways of each interface are looked up at most once
+a minute; when they cannot be looked up, the query is redirected.
+
+- `"all"` redirects queries to every private resolver, as fastdpi did
+  before the setting existed: use it behind a second router or a mesh node
+  whose DNS server is the main router rather than the gateway, or a router
+  that hands out a DNS address of its own other than its gateway address
+  (an IPv6 unique-local one, for example), when their answers are hijacked.
+  `exclude-servers` still applies.
+- `"none"` redirects no query to a private address: only those sent to a
+  public resolver straight away.
+
+Public resolvers (an ISP's, `8.8.8.8`) are redirected whatever this says,
+and CGNAT addresses (`100.64/10`) count as public. `fastdpi doctor` warns
+when one of the system's resolvers is private and not the gateway, so its
+queries are left alone. `fastdpi status` counts the queries left alone as
 `dns skipped`.
 
 **Answer size.** A redirected query asks for answers of at most 1232

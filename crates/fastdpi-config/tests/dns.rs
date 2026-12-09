@@ -52,3 +52,19 @@ fn servers_take_addresses_blocks_and_ranges() {
     }
     assert!(dns("exclude-tunnels = false").is_ok_and(|p| !p.dns.exclude_tunnels));
 }
+
+#[test]
+fn private_resolvers_are_the_gateway_only_unless_told_otherwise() {
+    assert_eq!(DnsConfig::default().private_resolvers, PrivateResolvers::Gateway);
+    // Profiles written before the key existed get the default.
+    assert_eq!(dns("mode = \"redirect\"").unwrap().dns.private_resolvers, PrivateResolvers::Gateway);
+    for (text, value) in
+        [("gateway", PrivateResolvers::Gateway), ("all", PrivateResolvers::All), ("none", PrivateResolvers::Never)]
+    {
+        let p = dns(&format!("private-resolvers = {text:?}")).unwrap();
+        assert_eq!(p.dns.private_resolvers, value, "{text}");
+        assert!(p.to_toml().contains(&format!("private-resolvers = {text:?}")), "{text}");
+    }
+    assert!(dns("private-resolvers = \"some\"").is_err());
+    assert!(Profile::default().to_toml().contains("private-resolvers = \"gateway\""));
+}

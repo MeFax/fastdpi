@@ -584,6 +584,24 @@ pub enum DnsMode {
     Redirect,
 }
 
+/// Which queries to a resolver at a private address (RFC 1918, unique-local
+/// or link-local) the redirect takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrivateResolvers {
+    /// Only those to the default gateway of the interface the query leaves
+    /// through: a home router, which passes them on to the ISP's resolver.
+    /// Any other private resolver (a company DNS server, Pi-hole) answers
+    /// names of its own and keeps its queries.
+    #[default]
+    Gateway,
+    /// All of them.
+    All,
+    /// None of them.
+    #[serde(rename = "none")]
+    Never,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct DnsConfig {
@@ -604,6 +622,8 @@ pub struct DnsConfig {
     /// Leave queries sent through a VPN or tunnel adapter to the tunnel's
     /// resolver.
     pub exclude_tunnels: bool,
+    /// Which queries to resolvers at private addresses are redirected.
+    pub private_resolvers: PrivateResolvers,
 }
 
 impl Default for DnsConfig {
@@ -616,6 +636,7 @@ impl Default for DnsConfig {
             exclude_suffixes: vec![],
             exclude_servers: vec![],
             exclude_tunnels: true,
+            private_resolvers: PrivateResolvers::Gateway,
         }
     }
 }

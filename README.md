@@ -192,7 +192,7 @@ rights, so keep it where only administrators can change it:
 | `learned [--forget HOST [--rule RULE] \| --all]` | what auto mode learned per host and rule |
 | `driver status\|install\|unload\|remove` | the WinDivert driver (`install --from-zip` for offline installs) |
 | `service install\|uninstall\|start\|stop\|status` | run fastdpi as a Windows service at boot |
-| `doctor` | checks elevation, driver, data directory, config, default and last used profile, engine and conflicting tools |
+| `doctor` | checks elevation, driver, data directory, config, default and last used profile, DNS resolvers the redirect leaves alone, engine and conflicting tools |
 | `completions SHELL` | shell completion script |
 
 Global flags: `--home DIR` (or `FASTDPI_HOME`) for the data directory

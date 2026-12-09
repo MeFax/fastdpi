@@ -2,7 +2,7 @@
 //! group of hosts uses. Shown in the `run` header and atop `profile show`.
 
 use crate::ui::{self, Painter};
-use fastdpi_config::{DnsMode, HostRule, Profile, QuicAction, ScopeMode, StrategySpec};
+use fastdpi_config::{DnsMode, HostRule, PrivateResolvers, Profile, QuicAction, ScopeMode, StrategySpec};
 
 /// `strategy (+N fallbacks)`.
 pub fn chain(p: Painter, strategy: &StrategySpec, fallbacks: usize) -> String {
@@ -190,6 +190,11 @@ fn dns_exclusions(dns: &fastdpi_config::DnsConfig) -> String {
     if dns.exclude_tunnels {
         kept.push("tunnel adapters".into());
     }
+    match dns.private_resolvers {
+        PrivateResolvers::Gateway => kept.push("private resolvers but the gateway".into()),
+        PrivateResolvers::Never => kept.push("private resolvers".into()),
+        PrivateResolvers::All => {}
+    }
     format!("except {}", kept.join(", "))
 }
 
@@ -275,7 +280,7 @@ mod tests {
         assert!(out.contains("dns     |redirect every query → 77.88.8.8:1253, [2a02:6b8::feed:ff]:1253"), "{out}");
         assert!(
             out.contains(
-                "        |except local names, tunnel adapters
+                "        |except local names, tunnel adapters, private resolvers but the gateway
 "
             ),
             "{out}"
@@ -283,6 +288,7 @@ mod tests {
         profile.dns.exclude_suffixes = vec!["corp.example".into(), "vpn".into()];
         profile.dns.exclude_servers = vec!["10.8.0.1".into()];
         profile.dns.exclude_tunnels = false;
+        profile.dns.private_resolvers = PrivateResolvers::All;
         let out = text(&rows(plain(), &profile, None));
         assert!(
             out.contains(
@@ -291,5 +297,8 @@ mod tests {
             ),
             "{out}"
         );
+        profile.dns.private_resolvers = PrivateResolvers::Never;
+        let out = text(&rows(plain(), &profile, None));
+        assert!(out.contains("|except local names, 2 suffixes, 1 server, private resolvers\n"), "{out}");
     }
 }

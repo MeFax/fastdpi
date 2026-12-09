@@ -68,8 +68,10 @@ mode = "redirect"
 upstream = "208.67.222.222:5353"
 # Every query, not only those for listed sites: with all sites targeted a
 # hijacked answer would point the connection at a block page before any
-# strategy could help. Local names, private reverse lookups and queries
-# sent through a VPN still go to the system's resolver.
+# strategy could help. Local names, private reverse lookups, queries sent
+# through a VPN and queries to a private resolver other than the network's
+# gateway (a company DNS server, a Pi-hole) still go to the system's
+# resolver; the home router, as the gateway, is redirected.
 only-targets = false
 
 # Services that are blocked in many countries and run on Linux-based

@@ -12,13 +12,18 @@
 //! * reverse lookups (`in-addr.arpa`, `ip6.arpa`) of the ranges in
 //!   [`LOCAL_RANGES`], which every resolver is meant to answer itself;
 //! * names under `dns.exclude-suffixes`, queries to `dns.exclude-servers`,
-//!   and with `dns.exclude-tunnels` queries routed into a tunnel adapter.
+//!   and with `dns.exclude-tunnels` queries routed into a tunnel adapter;
+//! * queries to a resolver at a private address ([`private_resolver`])
+//!   that is not the default gateway of the interface the query leaves
+//!   through (`dns.private-resolvers = "gateway"`, the default).
 //!
-//! Queries to private addresses are redirected: a home router at
-//! 192.168.1.1 or fe80::1 forwards to the ISP's resolver, which is the one
-//! that hijacks answers.
+//! A home router at 192.168.1.1 or fe80::1 is the gateway: it forwards
+//! queries to the ISP's resolver, which is the one that hijacks answers, so
+//! queries to it are redirected. Another private resolver, such as a
+//! company's DNS server on the office LAN or a Pi-hole, answers names of its
+//! own (`intranet.company.com`) or filters on purpose, and keeps its queries.
 
-use fastdpi_config::{DnsConfig, IpRange};
+use fastdpi_config::{DnsConfig, IpRange, PrivateResolvers};
 use fastdpi_proto::dns::{CLASS_IN, DnsQuestion, OPCODE_QUERY};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -89,8 +94,9 @@ pub const LOCAL_RANGES: &[&str] = &[
     "2001:db8::/32",      // documentation
 ];
 
-/// How long an interface stays known as a tunnel or not.
-const TUNNEL_TTL: Duration = Duration::from_secs(60);
+/// How long what was looked up about an interface (a tunnel or not, its
+/// gateways) is kept.
+const INTERFACE_TTL: Duration = Duration::from_secs(60);
 
 /// Why a query was left to the server the system asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +115,8 @@ pub enum Skip {
     Suffix,
     /// Sent through a tunnel adapter (`exclude-tunnels`).
     Tunnel,
+    /// To a private resolver that `private-resolvers` leaves alone.
+    PrivateServer,
 }
 
 impl fmt::Display for Skip {
@@ -121,47 +129,94 @@ impl fmt::Display for Skip {
             Skip::LocalReverse => "reverse lookup of a local address",
             Skip::Suffix => "name in dns.exclude-suffixes",
             Skip::Tunnel => "sent through a tunnel adapter",
+            Skip::PrivateServer => "private resolver, not redirected by dns.private-resolvers",
         })
     }
 }
 
 /// Looks an interface index up: Some(true) for a tunnel.
 pub type TunnelProbe = fn(u32) -> Option<bool>;
+/// Looks an interface index up: the next hops of its default routes.
+pub type GatewayProbe = fn(u32) -> Option<Vec<IpAddr>>;
+
+/// A resolver at an address of the local network: RFC 1918, IPv4
+/// link-local, unique-local (`fc00::/7`) or IPv6 link-local. Loopback is
+/// not diverted at all; CGNAT addresses (`100.64.0.0/10`) are the ISP's.
+pub fn private_resolver(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
 
 /// The redirect's scope: the built-in rules and the `[dns]` exclusions.
 pub struct Scope {
     local: Vec<IpRange>,
     suffixes: Vec<String>,
     servers: Vec<IpRange>,
-    tunnels: Option<Tunnels>,
+    tunnels: Option<Interfaces<bool>>,
+    private: PrivateResolvers,
+    /// With `private` [`PrivateResolvers::Gateway`].
+    gateways: Option<Interfaces<Vec<IpAddr>>>,
 }
 
-/// Interface index → (is a tunnel, when that was looked up).
-struct Tunnels {
-    probe: TunnelProbe,
-    seen: Mutex<HashMap<u32, (bool, Instant)>>,
+/// What a probe said about each interface, for [`INTERFACE_TTL`].
+struct Interfaces<T> {
+    probe: fn(u32) -> Option<T>,
+    /// Interface index → (what the probe said, when).
+    seen: Mutex<HashMap<u32, (Option<T>, Instant)>>,
 }
 
 impl Default for Scope {
-    /// The built-in rules only.
+    /// The built-in rules only: every private resolver is redirected.
     fn default() -> Self {
         let local = LOCAL_RANGES.iter().map(|r| r.parse().expect("built-in range")).collect();
-        Scope { local, suffixes: Vec::new(), servers: Vec::new(), tunnels: None }
+        Scope {
+            local,
+            suffixes: Vec::new(),
+            servers: Vec::new(),
+            tunnels: None,
+            private: PrivateResolvers::All,
+            gateways: None,
+        }
     }
 }
 
 impl Scope {
     /// The built-in rules and the profile's exclusions; tunnels are told
-    /// apart with [`fastdpi_sys::netif::is_tunnel`].
+    /// apart with [`fastdpi_sys::netif::is_tunnel`], gateways looked up
+    /// with [`fastdpi_sys::netif::default_gateways`].
     pub fn from_config(dns: &DnsConfig) -> Self {
         let scope = Scope { suffixes: dns.suffixes(), servers: dns.servers(), ..Scope::default() };
-        if dns.exclude_tunnels { scope.with_tunnel_probe(fastdpi_sys::netif::is_tunnel) } else { scope }
+        let scope = if dns.exclude_tunnels { scope.with_tunnel_probe(fastdpi_sys::netif::is_tunnel) } else { scope };
+        match dns.private_resolvers {
+            PrivateResolvers::Gateway => scope.with_gateway_probe(fastdpi_sys::netif::default_gateways),
+            other => scope.with_private_resolvers(other),
+        }
     }
 
     /// Leaves queries alone that leave through an interface `probe` calls
     /// a tunnel.
     pub fn with_tunnel_probe(mut self, probe: TunnelProbe) -> Self {
-        self.tunnels = Some(Tunnels { probe, seen: Mutex::new(HashMap::new()) });
+        self.tunnels = Some(Interfaces::new(probe));
+        self
+    }
+
+    /// Redirects queries to a private resolver only when it is a gateway
+    /// `probe` finds for the interface the query leaves through
+    /// ([`PrivateResolvers::Gateway`]).
+    pub fn with_gateway_probe(mut self, probe: GatewayProbe) -> Self {
+        self.private = PrivateResolvers::Gateway;
+        self.gateways = Some(Interfaces::new(probe));
+        self
+    }
+
+    /// Redirects queries to every private resolver, or to none; for
+    /// [`PrivateResolvers::Gateway`] see [`Self::with_gateway_probe`], without
+    /// which it redirects them all.
+    pub fn with_private_resolvers(mut self, private: PrivateResolvers) -> Self {
+        self.private = private;
+        self.gateways = None;
         self
     }
 
@@ -192,33 +247,66 @@ impl Scope {
         if self.suffixes.iter().any(|suffix| under(name, suffix)) {
             return Some(Skip::Suffix);
         }
-        if self.tunnels.as_ref().is_some_and(|t| t.is_tunnel(if_idx, now)) {
+        // An interface that cannot be looked up is not a tunnel, so the
+        // redirect keeps working.
+        if self.tunnels.as_ref().is_some_and(|t| t.get(if_idx, now) == Some(true)) {
             return Some(Skip::Tunnel);
         }
+        if self.private_left_alone(server.to_canonical(), if_idx, now) {
+            return Some(Skip::PrivateServer);
+        }
         None
+    }
+
+    /// Whether `private-resolvers` leaves a query to `server` through
+    /// interface `if_idx` alone. The gateways of an interface that cannot be
+    /// looked up are unknown: its queries are redirected, as they were
+    /// before the lookup existed.
+    fn private_left_alone(&self, server: IpAddr, if_idx: u32, now: Instant) -> bool {
+        if !private_resolver(server) {
+            return false;
+        }
+        match (self.private, &self.gateways) {
+            (PrivateResolvers::Never, _) => true,
+            (PrivateResolvers::Gateway, Some(gateways)) => {
+                gateways.get(if_idx, now).is_some_and(|gateways| !gateways.contains(&server))
+            }
+            _ => false,
+        }
     }
 
     /// Forgets interface lookups older than their TTL.
     pub fn expire(&self, now: Instant) {
         if let Some(tunnels) = &self.tunnels {
-            tunnels.seen.lock().retain(|_, (_, at)| now.saturating_duration_since(*at) < TUNNEL_TTL);
+            tunnels.expire(now);
+        }
+        if let Some(gateways) = &self.gateways {
+            gateways.expire(now);
         }
     }
 }
 
-impl Tunnels {
-    fn is_tunnel(&self, if_idx: u32, now: Instant) -> bool {
-        let known = self.seen.lock().get(&if_idx).copied();
-        if let Some((tunnel, at)) = known
-            && now.saturating_duration_since(at) < TUNNEL_TTL
+impl<T: Clone> Interfaces<T> {
+    fn new(probe: fn(u32) -> Option<T>) -> Self {
+        Interfaces { probe, seen: Mutex::new(HashMap::new()) }
+    }
+
+    /// What the probe says about `if_idx`, looked up again once it is
+    /// [`INTERFACE_TTL`] old.
+    fn get(&self, if_idx: u32, now: Instant) -> Option<T> {
+        if let Some((known, at)) = self.seen.lock().get(&if_idx)
+            && now.saturating_duration_since(*at) < INTERFACE_TTL
         {
-            return tunnel;
+            return known.clone();
         }
-        // Looked up outside the lock; an interface that cannot be looked up
-        // is not a tunnel, so the redirect keeps working.
-        let tunnel = (self.probe)(if_idx).unwrap_or(false);
-        self.seen.lock().insert(if_idx, (tunnel, now));
-        tunnel
+        // Looked up outside the lock.
+        let found = (self.probe)(if_idx);
+        self.seen.lock().insert(if_idx, (found.clone(), now));
+        found
+    }
+
+    fn expire(&self, now: Instant) {
+        self.seen.lock().retain(|_, (_, at)| now.saturating_duration_since(*at) < INTERFACE_TTL);
     }
 }
 
@@ -411,21 +499,132 @@ mod tests {
         assert_eq!(ask(&scope, "88.e.f.ip6.arpa"), None, "a nibble is one digit");
     }
 
-    #[test]
-    fn private_servers_are_redirected_unless_excluded() {
-        // The home router forwards to the ISP's (hijacking) resolver.
-        let scope = Scope::default();
-        let query = build_query(1, "discord.com", TYPE_A);
-        for server in [ROUTER, "10.0.0.1", "100.64.0.1", "fe80::1", "fd00::1"] {
-            assert_eq!(ask_on(&scope, &query, server, 2, Instant::now()), None, "{server}");
+    /// Interface 2 is a home network behind the router at [`ROUTER`] (and
+    /// `fe80::1`), 3 an office network whose gateway is 10.0.0.1, 4 one
+    /// without a default route; 0 cannot be looked up.
+    fn gateways(if_idx: u32) -> Option<Vec<IpAddr>> {
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect();
+        match if_idx {
+            0 => None,
+            2 => Some(ips(&[ROUTER, "fe80::1"])),
+            3 => Some(ips(&["10.0.0.1"])),
+            _ => Some(vec![]),
         }
+    }
 
-        let dns = config(|d| {
-            d.exclude_servers = vec!["10.8.0.0/16".into(), "fd7a:115c:a1e0::/48".into(), "100.100.100.100".into()]
-        });
-        let scope = Scope::from_config(&config(|d| {
-            d.exclude_servers = dns.exclude_servers.clone();
+    /// The scope of `dns`, interfaces told apart by [`gateways`].
+    fn scope_of(dns: &DnsConfig) -> Scope {
+        let scope = Scope::from_config(&DnsConfig { private_resolvers: PrivateResolvers::All, ..dns.clone() });
+        match dns.private_resolvers {
+            PrivateResolvers::Gateway => scope.with_gateway_probe(gateways),
+            other => scope.with_private_resolvers(other),
+        }
+    }
+
+    #[test]
+    fn private_resolvers_but_the_gateway_are_left_alone() {
+        let query = build_query(1, "discord.com", TYPE_A);
+        let scope = scope_of(&config(|d| d.exclude_tunnels = false));
+        let now = Instant::now();
+        let on = |server: &str, if_idx: u32| ask_on(&scope, &query, server, if_idx, now);
+        // The home router forwards to the ISP's (hijacking) resolver.
+        for (server, if_idx) in [(ROUTER, 2), ("fe80::1", 2), ("::ffff:192.168.1.1", 2), ("10.0.0.1", 3)] {
+            assert_eq!(on(server, if_idx), None, "{server} on {if_idx}");
+        }
+        // A company DNS server, a Pi-hole, a router that is not this
+        // network's gateway: they answer names of their own.
+        let lan = [
+            ("10.0.0.5", 3),
+            ("192.168.1.2", 2),
+            ("172.16.0.53", 2),
+            ("169.254.1.1", 2),
+            ("fd00::53", 2),
+            ("fe80::2", 2),
+            (ROUTER, 3),
+            ("10.0.0.1", 2),
+            (ROUTER, 4),
+        ];
+        for (server, if_idx) in lan {
+            assert_eq!(on(server, if_idx), Some(Skip::PrivateServer), "{server} on {if_idx}");
+        }
+        // Public resolvers, CGNAT and other non-private addresses: redirected.
+        for server in ["8.8.8.8", "77.88.8.8", "100.64.0.1", "195.175.39.39", "2001:4860:4860::8888", "fec0::1"] {
+            assert_eq!(on(server, 4), None, "{server}");
+        }
+        // An interface that cannot be looked up keeps the redirect working.
+        assert_eq!(on("10.0.0.5", 0), None);
+        // exclude-servers and the names come first.
+        let excluded = scope_of(&config(|d| {
+            d.exclude_servers = vec!["10.0.0.0/24".into()];
             d.exclude_tunnels = false;
+        }));
+        assert_eq!(ask_on(&excluded, &query, "10.0.0.5", 3, now), Some(Skip::Server));
+        assert_eq!(ask_on(&scope, &build_query(1, "nas.lan", TYPE_A), "10.0.0.5", 3, now), Some(Skip::LocalName));
+
+        // "all": every private resolver is redirected, as the built-in
+        // rules alone do; "none": none is.
+        let with = |private| {
+            scope_of(&config(|d| {
+                d.private_resolvers = private;
+                d.exclude_tunnels = false;
+            }))
+        };
+        let (all, none) = (with(PrivateResolvers::All), with(PrivateResolvers::Never));
+        for scope in [&all, &Scope::default()] {
+            for (server, if_idx) in lan.into_iter().chain([(ROUTER, 2)]) {
+                assert_eq!(ask_on(scope, &query, server, if_idx, now), None, "{server} on {if_idx}");
+            }
+        }
+        for (server, if_idx) in lan.into_iter().chain([(ROUTER, 2), ("fe80::1", 2)]) {
+            assert_eq!(ask_on(&none, &query, server, if_idx, now), Some(Skip::PrivateServer), "{server}");
+        }
+        assert_eq!(ask_on(&none, &query, "8.8.8.8", 2, now), None);
+    }
+
+    static GATEWAY_PROBES: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted_gateways(if_idx: u32) -> Option<Vec<IpAddr>> {
+        GATEWAY_PROBES.fetch_add(1, Ordering::Relaxed);
+        gateways(if_idx)
+    }
+
+    #[test]
+    fn gateways_are_looked_up_once_a_minute_and_only_for_private_servers() {
+        let query = build_query(1, "discord.com", TYPE_A);
+        let scope = Scope::default().with_gateway_probe(counted_gateways);
+        let now = Instant::now();
+        assert_eq!(ask_on(&scope, &query, "8.8.8.8", 3, now), None);
+        assert_eq!(ask_on(&scope, &build_query(1, "nas.lan", TYPE_A), "10.0.0.5", 3, now), Some(Skip::LocalName));
+        assert_eq!(GATEWAY_PROBES.load(Ordering::Relaxed), 0);
+        assert_eq!(ask_on(&scope, &query, "10.0.0.5", 3, now), Some(Skip::PrivateServer));
+        assert_eq!(ask_on(&scope, &query, "10.0.0.1", 3, now + Duration::from_secs(59)), None);
+        assert_eq!(GATEWAY_PROBES.load(Ordering::Relaxed), 1);
+        assert_eq!(ask_on(&scope, &query, "10.0.0.1", 3, now + INTERFACE_TTL), None);
+        assert_eq!(GATEWAY_PROBES.load(Ordering::Relaxed), 2);
+        scope.expire(now + 2 * INTERFACE_TTL);
+        assert!(scope.gateways.as_ref().unwrap().seen.lock().is_empty());
+    }
+
+    #[test]
+    fn private_resolver_ranges() {
+        for ip in ["10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.0.1", "169.254.0.1", "fc00::1", "fd12::1"] {
+            assert!(private_resolver(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["fe80::1", "febf::1", "::ffff:10.0.0.1"] {
+            assert!(private_resolver(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "100.64.0.1", "127.0.0.1", "172.32.0.1", "fec0::1", "2001:db8::1", "::1", "0.0.0.0"] {
+            assert!(!private_resolver(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn excluded_servers() {
+        let query = build_query(1, "discord.com", TYPE_A);
+        let scope = scope_of(&config(|d| {
+            d.exclude_servers = vec!["10.8.0.0/16".into(), "fd7a:115c:a1e0::/48".into(), "100.100.100.100".into()];
+            d.exclude_tunnels = false;
+            d.private_resolvers = PrivateResolvers::All;
         }));
         let skipped = |server: &str| ask_on(&scope, &query, server, 2, Instant::now());
         for server in ["10.8.0.1", "10.8.255.255", "fd7a:115c:a1e0::53", "fd7a:115c:a1e0:ab12::1", "100.100.100.100"] {
@@ -443,7 +642,7 @@ mod tests {
             d.exclude_suffixes = vec![".Corp.Example.com.".into(), "vpn".into()];
             d.exclude_tunnels = false;
         });
-        let scope = Scope::from_config(&dns);
+        let scope = scope_of(&dns);
         for name in ["corp.example.com", "dc1.corp.example.com", "a.b.corp.example.com", "intranet.vpn"] {
             assert_eq!(ask(&scope, name), Some(Skip::Suffix), "{name}");
         }
@@ -484,7 +683,10 @@ mod tests {
     #[test]
     fn tunnel_adapters_are_looked_up_once_a_minute() {
         let query = build_query(1, "discord.com", TYPE_A);
-        let off = Scope::from_config(&config(|d| d.exclude_tunnels = false));
+        let off = scope_of(&config(|d| {
+            d.exclude_tunnels = false;
+            d.private_resolvers = PrivateResolvers::All;
+        }));
         assert_eq!(ask_on(&off, &query, ROUTER, 7, Instant::now()), None, "exclude-tunnels = false");
 
         let scope = Scope::default().with_tunnel_probe(probe);
@@ -496,9 +698,9 @@ mod tests {
         // Cached for a minute, then looked up again.
         assert_eq!(ask_on(&scope, &query, ROUTER, 7, now + Duration::from_secs(59)), Some(Skip::Tunnel));
         assert_eq!(PROBES.load(Ordering::Relaxed), 3);
-        assert_eq!(ask_on(&scope, &query, ROUTER, 7, now + TUNNEL_TTL), Some(Skip::Tunnel));
+        assert_eq!(ask_on(&scope, &query, ROUTER, 7, now + INTERFACE_TTL), Some(Skip::Tunnel));
         assert_eq!(PROBES.load(Ordering::Relaxed), 4);
-        scope.expire(now + 2 * TUNNEL_TTL);
+        scope.expire(now + 2 * INTERFACE_TTL);
         assert!(scope.tunnels.as_ref().unwrap().seen.lock().is_empty());
         // Names are checked before the interface: no lookup for them.
         ask_on(&scope, &build_query(1, "nas.lan", TYPE_A), ROUTER, 7, now);

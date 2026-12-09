@@ -7,7 +7,8 @@ or the account that started it (see [Elevation and UAC](#elevation-and-uac)).
 ## First steps
 
 1. `fastdpi doctor`: elevation, driver, data directory, config, default
-   profile, engine and other DPI tools. Fix every failure first.
+   profile, DNS resolvers, engine and other DPI tools. Fix every failure
+   first.
 2. `fastdpi check SITE`: how the site is blocked. No admin rights needed.
 3. `fastdpi status`: is the engine on, and are the counters moving?
 4. `fastdpi logs`: live events while you open the site in a browser.
@@ -121,6 +122,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
 | `last profile` | Shown only when `fastdpi on` would resume a profile other than the default one (`last-profile` in `config.toml`). Warning: it no longer loads, so `on` starts the default profile | Fix it (`fastdpi profile validate NAME`), or forget it with `fastdpi profile default NAME` |
+| `dns resolvers` | Shown only when the profile `fastdpi on` starts redirects DNS with `private-resolvers = "gateway"`. Warning: a DNS server Windows uses is at a private address and is not the gateway of its network, so its queries are not redirected (adapter named) | Nothing, for a company DNS server or a Pi-hole; if it only passes queries on to the ISP (a second router, a mesh node) and answers are hijacked, set `[dns] private-resolvers = "all"` in your own profile |
 | `engine` | Failure: the engine failed (its error follows); warning: stopped, not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on`; the engine log says why it failed |
 | `conflicts` | Warning: `also running: goodbyedpi.exe (pid N)` | Stop the other tool: two tools rewriting the same packets break each other |
 
@@ -782,6 +784,13 @@ disabled protocol).
 - Local names, reverse lookups of private addresses, queries to
   `dns.exclude-servers` and queries sent through a VPN or tunnel adapter
   are never redirected; `fastdpi status` counts them as `dns skipped`.
+- Queries to a resolver at a private address are redirected only when it
+  is the gateway of the network (the home router). Behind a second router
+  or a mesh node whose DNS server is the main router, or a router that
+  hands out another of its addresses as DNS server, `fastdpi doctor` warns
+  that the resolver's queries are left alone; set `[dns] private-resolvers
+  = "all"` in your own profile if its answers are hijacked (see
+  [profiles.md](profiles.md#dns)).
 - Answers over 1232 bytes come back truncated and Windows asks again over
   TCP, which is not redirected: such answers come from the system's
   resolver. A, AAAA and HTTPS answers for web sites are far smaller.
@@ -792,11 +801,14 @@ With `only-targets = false` (`turkey`) every other query goes to the
 public upstream, which cannot know names that only a company, VPN or LAN
 resolver serves. Names under `.local`, `.lan`, `.internal`, `.home.arpa`
 and the other suffixes in [profiles.md](profiles.md#dns), single-label
-names and queries through a tunnel adapter (WireGuard, Tailscale,
-OpenVPN) are already left alone. For the rest, add the resolver's address
-or block to `[dns] exclude-servers`, or the domain to `exclude-suffixes`,
-in your own profile. Keep `exclude-tunnels = true` unless the tunnel's
-resolver is the one that hijacks answers.
+names, queries through a tunnel adapter (WireGuard, Tailscale, OpenVPN)
+and queries to a private resolver that is not the network's gateway (an
+office DNS server at `10.0.0.5`, a Pi-hole) are already left alone, unless
+the profile sets `private-resolvers = "all"`. For the rest, such as a
+company resolver at a public address or one that is also the gateway, add
+the resolver's address or block to `[dns] exclude-servers`, or the domain
+to `exclude-suffixes`, in your own profile. Keep `exclude-tunnels = true`
+unless the tunnel's resolver is the one that hijacks answers.
 
 ### QUIC and HTTP/3
 

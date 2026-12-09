@@ -433,8 +433,11 @@ fn dns_queries_the_redirect_leaves_alone_are_counted() {
     p.dns.exclude_servers = vec!["10.8.0.0/16".into()];
     p.dns.exclude_suffixes = vec!["corp.example.com".into()];
     let pipeline = pipeline_with(p.clone(), None);
-    // Interface 7 is a tunnel adapter.
-    let scope = Scope::from_config(&p.dns).with_tunnel_probe(|if_idx| Some(if_idx == 7));
+    // Interface 7 is a tunnel adapter; interface 2's gateway is the router
+    // at 192.168.1.1.
+    let scope = Scope::from_config(&p.dns)
+        .with_tunnel_probe(|if_idx| Some(if_idx == 7))
+        .with_gateway_probe(|if_idx| Some(if if_idx == 2 { vec!["192.168.1.1".parse().unwrap()] } else { vec![] }));
     let dns = DnsRedirector::new(p.dns.upstream, None, Duration::from_secs(10)).with_scope(scope);
     pipeline.dns.store(Some(Arc::new(dns)));
     let now = Instant::now();
@@ -454,15 +457,19 @@ fn dns_queries_the_redirect_leaves_alone_are_counted() {
         (to("192.168.1.1:53", "dc1.corp.example.com"), on(2)),
         (to("10.8.0.1:53", "discord.com"), on(2)),
         (to("192.168.1.1:53", "discord.com"), on(7)),
+        // A company DNS server or a Pi-hole on the LAN.
+        (to("192.168.1.53:53", "intranet.company.com"), on(2)),
     ];
     for (query, address) in &skipped {
         assert!(matches!(pipeline.process(query.as_bytes(), *address, now), Action::Reinject));
     }
     // Everything else goes to the upstream, the home router's queries too.
-    let redirected = sent(pipeline.process(to("192.168.1.1:53", "example.org").as_bytes(), on(2), now));
-    assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    for server in ["192.168.1.1:53", "195.175.39.39:53"] {
+        let redirected = sent(pipeline.process(to(server, "example.org").as_bytes(), on(2), now));
+        assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    }
     let stats = pipeline.counters.snapshot();
-    assert_eq!((stats.dns_redirected, stats.dns_skipped), (1, 5));
+    assert_eq!((stats.dns_redirected, stats.dns_skipped), (2, 6));
 
     // With only-targets a name that is not targeted is not counted.
     let pipeline = pipeline_with(profile(), None);
