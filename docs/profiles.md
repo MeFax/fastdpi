@@ -152,6 +152,13 @@ and `ip-lists` target connections that have no usable name (no server
 name, an Encrypted Client Hello outer name, a bare IP) or whose name
 matches nothing; an excluded name still passes.
 
+An HTTP request in absolute form, as sent to a proxy (`GET
+http://a.example/ HTTP/1.1` with `Host: b.example`), names two hosts: the
+server goes by the request line, DPI boxes mostly by the Host header. It is
+targeted when either name is, and judged (and learned) by the targeted one;
+without a Host header the request line's name is used. The `host` markers
+and the Host header tricks still work on the Host header.
+
 A file that `lists` or `ip-lists` names by an absolute path outside the
 data directory must be changeable by administrators only when the engine
 uses the default data directory or runs as a service; otherwise the engine

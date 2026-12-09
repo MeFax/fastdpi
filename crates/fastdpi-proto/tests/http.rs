@@ -131,3 +131,28 @@ fn responses() {
     let info = parse_response(b"HTTP/1.1 302 Found\r\nLocation: http://bl").unwrap();
     assert_eq!((info.status, info.location), (302, None));
 }
+
+/// A proxy-style request names its host in the request line too (RFC 9112
+/// §3.2.2): `target_host` exposes it next to the Host header.
+#[test]
+fn absolute_form_targets() {
+    let cases: [(&[u8], Option<&str>, Option<&str>); 9] = [
+        (b"GET http://A.example/x HTTP/1.1\r\nHost: b.example\r\n\r\n", Some("a.example"), Some("b.example")),
+        (b"GET https://user:pw@a.example:8443?q HTTP/1.1\r\nHost: b\r\n\r\n", Some("a.example"), Some("b")),
+        (b"GET HTTP://[2001:db8::1]:80/ HTTP/1.1\r\n\r\n", Some("2001:db8::1"), None),
+        (b"GET http://a.example#f HTTP/1.1\r\n\r\n", Some("a.example"), None),
+        (b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n", Some("a.example"), Some("a.example")),
+        // Origin form, asterisk form and junk name no host.
+        (b"GET /http://a.example/ HTTP/1.1\r\nHost: b\r\n\r\n", None, Some("b")),
+        (b"OPTIONS * HTTP/1.1\r\nHost: b\r\n\r\n", None, Some("b")),
+        (b"GET http:///x HTTP/1.1\r\nHost: b\r\n\r\n", None, Some("b")),
+        // Only a terminated request line counts.
+        (b"GET http://a.example/", None, None),
+    ];
+    for (request, target, host) in cases {
+        let text = String::from_utf8_lossy(request);
+        let info = parse_request(request).unwrap();
+        assert_eq!(info.target_host.as_deref(), target, "{text}");
+        assert_eq!(info.host.as_deref(), host, "{text}");
+    }
+}

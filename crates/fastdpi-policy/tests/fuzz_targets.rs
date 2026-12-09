@@ -399,6 +399,7 @@ mod seeds {
             seed("host_with_port", &b"GET /a?b=c HTTP/1.1\r\nUser-Agent: x\r\nhost:  Example.COM:8080 \r\n\r\n"[..]),
             seed("post_with_body", &b"POST /form HTTP/1.1\r\nHost: example.org\r\nContent-Length: 3\r\n\r\na=b"[..]),
             seed("head_cut_before_host", &b"GET / HTTP/1.1\r\nAccept: */*\r\nHo"[..]),
+            seed("absolute_form", &b"GET http://user@a.example:8080/x HTTP/1.1\r\nHost: b.example\r\n\r\n"[..]),
             seed(
                 "response_302",
                 &b"HTTP/1.1 302 Found\r\nLocation: http://blocked.example/\r\nConnection: close\r\n\r\n"[..],

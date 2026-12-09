@@ -61,6 +61,7 @@ fn http(host: &str) -> L7 {
         host_value_offset: Some(22),
         host_value_len: host.len(),
         headers_end: None,
+        target_host: None,
     })
 }
 
@@ -74,6 +75,7 @@ fn http_without_host() -> L7 {
         host_value_offset: None,
         host_value_len: 0,
         headers_end: None,
+        target_host: None,
     })
 }
 
@@ -1980,4 +1982,29 @@ fn a_success_teaches_an_old_entry_its_strategy() {
     let now = Instant::now();
     succeeding_connection(&policy, 1, "discord.com", now);
     assert_eq!(policy.learned()[0].strategy, Some(tls_strategy("disorder(1)")));
+}
+
+/// A proxy-style request (`GET http://a/` with `Host: b`) is targeted when
+/// either name is: the server goes by the request line, DPI boxes mostly
+/// by the Host header.
+#[test]
+fn absolute_form_http_targets_by_either_name() {
+    let mut p = base_profile();
+    p.targets.auto_hostlist = false;
+    let policy = policy_with(p);
+    let now = Instant::now();
+    let request = |target: &str, host: &str| {
+        let text = format!("GET http://{target}/ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        fastdpi_proto::inspect(6, 80, text.as_bytes())
+    };
+    let decide = |port, l7: &L7| policy.decide(&meta(flow(port, "203.0.113.5:80"), 1, now), l7);
+    let host = |d: &Decision| match d {
+        Decision::Desync { host, .. } => host.as_deref().map(str::to_string),
+        other => panic!("expected desync, got {other:?}"),
+    };
+    assert_eq!(host(&decide(1, &request("discord.com", "example.org"))).as_deref(), Some("discord.com"));
+    assert_eq!(host(&decide(2, &request("example.org", "discord.com"))).as_deref(), Some("discord.com"));
+    assert_eq!(pass_reason(&decide(3, &request("example.org", "example.net"))), PassReason::NotTargeted);
+    // An excluded name is not used to reach a target.
+    assert_eq!(pass_reason(&decide(4, &request("safe.blocked.test", "example.net"))), PassReason::NotTargeted);
 }

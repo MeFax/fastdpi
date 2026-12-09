@@ -26,6 +26,15 @@ pub struct HttpRequestInfo {
     pub host_value_len: usize,
     /// Offset just past the "\r\n\r\n" that ends the headers, if present.
     pub headers_end: Option<usize>,
+    /// Host named by the request-target itself, lowercased, without port:
+    /// the authority of an absolute-form target (`GET http://a.example/`,
+    /// as sent to proxies) or of a CONNECT request. None for the usual
+    /// origin form (`GET /`) and until the request line is terminated.
+    ///
+    /// A server takes this name over the Host header (RFC 9112 §3.2.2),
+    /// while DPI boxes mostly read the Host header: [`crate::L7::host`]
+    /// stays the Host header and falls back to this name only without one.
+    pub target_host: Option<String>,
 }
 
 /// True when the payload starts with a known method followed by a space.
@@ -50,11 +59,15 @@ pub fn parse_request(payload: &[u8]) -> Result<HttpRequestInfo, ProtoError> {
         host_value_offset: None,
         host_value_len: 0,
         headers_end: None,
+        target_host: None,
     };
 
     let Some(request_line_end) = find_lf(payload, uri_offset) else {
         return Ok(info);
     };
+    let request_line = payload.get(uri_offset..request_line_end).unwrap_or_default();
+    let target = request_line.split(|&b| b == b' ').next().unwrap_or_default();
+    info.target_host = target_authority(target, method == "CONNECT").and_then(normalize_host);
     let mut line_start = request_line_end + 1;
     while let Some(lf) = find_lf(payload, line_start) {
         let line = payload.get(line_start..lf).unwrap_or_default();
@@ -254,6 +267,25 @@ fn host_value_mut<'a>(payload: &'a mut [u8], info: &HttpRequestInfo) -> Option<&
     }
     let start = info.host_value_offset?;
     payload.get_mut(start..start.checked_add(info.host_value_len)?)
+}
+
+/// The authority of an absolute-form request-target (`scheme://authority`
+/// followed by a path, query or fragment), or the whole target of a
+/// CONNECT (authority form). User info is dropped.
+fn target_authority(target: &[u8], connect: bool) -> Option<&[u8]> {
+    let authority = if connect {
+        target
+    } else {
+        let colon = target.iter().position(|&b| b == b':')?;
+        let (scheme, rest) = target.split_at(colon);
+        let valid_scheme = scheme.first().is_some_and(u8::is_ascii_alphabetic)
+            && scheme.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        let rest = rest.strip_prefix(b"://").filter(|_| valid_scheme)?;
+        let end = rest.iter().position(|&b| matches!(b, b'/' | b'?' | b'#')).unwrap_or(rest.len());
+        rest.get(..end)?
+    };
+    let host = authority.iter().rposition(|&b| b == b'@').map_or(Some(authority), |at| authority.get(at + 1..))?;
+    (!host.is_empty() && host.iter().all(u8::is_ascii_graphic)).then_some(host)
 }
 
 /// Host value → lowercase hostname without port or trailing whitespace.

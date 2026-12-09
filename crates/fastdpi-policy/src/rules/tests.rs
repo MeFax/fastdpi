@@ -83,6 +83,7 @@ fn http(host: &str) -> L7 {
         host_value_offset: Some(22),
         host_value_len: host.len(),
         headers_end: None,
+        target_host: None,
     })
 }
 

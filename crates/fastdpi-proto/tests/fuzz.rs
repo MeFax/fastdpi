@@ -69,6 +69,7 @@ fn exercise(input: &[u8], rng: &mut Rng) {
         host_value_offset: (rng.below(4) != 0).then_some(rng.below(n)),
         host_value_len: if rng.below(8) == 0 { usize::MAX - rng.below(4) } else { rng.below(n) },
         headers_end: None,
+        target_host: None,
     };
     mutate_http(input, &bogus);
     let _ = http::parse_response(input);

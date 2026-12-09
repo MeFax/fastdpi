@@ -130,3 +130,15 @@ fn protocol_names_round_trip() {
     assert_eq!(L7::Unknown.host(), None);
     assert_eq!(L7::Stun.protocol(), Protocol::Stun);
 }
+
+/// The Host header is what DPI boxes read, so it stays the name of an HTTP
+/// request; the absolute-form target stands in when there is none.
+#[test]
+fn http_host_prefers_the_host_header() {
+    let both = inspect(TCP, 80, b"GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n");
+    assert_eq!(both.host(), Some("b.example"));
+    let L7::Http(request) = &both else { panic!("{both:?}") };
+    assert_eq!(request.target_host.as_deref(), Some("a.example"));
+    let target_only = inspect(TCP, 80, b"GET http://a.example/ HTTP/1.0\r\n\r\n");
+    assert_eq!(target_only.host(), Some("a.example"));
+}

@@ -88,11 +88,13 @@ impl L7 {
         }
     }
 
-    /// Target hostname: TLS/QUIC SNI, HTTP Host, DNS qname.
+    /// Target hostname: TLS/QUIC SNI, HTTP Host, DNS qname. An HTTP
+    /// request without a Host header gives the host of its absolute-form
+    /// target ([`HttpRequestInfo::target_host`]).
     pub fn host(&self) -> Option<&str> {
         match self {
             L7::Tls(t) => t.sni.as_ref().map(|s| s.host.as_str()),
-            L7::Http(h) => h.host.as_deref(),
+            L7::Http(h) => h.host.as_deref().or(h.target_host.as_deref()),
             L7::Quic(q) => q.sni.as_deref(),
             L7::Dns(d) => Some(d.qname.as_str()),
             _ => None,

@@ -598,6 +598,9 @@ pub fn http(data: &[u8]) {
         if let Some(offset) = info.host_line_offset {
             assert!(offset < data.len(), "{info:?}");
         }
+        if let Some(target) = &info.target_host {
+            assert!(!target.is_empty() && !target.bytes().any(|b| b.is_ascii_uppercase()), "{info:?}");
+        }
         assert!(info.headers_end.is_none_or(|end| end <= data.len()));
         if let L7::Http(seen) = fastdpi_proto::inspect(6, 80, data) {
             assert_eq!(seen, info, "inspect and parse_request disagree");
@@ -615,6 +618,7 @@ pub fn http(data: &[u8]) {
         host_value_offset: Some(n.saturating_sub(1)),
         host_value_len: usize::MAX - 1,
         headers_end: Some(n + 4),
+        target_host: None,
     };
     mutate_http(data, &bogus);
     let _ = http::is_http_response(data);

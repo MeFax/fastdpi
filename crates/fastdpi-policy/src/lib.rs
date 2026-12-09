@@ -1173,8 +1173,32 @@ impl Policy {
         self.learning.lock().store.get(host).is_some_and(|e| e.auto_listed)
     }
 
+    /// The name a TCP connection is judged by: the TLS server name or the
+    /// HTTP Host header. A proxy-style HTTP request (`GET http://a/` with
+    /// `Host: b`) names two hosts; the server goes by the request line (RFC
+    /// 9112 §3.2.2) and DPI boxes mostly by the Host header, so the request
+    /// is targeted when either name is, and judged by the targeted one.
+    fn tcp_host<'a>(
+        &self,
+        profile: &CompiledProfile,
+        kind: RuleKind,
+        meta: &PacketMeta<'_>,
+        l7: &'a L7,
+    ) -> Option<&'a str> {
+        let primary = l7.host();
+        let L7::Http(request) = l7 else { return primary };
+        let Some(target) = request.target_host.as_deref().filter(|&t| Some(t) != primary) else { return primary };
+        let targeted = |name: &str| {
+            !profile.hosts.exclude.matches(name)
+                && (profile.select(kind, Some(name), meta.flow.remote.ip()).0.is_some()
+                    || profile.hosts.include.matches(name)
+                    || self.is_auto_listed(name))
+        };
+        if primary.is_none_or(|name| !targeted(name)) && targeted(target) { Some(target) } else { primary }
+    }
+
     fn decide_tcp(&self, profile: &CompiledProfile, kind: RuleKind, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
-        let host: Option<Arc<str>> = l7.host().map(Arc::from);
+        let host: Option<Arc<str>> = self.tcp_host(profile, kind, meta, l7).map(Arc::from);
         if let Some(strategy) = self.override_strategy.load_full() {
             return Decision::Desync { strategy, level: 0, host };
         }
