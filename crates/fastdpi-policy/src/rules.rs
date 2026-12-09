@@ -20,6 +20,14 @@
 //! through `auto.forget-after`. Host names cannot contain `#`, so the two
 //! kinds of key never collide.
 //!
+//! TLS and plain HTTP learn separately, each on its own chain: the keys
+//! above are the TLS ones, and plain HTTP uses them behind `http:`
+//! (`http:discord.com`, `http:discord.com#discord`). Entries written when
+//! both shared one level load as TLS levels, except those whose level was
+//! last set by HTTP (see [`crate::learned`]). A slow plain-HTTP request,
+//! a long poll for one, never moves a host's TLS connections up their
+//! chain.
+//!
 //! Tracked flows carry their learning key as their host while waiting for
 //! feedback, so success and failure land on the right entry; outcomes and
 //! block-page checks see the plain name again through [`host_of`].
@@ -34,6 +42,9 @@ use std::sync::Arc;
 
 /// Separates a host from the rule label in a learning key.
 pub const KEY_SEPARATOR: char = '#';
+
+/// Starts the learning key of plain-HTTP connections.
+pub const HTTP_KEY_PREFIX: &str = "http:";
 
 /// One `[[rules]]` entry, ready for matching.
 #[derive(Debug)]
@@ -173,21 +184,44 @@ pub fn learning_key(host: &Arc<str>, rule: Option<&CompiledHostRule>) -> Arc<str
     }
 }
 
+/// The key `kind` connections learn under, from the TLS one that
+/// [`learning_key`] gives: itself for TLS, behind [`HTTP_KEY_PREFIX`] for
+/// plain HTTP.
+pub fn protocol_key(key: Arc<str>, kind: RuleKind) -> Arc<str> {
+    match kind {
+        RuleKind::Tls => key,
+        RuleKind::Http => Arc::from(format!("{HTTP_KEY_PREFIX}{key}")),
+    }
+}
+
+/// The protocol whose connections learn under `key`.
+pub fn protocol_of(key: &str) -> RuleKind {
+    if key.starts_with(HTTP_KEY_PREFIX) { RuleKind::Http } else { RuleKind::Tls }
+}
+
+/// A learning key without its protocol: `http:discord.com#discord` →
+/// `discord.com#discord`.
+pub fn without_protocol(key: &str) -> &str {
+    key.strip_prefix(HTTP_KEY_PREFIX).unwrap_or(key)
+}
+
 /// The host of a learning key (`discord.com#discord` → `discord.com`).
 pub fn host_of(key: &str) -> &str {
+    let key = without_protocol(key);
     key.split_once(KEY_SEPARATOR).map_or(key, |(host, _)| host)
 }
 
 /// The rule label of a learning key, None for the profile-level chains.
 pub fn rule_of(key: &str) -> Option<&str> {
-    key.split_once(KEY_SEPARATOR).map(|(_, rule)| rule)
+    without_protocol(key).split_once(KEY_SEPARATOR).map(|(_, rule)| rule)
 }
 
 /// Whether forgetting `target` removes the entry learned under `key`. A
-/// plain host name takes the host's entry and its entries under every rule;
-/// a learning key (`discord.com#discord`) takes only that entry.
+/// plain host name takes the host's entries under every rule; a learning
+/// key (`discord.com#discord`) takes only that rule's. Both take the TLS
+/// and the plain-HTTP entry.
 pub fn forgets(target: &str, key: &str) -> bool {
-    if target.contains(KEY_SEPARATOR) { key == target } else { host_of(key) == target }
+    if target.contains(KEY_SEPARATOR) { without_protocol(key) == target } else { host_of(key) == target }
 }
 
 /// A host name or learning key as the user typed it, in the form keys are
@@ -225,12 +259,6 @@ impl CompiledProfile {
     pub(crate) fn chain_for(&self, kind: RuleKind, key: &str) -> &[Arc<Strategy>] {
         let rule = rule_of(key).and_then(|label| self.rules.get(label));
         rule.and_then(|r| r.chain(kind)).unwrap_or(&self.rule(kind).chain)
-    }
-
-    /// How many levels the key has: the length of the longer of its TLS and
-    /// HTTP chains, which share one level.
-    pub(crate) fn levels_for(&self, key: &str) -> usize {
-        self.chain_for(RuleKind::Tls, key).len().max(self.chain_for(RuleKind::Http, key).len())
     }
 
     /// Like [`CompiledProfile::chain_for`], but None when the key names a

@@ -480,7 +480,12 @@ desynced TLS connection must also receive `success-bytes` from the server,
 counted from its ServerHello, because some DPI lets the handshake through
 and freezes the connection after about 16 KB. Failures are:
 
-- no answer within 5 seconds;
+- no answer within 5 seconds. For plain HTTP only a desynced request
+  counts, and as weak evidence (`no response head (timeout)`): it moves the
+  host's HTTP level like a stall, never lists it. A long poll or a slow
+  upload gets no response head in time either, while a request a DPI drops
+  is retransmitted and one it blocks gets a reset or a block page. A
+  request sent unchanged (only observed) that goes unanswered says nothing;
 - a reset before the answer (`reset-is-failure`);
 - a first packet the client sends a third time (`retransmit-is-failure`).
   One retransmission is not enough: on a lossy link (Wi-Fi) a hello is
@@ -547,22 +552,23 @@ or that sent their hello again with the new level's strategy, say nothing
 about the new level. A host also stays at least `dwell` seconds on a
 level: failures in that time count, but only a failure after it moves the
 host on, so a burst of failing connections climbs one level, not the
-chain. Successes reset the failure count. Each host has one level, shared
-by its TLS and HTTP connections; under a [rule](#rules) it is the rule's
-level.
+chain. Successes reset the failure count. A host has one level for its
+TLS connections and another for its plain-HTTP ones, each on its own
+chain, so what plain HTTP runs into never moves its TLS connections; under
+a [rule](#rules) they are the rule's levels. Either kind failing can
+auto-list a host, and a listed host is targeted on both.
 
 **The end of the chain.** When the last level fails the same way, every
 level has: the host starts over at level 0 (logged as `escalated`,
 `level N -> 0`) rather than staying on a level that keeps failing. Each
 such restart doubles `dwell` for that host, at most four times (16 times
 as long: 80 seconds with the default), so a host that nothing works for is retried ever more
-slowly; a success ends the doubling. A host whose level comes from its
-longer TLS chain does not restart when its shorter HTTP chain runs out.
+slowly; a success ends the doubling.
 
 **Automatic host list.** With `targets.auto-hostlist`, a host that is not
 targeted but fails `fail-threshold` times becomes *auto-listed* at level 0.
 Redirects and stalls alone never auto-list a host: at least one failure
-must be a timeout, a reset before the answer, a second retransmission or HTTP
+must be a TLS timeout, a reset before the answer, a second retransmission or HTTP
 451. Stalls and resets after the answer still count towards escalating a
 targeted host. Listing starts the host afresh, like reaching a new level:
 connections started while it was only observed (sent without any
@@ -599,7 +605,12 @@ left the chain starts again at level 0; strategies are compared as
 `fastdpi` writes them, so spacing does not matter. Entries written before
 fastdpi kept the strategy keep their bare level until a connection at that
 level succeeds or the level changes. Hosts learned under a rule use the key
-`host#rule`; files written before rules existed load unchanged. A file
+`host#rule`; files written before rules existed load unchanged. Plain-HTTP
+levels use the same keys behind `http:` (`http:example.com`,
+`http:discord.com#discord`). Files written when TLS and HTTP shared one
+level load it as the TLS level, unless HTTP set it last (its strategy names
+the `http` chain): then it becomes the HTTP level. `fastdpi learned` shows
+a Protocol column once plain HTTP has levels of its own. A file
 saved as UTF-16 or with a byte order mark loads too; one that cannot be
 used is renamed to `learned.json.bad-<UTC time>` and learning starts fresh
 (see [troubleshooting.md](troubleshooting.md#auto-mode-and-learned-state)).

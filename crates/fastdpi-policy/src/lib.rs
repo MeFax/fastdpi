@@ -11,15 +11,16 @@
 //!    is the destination address in `targets.ips` / `targets.ip-lists`
 //!    ([`ipset`])? Exclusions by name always win.
 //! 3. **Escalation level** – auto mode keeps a per-host level into the rule's
-//!    chain `[strategy, fallback...]`, learned from feedback. Hosts that a
-//!    `[[rules]]` entry matches use that rule's chains and are learned per
-//!    rule ([`rules`]).
+//!    chain `[strategy, fallback...]`, learned from feedback, one for TLS and
+//!    one for plain HTTP. Hosts that a `[[rules]]` entry matches use that
+//!    rule's chains and are learned per rule ([`rules`]).
 //!
 //! Feedback arrives through [`Policy::on_signal`] and [`Policy::tick`]:
 //!
 //! * **Failures**: a RST before the answer, a ClientHello retransmitted
 //!   twice (once is packet loss more often than not), no answer within the
-//!   timeout; for plain HTTP, a 451 or a redirect that
+//!   timeout (for plain HTTP only after a desync, and weaker evidence: see
+//!   [`Evidence::Unanswered`]); for plain HTTP, a 451 or a redirect that
 //!   looks like a block page (see `blockpage`); a ServerHello that answers
 //!   one of the *fakes* (it echoes the fake's session id, see
 //!   [`fastdpi_desync::Plan`]): the fake reached the server, and when its
@@ -578,6 +579,13 @@ impl Learning {
         }
     }
 
+    /// Whether `host` (a plain name) is auto-listed, by its TLS or its
+    /// plain-HTTP connections: either targets it.
+    fn auto_listed(&self, host: &str) -> bool {
+        let listed = |key: &str| self.store.get(key).is_some_and(|e| e.auto_listed);
+        listed(host) || listed(&format!("{}{host}", rules::HTTP_KEY_PREFIX))
+    }
+
     /// The epoch of `host`'s current level.
     fn epoch_of(&self, host: &str) -> u64 {
         self.runs.get(host).map_or(self.base_epoch, |run| run.epoch)
@@ -642,6 +650,13 @@ enum Evidence {
     /// and the fakes are not TTL-limited any more, so a fake that still
     /// gets through counts as [`Evidence::Strong`].
     Calibration,
+    /// A desynced plain-HTTP request without a response head within the
+    /// timeout. A long poll or a slow upload looks just the same, while a
+    /// request a DPI drops is retransmitted and one it blocks gets a reset
+    /// or a block page. Counts towards escalating the host's HTTP level,
+    /// never auto-lists; an observed request that goes unanswered says
+    /// nothing at all.
+    Unanswered,
 }
 
 fn unix_now() -> u64 {
@@ -986,9 +1001,16 @@ impl Policy {
             }
             let since = |at: Instant| now.saturating_duration_since(at);
             let failure = match &state.confirm {
-                None if since(state.hello_at) >= self.options.handshake_timeout => {
-                    Some(("no answer (timeout)".to_string(), Evidence::Strong))
-                }
+                None if since(state.hello_at) >= self.options.handshake_timeout => match state.rule {
+                    RuleKind::Tls => Some(("no answer (timeout)".to_string(), Evidence::Strong)),
+                    RuleKind::Http if state.observing() => {
+                        // Sent unchanged and not answered yet: a long
+                        // poll as likely as a block (see `Unanswered`).
+                        state.resolved = true;
+                        None
+                    }
+                    RuleKind::Http => Some(("no response head (timeout)".to_string(), Evidence::Unanswered)),
+                },
                 Some(c)
                     if c.stall_clock().is_some_and(|at| {
                         let limit = if c.stuck_in_handshake() {
@@ -1233,7 +1255,7 @@ impl Policy {
     }
 
     fn is_auto_listed(&self, host: &str) -> bool {
-        self.learning.lock().store.get(host).is_some_and(|e| e.auto_listed)
+        self.learning.lock().auto_listed(host)
     }
 
     /// The name a TCP connection is judged by: the TLS server name or the
@@ -1331,10 +1353,11 @@ impl Policy {
             }
         }
 
-        // Levels are learned per chain: under a rule, the key is `host#rule`.
-        let key = rules::learning_key(&host, matched);
+        // Levels are learned per chain: under a rule, the key is `host#rule`,
+        // and plain HTTP learns apart from TLS (`http:host`).
+        let key = rules::protocol_key(rules::learning_key(&host, matched), kind);
+        let targeted = listed || learning.auto_listed(&host);
         let entry = learning.store.get(&key);
-        let targeted = listed || entry.is_some_and(|e| e.auto_listed);
         let (strategy, level) = if targeted {
             let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 };
             let level = learned.min(chain.len() - 1);
@@ -1650,13 +1673,8 @@ impl Policy {
         let dwell = Duration::from_secs(decay.dwell(p.auto.dwell));
         let moves = reached && learning.dwelt(host, now, dwell);
         let escalate = moves && current + 1 < chain_len;
-        // The last level failed like the others: the chain is used up. Not
-        // when the host's level is above this chain, which the other
-        // protocol's longer chain set: a short HTTP chain failing at its
-        // end says nothing about the TLS level above it.
-        let level = entry.as_ref().map_or(0, |e| e.level);
-        let own = level < chain_len || level >= profile.levels_for(host);
-        let restart = moves && !escalate && chain_len > 1 && own;
+        // The last level failed like the others: the chain is used up.
+        let restart = moves && !escalate && chain_len > 1;
         if !escalate && !restart && entry.is_none() {
             // Below the threshold: keep the count in memory only.
             return outcomes;

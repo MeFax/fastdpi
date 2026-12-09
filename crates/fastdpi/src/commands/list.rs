@@ -438,9 +438,13 @@ fn matches(ctx: &Ctx, input: &str, ip: Option<&str>, profile: Option<&str>) -> a
     super::require_profile(&store, &name)?;
     let profile = store.load(&name).with_context(|| format!("cannot load profile '{name}'"))?;
     let learned = if host.is_some() { learned_entries(ctx, &profile.name) } else { Some(Vec::new()) };
-    let auto_listed = host
-        .as_ref()
-        .is_some_and(|host| learned.as_deref().unwrap_or_default().iter().any(|e| e.host == *host && e.auto_listed));
+    let auto_listed = host.as_ref().is_some_and(|host| {
+        // By its TLS or its plain-HTTP connections.
+        let listed = |e: &&fastdpi_policy::LearnedEntry| {
+            e.auto_listed && fastdpi_policy::rules::without_protocol(&e.host) == host.as_str()
+        };
+        learned.as_deref().unwrap_or_default().iter().any(|e| listed(&e))
+    });
     let report = match_report(&ctx.paths, &profile, host.as_deref(), ip, auto_listed);
     if ctx.json() {
         ui::print_json(&report)?;
@@ -511,8 +515,14 @@ fn matches(ctx: &Ctx, input: &str, ip: Option<&str>, profile: Option<&str>) -> a
         }
     }
     if let Some(key) = &report.learning_key {
-        let level = learned.as_deref().unwrap_or_default().iter().find(|e| e.host == *key).map(|e| e.level);
-        let level = level.map_or(String::new(), |l| format!(", now at level {l}"));
+        let level_of =
+            |key: &str| learned.as_deref().unwrap_or_default().iter().find(|e| e.host == key).map(|e| e.level);
+        let mut level = level_of(key).map_or(String::new(), |l| format!(", now at level {l}"));
+        // Plain HTTP learns a level of its own.
+        let http = format!("{}{key}", fastdpi_policy::rules::HTTP_KEY_PREFIX);
+        if let Some(l) = level_of(&http) {
+            level.push_str(&format!(", plain HTTP at level {l}"));
+        }
         println!("  {}", p.dim(format!("auto mode learns it as {key}{level}")));
     }
     if learned.is_none() {

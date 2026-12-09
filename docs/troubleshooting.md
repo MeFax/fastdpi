@@ -258,7 +258,7 @@ traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
 | `drop` | A packet was dropped on purpose (QUIC block, a plugin) |
 | `dns-redirect` | `query sent to IP:PORT` (the upstream) |
 | `success` | The server answered: `handshake completed` (for a desynced TLS connection, once `auto.success-bytes` came back) |
-| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `handshake alert from the server`, `stalled after N bytes`, `closed after N bytes without an answer`, `connection reset after N bytes` |
+| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), `no response head (timeout)` (a desynced plain-HTTP request, 5 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `handshake alert from the server`, `stalled after N bytes`, `closed after N bytes without an answer`, `connection reset after N bytes` |
 | `escalated` | The host moved up its chain: `level 0 -> 1` |
 | `auto-listed` | A host outside the target lists failed and is now targeted |
 | `deescalated` | `level 2 -> 1 after a quiet period` |

@@ -726,9 +726,14 @@ fn block_page_redirects_alone_never_auto_list() {
     }
     assert!(policy.learned().is_empty());
 
-    // A redirect plus a timeout: there is more than a redirect to go on.
-    let out = failing_connection(&policy, 10, "news.example", now + 5 * SECOND);
+    // A redirect plus a block: there is more than a redirect to go on.
+    let f = flow(10, "203.0.113.5:80");
+    policy.decide(&meta(f, 1, now + 5 * SECOND), &http("news.example"));
+    let out = policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, now + 5 * SECOND);
     assert_eq!(out.last().unwrap().kind, OutcomeKind::AutoListed, "{out:?}");
+    // Listed by its HTTP connections, the host is targeted on TLS too.
+    let d = policy.decide(&meta(flow(11, "203.0.113.5:443"), 1, now + 6 * SECOND), &tls("news.example"));
+    assert_eq!(level_of(&d), Some(0));
 }
 
 #[test]
@@ -1859,25 +1864,98 @@ fn a_shorter_http_chain_never_restarts_the_tls_level_above_it() {
     let mut p = base_profile();
     p.http.fallback = vec!["hostcase split(2)".into()];
     let mut store = LearnedStore::in_memory("default");
+    // From before levels were kept per protocol: the level is the TLS one.
     store.upsert(learned("discord.com", 2));
     let policy = policy_with_store(p, store);
     let t = Instant::now();
-    // HTTP runs at its last level, 1; both of its levels failing is not the
-    // TLS chain failing.
+    // HTTP climbs its own two levels and starts over; the TLS level stays.
+    let mut levels = Vec::new();
     for i in 0..4u16 {
         let f = flow(10 + i, "203.0.113.5:80");
         let at = t + 10 * SECOND * u32::from(i);
-        assert_eq!(level_of(&policy.decide(&meta(f, 1, at), &http("discord.com"))), Some(1));
-        let out = policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, at);
-        assert!(escalations(&out).is_empty(), "{out:?}");
+        levels.push(level_of(&policy.decide(&meta(f, 1, at), &http("discord.com"))));
+        policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, at);
     }
-    assert_eq!(policy.learned()[0].level, 2);
+    assert_eq!(levels, [Some(0), Some(0), Some(1), Some(1)]);
+    let d = policy.decide(&meta(flow(20, "203.0.113.5:443"), 1, t + 40 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(2));
 
     // A level beyond every chain (one that got shorter) is the end of it.
     let mut store = LearnedStore::in_memory("default");
     store.upsert(learned("discord.com", 7));
     let policy = policy_with_store(base_profile(), store);
     assert_eq!(escalations(&two_failures(&policy, 1, "discord.com", t)), [(2, 0)]);
+}
+
+/// Two plain-HTTP requests to `host` from `port` on, answered with 451.
+fn two_http_blocks(policy: &Policy, port: u16, host: &str, at: Instant) -> Vec<Outcome> {
+    let mut out = Vec::new();
+    for port in port..port + 2 {
+        let f = flow(port, "203.0.113.5:80");
+        policy.decide(&meta(f, 1, at), &http(host));
+        out.extend(policy.on_signal(&f, Signal::HttpResponse { status: 451, location: None }, at));
+    }
+    out
+}
+
+/// TLS and plain HTTP learn separate levels: what plain HTTP runs into (a
+/// long poll, an upload, a block of port 80 only) must never push the
+/// host's TLS connections up their chain, towards fakes that break servers.
+#[test]
+fn http_and_tls_levels_are_learned_separately() {
+    let mut p = base_profile();
+    p.targets.all = true;
+    p.http.fallback = vec!["hostcase split(2)".into(), "disorder(1)".into()];
+    let policy = policy_with(p);
+    let t = Instant::now();
+    let decide = |port: u16, l7: &L7, at: Instant| {
+        let remote = if matches!(l7, L7::Http(_)) { "203.0.113.5:80" } else { "203.0.113.5:443" };
+        let d = policy.decide(&meta(flow(port, remote), 1, at), l7);
+        (level_of(&d), strategy_of(&d))
+    };
+    assert_eq!(escalations(&two_http_blocks(&policy, 1, "news.example", t)), [(0, 1)]);
+    assert_eq!(decide(10, &http("news.example"), t + SECOND), (Some(1), "hostcase split(2)".into()));
+    assert_eq!(decide(11, &tls("news.example"), t + SECOND), (Some(0), "split(1)".into()));
+
+    // And the other way round.
+    assert_eq!(escalations(&two_failures(&policy, 20, "news.example", t + 10 * SECOND)), [(0, 1)]);
+    let later = t + 20 * SECOND;
+    assert_eq!(decide(30, &tls("news.example"), later), (Some(1), "disorder(1)".into()));
+    assert_eq!(decide(31, &http("news.example"), later), (Some(1), "hostcase split(2)".into()));
+    let keys: Vec<String> = policy.learned().into_iter().map(|e| e.host).collect();
+    assert_eq!(keys, ["http:news.example", "news.example"]);
+
+    // Forgetting the host forgets both.
+    assert_eq!(policy.forget(Some("news.example")), 2);
+}
+
+/// A plain-HTTP request without a response head in time is what a long
+/// poll or a slow upload looks like as much as a block (a dropped request
+/// is retransmitted, a reset or a block page say so).
+#[test]
+fn an_unanswered_http_request_is_weak_evidence() {
+    let mut p = base_profile();
+    p.http.fallback = vec!["hostcase split(2)".into()];
+    let policy = policy_with(p);
+    let t = Instant::now();
+    let unanswered = |port: u16, host: &str, at: Instant| {
+        policy.decide(&meta(flow(port, "203.0.113.5:80"), 1, at), &http(host));
+        policy.tick(at + policy.options.handshake_timeout)
+    };
+    // Only observed (sent unchanged): no verdict, and never listed.
+    for i in 0..4u16 {
+        assert!(unanswered(i, "longpoll.example", t + 10 * SECOND * u32::from(i)).is_empty());
+    }
+    assert!(policy.learned().is_empty());
+    assert_eq!(policy.stats().failures, 0);
+
+    // Desynced: a failure that counts towards the HTTP level only.
+    let out = unanswered(10, "discord.com", t);
+    assert!(failure_reason(&out).contains("no response"), "{out:?}");
+    let out = unanswered(11, "discord.com", t + SECOND);
+    assert_eq!(escalations(&out), [(0, 1)]);
+    let d = policy.decide(&meta(flow(12, "203.0.113.5:443"), 1, t + 2 * SECOND), &tls("discord.com"));
+    assert_eq!(level_of(&d), Some(0));
 }
 
 #[test]
@@ -2048,7 +2126,7 @@ fn http_levels_follow_the_http_chain() {
     p.http.fallback = vec!["hostcase split(2)".into(), "disorder(1)".into()];
     let mut store = LearnedStore::in_memory("default");
     let pin = LearnedStrategy { chain: RuleKind::Http, text: "hostcase split(2)".into() };
-    store.upsert(pinned("discord.com", 1, pin));
+    store.upsert(pinned("http:discord.com", 1, pin));
     let policy = policy_with_store(p.clone(), store);
     // Only the HTTP chain has it; the TLS chain would have reset the level.
     p.http.fallback = vec!["disorder(1)".into(), "hostcase split(2)".into()];

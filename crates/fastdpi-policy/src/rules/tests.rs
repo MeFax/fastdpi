@@ -297,6 +297,20 @@ fn learning_keys_normalize_the_host_only() {
 }
 
 #[test]
+fn plain_http_learns_under_its_own_keys() {
+    let tls = Arc::from("a.com#x");
+    assert_eq!(&*protocol_key(Arc::clone(&tls), RuleKind::Tls), "a.com#x");
+    let http = protocol_key(tls, RuleKind::Http);
+    assert_eq!(&*http, "http:a.com#x");
+    assert_eq!((protocol_of(&http), protocol_of("a.com#x")), (RuleKind::Http, RuleKind::Tls));
+    assert_eq!((host_of(&http), rule_of(&http), without_protocol(&http)), ("a.com", Some("x"), "a.com#x"));
+    assert_eq!((host_of("http:a.com"), rule_of("http:a.com")), ("a.com", None));
+    // Forgetting a host or one rule's entry takes both protocols.
+    assert!(forgets("a.com", "http:a.com") && forgets("a.com", "http:a.com#x") && forgets("a.com#x", "http:a.com#x"));
+    assert!(!forgets("a.com#x", "http:a.com") && !forgets("b.a.com", "http:a.com"));
+}
+
+#[test]
 fn quic_follows_the_rule() {
     let mut p = profile();
     p.rules[0].quic = Some(RuleQuic { action: Some(QuicAction::Pass), strategy: None });

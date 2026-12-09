@@ -6,7 +6,7 @@ use crate::ctx::Ctx;
 use crate::error::Failure;
 use crate::ipc::{Request, Response};
 use crate::ui::{self, Tone};
-use fastdpi_policy::rules::{KEY_SEPARATOR, host_of, rule_of};
+use fastdpi_policy::rules::{KEY_SEPARATOR, host_of, protocol_of, rule_of};
 use fastdpi_policy::{LearnedEntry, LearnedStore, LearnedStrategy, RuleKind};
 
 /// What `--forget HOST [--rule RULE]` names: the host (with its entries
@@ -125,7 +125,9 @@ pub fn learned(ctx: &Ctx, args: LearnedArgs) -> anyhow::Result<u8> {
 
 /// An entry for `--json`: `host` is the plain host name, `rule` the
 /// `[[rules]]` entry it was learned under (null for the profile-level
-/// chains) and `key` the learning key (`host#rule`), as `--forget` takes it.
+/// chains), `protocol` the connections it was learned from (`"tls"`, or
+/// `"http"` for plain HTTP) and `key` the learning key (`host#rule`, behind
+/// `http:` for plain HTTP); `--forget` takes it without `http:`.
 /// `strategy` is `{ "chain": "tls" | "http", "text": ... }`, the strategy
 /// the level stands for, or null for entries from before fastdpi kept it.
 fn entry_json(entry: &LearnedEntry) -> serde_json::Value {
@@ -133,6 +135,7 @@ fn entry_json(entry: &LearnedEntry) -> serde_json::Value {
     if let Some(map) = value.as_object_mut() {
         map.insert("host".into(), host_of(&entry.host).into());
         map.insert("rule".into(), rule_of(&entry.host).into());
+        map.insert("protocol".into(), protocol_of(&entry.host).as_str().into());
         map.insert("key".into(), entry.host.clone().into());
     }
     value
@@ -157,21 +160,32 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
         ui::note(format!("nothing learned yet for profile {profile} ({source})"));
         return Ok(0);
     }
-    // The rule column only when some level indexes a rule's chain.
+    // The rule column only when some level indexes a rule's chain, the
+    // protocol column when plain HTTP learned levels of its own.
     let rules = entries.iter().any(|e| rule_of(&e.host).is_some());
+    let protocols = entries.iter().any(|e| protocol_of(&e.host) == RuleKind::Http);
     let mut header = vec!["Host"];
     if rules {
         header.push("Rule");
     }
+    if protocols {
+        header.push("Protocol");
+    }
     header.extend(["Level", "Strategy", "Auto-listed", "Successes", "Failures", "Last success", "Last failure"]);
     let mut table = ui::table(header);
-    for e in entries {
+    // A host's entries together: by host, then rule, TLS before HTTP.
+    let mut sorted: Vec<&LearnedEntry> = entries.iter().collect();
+    sorted.sort_by_key(|e| (host_of(&e.host), rule_of(&e.host), protocol_of(&e.host) == RuleKind::Http));
+    for e in sorted {
         let mut row = vec![ui::cell(host_of(&e.host), Tone::Plain)];
         if rules {
             row.push(match rule_of(&e.host) {
                 Some(rule) => ui::cell(rule, Tone::Info),
                 None => ui::cell("-", Tone::Dim),
             });
+        }
+        if protocols {
+            row.push(ui::cell(protocol_of(&e.host).as_str(), Tone::Plain));
         }
         row.extend([
             ui::cell(e.level, if e.level > 0 { Tone::Warn } else { Tone::Plain }),
@@ -192,6 +206,9 @@ fn print_entries(ctx: &Ctx, profile: &str, entries: &[LearnedEntry], live: bool)
         tip.push_str(
             " (every rule) or `--forget HOST --rule RULE`; a rule's level indexes its own chain, `-` the profile's",
         );
+    }
+    if protocols {
+        tip.push_str(" · TLS and plain HTTP learn separate levels; forgetting a host forgets both");
     }
     ui::tip(tip);
     Ok(0)
@@ -246,10 +263,16 @@ mod tests {
         assert_eq!(value["rule"], "discord");
         assert_eq!(value["key"], "discord.com#discord");
         assert_eq!(value["level"], 1);
+        assert_eq!(value["protocol"], "tls");
         let value = entry_json(&entry("a.example"));
         assert_eq!(
             (&value["host"], &value["rule"], &value["key"]),
             (&"a.example".into(), &serde_json::Value::Null, &"a.example".into())
+        );
+        let value = entry_json(&entry("http:a.example#discord"));
+        assert_eq!(
+            (&value["host"], &value["rule"], &value["protocol"], &value["key"]),
+            (&"a.example".into(), &"discord".into(), &"http".into(), &"http:a.example#discord".into())
         );
         assert_eq!(value["strategy"], serde_json::Value::Null);
         let pinned = LearnedEntry {
@@ -276,7 +299,9 @@ mod tests {
         let path = ctx.paths.learned_file();
         // Without -p: the namespace of the default profile.
         let mut store = LearnedStore::load(&path, DEFAULT_PROFILE).unwrap();
-        for key in ["a.example", "a.example#discord", "a.example#rules[1]", "b.example#discord"] {
+        for key in
+            ["a.example", "a.example#discord", "a.example#rules[1]", "http:a.example#rules[1]", "b.example#discord"]
+        {
             store.upsert(entry(key));
         }
         store.save().unwrap();

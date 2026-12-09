@@ -27,6 +27,12 @@
 //! existed load with defaults (an entry without `strategy` keeps its bare
 //! level), and older readers ignore them.
 //!
+//! Keys are learning keys ([`crate::rules`]): TLS levels under the host
+//! (or `host#rule`), plain-HTTP levels under `http:host`. Files written
+//! when both protocols shared one level load with it as the TLS level,
+//! except an entry whose `strategy` names the `http` chain: HTTP set that
+//! level last, so it moves to its `http:` key (and is written back so).
+//!
 //! The file is read as UTF-8, with or without a byte order mark, or as
 //! UTF-16 with one (what Notepad and PowerShell may save after a hand
 //! edit). A file that is none of these, does not parse, or has another
@@ -455,6 +461,31 @@ impl LearnedStore {
     fn take_namespace(&mut self) {
         let namespace = self.others.remove(&self.profile).unwrap_or_default();
         self.entries = namespace.into_iter().map(|(host, e)| (host.clone(), e.into_record(host))).collect();
+        self.split_protocols();
+    }
+
+    /// Moves the HTTP levels of entries from when TLS and HTTP shared one
+    /// (see the module docs) to their `http:` keys.
+    fn split_protocols(&mut self) {
+        let shared: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(key, r)| {
+                crate::rules::protocol_of(key) == RuleKind::Tls
+                    && r.entry.strategy.as_ref().is_some_and(|s| s.chain == RuleKind::Http)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in shared {
+            let http = format!("{}{key}", crate::rules::HTTP_KEY_PREFIX);
+            if let Some(mut record) = self.entries.remove(&key)
+                && !self.entries.contains_key(&http)
+            {
+                record.entry.host.clone_from(&http);
+                self.entries.insert(http, record);
+            }
+            self.dirty = true;
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -793,6 +824,37 @@ mod tests {
     }
 
     #[test]
+    fn http_levels_of_shared_entries_move_to_their_own_key() {
+        let path = temp_file("protocols");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Written when TLS and HTTP shared one level: the last protocol to
+        // move it is in its strategy.
+        std::fs::write(
+            &path,
+            r#"{ "version": 1, "profiles": { "default": {
+                "a.com": { "level": 1, "auto_listed": true, "updated": 1,
+                           "strategy": { "chain": "http", "text": "hostcase split(2)" } },
+                "b.com": { "level": 2, "auto_listed": false, "updated": 1,
+                           "strategy": { "chain": "tls", "text": "disorder(1)" } },
+                "c.com": { "level": 1, "auto_listed": false, "updated": 1 },
+                "d.com#r": { "level": 1, "auto_listed": false, "updated": 1,
+                             "strategy": { "chain": "http", "text": "split(2)" } }
+            } } }"#,
+        )
+        .unwrap();
+        let mut store = LearnedStore::load(&path, "default").unwrap();
+        let keys: Vec<String> = store.entries().into_iter().map(|e| e.host).collect();
+        assert_eq!(keys, ["b.com", "c.com", "http:a.com", "http:d.com#r"]);
+        let moved = store.get("http:a.com").unwrap();
+        assert_eq!((moved.level, moved.auto_listed), (1, true));
+        assert!(store.is_dirty(), "written back in the new form");
+        store.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"http:a.com\"") && !text.contains("\"a.com\""), "{text}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn decay_state_round_trips_and_survives_upsert() {
         let path = temp_file("decay");
         let mut store = LearnedStore::load(&path, "default").unwrap();
@@ -820,14 +882,14 @@ mod tests {
         let path = temp_file("strategy");
         let mut store = LearnedStore::load(&path, "default").unwrap();
         let strategy = LearnedStrategy { chain: RuleKind::Http, text: "hostcase split(2)".into() };
-        store.upsert(LearnedEntry { strategy: Some(strategy.clone()), ..entry("a.com", 1) });
+        store.upsert(LearnedEntry { strategy: Some(strategy.clone()), ..entry("http:a.com", 1) });
         store.upsert(entry("b.com", 1));
         store.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"chain\": \"http\"") && text.contains("\"text\": \"hostcase split(2)\""), "{text}");
         assert_eq!(text.matches("\"strategy\"").count(), 1, "none written for b.com: {text}");
         let store = LearnedStore::load(&path, "default").unwrap();
-        assert_eq!(store.get("a.com").unwrap().strategy, Some(strategy));
+        assert_eq!(store.get("http:a.com").unwrap().strategy, Some(strategy));
         assert_eq!(store.get("b.com").unwrap().strategy, None);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
