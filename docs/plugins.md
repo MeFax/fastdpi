@@ -309,10 +309,11 @@ fastdpi's outcome tracking:
 
 - **Success:** an HTTP response that is not a block page, or a ServerHello. For a
   desynced TLS connection, `auto.success-bytes` must also come back from the
-  server, or the server must close the connection.
+  server (a connection the server closes before that is not reported).
 - **Failure:** a reset (with `auto.reset-is-failure`), a retransmitted first flight
   (with `auto.retransmit-is-failure`), no answer within 5 seconds, an HTTP block
-  page, a ServerHello that answers a fake, or a desynced TLS connection that
+  page, a ServerHello that answers a fake, a plaintext TLS alert from the
+  server after a desync, or a desynced TLS connection that
   is stuck below `auto.success-bytes` (its server stopped in the middle of a
   write, or never answered the client's first data after the handshake).
 
@@ -339,7 +340,7 @@ are still logged as events) and the `plugin_results_dropped` counter of
 | `app` | string or nil | Executable file name of the sender, when known |
 | `strategy` | string or nil | Strategy the policy chose for the connection; nil for observed hosts |
 | `success` | boolean | Whether the connection worked |
-| `reason` | string | `"handshake completed"` for a success; for a failure, a reason such as `"connection reset by peer"`, `"no answer (timeout)"`, `"retransmission"`, `"fake reached the server (ttl 9)"`, `"stalled after 16384 bytes"` or a block page description |
+| `reason` | string | `"handshake completed"` for a success; for a failure, a reason such as `"connection reset by peer"`, `"no answer (timeout)"`, `"retransmission"`, `"fake reached the server (ttl 9)"`, `"handshake alert from the server"`, `"stalled after 16384 bytes"` or a block page description |
 
 ### Helper functions
 

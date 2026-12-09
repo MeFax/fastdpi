@@ -1057,10 +1057,11 @@ fn closed_reset_and_slow_connections() {
         policy.on_signal(&f, data(0, 3000), now);
         f
     };
-    // The server closed after a short answer: it said all it had to say.
+    // The server closed after a short answer: a short exchange, or a
+    // handshake a fake broke. No verdict either way (see
+    // `a_server_closing_below_success_bytes_is_no_success`).
     let f = answered(1);
-    let out = policy.on_signal(&f, Signal::Data { seq: 3000, len: 0, fin: true, push: false }, now);
-    assert_eq!(out[0].kind, OutcomeKind::Success);
+    assert!(policy.on_signal(&f, Signal::Data { seq: 3000, len: 0, fin: true, push: false }, now).is_empty());
     // The client let go (an unused preconnect): no verdict.
     let f = answered(2);
     assert!(policy.on_signal(&f, Signal::ClientClosed, now).is_empty());
@@ -1081,7 +1082,133 @@ fn closed_reset_and_slow_connections() {
     }
     assert!(policy.on_signal(&f, data(seq + 50_000, 500), t).is_empty(), "already let go");
     assert_eq!(policy.stats().stalls, 0);
-    assert_eq!(policy.stats().successes, 1);
+    assert_eq!(policy.stats().successes, 0);
+}
+
+fn fin(seq: u32) -> Signal {
+    Signal::Data { seq, len: 0, fin: true, push: false }
+}
+
+#[test]
+fn a_server_closing_below_success_bytes_is_no_success() {
+    // A fake that reached a TLS 1.2 server on Windows breaks the handshake,
+    // and the server may simply close: that used to count as a success and
+    // pinned the level that broke it.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let answered = |port: u16| {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, now);
+        policy.on_signal(&f, write_end(0, 3000), now);
+        f
+    };
+    // A short exchange the server ends (`Connection: close`, an API call):
+    // the client asked, got its answer, the server closed. No verdict.
+    let f = answered(1);
+    policy.on_signal(&f, Signal::ClientData, now);
+    policy.on_signal(&f, write_end(3000, 500), now);
+    assert!(policy.on_signal(&f, fin(3500), now).is_empty());
+    // Closed before the client said anything more: no verdict either.
+    let f = answered(2);
+    assert!(policy.on_signal(&f, fin(3000), now).is_empty());
+    assert!(policy.tick(now + 60 * SECOND).is_empty(), "both resolved");
+    assert_eq!((policy.stats().successes, policy.stats().failures), (0, 0));
+
+    // The server hung up on the client's handshake or request without a
+    // word: no healthy server does that.
+    let f = answered(3);
+    policy.on_signal(&f, Signal::ClientData, now);
+    let out = policy.on_signal(&f, fin(3000), now);
+    assert_eq!(failure_reason(&out), "closed after 3000 bytes without an answer");
+
+    // Enough data before the FIN is a success, as before.
+    let f = answered(4);
+    let out = policy.on_signal(&f, Signal::Data { seq: 3000, len: 32_000, fin: true, push: true }, now);
+    assert_eq!(out[0].kind, OutcomeKind::Success);
+}
+
+#[test]
+fn a_handshake_alert_after_a_desync_shows_a_fake_got_through() {
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let ip: IpAddr = "203.0.113.5".parse().unwrap();
+    policy.record_synack_ttl(ip, 111);
+    // A TLS 1.2 server answers with a session id of its own, so the fake it
+    // took for the hello is not seen there; it gives up on the handshake
+    // with a plaintext alert once the real hello's bytes or the client's
+    // Finished do not fit.
+    let alerted = |port: u16, fakes: &[FakeHello], answer: bool| {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls_with_session("discord.com", 0xAA));
+        policy.note_fakes(&f, fakes);
+        if answer {
+            assert!(policy.on_signal(&f, echo(0x77), now).is_empty());
+            policy.on_signal(&f, write_end(0, 3000), now);
+            policy.on_signal(&f, Signal::ClientData, now);
+        }
+        policy.on_signal(&f, Signal::Alert, now + SECOND)
+    };
+    // TTL-limited fakes (`fake(ttl=auto, fooling=md5sig)`): the TTL got too
+    // far. Calibration, however often, never escalation.
+    for (port, ttl) in [(1u16, 10u8), (2, 9), (3, 8)] {
+        let out = alerted(port, &[fake(0xF1, Some(ttl))], true);
+        assert_eq!(failure_reason(&out), format!("handshake alert from the server (ttl {ttl})"));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(policy.hops(ip), Some(ttl - 1));
+    }
+    // An MD5-only fake (or no fake at all): a failure like any other; the
+    // second one escalates. Before the answer too.
+    let out = alerted(4, &[fake(0xF2, None), fake(0xF3, Some(5))], true);
+    assert_eq!(failure_reason(&out), "handshake alert from the server");
+    assert!(escalations(&out).is_empty(), "{out:?}");
+    let out = alerted(5, &[], false);
+    assert_eq!(failure_reason(&out), "handshake alert from the server");
+    assert_eq!(escalations(&out), [(0, 1)], "{out:?}");
+    assert_eq!(policy.hops(ip), Some(7));
+    assert_eq!(policy.stats().fakes_reached, 0, "only an echo proves a fake was answered");
+
+    // An observed connection the server rejects is no censorship: no
+    // verdict, and no timeout later.
+    let f = flow(6, "203.0.113.6:443");
+    assert_eq!(pass_reason(&policy.decide(&meta(f, 1, now), &tls("fine.example"))), PassReason::Observing);
+    assert!(policy.on_signal(&f, Signal::Alert, now).is_empty());
+    assert!(policy.tick(now + 60 * SECOND).iter().all(|o| o.host != "fine.example"));
+}
+
+#[test]
+fn the_md5_only_level_of_universal_is_not_pinned_by_a_server_it_breaks() {
+    // universal, a host already on the MD5-only fake, a TLS 1.2 server on
+    // Windows that takes the fake for the hello. Before, the server's close
+    // below success-bytes counted as a success and kept the host there.
+    let universal = fastdpi_config::ProfileStore::new(paths()).load("universal").unwrap();
+    let chain: Vec<String> =
+        std::iter::once(&universal.tls.strategy).chain(&universal.tls.fallback).map(displayed).collect();
+    let md5_only = chain.iter().position(|s| s == "fake(fooling=md5sig) split(1)").unwrap();
+    let host = "www.turkiye.gov.tr";
+    let now = Instant::now();
+    // The server ends the broken handshake with an alert, or hangs up on
+    // the client's Finished without one.
+    for alert in [true, false] {
+        let mut store = LearnedStore::in_memory("universal");
+        store.upsert(pinned(host, md5_only, tls_strategy(&chain[md5_only])));
+        let policy = policy_with_store(universal.clone(), store);
+        let successes = |policy: &Policy| policy.learned().into_iter().find(|e| e.host == host).unwrap().successes;
+        let before = successes(&policy);
+        let mut out = Vec::new();
+        for port in [1u16, 2] {
+            let f = flow(port, "203.0.113.5:443");
+            let d = policy.decide(&meta(f, 1, now + SECOND * u32::from(port)), &tls_with_session(host, 0xAA));
+            assert_eq!(level_of(&d), Some(md5_only));
+            policy.note_fakes(&f, &[fake(0xF1, None)]);
+            policy.on_signal(&f, echo(0x77), now);
+            policy.on_signal(&f, write_end(0, 4000), now);
+            policy.on_signal(&f, Signal::ClientData, now);
+            out.extend(policy.on_signal(&f, if alert { Signal::Alert } else { fin(4000) }, now + 10 * SECOND));
+        }
+        assert_eq!(escalations(&out), [(md5_only, md5_only + 1)], "alert {alert}: {out:?}");
+        assert_eq!(successes(&policy), before, "alert {alert}");
+    }
 }
 
 #[test]

@@ -244,8 +244,8 @@ traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
 | `desync` | A first flight was rewritten: `N packets, K fake` |
 | `drop` | A packet was dropped on purpose (QUIC block, a plugin) |
 | `dns-redirect` | `query sent to IP:PORT` (the upstream) |
-| `success` | The server answered: `handshake completed` (for a desynced TLS connection, once `auto.success-bytes` came back or the server closed it) |
-| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `stalled after N bytes`, `connection reset after N bytes` |
+| `success` | The server answered: `handshake completed` (for a desynced TLS connection, once `auto.success-bytes` came back) |
+| `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (5 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `handshake alert from the server`, `stalled after N bytes`, `closed after N bytes without an answer`, `connection reset after N bytes` |
 | `escalated` | The host moved up its chain: `level 0 -> 1` |
 | `auto-listed` | A host outside the target lists failed and is now targeted |
 | `deescalated` | `level 2 -> 1 after a quiet period` |
@@ -301,11 +301,15 @@ A host's **level** is its position in `[strategy, fallback...]`; 0 is the
 primary strategy. A failure is a reset before the ServerHello
 (`auto.reset-is-failure`), a retransmitted ClientHello
 (`auto.retransmit-is-failure`), no answer within 5 seconds, a ServerHello
-that answers a fake (`fake reached the server`), or for plain HTTP a 451 or
+that answers a fake (`fake reached the server`), a plaintext TLS alert from
+the server after a desync (`handshake alert from the server`, how a TLS 1.2
+server shows that it took a fake for the hello), or for plain HTTP a 451 or
 block-page redirect. A success resets the failure count.
 
 A desynced TLS connection only succeeds once `auto.success-bytes` (32768
-bytes) came back from the server, or the server closed it. One that is
+bytes) came back from the server; one the server closes before that
+counts neither way, since a fake that broke the handshake can end it the
+same way as a short answer does. One that is
 stuck for 15 seconds below that while still open fails as `stalled after
 N bytes`, which catches DPI that lets the handshake through and freezes
 the connection after about 16 KB: stuck means the server's data stopped

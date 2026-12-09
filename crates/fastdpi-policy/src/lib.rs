@@ -24,12 +24,18 @@
 //!   [`fastdpi_desync::Plan`]): the fake reached the server, and when its
 //!   TTL should have stopped it (with or without other fooling), the hop
 //!   estimate for that address is lowered below that TTL instead of
-//!   escalating ([`Policy::hops`]).
+//!   escalating ([`Policy::hops`]); a plaintext TLS alert from the server
+//!   after a desync ([`Signal::Alert`]), which is how a TLS 1.2 server that
+//!   took a fake for the hello shows it (its session id echo cannot).
 //! * **Successes**: an HTTP response that is no block page; for TLS, the
 //!   ServerHello when `auto.success-bytes` is 0. Otherwise a desynced TLS
-//!   connection must also *receive* `success-bytes` from the server, or be
-//!   closed by it, because some DPI lets the handshake through and freezes
-//!   the connection after ~16 KB. One that is stuck below that for
+//!   connection must also *receive* `success-bytes` from the server,
+//!   because some DPI lets the handshake through and freezes the
+//!   connection after ~16 KB. One the server closes below that is no
+//!   success: a short exchange it ends looks the same as a handshake a fake
+//!   broke, so it says nothing, unless the server hung up on the client's
+//!   first data after the answer without a word (a failure). One that is
+//!   stuck below that for
 //!   [`PolicyOptions::stall_timeout`] is a failure ("stalled"): the
 //!   server's stream stopped in the middle of a write, or the client's
 //!   first data after the answer got nothing back. One that is merely idle
@@ -329,6 +335,11 @@ pub enum Signal {
     /// The client sent data on the connection (a segment that ended one of
     /// its writes), after the first flight.
     ClientData,
+    /// A plaintext TLS alert from the server (a 2-byte alert record): it
+    /// gave up on the handshake. After a desync, most often because a fake
+    /// reached it (see `alert_verdict`); TLS 1.3 servers encrypt their
+    /// alerts once they sent the ServerHello.
+    Alert,
     /// The client closed or reset the connection.
     ClientClosed,
     /// Flow closed / forgotten.
@@ -587,6 +598,26 @@ fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// What a plaintext TLS alert from the server says about a desynced flow:
+/// the reason, the evidence and the TTL to calibrate with.
+///
+/// A plaintext alert ends a handshake the server gave up on. After a
+/// desync that is most often a fake the server took for the client's
+/// hello: a Windows server accepts MD5-signed fakes, answers the fake's
+/// hello, and rejects what the real one appends (or a Finished that does
+/// not match), and a TLS 1.2 server, which answers with a session id of
+/// its own, gives no other sign of it. When every fake sent on the flow
+/// was TTL-limited, a fake that got there means the TTL was too high: the
+/// estimate is lowered below the largest one instead of escalating, as for
+/// an echoed fake. Otherwise it is a failure like any other.
+fn alert_verdict(state: &FlowState) -> (String, Evidence, Option<u8>) {
+    let limited = !state.fakes.is_empty() && state.fakes.iter().all(|f| f.ttl.is_some());
+    match state.fakes.iter().filter_map(|f| f.ttl).max().filter(|_| limited) {
+        Some(ttl) => (format!("handshake alert from the server (ttl {ttl})"), Evidence::Calibration, Some(ttl)),
+        None => ("handshake alert from the server".to_string(), Evidence::Strong, None),
+    }
+}
+
 /// Turns the strategy chosen for a packet into a decision.
 fn strategy_decision(strategy: Arc<Strategy>, level: usize, host: Option<Arc<str>>) -> Decision {
     if strategy.is_drop() {
@@ -724,7 +755,11 @@ impl Policy {
         if state.resolved {
             return Vec::new();
         }
-        let mut reached = None;
+        // A fake answered the server's ServerHello (proven by its echo).
+        let mut reached = false;
+        // A TTL-limited fake got (or most likely got) to the server: the
+        // hop estimate is lowered below this TTL.
+        let mut calibrate = None;
         let verdict: Result<(), (String, Evidence)> = if let Some(confirm) = state.confirm.as_mut() {
             // Answered; waiting for enough data to call it a success.
             match signal {
@@ -734,11 +769,29 @@ impl Policy {
                 }
                 Signal::Data { seq, len, fin, push } => {
                     confirm.advance(seq, len, push, now);
-                    // A FIN means the server said everything it had to say.
-                    if !fin && confirm.progress < auto.success_bytes {
+                    if confirm.progress >= auto.success_bytes {
+                        Ok(())
+                    } else if !fin {
+                        return Vec::new();
+                    } else if confirm.waiting() {
+                        // The server hung up on the client's first data
+                        // after the answer (the end of its handshake, its
+                        // request) without a word: no healthy server does.
+                        Err((format!("closed after {} bytes without an answer", confirm.progress), Evidence::Stall))
+                    } else {
+                        // The server closed below success-bytes. A short
+                        // exchange it ends (an API call, `Connection:
+                        // close`) looks the same as a handshake a fake broke
+                        // that it ends without an alert: no verdict, never a
+                        // success that would pin a level that breaks it.
+                        state.resolved = true;
                         return Vec::new();
                     }
-                    Ok(())
+                }
+                Signal::Alert => {
+                    let (reason, evidence, ttl) = alert_verdict(state);
+                    calibrate = ttl;
+                    Err((reason, evidence))
                 }
                 Signal::Reset if auto.reset_is_failure => {
                     Err((format!("connection reset after {} bytes", confirm.progress), Evidence::Stall))
@@ -754,7 +807,8 @@ impl Policy {
                 (Signal::ServerHello { session_id }, RuleKind::Tls) => {
                     match session_id.and_then(|echo| state.answered_fake(echo)) {
                         Some(fake) => {
-                            reached = Some(fake);
+                            reached = true;
+                            calibrate = fake.ttl;
                             let reason = match fake.ttl {
                                 Some(ttl) => format!("fake reached the server (ttl {ttl})"),
                                 None => "fake reached the server".to_string(),
@@ -788,6 +842,17 @@ impl Policy {
                     state.resolved = true;
                     return Vec::new();
                 }
+                (Signal::Alert, RuleKind::Tls) if !state.observing() => {
+                    let (reason, evidence, ttl) = alert_verdict(state);
+                    calibrate = ttl;
+                    Err((reason, evidence))
+                }
+                (Signal::Alert, RuleKind::Tls) => {
+                    // The server rejected a hello nothing touched: it is
+                    // reachable, and what it dislikes is no censorship.
+                    state.resolved = true;
+                    return Vec::new();
+                }
                 // A ServerHello on an HTTP flow or a response on a TLS flow says
                 // nothing about the request fastdpi touched; data before the
                 // answer and a client closing before it are left to the
@@ -797,22 +862,23 @@ impl Policy {
         };
         state.resolved = true;
         let snapshot = state.clone();
-        if let Some(fake) = reached {
+        let host = snapshot.host.as_deref().map_or("?", rules::host_of);
+        if reached {
             self.fakes_reached.fetch_add(1, Ordering::Relaxed);
-            let host = snapshot.host.as_deref().map_or("?", rules::host_of);
-            match fake.ttl {
-                Some(ttl) => {
-                    let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
-                    tracing::info!(
-                        host,
-                        remote = %flow.remote.ip(),
-                        ttl,
-                        hops = ?estimate,
-                        "a fake reached the server: later fakes to it get a lower TTL"
-                    );
-                }
-                None => tracing::info!(host, remote = %flow.remote.ip(), "a fake reached the server"),
+        }
+        match calibrate {
+            Some(ttl) => {
+                let estimate = self.hops.lock().fake_reached(flow.remote.ip(), ttl);
+                tracing::info!(
+                    host,
+                    remote = %flow.remote.ip(),
+                    ttl,
+                    hops = ?estimate,
+                    "a fake reached the server: later fakes to it get a lower TTL"
+                );
             }
+            None if reached => tracing::info!(host, remote = %flow.remote.ip(), "a fake reached the server"),
+            None => {}
         }
         let mut learning = self.learning.lock();
         match verdict {

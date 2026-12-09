@@ -598,8 +598,8 @@ pub struct AutoConfig {
     /// ServerHello alone is enough). Some DPI lets the handshake through and
     /// freezes the connection after about 16 KB (Russia's TSPU), so a
     /// ServerHello proves little; set this above what such DPI lets through.
-    /// A connection that goes quiet below it while still open counts as a
-    /// failure ("stalled"); one the server closes counts as a success.
+    /// A connection stuck below it while still open counts as a failure
+    /// ("stalled"); one the server closes below it counts neither way.
     pub success_bytes: u32,
 }
 

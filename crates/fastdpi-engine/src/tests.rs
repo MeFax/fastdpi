@@ -1727,8 +1727,9 @@ fn success_waits_for_the_servers_data() {
     assert_eq!(failures[0].detail, "stalled after 15400 bytes");
 
     // A connection the client closes (an unused preconnect) is let go, and
-    // one the server closes after a short answer is a success.
-    for (port, outbound, ok) in [(50002u16, true, 0usize), (50003, false, 1)] {
+    // so is one the server closes after a short answer: a short exchange
+    // looks the same as a handshake a fake broke.
+    for (port, outbound, ok) in [(50002u16, true, 0usize), (50003, false, 0)] {
         let mut conn = original.clone();
         conn.set_src(SocketAddr::new(addr(CLIENT).ip(), port)).unwrap();
         let _ = run(&pipeline, &conn, now);
@@ -1774,6 +1775,38 @@ fn client_writes_tell_an_idle_connection_from_a_stalled_one() {
     let failures = events_of(&events, EventKind::Failure);
     assert_eq!(failures.len(), 1, "only the connection that asked and got nothing: {failures:?}");
     assert!(failures[0].detail.starts_with("stalled after"), "{failures:?}");
+}
+
+#[test]
+fn a_plaintext_alert_from_the_server_is_a_failure() {
+    let pipeline = pipeline_with(profile(), None);
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let original = hello("discord.com");
+    let _ = run(&pipeline, &original, now);
+    // A TLS 1.2 server answers with a session id of its own, then gives up
+    // on the handshake: fatal decrypt_error, then FIN.
+    let answer = from_server(&original, 1, TcpFlags::ACK | TcpFlags::PSH, &server_hello_echoing(&[0x77; 32]));
+    pipeline.on_sniffed(answer.as_bytes(), false, now);
+    let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x33];
+    let segment = from_server(&original, 4000, TcpFlags::ACK | TcpFlags::PSH | TcpFlags::FIN, &alert);
+    pipeline.on_sniffed(segment.as_bytes(), false, now);
+    let failures = events_of(&events, EventKind::Failure);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].detail.starts_with("handshake alert from the server"), "{failures:?}");
+}
+
+#[test]
+fn plaintext_tls_alerts_are_told_from_other_records() {
+    use crate::pipeline::is_plain_tls_alert;
+    assert!(is_plain_tls_alert(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]));
+    assert!(is_plain_tls_alert(&[0x15, 0x03, 0x01, 0x00, 0x02, 0x02, 0x46, 0x17]), "more records may follow");
+    // An encrypted alert (a TLS 1.2 close_notify) is longer.
+    assert!(!is_plain_tls_alert(&[0x15, 0x03, 0x03, 0x00, 0x1a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!is_plain_tls_alert(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02]), "cut short");
+    assert!(!is_plain_tls_alert(&[0x17, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]));
+    assert!(!is_plain_tls_alert(&[0x15, 0x03, 0x05, 0x00, 0x02, 0x02, 0x28]));
+    assert!(!is_plain_tls_alert(&[]));
 }
 
 #[test]

@@ -79,6 +79,8 @@
 //!   (inbound and (<tls ports on tcp.SrcPort> or <http ports on tcp.SrcPort>) and (
 //!     tcp.Rst
 //!     or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)
+//!     or (tcp.PayloadLength > 6 and tcp.Payload[0] == 0x15
+//!         and tcp.Payload[3] == 0x00 and tcp.Payload[4] == 0x02)     -- TLS alerts
 //!     or (<http ports on tcp.SrcPort> and tcp.PayloadLength > 8 and tcp.Payload[0] == 0x48 and tcp.Payload[1] == 0x54)
 //!     or (<tls ports on tcp.SrcPort> and (tcp.Fin or (tcp.PayloadLength > 0
 //!         and (tcp.Psh or random8 < 16))))))                       -- auto.success-bytes
@@ -100,6 +102,13 @@
 //! go, and the segments that end its writes that it asked for something:
 //! a connection whose server finished its last write and owes the client
 //! nothing is idle, not stalled (an upload is copied once per write).
+//!
+//! **TLS alerts.** A plaintext alert record (2 bytes of alert) ends a
+//! handshake the server gave up on. After a desync that usually means a
+//! fake reached it, and for a TLS 1.2 server, which does not echo the
+//! fake's session id, it is the only sign (see `alert_verdict` in the
+//! crate root). Encrypted alerts are longer and do not match. Servers send
+//! them rarely, so they are copied with `success-bytes` off too.
 //!
 //! `socket` (SOCKET layer, SNIFF|RECV_ONLY), only when
 //! [`crate::CompiledProfile::needs_process_info`]:
@@ -297,6 +306,10 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>, progress: bool) -
     let mut signals = vec!["tcp.Rst".to_string()];
     if tls.is_some() {
         signals.push("(tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02)".into());
+        signals.push(
+            "(tcp.PayloadLength > 6 and tcp.Payload[0] == 0x15 and tcp.Payload[3] == 0x00 and tcp.Payload[4] == 0x02)"
+                .into(),
+        );
     }
     if let Some(h) = http {
         signals.push(format!(
@@ -441,7 +454,12 @@ mod tests {
         );
         assert!(balanced(&sniff));
 
+        let alerts =
+            "(tcp.PayloadLength > 6 and tcp.Payload[0] == 0x15 and tcp.Payload[3] == 0x00 and tcp.Payload[4] == 0x02)";
+        assert!(sniff.contains(alerts), "{sniff}");
+
         let off = filters(|p| p.auto.success_bytes = 0).sniff.unwrap();
+        assert!(off.contains(alerts), "plaintext TLS alerts are copied anyway: {off}");
         assert!(!off.contains("random8") && !off.contains("outbound") && !off.contains("tcp.Fin"), "{off}");
         assert!(off.contains("tcp.Rst") && off.contains("tcp.Payload[5] == 0x02"));
         assert!(balanced(&off));

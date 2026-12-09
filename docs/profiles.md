@@ -442,9 +442,8 @@ Auto mode watches how targeted connections end and climbs a host's chain
 success. For TLS, the ServerHello is a success when `success-bytes` is 0,
 and for hosts auto mode only observes for the automatic host list. A
 desynced TLS connection must also receive `success-bytes` from the server,
-counted from its ServerHello, or be closed by the server, because some
-DPI lets the handshake through and freezes the connection after about
-16 KB. Failures are:
+counted from its ServerHello, because some DPI lets the handshake through
+and freezes the connection after about 16 KB. Failures are:
 
 - no answer within 5 seconds;
 - a reset before the answer (`reset-is-failure`);
@@ -457,20 +456,33 @@ DPI lets the handshake through and freezes the connection after about
   [strategies.md](strategies.md#session-ids)). When its TTL should have
   stopped it, with or without other fooling such as `md5sig`, the server's
   hop estimate is lowered instead of escalating;
+- a plaintext TLS alert from the server after a desync (`handshake alert
+  from the server`): it gave up on the handshake, most often because it
+  took a fake for the hello. A TLS 1.2 server answers with a session ID of
+  its own, so this is how a fake that reached it shows (see
+  [strategies.md](strategies.md#session-ids)). When every fake of the
+  connection was TTL-limited, the hop estimate is lowered instead;
 - with `success-bytes`: a connection that is stuck below it for 15 seconds
   while still open (`stalled after N bytes`), or that is reset after the
   answer (`connection reset after N bytes`, with `reset-is-failure`). It
   is stuck when the server's data stopped in the middle of a write (the
   rest is held up, as by a DPI that freezes the connection), or when the
   client's first data after the answer (the end of its handshake, its
-  first request) got nothing back.
+  first request) got nothing back. A server that closes the connection
+  right after that data, without a byte in reply, fails the same way
+  (`closed after N bytes without an answer`).
 
 A connection that is merely *idle* below `success-bytes` is not stuck: the
 server finished its last write and owes the client nothing, as an HTTP/2
 or WebSocket connection that fetched a small file and stays open for
 later. It counts neither way, nor does a connection the client closes
 before `success-bytes` came back (an unused connection a browser opened in
-advance, for example), or one still receiving 45 seconds after the answer.
+advance, for example), one still receiving 45 seconds after the answer, or
+one the server closes below `success-bytes` after answering the client. A
+short exchange the server ends (an API call answered with `Connection:
+close`) looks just like a handshake a fake broke that the server ends
+without an alert, so neither is a success: a success would keep the host
+on a level that breaks its server.
 The engine follows the server's progress from the sequence numbers of a
 sample of its packets: those that end a write, its FIN, and about one in
 sixteen of the rest, which the kernel copies to the engine without holding

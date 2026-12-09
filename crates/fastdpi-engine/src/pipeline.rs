@@ -776,6 +776,8 @@ impl Pipeline {
         let payload = packet.payload();
         let signal = if tcp.flags.rst() {
             Some(Signal::Reset)
+        } else if is_plain_tls_alert(payload) {
+            Some(Signal::Alert)
         } else if fastdpi_proto::tls::is_server_hello(payload) {
             let session_id = fastdpi_proto::tls::parse_server_hello(payload).ok().map(|hello| hello.session_id);
             Some(Signal::ServerHello { session_id })
@@ -924,6 +926,15 @@ impl Pipeline {
 /// A `seqovl` segment starts before `original`, with a decoy the server
 /// trims; it is real when what follows the decoy is. One that carries
 /// nothing but decoy (a piece [`crate::reasm::fit`] cut off) is a fake.
+/// A segment that starts with a plaintext TLS alert record (SSL 3.0 to
+/// TLS 1.3 record version, 2 bytes long): the server gave up on a
+/// handshake. Encrypted alerts (a TLS 1.2 close_notify, every TLS 1.3
+/// alert after the ServerHello) are longer, or not alert records on the
+/// wire.
+pub(crate) fn is_plain_tls_alert(payload: &[u8]) -> bool {
+    matches!(payload, [0x15, 0x03, 0x00..=0x04, 0x00, 0x02, _, _, ..])
+}
+
 pub(crate) fn is_real(p: &Packet, original: &Packet) -> bool {
     if p.info().is_fragment {
         return true;

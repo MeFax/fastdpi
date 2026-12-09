@@ -353,7 +353,14 @@ for the real hello. Then:
 The check works only for fakes whose session ID the real hello does not
 have. It is off with `dupsid`, when the real hello has an empty session
 ID, for `payload=random` and `payload=zero`, and against TLS 1.2 servers,
-which answer with a session ID of their own.
+which answer with a session ID of their own. A TLS 1.2 server that took a
+fake for the hello shows it another way: the real hello's extra bytes, or
+the client's Finished, which does not match the hello the server saw, make
+it give up on the handshake with a plaintext alert. Auto mode counts that
+alert as a failure (`handshake alert from the server`), or lowers the hop
+estimate when every fake of the connection was TTL-limited. A server that
+just hangs up on the client's Finished fails as `closed after N bytes
+without an answer`; one that closes after answering counts neither way.
 
 ## Fooling methods and when a fake is sent
 
@@ -371,8 +378,9 @@ would corrupt the stream, so fastdpi sends a TCP fake only when the server
 is expected to reject it. The one gap is `md5sig` against a server on
 Windows: the fake is taken as data and that connection breaks. For TLS
 1.3 the [session ID check](#session-ids) reports it as `fake reached the
-server` and auto mode moves the host on; add `badseq` or a `ttl` to an
-`md5sig` fake where that matters. The rule:
+server`, for TLS 1.2 the server's alert does, and auto mode moves the host
+on; add `badseq` or a `ttl` to an `md5sig` fake where that matters. The
+rule:
 
 - A `ttl` fake is *safe* when the hop count is known and the fake's TTL is
   not larger than the hop count. A packet with TTL `t` crosses `t - 1`
