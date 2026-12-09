@@ -644,10 +644,12 @@ level load it as the TLS level, unless HTTP set it last (its strategy names
 the `http` chain): then it becomes the HTTP level. `fastdpi learned` shows
 a Protocol column once plain HTTP has levels of its own. Each profile keeps
 at most 4096 entries, so wildcard subdomains cannot grow the file (rewritten
-every 30 seconds) without bound: beyond that, level-0 entries that are not
-auto-listed go first, longest unseen first, then the others in the same
-order. A file
-saved as UTF-16 or with a byte order mark loads too; one that cannot be
+every 30 seconds) without bound. Beyond that, entries that never had a
+success go first, fewest failures first, so a page that hits thousands of
+failing subdomains cannot push out the levels your sites were learned at;
+an entry that had a success goes only when no such entry is left. Within
+each group, level-0 entries that are not auto-listed go first, longest
+unseen first, then the others in the same order. A file saved as UTF-16 or with a byte order mark loads too; one that cannot be
 used is renamed to `learned.json.bad-<UTC time>` and learning starts fresh
 (see [troubleshooting.md](troubleshooting.md#auto-mode-and-learned-state)).
 

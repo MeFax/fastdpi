@@ -34,7 +34,8 @@
 //! level last, so it moves to its `http:` key (and is written back so).
 //!
 //! Each profile keeps at most [`MAX_ENTRIES`] entries; beyond that the
-//! least valuable are dropped.
+//! least valuable are dropped, entries that never had a success before
+//! any that had one (see [`worth`]).
 //!
 //! The file is read as UTF-8, with or without a byte order mark, or as
 //! UTF-16 with one (what Notepad and PowerShell may save after a hand
@@ -65,15 +66,25 @@ const FILE_VERSION: u32 = 1;
 /// (see [`worth`]), when an entry is added and when a file is loaded.
 pub const MAX_ENTRIES: usize = 4096;
 
-/// How much an entry is worth keeping, least first: level-0 entries that
-/// are not auto-listed (they hold little more than counters) before the
-/// rest, then those seen longest ago.
-fn worth(level: usize, auto_listed: bool, seen: [Option<u64>; 3]) -> (bool, u64) {
-    (level > 0 || auto_listed, seen.into_iter().flatten().max().unwrap_or(0))
+/// How much an entry is worth keeping, least first.
+///
+/// Entries that never had a success go before every entry that had one,
+/// those with the fewest failures first: a page that makes the browser
+/// hit thousands of failing subdomains fills the store with such entries,
+/// auto-listed, escalated and newer than anything else, and they must not
+/// push out the levels the user's sites were learned at. Within each
+/// group, level-0 entries that are not auto-listed (they hold little more
+/// than counters) go before the rest, then those seen longest ago.
+type Worth = (bool, u32, bool, u64);
+
+fn worth(level: usize, auto_listed: bool, successes: u32, failures: u32, seen: [Option<u64>; 3]) -> Worth {
+    let worked = successes > 0 || seen[1].is_some();
+    let failures = if worked { 0 } else { failures };
+    (worked, failures, level > 0 || auto_listed, seen.into_iter().flatten().max().unwrap_or(0))
 }
 
-fn entry_worth(e: &LearnedEntry) -> (bool, u64) {
-    worth(e.level, e.auto_listed, [Some(e.updated), e.last_success, e.last_failure])
+fn entry_worth(e: &LearnedEntry) -> Worth {
+    worth(e.level, e.auto_listed, e.successes, e.failures, [Some(e.updated), e.last_success, e.last_failure])
 }
 
 /// Trims a namespace read from a file to [`MAX_ENTRIES`]. True when it
@@ -83,9 +94,12 @@ fn trim(namespace: &mut Namespace) -> bool {
     if excess == 0 {
         return false;
     }
-    let mut ranked: Vec<((bool, u64), String)> = namespace
+    let mut ranked: Vec<(Worth, String)> = namespace
         .iter()
-        .map(|(key, e)| (worth(e.level, e.auto_listed, [Some(e.updated), e.last_success, e.last_failure]), key.clone()))
+        .map(|(key, e)| {
+            let seen = [Some(e.updated), e.last_success, e.last_failure];
+            (worth(e.level, e.auto_listed, e.successes, e.failures, seen), key.clone())
+        })
         .collect();
     ranked.sort_unstable();
     for (_, key) in ranked.into_iter().take(excess) {
@@ -988,6 +1002,66 @@ mod tests {
         // Updating an entry evicts nothing.
         store.upsert(seen("h1.com", 2, 5000));
         assert_eq!(store.len(), MAX_ENTRIES);
+    }
+
+    /// An entry auto mode made for a host that failed and never worked:
+    /// what a page hitting thousands of failing subdomains leaves.
+    fn failing(host: &str, level: usize, failures: u32, at: u64) -> LearnedEntry {
+        LearnedEntry {
+            auto_listed: true,
+            successes: 0,
+            failures,
+            last_success: None,
+            last_failure: Some(at),
+            updated: at,
+            ..entry(host, level)
+        }
+    }
+
+    #[test]
+    fn a_flood_of_failing_hosts_never_evicts_what_worked() {
+        let mut store = LearnedStore::in_memory("p");
+        // The user's real learned levels, from long ago.
+        for i in 0..MAX_ENTRIES / 2 {
+            let level = 1 + i % 3;
+            store.upsert(LearnedEntry { last_success: Some(5), updated: 5, ..entry(&format!("site{i}.com"), level) });
+        }
+        // A page makes the browser hit failing subdomains, newer than
+        // anything above, auto-listed and escalated as auto mode does.
+        for i in 0..MAX_ENTRIES {
+            let at = 1000 + i as u64;
+            store.upsert(failing(&format!("x{i}.flood.example"), i % 3, 1 + (i % 2) as u32, at));
+        }
+        assert_eq!(store.len(), MAX_ENTRIES);
+        for i in 0..MAX_ENTRIES / 2 {
+            let host = format!("site{i}.com");
+            assert_eq!(store.get(&host).map(|e| e.level), Some(1 + i % 3), "{host}");
+        }
+        // Failure-only entries go fewest failures first, then as before.
+        let mut store = LearnedStore::in_memory("p");
+        store.upsert(failing("twice.example", 0, 2, 1));
+        store.upsert(failing("once.example", 2, 1, 2));
+        for i in 0..MAX_ENTRIES - 2 {
+            store.upsert(LearnedEntry { last_success: Some(1), updated: 1, ..entry(&format!("site{i}.com"), 0) });
+        }
+        store.upsert(failing("new.example", 0, 1, 3));
+        assert!(store.get("once.example").is_none());
+        assert!(store.get("twice.example").is_some() && store.get("new.example").is_some());
+        store.upsert(failing("newer.example", 0, 1, 4));
+        assert!(store.get("new.example").is_none());
+        assert!(store.get("twice.example").is_some() && store.get("newer.example").is_some());
+        // An entry that worked, however old, stays while one that never
+        // did is left.
+        let worked = |host: &str| LearnedEntry { last_success: Some(9), updated: 9, ..entry(host, 1) };
+        store.upsert(worked("worked1.example"));
+        assert!(store.get("newer.example").is_none() && store.get("twice.example").is_some());
+        store.upsert(worked("worked2.example"));
+        assert!(store.get("twice.example").is_none() && store.get("site0.com").is_some());
+        // None left: the least valuable of the rest goes, as before.
+        store.upsert(worked("worked3.example"));
+        assert!(store.get("site0.com").is_none() && store.get("site1.com").is_some());
+        assert_eq!(store.len(), MAX_ENTRIES);
+        assert!(store.entries.values().all(|r| r.entry.successes > 0));
     }
 
     #[test]
