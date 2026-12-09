@@ -878,8 +878,11 @@ pub fn engine_dns(data: &[u8]) {
     dns_redirector.set_v6_route(route);
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
-    // (client, id) → (server it asked, when).
-    let mut pending: HashMap<(SocketAddr, u16), (SocketAddr, Duration)> = HashMap::new();
+    // (client, id) → (server it asked, when, its question if it parses).
+    type Question = Option<(String, u16, u16)>;
+    let question_of =
+        |payload: &[u8]| -> Question { dns::parse_question(payload).ok().map(|q| (q.qname, q.qtype, q.qclass)) };
+    let mut pending: HashMap<(SocketAddr, u16), (SocketAddr, Duration, Question)> = HashMap::new();
     let clients: [SocketAddr; 4] =
         ["10.0.0.2:50000", "10.0.0.3:50000", "[2001:db8::2]:50000", "[2001:db8::2]:50001"].map(|a| a.parse().unwrap());
     let servers: [[SocketAddr; 2]; 2] = [
@@ -930,7 +933,7 @@ pub fn engine_dns(data: &[u8]) {
                         assert_eq!(redirected.payload(), query.payload(), "a redirected query was changed");
                         assert!(redirected.verify_checksums(), "a redirected query has a bad checksum");
                         assert_eq!(fastdpi_packet::parse(redirected.as_bytes()).as_ref(), Ok(redirected.info()));
-                        pending.insert((client, op.id), (query.dst(), elapsed));
+                        pending.insert((client, op.id), (query.dst(), elapsed, question_of(query.payload())));
                     }
                     None => {
                         let usable = client.is_ipv4() || (header.v6_upstream && v6_active);
@@ -944,12 +947,25 @@ pub fn engine_dns(data: &[u8]) {
                 let from = if spoofed { server } else { [upstream, upstream_v6][family] };
                 let answer = UdpPacketBuilder::new(from, client).payload(with_id(true)).build();
                 let from_upstream = from == upstream || (header.v6_upstream && from == upstream_v6);
-                let entry =
-                    if from_upstream && answer.payload().len() >= 2 { pending.remove(&(client, op.id)) } else { None };
+                // An answer takes its query off the table only when it is a
+                // response that echoes the query's question (when the query
+                // had one that parses); anything else leaves it pending.
+                let key = (client, op.id);
+                let answers = from_upstream
+                    && dns::parse_header(answer.payload()).is_some_and(|(_, response, _)| response)
+                    && pending
+                        .get(&key)
+                        .is_some_and(|(_, _, asked)| asked.is_none() || *asked == question_of(answer.payload()));
+                // A reply for a query that is too old takes it off the
+                // table whatever it says.
+                let late = from_upstream
+                    && dns::parse_header(answer.payload()).is_some()
+                    && pending.get(&key).is_some_and(|(_, at, _)| elapsed - *at > DNS_TTL);
+                let entry = if answers || late { pending.remove(&key) } else { None };
                 match dns_redirector.restore_reply(&answer, now) {
                     Some(restored) => {
                         assert!(!spoofed, "an answer from another server than the upstream was rewritten");
-                        let (asked, at) = entry.expect("an answer restored for no query in flight");
+                        let (asked, at, _) = entry.expect("an answer restored for no query in flight");
                         assert!(elapsed - at <= DNS_TTL, "a late answer was restored");
                         assert_eq!(restored.src(), asked, "an answer is not restored to the server the client asked");
                         assert_eq!(restored.dst(), answer.dst());
@@ -958,7 +974,7 @@ pub fn engine_dns(data: &[u8]) {
                         assert_eq!(fastdpi_packet::parse(restored.as_bytes()).as_ref(), Ok(restored.info()));
                     }
                     None => {
-                        if let Some((_, at)) = entry {
+                        if let Some((_, at, _)) = entry {
                             assert!(elapsed - at > DNS_TTL, "an answer in time for a query in flight was lost");
                         }
                     }
@@ -967,7 +983,7 @@ pub fn engine_dns(data: &[u8]) {
             DnsOp::EXPIRE => {
                 elapsed += Duration::from_millis(u64::from(op.arg));
                 dns_redirector.expire(start + elapsed);
-                pending.retain(|_, (_, at)| elapsed - *at <= DNS_TTL);
+                pending.retain(|_, (_, at, _)| elapsed - *at <= DNS_TTL);
             }
             _ => {
                 let wanted = op.arg & 1 == 1;
