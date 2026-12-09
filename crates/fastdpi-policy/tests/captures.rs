@@ -353,7 +353,7 @@ fn the_real_hello_answered_counts_once_enough_data_arrived() {
 
 #[test]
 fn a_ttl_limited_md5_fake_that_reaches_the_server_only_lowers_its_ttl() {
-    // `universal` starts every site on a fake with a low TTL and an MD5
+    // `universal` starts every site no rule lists (Google here) on a fake with a low TTL and an MD5
     // signature. A Windows server takes MD5-signed segments, so when the TTL
     // gets too far (the way there is shorter than the way back) it answers
     // the fake. The estimate was too high, not the strategy wrong: the host
@@ -370,7 +370,7 @@ fn a_ttl_limited_md5_fake_that_reaches_the_server_only_lowers_its_ttl() {
 
     // More answered fakes than `fail-threshold`, each with a lower TTL.
     for (i, (ttl, hops)) in [(10u8, 9u8), (5, 4), (2, 1)].into_iter().enumerate() {
-        let p = packet(TCP, 50200 + i as u16, &remote.to_string(), TLS_CHROME_DISCORD);
+        let p = packet(TCP, 50200 + i as u16, &remote.to_string(), TLS_SCHANNEL_GOOGLE);
         let d = decide(&policy, &p, now + Duration::from_secs(10 * i as u64));
         assert_eq!(strategy(&d), first, "still level 0");
         let Decision::Desync { strategy, .. } = d else { unreachable!() };
@@ -378,7 +378,7 @@ fn a_ttl_limited_md5_fake_that_reaches_the_server_only_lowers_its_ttl() {
             .seq(1000)
             .ack(1)
             .ttl(128)
-            .payload(TLS_CHROME_DISCORD)
+            .payload(TLS_SCHANNEL_GOOGLE)
             .build();
         let ctx = DesyncContext {
             hops: policy.hops(remote.ip()),

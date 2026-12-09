@@ -112,6 +112,11 @@ fn builtin_profiles_have_their_documented_character() {
     assert_eq!(universal.tls.fallback[1].as_str(), "fake(fooling=md5sig) split(1)");
     assert!(universal.tls.fallback.len() >= 5);
     assert_eq!(universal.anticheat.mode, AntiCheatMode::Pause);
+    // Known services on Linux front ends start on the MD5-only fake, which
+    // cannot reach their servers; every other site starts TTL-limited.
+    let known = universal.rules.iter().find(|r| r.name == "known").unwrap();
+    assert_eq!(known.lists, ["tr-blocked", "common"]);
+    assert_eq!(known.tls.as_ref().unwrap().strategy.as_str(), "fake(fooling=md5sig) split(1)");
 
     let aggressive = store.load("aggressive").unwrap();
     assert!(aggressive.targets.all);

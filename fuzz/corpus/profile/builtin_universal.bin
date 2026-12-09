@@ -66,3 +66,22 @@ upstream = "208.67.222.222:5353"
 # strategy could help. Local names, private reverse lookups and queries
 # sent through a VPN still go to the system's resolver.
 only-targets = false
+
+# Services that are blocked in many countries and run on Linux-based
+# front ends (Cloudflare, Google, CloudFront, ...), where an MD5-signed fake
+# never reaches the server: Discord, Roblox, Wattpad, YouTube, Twitter,
+# Telegram and the Turkish list. They start on the MD5-only fake, which
+# opened all of them at once in the field test, instead of climbing to it
+# through two failing levels. Learned levels are kept per rule.
+[[rules]]
+name = "known"
+lists = ["tr-blocked", "common"]
+tls.strategy = "fake(fooling=md5sig) split(1)"
+tls.fallback = [
+    "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
+    "fake(ttl=auto, fooling=md5sig) split(1)",
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=md5sig)",
+    "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
+]
