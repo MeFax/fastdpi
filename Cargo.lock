@@ -418,12 +418,14 @@ dependencies = [
  "anyhow",
  "fastdpi-policy",
  "fastdpi-proto",
+ "libc",
  "rustls",
  "serde",
  "serde_json",
  "thiserror",
  "ureq",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

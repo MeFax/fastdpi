@@ -391,7 +391,7 @@ fn full_exchange(
             return Ok(format!("complete response of {received} bytes"));
         }
         if closed {
-            return Ok(format!("closed by the server after {received} bytes"));
+            return closed_by_server(&response, received);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -399,8 +399,7 @@ fn full_exchange(
         }
         let _ = io.stream.set_read_timeout(Some(left.min(timeout)));
         match conn.read_tls(&mut io) {
-            // The server closed the connection, as auto mode accepts too.
-            Ok(0) => return Ok(format!("closed by the server after {received} bytes")),
+            Ok(0) => return closed_by_server(&response, received),
             Ok(_) => {
                 conn.process_new_packets().map_err(|e| classify_tls(&e))?;
             }
@@ -414,6 +413,17 @@ fn full_exchange(
                 });
             }
         }
+    }
+}
+
+/// The server closed the connection below the target: the end of a
+/// response that had no length, or a response cut off (as a fake that
+/// reached the server or a DPI makes it), which is no success.
+fn closed_by_server(response: &Response, received: u64) -> Result<String, ProbeOutcome> {
+    if response.cut_short() {
+        Err(ProbeOutcome::Other(format!("closed by the server after {received} bytes, the response cut short")))
+    } else {
+        Ok(format!("closed by the server after {received} bytes"))
     }
 }
 
@@ -459,6 +469,26 @@ impl Response {
 
     /// The whole response is in: by its Content-Length, the end of a
     /// chunked body, or a status without a body.
+    /// The response announced how long it is (`Content-Length` or a
+    /// chunked body), or its head never ended, and it stopped short of
+    /// that: a server close here cut the response off. A response without
+    /// a length ends with the connection (HTTP/1.0 style), so a close there
+    /// is its end.
+    fn cut_short(&self) -> bool {
+        if self.head_len.is_none() {
+            return true;
+        }
+        let head = String::from_utf8_lossy(&self.head);
+        let framed = head.split("\r\n").skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("content-length")
+                    || (name.eq_ignore_ascii_case("transfer-encoding")
+                        && value.trim().to_ascii_lowercase().ends_with("chunked"))
+            })
+        });
+        framed && !self.complete()
+    }
+
     fn complete(&self) -> bool {
         if self.head_len.is_none() {
             return false;
@@ -591,6 +621,44 @@ mod tests {
         Arc::new(config)
     }
 
+    /// Closes `stream` with a reset, as a DPI injects one: SO_LINGER 0.
+    /// Unread data alone is not enough: Windows closes gracefully anyway,
+    /// and the request may already sit in rustls' buffer.
+    fn reset(stream: std::net::TcpStream) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
+            let linger = LINGER { l_onoff: 1, l_linger: 0 };
+            // SAFETY: a valid socket handle and a LINGER of the right size.
+            unsafe {
+                setsockopt(
+                    stream.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_LINGER,
+                    (&raw const linger).cast(),
+                    size_of::<LINGER>() as i32,
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+            // SAFETY: a valid descriptor and a linger of the right size.
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const linger).cast(),
+                    size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+        }
+        drop(stream);
+    }
+
     /// What the test server does after the handshake and the request.
     #[derive(Clone, Copy)]
     enum Then {
@@ -604,6 +672,10 @@ mod tests {
         Chunked(usize),
         /// Sends `n` bytes of a longer response and stays open.
         Stream(usize),
+        /// Sends `n` bytes of a response that promises more, then closes.
+        Close(usize),
+        /// Sends a response without a length (`n` body bytes), then closes.
+        CloseDelimited(usize),
     }
 
     /// A TLS server on loopback that serves one connection.
@@ -621,15 +693,17 @@ mod tests {
                 }
             }
             if let Then::Reset(n) = then {
-                // The request stays unread: closing a socket with unread
-                // data sends a reset, as a DPI injects one.
+                // Part of a long response, then a reset, as a DPI injects
+                // one.
                 let mut out = b"HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\r\n".to_vec();
                 out.extend(vec![b'x'; n]);
                 let _ = conn.writer().write_all(&out);
                 while conn.wants_write() {
                     let _ = conn.write_tls(&mut stream);
                 }
-                thread::sleep(Duration::from_millis(300));
+                // Let the response reach the client before the reset.
+                thread::sleep(Duration::from_millis(100));
+                reset(stream);
                 return;
             }
             let mut tls = rustls::Stream::new(&mut conn, &mut stream);
@@ -660,6 +734,19 @@ mod tests {
                     out.extend(body(n));
                     out.extend_from_slice(b"\r\n0\r\n\r\n");
                     let _ = tls.write_all(&out);
+                }
+                Then::Close(n) | Then::CloseDelimited(n) => {
+                    let head: &[u8] = match then {
+                        Then::Close(_) => b"HTTP/1.1 200 OK\r\nContent-Length: 10000000\r\n\r\n",
+                        _ => b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n",
+                    };
+                    let mut out = head.to_vec();
+                    out.extend(body(n));
+                    let _ = tls.write_all(&out);
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                    let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                    return;
                 }
             }
             thread::sleep(Duration::from_secs(3));
@@ -693,6 +780,18 @@ mod tests {
             Err(ProbeOutcome::Other(why)) => assert!(why.starts_with("connection reset after"), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A server close below the target cuts a response that announced its
+    /// length short: no success. Without a length the close ends it.
+    #[test]
+    fn a_close_that_cuts_the_response_short_fails() {
+        match exchange(Then::Close(8_000), 32_768) {
+            Err(ProbeOutcome::Other(why)) => assert!(why.ends_with("the response cut short"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let detail = exchange(Then::CloseDelimited(100), 32_768).unwrap();
+        assert!(detail.starts_with("closed by the server"), "{detail}");
     }
 
     /// A small page that is complete is a success, though the server keeps

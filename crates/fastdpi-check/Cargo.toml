@@ -19,3 +19,10 @@ serde_json.workspace = true
 fastdpi-proto.workspace = true
 # Block-page redirect rules, shared with auto mode.
 fastdpi-policy.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# Test servers reset connections with SO_LINGER 0.
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
