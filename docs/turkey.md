@@ -47,7 +47,7 @@ changes:
 | Section | Setting | Why |
 |---|---|---|
 | `[targets]` | `lists = ["tr-blocked", "discord", "roblox"]` | `tr-blocked` holds Ekşi Sözlük, WikiLeaks, the Tor Project site, Grindr, Discord, Roblox and Wattpad |
-| `[tls]` | `fake(fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, `-9`, `-6`, `-7` and stronger fakes | the MD5-signed fake got through every time in the field tests (see below); then the modes Turkish users of GoodbyeDPI rely on |
+| `[tls]` | `fake(fooling=md5sig) split(1)` first, then GoodbyeDPI `-5`, low-TTL and MD5-signed fakes with other cuts, and GoodbyeDPI `-9` and a sequence overlap last | the MD5-signed fake got through every time in the field tests (see below); fakes the Turkish DPI ignored (`badseq`, `badsum`) only come at the end, for lines where the DPI differs |
 | `[http]` | `split(2)` (GoodbyeDPI `-f 2`), then Host tricks | |
 | `[dns]` | `redirect` to `77.88.8.8:1253` and `[2a02:6b8::feed:ff]:1253` (the IPv6 one only while this machine can reach it), `only-targets = false`; local names, private reverse lookups and queries through a VPN adapter are left alone | see above |
 | `[[rules]]` | `discord` and `roblox` with chains of their own | see below |
@@ -59,22 +59,22 @@ pause is active.
 
 **Discord and Roblox rules.** The two services get their own TLS chains
 through [`[[rules]]`](profiles.md#rules). Each starts with what worked for
-it in the field tests and tries the other kind next, then a cut inside the
-registered name (`midsld`, see [strategies.md](strategies.md)) and the
-GoodbyeDPI modes:
+it in the field tests and tries the other kind next, then MD5-signed fakes
+with a cut inside the registered name (`midsld`, see
+[strategies.md](strategies.md)), and GoodbyeDPI `-9` last:
 
 ```text
 discord   fake(ttl=auto) disorder(2)
           → fake(fooling=md5sig) split(1)
-          → fake(ttl=auto) disorder(1, midsld) → fake(fooling=badseq|badsum) disorder(2)
-          → fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)
-          → fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)
+          → fake(ttl=auto) disorder(1, midsld) → fake(fooling=md5sig) disorder(1, midsld)
+          → fakedsplit(midsld, fooling=md5sig)
+          → fake(fooling=badseq|badsum) disorder(2)
 
 roblox    fake(fooling=md5sig) split(1)
-          → fake(ttl=auto) disorder(1, midsld)
-          → fake(fooling=badseq|badsum) disorder(2) → fake(fooling=badseq, repeat=3) disorder(1, midsld)
-          → fakedsplit(midsld, fooling=badseq)
-          → fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)
+          → fake(ttl=auto) disorder(1, midsld) → fake(fooling=md5sig) disorder(1, midsld)
+          → fakedsplit(midsld, fooling=md5sig)
+          → fake(ttl=auto, fooling=md5sig) split(1)
+          → fake(fooling=badseq|badsum) disorder(2)
 ```
 
 Their hosts no longer climb the general chain, built for the rest of
@@ -107,6 +107,24 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   With it, Discord, Roblox, its content host and Wattpad passed 20 of 20
   checks and loaded in Chrome, so it now leads the `[tls]` and `roblox`
   chains.
+
+- A wider test in December 2026 over 57 sites showed where MD5-signed
+  fakes fall short: sent to every site, they broke e-Devlet, ÖSYM, SGK,
+  MEB, GİB, Ziraat, Garanti, İş Bankası, Outlook, Office and Netflix,
+  Windows servers that accept segments with an MD5 option. That is why
+  `turkey` uses them only for its listed sites, and why the
+  [`universal`](profiles.md#built-in-profiles) profile, which handles every
+  site, starts with a fake that has a low TTL as well. Pastebin, ProtonVPN,
+  NordVPN and WikiLeaks opened with either kind; Ekşi Sözlük and the Tor
+  Project site only needed the DNS redirect.
+
+## Want every site, not only the listed ones?
+
+`fastdpi on -p universal` handles every site, like GoodbyeDPI without a
+blacklist, in Turkey and elsewhere. Auto mode finds the level each site
+needs and remembers it, so a blocked site that is not on any list may fail
+once or twice before it opens. It sends DNS to OpenDNS (port 5353) instead
+of Yandex.
 
 ## What to try
 

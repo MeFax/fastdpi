@@ -39,7 +39,7 @@ fn every_builtin_loads_and_validates() {
     let root = TempRoot::new("builtins");
     let store = root.store();
     let names: Vec<&str> = builtin::profiles().iter().map(|(n, _)| *n).collect();
-    assert_eq!(names, ["aggressive", "browsers", "default", "discord", "game-safe", "minimal", "turkey"]);
+    assert_eq!(names, ["aggressive", "browsers", "default", "discord", "game-safe", "minimal", "turkey", "universal"]);
     for name in names {
         let profile = store.load(name).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(profile.name, name);
@@ -62,6 +62,11 @@ fn builtin_profiles_have_their_documented_character() {
     assert_eq!(turkey.dns.upstream, "77.88.8.8:1253".parse().unwrap());
     assert!(turkey.targets.lists.iter().any(|l| l == "tr-blocked"));
     assert_eq!(turkey.tls.strategy.as_str(), "fake(fooling=md5sig) split(1)", "field-tested in Turkey");
+    // The Turkish DPI ignored badseq/badsum fakes: they only come at the end.
+    let chain: Vec<&str> = turkey.tls.fallback.iter().map(|s| s.as_str()).collect();
+    let first_bad = chain.iter().position(|s| s.contains("badseq") || s.contains("badsum")).unwrap();
+    assert!(chain[first_bad..].iter().all(|s| s.contains("badseq") || s.contains("badsum")), "{chain:?}");
+    assert!(first_bad >= 4, "{chain:?}");
     // Inherited from default.
     assert_eq!(turkey.quic.action, QuicAction::Block);
     assert!(turkey.anticheat.processes.iter().any(|p| p == "EasyAntiCheat.exe"));
@@ -83,6 +88,20 @@ fn builtin_profiles_have_their_documented_character() {
     let discord = store.load("discord").unwrap();
     assert!(discord.voice.enabled);
     assert_eq!(discord.scope.mode, ScopeMode::Apps);
+
+    let universal = store.load("universal").unwrap();
+    assert!(universal.targets.all);
+    assert_eq!(universal.scope.mode, ScopeMode::Global);
+    assert_eq!(universal.dns.mode, DnsMode::Redirect);
+    assert!(!universal.dns.only_targets, "every query: a hijacked answer defeats every strategy");
+    assert!(universal.auto.enabled);
+    // Field test: an MD5-signed fake alone broke Windows servers that were not
+    // blocked, so the first level, which every site gets, also limits its TTL;
+    // the MD5-only fake comes second, reached only by hosts that fail.
+    assert_eq!(universal.tls.strategy.as_str(), "fake(ttl=auto, fooling=md5sig) split(1)");
+    assert_eq!(universal.tls.fallback[0].as_str(), "fake(fooling=md5sig) split(1)");
+    assert!(universal.tls.fallback.len() >= 5);
+    assert_eq!(universal.anticheat.mode, AntiCheatMode::Pause);
 
     let aggressive = store.load("aggressive").unwrap();
     assert!(aggressive.targets.all);

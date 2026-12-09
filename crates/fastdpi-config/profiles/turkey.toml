@@ -16,15 +16,16 @@ lists = ["tr-blocked", "discord", "roblox"]
 
 [tls]
 strategy = "fake(fooling=md5sig) split(1)"
+# Ordered by the field tests: low-TTL and MD5-signed fakes with different
+# cuts first; the GoodbyeDPI -9 and sequence-overlap modes, which work on
+# DPIs elsewhere but were ignored by the Turkish one, only at the end.
 fallback = [
     "fake(ttl=auto) disorder(2)",                      # goodbyedpi -5
+    "fake(ttl=auto, fooling=md5sig) split(1)",
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=md5sig)",
     "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
-    "fake(fooling=badseq) disorder(2)",                # goodbyedpi -6
-    "fake(fooling=badsum) disorder(2)",                # goodbyedpi -7
-    "fake(fooling=badseq, repeat=3) disorder(1, midsni)",
-    "fakeddisorder(sni+1, fooling=badseq)",
-    "fake(fooling=badseq, tlsmod=rnd|dupsid) disorder(1)",
-    "fake(fooling=badseq, tlsmod=rndsni) split(1) seqovl(681)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)",
 ]
 
 [http]
@@ -48,8 +49,9 @@ only-targets = false
 # Discord and Roblox get chains of their own, checked before the profile-level
 # [tls] above. In the field tests Discord worked at once with a low-TTL fake
 # and Roblox, whose content servers the TTL fake did not get through to,
-# with an MD5-signed one; each tries the other next, then zapret-style cuts
-# inside the registered name (midsld) and the GoodbyeDPI modes. Auto mode keeps their levels per
+# with an MD5-signed one; each tries the other next, then MD5-signed fakes
+# with zapret-style cuts inside the registered name (midsld), and GoodbyeDPI
+# -9 last. Auto mode keeps their levels per
 # rule, shown as "discord.com#discord" in `fastdpi learned`, so a level never
 # indexes the wrong chain. HTTP and QUIC come from the profile.
 # Both lists stay in [targets] too: removing these rules in a profile that
@@ -62,9 +64,9 @@ tls.strategy = "fake(ttl=auto) disorder(2)"           # goodbyedpi -5
 tls.fallback = [
     "fake(fooling=md5sig) split(1)",
     "fake(ttl=auto) disorder(1, midsld)",
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=md5sig)",
     "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
-    "fake(fooling=badseq, repeat=6) fakeddisorder(1, midsld, fooling=badseq)",
-    "fake(fooling=badseq, tlsmod=rnd|dupsid) split(1) seqovl(681)",
 ]
 
 [[rules]]
@@ -73,8 +75,8 @@ lists = ["roblox"]
 tls.strategy = "fake(fooling=md5sig) split(1)"
 tls.fallback = [
     "fake(ttl=auto) disorder(1, midsld)",
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fakedsplit(midsld, fooling=md5sig)",
+    "fake(ttl=auto, fooling=md5sig) split(1)",
     "fake(fooling=badseq|badsum) disorder(2)",         # goodbyedpi -9
-    "fake(fooling=badseq, repeat=3) disorder(1, midsld)",
-    "fakedsplit(midsld, fooling=badseq)",
-    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
 ]

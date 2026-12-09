@@ -57,6 +57,17 @@ through UAC; `run` and `auto` continue in a new elevated window. The first
 start downloads the WinDivert 2.2.2 driver from its official release and
 verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 
+### Every site: `universal`
+
+`fastdpi on -p universal` works the way GoodbyeDPI is usually run: every
+site, no lists to keep up to date, in any country. Each new connection gets
+a fake hello with a low TTL and a TCP MD5 signature option, which expires
+before the server or is dropped by it, so sites that are not blocked are
+left working. When a site keeps failing, auto mode moves it up a chain of
+other kinds of fakes and cuts and remembers what worked. DNS goes to
+OpenDNS on port 5353, around ISPs that hijack DNS. A blocked site may need a
+reload or two the first time.
+
 ### Turkey
 
 The built-in `turkey` profile is tuned for Turkish ISPs, which combine DNS
@@ -169,7 +180,7 @@ running (control commands), `130` interrupted with Ctrl+C (`auto`).
 
 ## Profiles and strategies
 
-Built-in profiles: `default`, `turkey`, `discord`, `browsers`, `minimal`,
+Built-in profiles: `default`, `universal`, `turkey`, `discord`, `browsers`, `minimal`,
 `aggressive`, `game-safe`. User profiles live in `%ProgramData%\fastdpi\profiles`
 and only need the keys they change:
 

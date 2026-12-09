@@ -1,0 +1,62 @@
+# Built-in profile "universal": every site, in any country, the way
+# GoodbyeDPI is usually run, with no host list to keep up to date. Auto
+# mode moves each host up the chain on its own when it keeps failing, and
+# remembers the level that worked.
+#
+# The chain comes from a field test on a Turk Telekom line (December 2026)
+# over 57 sites, blocked and unblocked: Turkish banks, e-Devlet and other
+# government sites, Microsoft, Netflix, CDNs, VPN and piracy sites.
+#
+# - It starts with a fake that carries both a low TTL and a TCP MD5
+#   signature option. The TTL makes it expire before it reaches the server;
+#   if it lives that long anyway, a server without the MD5 key drops it.
+#   Of every strategy tried it broke none of the sites that work without
+#   fastdpi, and it opened most of the blocked ones.
+# - An MD5-signed fake alone opened the rest (Wattpad, Grindr, Roblox's
+#   content host), but broke a fifth of the unblocked sites, all of them
+#   Windows servers (banks, government sites, Outlook, Office, Netflix),
+#   which accept segments with an MD5 option. So it only comes second:
+#   auto mode reaches it for a host only after the first level failed
+#   there, which is never the case for those servers.
+# - Then GoodbyeDPI -5, MD5-signed fakes with other cuts, and the modes that
+#   work on DPIs elsewhere (wrong sequence number or checksum fakes,
+#   faked segments, sequence overlap).
+#
+# DNS goes to OpenDNS on port 5353, which interception of port 53 does not
+# see and which answered every name truthfully in the test; IPv6 queries
+# are left alone. The anti-cheat pause from `default` stays on.
+
+name = "universal"
+description = "Every site, any country: GoodbyeDPI-style, auto mode finds the level per site, DNS redirect"
+extends = "default"
+
+[targets]
+all = true
+
+[tls]
+strategy = "fake(ttl=auto, fooling=md5sig) split(1)"
+fallback = [
+    "fake(fooling=md5sig) split(1)",
+    "fake(ttl=auto) disorder(2)",                       # goodbyedpi -5
+    "fake(fooling=md5sig) disorder(1, midsld)",
+    "fake(fooling=badseq|badsum) disorder(2)",          # goodbyedpi -9
+    "fakeddisorder(sni+1, fooling=badseq)",
+    "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)",
+]
+
+[http]
+strategy = "split(2)"                                   # goodbyedpi -f 2
+fallback = [
+    "hostcase split(host+1)",
+    "fake(fooling=badseq) disorder(host+1)",
+    "hostmixcase hostspace fake disorder(2, midhost)",
+]
+
+[dns]
+mode = "redirect"
+upstream = "208.67.222.222:5353"
+# Every query, not only those for listed sites: with all sites targeted a
+# hijacked answer would point the connection at a block page before any
+# strategy could help. Local names, private reverse lookups and queries
+# sent through a VPN still go to the system's resolver.
+only-targets = false

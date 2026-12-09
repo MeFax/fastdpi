@@ -19,6 +19,9 @@
 //! * `aggressive` – all hosts, multi-fake + disorder, QUIC block.
 //! * `game-safe`  – apps scope (browsers + Discord only), strict anti-cheat
 //!   pause with driver unload, never global.
+//! * `universal`  – every host in any country, GoodbyeDPI-style: a low-TTL
+//!   MD5-signed fake first (safe for servers that are not blocked), the
+//!   other kinds behind it for auto mode, DNS redirect to OpenDNS:5353.
 
 /// What a built-in anti-cheat entry names, which decides how the engine's
 /// anti-cheat guard matches it.
@@ -86,6 +89,7 @@ pub fn profiles() -> &'static [(&'static str, &'static str)] {
         ("game-safe", include_str!("../profiles/game-safe.toml")),
         ("minimal", include_str!("../profiles/minimal.toml")),
         ("turkey", include_str!("../profiles/turkey.toml")),
+        ("universal", include_str!("../profiles/universal.toml")),
     ];
     PROFILES
 }

@@ -51,6 +51,7 @@ Built-in profiles are compiled into `fastdpi.exe` and read-only:
 | `minimal` | segmentation only, no fakes, QUIC untouched |
 | `aggressive` | every site, several fakes per connection, QUIC blocked |
 | `game-safe` | browsers and Discord only, strict anti-cheat pause |
+| `universal` | every site in any country, GoodbyeDPI-style: a low-TTL MD5-signed fake first, auto mode climbs a chain of the other kinds per site, DNS redirect to OpenDNS:5353 |
 
 A user file named like a built-in profile replaces it. Manage profiles
 with:
