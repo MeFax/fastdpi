@@ -15,8 +15,9 @@
 //!   public suffix;
 //! * an exception rule's public suffix is the rule without its first label.
 //!
-//! Host names must be canonical (lowercase, punycode, no trailing dot), as
-//! produced by [`fastdpi_hostlist::normalize_host_input`].
+//! Host names must be canonical (lowercase, punycode), as produced by
+//! [`fastdpi_hostlist::normalize_host_input`]. One trailing dot (a fully
+//! qualified `x.com.`) is ignored: results never carry it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -59,6 +60,7 @@ fn suffix_starts(host: &str) -> impl Iterator<Item = usize> + '_ {
 /// The public suffix of a canonical host name (`co.uk` for
 /// `www.example.co.uk`). Never empty for a non-empty host.
 pub fn public_suffix(host: &str) -> &str {
+    let host = host.strip_suffix('.').unwrap_or(host);
     // Exception rules prevail over every other match.
     for start in suffix_starts(host) {
         let candidate = &host[start..];
@@ -83,6 +85,7 @@ pub fn public_suffix(host: &str) -> &str {
 /// is itself a public suffix (`co.uk`) or empty. IP literals are their own
 /// site.
 pub fn registrable_domain(host: &str) -> Option<&str> {
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.is_empty() {
         return None;
     }
@@ -198,6 +201,21 @@ mod tests {
         assert!(!same_site("co.uk", "x.co.uk"));
         assert!(same_site("192.0.2.1", "192.0.2.1"));
         assert!(!same_site("192.0.2.1", "192.0.2.2"));
+    }
+
+    /// A fully qualified name (`x.com.`) is the same site as `x.com`; the
+    /// results leave the root dot out.
+    #[test]
+    fn trailing_dot() {
+        assert_eq!(registrable_domain("x.com."), Some("x.com"));
+        assert_eq!(registrable_domain("www.bbc.co.uk."), Some("bbc.co.uk"));
+        assert_eq!(public_suffix("www.bbc.co.uk."), "co.uk");
+        assert_eq!(registrable_domain("com."), None);
+        assert_eq!(registrable_domain("co.uk."), None);
+        assert_eq!(registrable_domain("."), None);
+        assert_eq!(registrable_domain("192.0.2.1."), Some("192.0.2.1"));
+        assert!(same_site("www.x.com.", "x.com"));
+        assert!(!same_site("x.com.", "y.com"));
     }
 
     #[test]
