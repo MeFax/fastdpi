@@ -48,13 +48,20 @@ or the account that started it (see [Elevation and UAC](#elevation-and-uac)).
 | `DPI: TLS blackhole` | `sni-blackhole` | TCP connected, no TLS answer before the timeout | `fastdpi auto DOMAIN`; strategies with fakes usually help |
 | `IP block` | `ip` | TCP connect refused, failed or timed out | fastdpi cannot help: a VPN or proxy is needed (or the site is down) |
 | `HTTP block page` | `http-block-page` | TLS worked, plain HTTP got a block page | Enable the `http` rule (`hostcase`, `hostspace`, `split(host+1)`); `fastdpi auto --protocol http` |
+| `DPI: HTTP reset` | `http-reset` | TLS worked (or was not probed), the plain-HTTP request was reset or closed | Enable the `http` rule; `fastdpi auto --protocol http` |
+| `DPI: HTTP blackhole` | `http-blackhole` | TLS worked (or was not probed), TCP to port 80 connected but the request got no answer | Enable the `http` rule; `fastdpi auto --protocol http` |
+| `HTTPS only` | `https-only` | TLS worked, but TCP to port 80 was refused or failed | Nothing to bypass: the address is reachable, the site just does not serve plain HTTP from here; use `https://` |
 | `unknown` | `unknown` | No usable address, a TLS alert, a certificate error, another error | Check the connection; retry with a longer `--timeout` |
 
-A TLS failure wins over the HTTP result. When DNS is poisoned as well, a
-second advice line says to enable DNS redirect too; when DoH says the name
-does not exist, `check` asks you to check the spelling. A certificate error
-means something answered in the server's place (a possible man-in-the-middle
-or block page). `IP block` also covers a plain outage.
+A TLS failure wins over the HTTP result. A completed TLS handshake proves
+the address reachable, so an HTTP failure after it is never an `IP block`:
+it is `HTTPS only` when port 80 does not connect, or an HTTP verdict
+(`DPI: HTTP reset`, `DPI: HTTP blackhole`, `HTTP block page`) when it does.
+`HTTPS only` does not count towards `N of M domains look blocked`. When DNS
+is poisoned as well, a second advice line says to enable DNS redirect too;
+when DoH says the name does not exist, `check` asks you to check the
+spelling. A certificate error means something answered in the server's place
+(a possible man-in-the-middle or block page). `IP block` also covers a plain outage.
 
 ```text
 ✗ discord.com  DPI: TLS reset

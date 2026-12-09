@@ -145,6 +145,15 @@ pub enum Blocking {
     Ip,
     /// HTTP redirected to a block page.
     HttpBlockPage,
+    /// The plain-HTTP request was reset (RST or FIN after the `Host`
+    /// header); TLS to the same address worked or was not probed.
+    HttpReset,
+    /// The plain-HTTP request got no answer although TCP connected.
+    HttpBlackhole,
+    /// TLS to the address worked but TCP to port 80 was refused or failed:
+    /// the address is reachable, the site just does not answer plain HTTP
+    /// from here (no HTTP server, or port 80 filtered). Not an IP block.
+    HttpsOnly,
     /// Could not determine (e.g. no network).
     Unknown,
 }
@@ -159,12 +168,28 @@ impl Blocking {
             Blocking::SniBlackhole => "DPI: TLS blackhole",
             Blocking::Ip => "IP block",
             Blocking::HttpBlockPage => "HTTP block page",
+            Blocking::HttpReset => "DPI: HTTP reset",
+            Blocking::HttpBlackhole => "DPI: HTTP blackhole",
+            Blocking::HttpsOnly => "HTTPS only",
             Blocking::Unknown => "unknown",
         }
     }
     /// True when fastdpi can likely help (DNS or DPI interference).
     pub fn bypassable(&self) -> bool {
-        matches!(self, Blocking::Dns | Blocking::SniReset | Blocking::SniBlackhole | Blocking::HttpBlockPage)
+        matches!(
+            self,
+            Blocking::Dns
+                | Blocking::SniReset
+                | Blocking::SniBlackhole
+                | Blocking::HttpBlockPage
+                | Blocking::HttpReset
+                | Blocking::HttpBlackhole
+        )
+    }
+    /// True when the verdict counts as "looks blocked": everything except a
+    /// reachable site and one that works over HTTPS without plain HTTP.
+    pub fn looks_blocked(&self) -> bool {
+        !matches!(self, Blocking::None | Blocking::HttpsOnly)
     }
 }
 

@@ -72,27 +72,25 @@ pub fn disjoint(dns: &DnsReport) -> bool {
 }
 
 /// Combines DNS and probe results into one classification.
+///
+/// TLS failures are the most specific signal and win. An HTTP failure is
+/// judged as an HTTP failure: a reset or silence on port 80 is DPI on plain
+/// HTTP, never a TLS verdict, and a refused or failed connect to port 80 is
+/// an IP block only when TLS did not already prove the address reachable
+/// (a completed handshake to the same address means the site works over
+/// HTTPS and only plain HTTP is unavailable).
 pub fn classify(dns: &DnsReport, tls: Option<&ProbeResult>, http: Option<&ProbeResult>) -> Blocking {
     if dns.chosen.is_none() {
         return Blocking::Unknown;
     }
-    let from_failure = |outcome: &ProbeOutcome| match outcome {
-        ProbeOutcome::Reset => Some(Blocking::SniReset),
-        ProbeOutcome::Timeout => Some(Blocking::SniBlackhole),
-        ProbeOutcome::Refused | ProbeOutcome::ConnectFailed(_) => Some(Blocking::Ip),
-        ProbeOutcome::BlockPage(_) => Some(Blocking::HttpBlockPage),
-        ProbeOutcome::Ok { .. } => None,
-        ProbeOutcome::Alert(_) | ProbeOutcome::CertError(_) | ProbeOutcome::Other(_) => Some(Blocking::Unknown),
-    };
-    // TLS failures are the most specific signal; an HTTP block page only
-    // matters when TLS works (or was not probed).
     if let Some(tls) = tls
-        && let Some(blocking) = from_failure(&tls.outcome)
+        && let Some(blocking) = tls_failure(&tls.outcome)
     {
         return blocking;
     }
+    let tls_ok = tls.is_some_and(|t| t.outcome.is_ok());
     if let Some(http) = http
-        && let Some(blocking) = from_failure(&http.outcome)
+        && let Some(blocking) = http_failure(&http.outcome, tls_ok)
     {
         return blocking;
     }
@@ -100,6 +98,32 @@ pub fn classify(dns: &DnsReport, tls: Option<&ProbeResult>, http: Option<&ProbeR
         return if dns.poisoned { Blocking::Dns } else { Blocking::Unknown };
     }
     if dns.poisoned { Blocking::Dns } else { Blocking::None }
+}
+
+fn tls_failure(outcome: &ProbeOutcome) -> Option<Blocking> {
+    match outcome {
+        ProbeOutcome::Ok { .. } => None,
+        ProbeOutcome::Reset => Some(Blocking::SniReset),
+        ProbeOutcome::Timeout => Some(Blocking::SniBlackhole),
+        ProbeOutcome::Refused | ProbeOutcome::ConnectFailed(_) => Some(Blocking::Ip),
+        ProbeOutcome::BlockPage(_) => Some(Blocking::HttpBlockPage),
+        ProbeOutcome::Alert(_) | ProbeOutcome::CertError(_) | ProbeOutcome::Other(_) => Some(Blocking::Unknown),
+    }
+}
+
+/// `tls_ok`: a TLS handshake to the same address completed, which proves
+/// the address reachable whatever happens on port 80.
+fn http_failure(outcome: &ProbeOutcome, tls_ok: bool) -> Option<Blocking> {
+    match outcome {
+        ProbeOutcome::Ok { .. } => None,
+        ProbeOutcome::Reset => Some(Blocking::HttpReset),
+        ProbeOutcome::Timeout => Some(Blocking::HttpBlackhole),
+        ProbeOutcome::Refused | ProbeOutcome::ConnectFailed(_) => {
+            Some(if tls_ok { Blocking::HttpsOnly } else { Blocking::Ip })
+        }
+        ProbeOutcome::BlockPage(_) => Some(Blocking::HttpBlockPage),
+        ProbeOutcome::Alert(_) | ProbeOutcome::CertError(_) | ProbeOutcome::Other(_) => Some(Blocking::Unknown),
+    }
 }
 
 /// Human advice for a report (English, one idea per line).
@@ -130,6 +154,21 @@ pub fn advice(domain: &str, blocking: Blocking, dns: &DnsReport) -> Vec<String> 
              host tampering (hostcase, hostspace) or a split at host+1 usually works."
                 .into(),
         ),
+        Blocking::HttpReset => lines.push(
+            "DPI resets plain HTTP requests to this site (HTTPS works). Enable the http rule; \
+             host tampering (hostcase, hostspace) or a split at host+1 usually works: \
+             `fastdpi auto --protocol http`."
+                .into(),
+        ),
+        Blocking::HttpBlackhole => lines.push(
+            "DPI silently drops plain HTTP requests to this site (HTTPS works). Enable the http rule; \
+             `fastdpi auto --protocol http` finds a working strategy."
+                .into(),
+        ),
+        Blocking::HttpsOnly => lines.push(format!(
+            "{domain} works over HTTPS, but port 80 does not accept connections from here \
+             (no plain-HTTP server, or port 80 filtered). The address is not blocked: use https://."
+        )),
         Blocking::Unknown => lines.push(
             "Could not determine the kind of blocking. Check the network connection and try again \
              with a longer --timeout."
@@ -259,14 +298,61 @@ mod tests {
         let no_route = ProbeOutcome::Other("this machine has no route to 2a02::1".into());
         assert_eq!(classify_tls(&dns, no_route), Blocking::Unknown, "not an IP block");
         let page = probe(ProbeOutcome::BlockPage("x".into()));
+        let tls_reset = probe(ProbeOutcome::Reset);
         assert_eq!(classify(&dns, Some(&ok), Some(&page)), Blocking::HttpBlockPage);
-        assert_eq!(classify(&dns, Some(&probe(ProbeOutcome::Reset)), Some(&page)), Blocking::SniReset);
+        assert_eq!(classify(&dns, Some(&tls_reset), Some(&page)), Blocking::SniReset);
         dns.poisoned = true;
         assert_eq!(classify(&dns, Some(&ok), None), Blocking::Dns);
         assert_eq!(classify(&dns, None, None), Blocking::Dns);
         assert!(advice("x.com", Blocking::SniReset, &dns).iter().any(|l| l.contains("DNS")));
         dns.chosen = None;
         assert_eq!(classify(&dns, Some(&ok), None), Blocking::Unknown);
+    }
+
+    /// `check --http`: a completed TLS handshake proves the address
+    /// reachable, so no plain-HTTP failure may turn into an IP block, and
+    /// HTTP resets or silence are HTTP verdicts, not TLS ones.
+    #[test]
+    fn http_failures_after_working_tls_are_not_ip_blocks() {
+        let mut dns = report(Resolution::Ok(vec![ip("1.1.1.1")]), Resolution::Ok(vec![ip("1.1.1.1")]));
+        dns.chosen = Some(ip("1.1.1.1"));
+        let ok = probe(ProbeOutcome::Ok { latency_ms: 20, detail: "TLSv1.3".into() });
+        let with_http =
+            |dns: &DnsReport, tls: Option<&ProbeResult>, o: ProbeOutcome| classify(dns, tls, Some(&probe(o)));
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::Refused), Blocking::HttpsOnly);
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::ConnectFailed("timed out".into())), Blocking::HttpsOnly);
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::Reset), Blocking::HttpReset);
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::Timeout), Blocking::HttpBlackhole);
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::Other("not HTTP".into())), Blocking::Unknown);
+        let http_ok = ProbeOutcome::Ok { latency_ms: 5, detail: "HTTP 200".into() };
+        assert_eq!(with_http(&dns, Some(&ok), http_ok), Blocking::None);
+        for blocking in [Blocking::HttpsOnly, Blocking::HttpReset, Blocking::HttpBlackhole] {
+            assert_ne!(blocking.label(), Blocking::Ip.label());
+        }
+        assert!(!Blocking::HttpsOnly.looks_blocked() && !Blocking::HttpsOnly.bypassable());
+        assert!(Blocking::HttpReset.looks_blocked() && Blocking::HttpReset.bypassable());
+
+        // Without a working handshake there is no proof the address is up.
+        assert_eq!(with_http(&dns, None, ProbeOutcome::Refused), Blocking::Ip);
+        assert_eq!(with_http(&dns, None, ProbeOutcome::Reset), Blocking::HttpReset);
+        let tls_alert = probe(ProbeOutcome::Alert("x".into()));
+        assert_eq!(with_http(&dns, Some(&tls_alert), ProbeOutcome::Refused), Blocking::Unknown, "TLS failure wins");
+        let tls_down = probe(ProbeOutcome::ConnectFailed("x".into()));
+        assert_eq!(with_http(&dns, Some(&tls_down), ProbeOutcome::Refused), Blocking::Ip);
+
+        // DNS poisoning still adds its advice line to HTTP verdicts.
+        dns.poisoned = true;
+        assert_eq!(with_http(&dns, Some(&ok), ProbeOutcome::Refused), Blocking::HttpsOnly);
+        assert!(advice("x.com", Blocking::HttpsOnly, &dns).iter().any(|l| l.contains("DNS")));
+    }
+
+    #[test]
+    fn verdict_json_names() {
+        let names: Vec<String> = [Blocking::HttpReset, Blocking::HttpBlackhole, Blocking::HttpsOnly, Blocking::Ip]
+            .iter()
+            .map(|b| serde_json::to_string(b).unwrap())
+            .collect();
+        assert_eq!(names, ["\"http-reset\"", "\"http-blackhole\"", "\"https-only\"", "\"ip\""]);
     }
 
     #[test]
@@ -280,6 +366,9 @@ mod tests {
             Blocking::SniBlackhole,
             Blocking::Ip,
             Blocking::HttpBlockPage,
+            Blocking::HttpReset,
+            Blocking::HttpBlackhole,
+            Blocking::HttpsOnly,
             Blocking::Unknown,
         ] {
             assert!(!advice("a.b", b, &dns).is_empty());

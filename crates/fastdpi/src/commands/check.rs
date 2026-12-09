@@ -51,7 +51,7 @@ pub fn check(ctx: &Ctx, args: CheckArgs) -> anyhow::Result<u8> {
         print_report(p, report);
     }
     if reports.len() > 1 {
-        let blocked = reports.iter().filter(|r| r.blocking != Blocking::None).count();
+        let blocked = reports.iter().filter(|r| r.blocking.looks_blocked()).count();
         println!();
         println!("{} of {} domains look blocked", blocked, reports.len());
     }
@@ -102,7 +102,7 @@ pub fn parse_alt_dns(text: &str) -> anyhow::Result<Option<SocketAddr>> {
 pub fn blocking_tone(blocking: Blocking) -> Tone {
     match blocking {
         Blocking::None => Tone::Ok,
-        Blocking::Unknown => Tone::Warn,
+        Blocking::Unknown | Blocking::HttpsOnly => Tone::Warn,
         _ => Tone::Bad,
     }
 }
