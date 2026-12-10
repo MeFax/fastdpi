@@ -439,7 +439,8 @@ mod seeds {
                 ),
             ),
             // UDP to the IPv4 upstream blocked (a hotel Wi-Fi): three lost
-            // queries pause IPv4 redirection; a late answer resumes it.
+            // queries pause IPv4 redirection; a reply to a query no longer
+            // in flight (or a spoofed one) does not resume it.
             seed(
                 "v4_lost_queries",
                 dns_input(

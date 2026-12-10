@@ -500,12 +500,15 @@ its queries pass untouched to the server the system asked, when
   `[dns]` settings change (an `A` query for `example.com`, sent again after
   a second and a half) gets no answer within three seconds;
 - or three redirected queries in a row get no answer within 10 seconds,
-  with nothing at all heard from the upstream since they left.
+  with no answer from the upstream since they left.
 
-Any answer counts, a "no such name" too: a burst of lookups for names
-that do not exist, a few queries lost among answered ones or one slow
-answer do not pause it. While paused, the engine sends a test query every
-minute; the first answer (or any answer from the upstream) resumes the
+Any answer counts, a "no such name" too, but only an answer: a reply to
+one of the redirected queries (its client, ID and question) or to the
+test query. Anyone can send packets from the upstream's address, and
+replies that answer nothing do not keep a dead upstream in use. A burst
+of lookups for names that do not exist, a few queries lost among
+answered ones or one slow answer do not pause it. While paused, the engine sends a test query every
+minute; the first answer (or a late answer to a query) resumes the
 redirect, and without one the pause lasts until ten minutes after the last
 test query. Each pause is logged once as a warning, and `fastdpi status`
 shows it (`dns: upstream … not answering`; `dns_paused` and `dns_pauses`

@@ -32,7 +32,11 @@
 //! [`PAUSE`] from then, so a network that blocks the upstream never sees a
 //! lookup wait on it again. Any answer from the upstream, whatever its
 //! rcode (a "no such name" too), to a query or a test query, ends the
-//! pause.
+//! pause. Only an answer counts, here and for the queries lost in a row: a
+//! reply that matches a redirected query by the rules of
+//! [`DnsRedirector::restore_reply`] (a late one too), or the test query's
+//! own. Anyone can send packets from the upstream's address; replies that
+//! answer nothing must not keep a dead upstream in use.
 //!
 //! Queries only a LAN, company or VPN resolver can answer are not
 //! redirected at all: see [`scope`]. Nor are queries whose source cannot
@@ -522,23 +526,20 @@ impl DnsRedirector {
     /// then is the query taken off the table: a packet that fails any of
     /// these, spoofed or stray, is passed on and the query still waits for
     /// its answer.
+    ///
+    /// Only such an answer, whatever its rcode and even when too late to be
+    /// given back, shows the upstream is there (see the module docs).
+    /// Anyone can send a packet from the upstream's address: one that
+    /// answers no query must not keep a dead upstream in use.
     pub fn restore_reply(&self, packet: &Packet, now: Instant) -> Option<Packet> {
         if !self.is_upstream_reply(packet) {
             return None;
         }
         let (id, is_response, rcode) = fastdpi_proto::dns::parse_header(packet.payload())?;
-        if is_response {
-            // Whatever it says and whatever it answers: the upstream is there.
-            self.alive(family(&packet.src()), now);
-        }
-        let sent = {
+        let (answers, late, sent) = {
             let mut pending = self.pending.lock();
             let key = (packet.dst(), id);
             let sent = pending.get(&key)?;
-            if now.saturating_duration_since(sent.at) > self.ttl {
-                pending.remove(&key);
-                return None;
-            }
             // The header parsed: it is all there.
             let no_question = packet.payload()[4..6] == [0, 0];
             let answers = is_response
@@ -546,11 +547,15 @@ impl DnsRedirector {
                 && (sent.question.is_none()
                     || (rcode != 0 && no_question)
                     || question_of(packet.payload()) == sent.question);
-            if !answers {
-                return None;
-            }
-            pending.remove(&key)?
+            let late = now.saturating_duration_since(sent.at) > self.ttl;
+            // A late reply takes the query off the table whatever it says.
+            let sent = if answers || late { pending.remove(&key) } else { None };
+            (answers, late, sent)
         };
+        if answers {
+            self.alive(family(&packet.src()), now);
+        }
+        let sent = sent.filter(|_| answers && !late)?;
         if packet.info().is_fragment {
             // The first fragment of an answer too large for one packet (see
             // the module docs): send the client to TCP instead.
@@ -897,8 +902,8 @@ mod tests {
         assert!(!dns.v4_active(t + 2 * ttl));
     }
 
-    /// While paused, an answer from the upstream (a late one, or the reply
-    /// to a test query) or a test query it answers resumes the redirect;
+    /// While paused, an answer from the upstream to a query still in flight
+    /// or a test query it answers resumes the redirect;
     /// one it does not answer keeps it paused.
     #[test]
     fn an_answer_or_a_probe_resumes_a_paused_upstream() {
@@ -944,14 +949,18 @@ mod tests {
         assert!(dns.v4_active(t));
         assert!(dns.redirect_query(&query("10.0.0.2:7000", "192.168.1.1:53", 1), t).is_some());
 
-        // Any answer from the upstream resumes it as well, even one no
-        // query waits for.
+        // An answer to a query in flight resumes it as well.
+        dns.redirect_query(&query("10.0.0.2:9000", "192.168.1.1:53", 77), t + Duration::from_secs(5)).unwrap();
         let t = lose_three(t);
-        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:9000", 77), t).is_none());
+        assert_eq!(dns.pending(), 1, "still in flight");
+        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:9000", 77), t).is_some());
         assert!(dns.v4_active(t));
         assert_eq!(dns.pauses(), 2);
-        // Not a packet from another server, nor a query.
+        // Not one no query waits for (see
+        // `replies_no_query_waits_for_do_not_keep_the_upstream`), nor a packet
+        // from another server, nor a query.
         let t = lose_three(t);
+        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:9000", 77), t).is_none());
         assert!(dns.restore_reply(&reply("9.9.9.9:53", "10.0.0.2:9000", 77), t).is_none());
         let not_an_answer = UdpPacketBuilder::new(upstream, "10.0.0.2:9000".parse().unwrap())
             .payload(fastdpi_proto::dns::build_query(77, "a.example", 1))
@@ -961,6 +970,67 @@ mod tests {
         // Probes for an address that is not an upstream are ignored.
         dns.probed("1.1.1.1:53".parse().unwrap(), true, t);
         assert!(!dns.v4_active(t));
+    }
+
+    /// Only an answer to a query in flight (or the test query's own, see
+    /// [`DnsRedirector::probed`]) shows the upstream is there. Anyone can
+    /// send packets from its address: replies that answer no query, or
+    /// not the question asked, must not keep a dead upstream in use, nor
+    /// resume a paused one.
+    #[test]
+    fn replies_no_query_waits_for_do_not_keep_the_upstream() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(11);
+        let upstream = "77.88.8.8:1253";
+        let from_upstream = |client: &str, id: u16, name: &str, rcode: u8| {
+            let mut answer = fastdpi_proto::dns::build_query(id, name, 1);
+            answer[2] |= 0x80;
+            answer[3] |= rcode;
+            UdpPacketBuilder::new(upstream.parse().unwrap(), client.parse().unwrap()).payload(answer).build()
+        };
+        let strays = |client: &str, id: u16| {
+            [
+                // No query with that id, nor from that client.
+                from_upstream(client, id.wrapping_add(1), "a.example", 0),
+                from_upstream("10.0.0.9:5000", id, "a.example", 0),
+                // Another question, "no error" or not.
+                from_upstream(client, id, "b.example", 0),
+                from_upstream(client, id, "b.example", 3),
+            ]
+        };
+        // Three queries lost, with stray replies from the upstream's
+        // address between: the redirect pauses all the same.
+        for i in 0..3 {
+            let client = format!("10.0.0.2:{}", 6000 + i);
+            dns.redirect_query(&query(&client, "192.168.1.1:53", i), now).unwrap();
+            for stray in strays(&client, i) {
+                assert!(dns.restore_reply(&stray, now + Duration::from_secs(1)).is_none());
+            }
+        }
+        assert_eq!(dns.pending(), 3, "a stray reply took a query");
+        dns.expire(now + ttl);
+        assert!(!dns.v4_active(now + ttl), "stray replies kept a dead upstream in use");
+        assert_eq!(dns.pauses(), 1);
+        // Nor do they resume it once paused.
+        let t = now + ttl;
+        for stray in strays("10.0.0.2:6000", 0) {
+            assert!(dns.restore_reply(&stray, t).is_none());
+        }
+        assert!(!dns.v4_active(t), "a stray reply resumed a paused upstream");
+        // Nor a stray reply to IPv6 the IPv6 one.
+        let v6 = "[2001:db8::2]:5000";
+        for i in 0..3 {
+            dns.redirect_query(&query(&format!("[2001:db8::2]:{}", 7000 + i), "[fe80::1]:53", i), now).unwrap();
+        }
+        let mut stray = fastdpi_proto::dns::build_query(9, "a.example", 1);
+        stray[2] |= 0x80;
+        let stray =
+            UdpPacketBuilder::new("[2a02:6b8::feed:ff]:1253".parse().unwrap(), v6.parse().unwrap()).payload(stray);
+        assert!(dns.restore_reply(&stray.build(), now + Duration::from_secs(1)).is_none());
+        dns.expire(now + ttl);
+        assert!(!dns.v6_active(now + ttl));
     }
 
     /// The first test query goes unanswered: the redirect pauses at once,

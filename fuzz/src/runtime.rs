@@ -880,7 +880,8 @@ impl HealthModel {
         self.pauses += 1;
     }
 
-    /// Any answer from the upstream.
+    /// An answer from the upstream to a query in flight, or a test query
+    /// it answered.
     fn alive(&mut self, at: Duration) {
         self.lost = 0;
         self.answered = Some(self.answered.map_or(at, |a| a.max(at)));
@@ -933,10 +934,12 @@ impl HealthModel {
 /// query's question or is an error without one, never twice; an answer in time
 /// for a query in flight is never lost; nothing else is touched. Each
 /// upstream's redirect pauses (its queries are left alone) after
-/// [`STRIKES`] queries in a row expire with nothing heard from it since
-/// they left, or a test query it does not answer, for [`PAUSE`], and
-/// resumes on any answer from it; test queries are due once per upstream in
-/// use, then every [`PROBE_EVERY`] while paused (see [`HealthModel`]).
+/// [`STRIKES`] queries in a row expire with no answer from it since they
+/// left, or a test query it does not answer, for [`PAUSE`], and resumes on
+/// an answer from it to a query in flight or a test query it answers
+/// (never on a reply that answers no query); test queries are due once per
+/// upstream in use, then every [`PROBE_EVERY`] while paused (see
+/// [`HealthModel`]).
 pub fn engine_dns(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = DnsHeader::arbitrary(&mut u).unwrap_or_default();
@@ -1067,8 +1070,9 @@ pub fn engine_dns(data: &[u8]) {
                     && dns::parse_header(answer.payload()).is_some()
                     && pending.get(&key).is_some_and(|(_, at, _)| elapsed - *at > DNS_TTL);
                 let entry = if answers || late { pending.remove(&key) } else { None };
-                // Any answer from an upstream shows it is there.
-                if from_upstream && dns::parse_header(answer.payload()).is_some_and(|(_, response, _)| response) {
+                // Only an answer to a query in flight (a late one too) shows
+                // the upstream is there: anyone can send from its address.
+                if answers {
                     health[family].alive(elapsed);
                 }
                 match dns_redirector.restore_reply(&answer, now) {
