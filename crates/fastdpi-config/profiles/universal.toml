@@ -13,20 +13,25 @@
 # - It starts with a fake that carries both a low TTL and a TCP MD5
 #   signature option. The TTL makes it expire before it reaches the server;
 #   if it lives that long anyway, a server without the MD5 key drops it.
-#   Of every strategy tried it hurt the fewest sites that work without
-#   fastdpi (www.osym.gov.tr and www.trendyol.com answered 1 of 2 requests,
-#   see docs/field-tests.md), and it opened most of the blocked ones.
+#   It and GoodbyeDPI -5 (next) had the most working requests of every
+#   strategy tried, 103 of 114 each, and opened most of the blocked sites.
+#   It hurt two sites that work without fastdpi, each partly
+#   (www.osym.gov.tr and www.trendyol.com answered 1 of 2 requests);
+#   GoodbyeDPI -5 hurt one, entirely (www.isbank.com.tr, a bank: 0 of 2).
+#   That is why it comes first (see docs/field-tests.md).
 # - Second, GoodbyeDPI -5: a low-TTL fake without the MD5 option. A host
 #   only gets here after the first level failed there; one that only timed
 #   out at it (a slow server, not a blocked one) moves here, not onto the
 #   next fake. Its fakes reached no server in the test, but it is not
-#   harmless either: it broke one Windows bank site that opens without
-#   desync (www.isbank.com.tr, 2 of 2 without, 0 of 2 with it). With two
-#   requests per site, one site's difference is weak evidence.
+#   harmless either: it broke that bank site, which opens without desync
+#   (2 of 2 without, 0 of 2 with it). With two requests per site, one
+#   site's difference is weak evidence.
 # - An MD5-signed fake alone opened the rest (Wattpad, Grindr, Roblox's
-#   content host), but broke a fifth of the unblocked sites, all of them
-#   Windows servers (banks, government sites, Outlook, Office, Netflix),
-#   which accept segments with an MD5 option. So it only comes third:
+#   content host), but broke a fifth of the unblocked sites (banks,
+#   government sites, Outlook, Office, Netflix). Its fake reached those
+#   servers, as a Windows server's would: Windows accepts segments with an
+#   MD5 option. That they run Windows is inferred from this behaviour; no
+#   SYN-ACK TTL was recorded in the test. So it only comes third:
 #   auto mode reaches it for a host only after two levels failed there,
 #   and skips it for every server whose SYN-ACK does not say Linux or BSD
 #   (TTL 64 or less). Should it break a server anyway, auto mode sees that

@@ -107,18 +107,23 @@ What it shows:
 - An MD5-signed fake alone (`t2`, `t7`, `t9`) opens every blocked site a
   strategy could open, but breaks 11 sites that work without it: e-Devlet,
   ÖSYM, SGK, MEB, GİB, Ziraat, Garanti, İş Bankası, Outlook, Office and
-  Netflix. They run on Windows servers, which accept segments carrying an
-  MD5 option, so the fake reaches them: the engine counted 13 to 15 fakes
-  that reached a server in each of these runs, and none with `t1` or `t6`,
+  Netflix. The fake reaches them: the engine counted 13 to 15 fakes that
+  reached a server in each of these runs, and none with `t1` or `t6`,
   whose fakes are TTL-limited. `t8`, one hop short of the server by
-  design, had 8 reach it.
-- The same fake with a low TTL as well (`t6`) breaks none of them and
-  opens most blocked sites; Wattpad and Grindr still need the MD5-only fake.
+  design, had 8 reach it. Windows accepts segments carrying an MD5
+  option, so these are taken to be Windows servers; that is inferred
+  from this behaviour, not measured (no SYN-ACK TTL was recorded).
+- The same fake with a low TTL as well (`t6`) opens most blocked sites;
+  Wattpad and Grindr still need the MD5-only fake. It hurt two sites that
+  work without desync, each partly: `www.osym.gov.tr` and
+  `www.trendyol.com` answered 1 of 2 requests. GoodbyeDPI `-5` (`t1`) had
+  the same total, 103 of 114, but broke `www.isbank.com.tr` entirely (see
+  below). That is why `universal` starts with `t6`, not `t1`.
 - Fakes the DPI should drop for a bad sequence number or checksum (`t3`),
   and plain splits or disorders without fakes (`t4`, `t5`), open nothing
   the DNS redirect alone did not.
 - GoodbyeDPI `-5` (`t1`) is not harmless on this line either: its fakes
-  reached no server, yet `www.isbank.com.tr`, a Windows bank site that
+  reached no server, yet `www.isbank.com.tr`, a bank site that
   opens without desync (2 of 2 in `t0`), failed both requests with it
   (0 of 2). In `universal` it is the second level, so a host only gets
   there after the first level failed. With two requests per site, a
