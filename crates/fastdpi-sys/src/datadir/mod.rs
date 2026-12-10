@@ -359,6 +359,88 @@ pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     imp::read_local(path)
 }
 
+/// A file opened by [`open_outside`] or [`open_local`], held while denying
+/// writers: nobody can write, rename or delete it while it is open.
+#[derive(Debug)]
+pub struct LocalFile {
+    /// The file, open for reading from its start.
+    pub file: std::fs::File,
+    /// Where it really is: the final path of the handle, which the checks
+    /// showed to be the path asked for (without `\\?\` where the plain
+    /// form means the same). Only administrators can change the folders on
+    /// it after [`open_outside`], so they still lead to this file.
+    pub path: PathBuf,
+}
+
+/// [`read_outside`] without the reading: the file, after the same checks,
+/// still open (see [`LocalFile`]), for code that must use the very file
+/// it checked (the WinDivert DLL it hashes, then loads). Refusals tell why
+/// through [`refused_link`] and [`refused_exposure`].
+pub fn open_outside(path: &Path) -> io::Result<LocalFile> {
+    imp::open_outside(path)
+}
+
+/// [`read_local`] without the reading: [`open_outside`] without its
+/// judgement of who may change the file.
+pub fn open_local(path: &Path) -> io::Result<LocalFile> {
+    imp::open_local(path)
+}
+
+/// The link or other reparse point on the way, when that is why
+/// [`open_outside`], [`open_local`], [`read_outside`] or [`read_local`]
+/// refused a path.
+pub fn refused_link(err: &io::Error) -> Option<&Path> {
+    match &refusal(err)?.why {
+        Refused::Link(link) => Some(link),
+        Refused::Exposed(_) => None,
+    }
+}
+
+/// How another account could change the file or a folder on the way, when
+/// that is why [`open_outside`] or [`read_outside`] refused a path.
+pub fn refused_exposure(err: &io::Error) -> Option<&crate::fsacl::Exposure> {
+    match &refusal(err)?.why {
+        Refused::Exposed(exposure) => Some(exposure),
+        Refused::Link(_) => None,
+    }
+}
+
+/// What a refusal of the checked opens carries besides its message.
+#[derive(Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum Refused {
+    Link(PathBuf),
+    Exposed(crate::fsacl::Exposure),
+}
+
+/// The error inside an [`io::Error`] of a checked open that refused a
+/// path: its message, and why ([`refused_link`], [`refused_exposure`]).
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    why: Refused,
+    message: String,
+}
+
+impl Refusal {
+    /// `error` (kind and message kept), telling `why`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn error(why: Refused, error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), Refusal { why, message: error.to_string() })
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refusal(err: &io::Error) -> Option<&Refusal> {
+    err.get_ref()?.downcast_ref::<Refusal>()
+}
+
 /// Why elevated code must not open `path` at all, if it must not: it is
 /// not a full path on a local drive, but a network (UNC) or device path, or
 /// on a drive that is a network share, so opening it would hand the

@@ -90,10 +90,12 @@ hosted Windows runner, which runs elevated. From an elevated shell:
 cargo test -p fastdpi-windivert --test live -- --ignored --nocapture
 ```
 
-The driver files are found the way the engine finds them:
-`FASTDPI_WINDIVERT_DIR`, the test executable's folder and its `driver`
-subfolder, then `<data dir>\driver` (by default
-`%ProgramData%\fastdpi\driver`, where `fastdpi driver install` puts them).
+The driver files are found the way the engine finds them: the test
+executable's folder and its `driver` subfolder, then `<data dir>\driver`
+(by default `%ProgramData%\fastdpi\driver`, where `fastdpi driver
+install` puts them). Elevated processes ignore `FASTDPI_WINDIVERT_DIR`,
+so the test reads it itself and searches the folder it names in place of
+`<data dir>\driver`.
 An elevated process only loads them from a folder that only administrators
 can change, so `target\debug\deps` is skipped. Opening the handle starts
 the WinDivert driver service if it is not running; `fastdpi driver unload`

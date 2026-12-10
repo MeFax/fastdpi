@@ -168,7 +168,7 @@ pub fn canonical(path: &Path) -> io::Result<PathBuf> {
 
 /// Drops a `\\?\X:` prefix when the rest of the path needs no verbatim
 /// handling.
-fn simplify(path: &Path) -> PathBuf {
+pub(crate) fn simplify(path: &Path) -> PathBuf {
     let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else { return path.to_path_buf() };
     let Prefix::VerbatimDisk(letter) = prefix.kind() else { return path.to_path_buf() };

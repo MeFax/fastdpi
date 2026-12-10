@@ -24,10 +24,13 @@
 //! ```
 //!
 //! The driver files are found as the engine finds them ([`WinDivert::load`]):
-//! `%FASTDPI_WINDIVERT_DIR%`, the test binary's folder and its `driver`
-//! subfolder, then `<data dir>\driver` (`%FASTDPI_HOME%\driver`, by default
-//! `%ProgramData%\fastdpi\driver`, where `fastdpi driver install` puts
-//! them). An elevated process only loads them from a folder that only
+//! the test binary's folder and its `driver` subfolder, then
+//! `%FASTDPI_WINDIVERT_DIR%` when it is set, else `<data dir>\driver`
+//! (`%FASTDPI_HOME%\driver`, by default `%ProgramData%\fastdpi\driver`,
+//! where `fastdpi driver install` puts them). The elevated engine ignores
+//! both variables (any program of the user can set them); the test reads
+//! them itself and passes the folder as the engine's data directory would
+//! be. An elevated process only loads the files from a folder that only
 //! administrators can change, so `target\debug\deps` is skipped.
 //!
 //! The test only diverts the client's segments to its own ephemeral
@@ -120,7 +123,8 @@ fn load() -> Arc<WinDivert> {
     let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     let data_dir = env("FASTDPI_HOME")
         .unwrap_or_else(|| env("ProgramData").unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join("fastdpi"));
-    let driver_dir = data_dir.join("driver");
+    // Searched by elevated processes only when passed like this.
+    let driver_dir = env(fastdpi_windivert::DIR_ENV).unwrap_or_else(|| data_dir.join("driver"));
     WinDivert::load(Some(&driver_dir)).unwrap_or_else(|e| {
         panic!(
             "cannot load WinDivert: {e}\nInstall the driver with `fastdpi driver install` from an elevated shell, \

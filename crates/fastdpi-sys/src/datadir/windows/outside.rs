@@ -5,6 +5,7 @@ use super::handle::{
     final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow, reparse_error,
     with_path,
 };
+use crate::datadir::{LocalFile, Refusal, Refused};
 use crate::fsacl::{Exposure, Role, Rules, Security, evaluate_with};
 use std::fs::File;
 use std::io::{self, Read};
@@ -38,16 +39,30 @@ fn local_drive(absolute: &Path) -> Result<u8, &'static str> {
 }
 
 pub(in crate::datadir) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
-    read_checked(path, true)
+    read_all(open_checked(path, true)?, path)
 }
 
 pub(in crate::datadir) fn read_local(path: &Path) -> io::Result<Vec<u8>> {
-    read_checked(path, false)
+    read_all(open_checked(path, false)?, path)
 }
 
-/// [`read_outside`], judging who may change the file and the folders
-/// above it only with `check_access` ([`read_local`] does not).
-fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
+pub(in crate::datadir) fn open_outside(path: &Path) -> io::Result<LocalFile> {
+    open_checked(path, true)
+}
+
+pub(in crate::datadir) fn open_local(path: &Path) -> io::Result<LocalFile> {
+    open_checked(path, false)
+}
+
+fn read_all(mut local: LocalFile, path: &Path) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    local.file.read_to_end(&mut contents).map_err(|e| with_path(path, "cannot read", e))?;
+    Ok(contents)
+}
+
+/// [`open_outside`], judging who may change the file and the folders
+/// above it only with `check_access` ([`open_local`] does not).
+fn open_checked(path: &Path, check_access: bool) -> io::Result<LocalFile> {
     use std::path::Component;
     let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display()));
     let absolute = std::path::absolute(path)?;
@@ -81,7 +96,8 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
             None => Ok(()),
             Some((sid, account, what)) => {
                 let exposure = Exposure { path: at.to_path_buf(), sid, account, what };
-                Err(refuse(&format!("can be changed by other accounts: {exposure}")))
+                let error = refuse(&format!("can be changed by other accounts: {exposure}"));
+                Err(Refusal::error(Refused::Exposed(exposure), error))
             }
         }
     };
@@ -102,7 +118,8 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
         };
         let info = handle_info(&file)?;
         if is_reparse(&info) {
-            return Err(if is_link(&file)? { link_error(&current) } else { reparse_error(&current) });
+            let error = if is_link(&file)? { link_error(&current) } else { reparse_error(&current) };
+            return Err(Refusal::error(Refused::Link(current), error));
         }
         if is_dir(&info) != (index != last) {
             let what = if index == last { "is a directory" } else { "is not a directory" };
@@ -125,15 +142,13 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
         //
         // Where the file really is: the folders on the way may have been
         // moved since they were opened.
-        let actual = final_path(&file)?.to_lowercase();
+        let real = final_path(&file)?;
+        let actual = real.to_lowercase();
         let expected = format!(r"\\?\{}", long_names(&absolute).display()).to_lowercase();
         if actual != expected {
             return Err(refuse(&format!("leads to {actual}; give the file's real full path")));
         }
-        let mut file = file;
-        let mut contents = Vec::new();
-        file.read_to_end(&mut contents).map_err(|e| with_path(path, "cannot read", e))?;
-        return Ok(contents);
+        return Ok(LocalFile { file, path: crate::fsacl::simplify(Path::new(&real)) });
     }
     Err(refuse("is not a file"))
 }
@@ -249,6 +264,45 @@ mod tests {
         let err = crate::datadir::read_local(&home.0.join("link").join("x.toml")).unwrap_err();
         assert!(err.to_string().contains("junction"), "{err}");
         fs::remove_dir(home.0.join("link")).unwrap();
+    }
+
+    /// The open file is the one checked, at its real path, and a refusal
+    /// says why: a link on the way, or another account that could change
+    /// the file or a folder above it.
+    #[test]
+    fn opened_files_stay_held_and_refusals_tell_why() {
+        use crate::datadir::{open_local, open_outside, refused_exposure, refused_link};
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let svchost = system32.join("svchost.exe");
+        let held = open_outside(&svchost).unwrap();
+        assert_eq!(held.path, crate::fsacl::canonical(&svchost).unwrap());
+
+        let home = TempDir::new("open");
+        let mine = home.0.join("mine.txt");
+        fs::write(&mine, b"mine").unwrap();
+        let held = open_local(&mine).unwrap();
+        assert_eq!(held.path, crate::fsacl::canonical(&mine).unwrap());
+        assert!(fs::write(&mine, b"changed").is_err(), "writers are denied while it is held");
+        assert!(fs::rename(&mine, home.0.join("moved.txt")).is_err(), "so is renaming it");
+        assert_eq!(fs::read(&mine).unwrap(), b"mine", "readers are not");
+        drop(held);
+
+        let err = open_outside(&mine).unwrap_err();
+        let exposure = refused_exposure(&err).expect("an exposure");
+        assert!(mine.starts_with(&exposure.path) || exposure.path.starts_with(&home.0), "{exposure}");
+        assert_eq!(refused_link(&err), None);
+
+        let link = home.0.join("link");
+        junction(&link, &home.0);
+        for err in [open_local(&link.join("mine.txt")).unwrap_err(), open_local(&link).unwrap_err()] {
+            assert_eq!(refused_link(&err), Some(link.as_path()), "{err}");
+            assert!(refused_exposure(&err).is_none());
+            assert!(err.to_string().contains("junction"), "{err}");
+        }
+        let err = open_local(&home.0.join("missing.txt")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(refused_link(&err), None);
+        fs::remove_dir(&link).unwrap();
     }
 
     /// As `checked_reads_never_pass_through_a_folder_swapped_for_a_link`

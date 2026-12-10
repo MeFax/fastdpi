@@ -472,10 +472,14 @@ directory's state file needs an elevated terminal):
 The engine runs elevated, so it loads `WinDivert.dll` and `WinDivert64.sys`
 2.2.2 only when both match pinned SHA-256 hashes and no account other than
 SYSTEM, Administrators and TrustedInstaller can change them or any folder
-above them. It searches `FASTDPI_WINDIVERT_DIR`, the folder of
-`fastdpi.exe`, its `driver` subfolder, then `<data dir>\driver`.
-The folder and both files must be plain: a junction, symbolic link or
-other reparse point is refused even when the files behind it are genuine.
+above them. It searches the folder of `fastdpi.exe`, its `driver`
+subfolder, then `<data dir>\driver`. `FASTDPI_WINDIVERT_DIR` only counts
+for programs without administrator rights: elevated commands, the daemon
+and the service ignore it and say so (`ignoring FASTDPI_WINDIVERT_DIR=...`).
+The folder must be on a local drive (`the folder is a network or device
+path ...`), and it, the folders above it and both files must be plain: a
+junction, symbolic link or other reparse point is refused even when the
+files behind it are genuine.
 `fastdpi driver status` lists each folder and, for refused files, why:
 `not limited to administrators: ...`,
 `... is not the pinned WinDivert 2.2.2 release`,

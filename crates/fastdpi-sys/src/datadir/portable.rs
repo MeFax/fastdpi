@@ -37,6 +37,15 @@ pub(super) fn read_local(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+pub(super) fn open_outside(path: &Path) -> io::Result<super::LocalFile> {
+    open_local(path)
+}
+
+pub(super) fn open_local(path: &Path) -> io::Result<super::LocalFile> {
+    let file = std::fs::File::open(path)?;
+    Ok(super::LocalFile { file, path: std::fs::canonicalize(path)? })
+}
+
 pub(super) fn why_not_local(_: &Path) -> Option<&'static str> {
     None
 }

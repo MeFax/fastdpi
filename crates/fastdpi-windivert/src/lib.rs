@@ -487,7 +487,12 @@ fn filter_cstring(filter: &str) -> Result<CString, Error> {
 }
 
 /// Environment variable naming a directory with the driver files; searched
-/// first by [`WinDivert::search_dirs`].
+/// first by [`WinDivert::search_dirs`], but only by a process without
+/// administrator rights that does not look on behalf of one
+/// ([`driver::Trust::Verified`]). Any program of the user can set it in the
+/// user's environment, which reaches the programs they elevate: it must not
+/// decide where an elevated process loads code from, nor send it to look at
+/// a folder on another computer.
 pub const DIR_ENV: &str = "FASTDPI_WINDIVERT_DIR";
 
 /// Loaded WinDivert API (function pointers). Cheap to clone via `Arc`.
@@ -512,11 +517,18 @@ impl std::fmt::Debug for WinDivert {
 }
 
 impl WinDivert {
-    /// Directories searched, in order: `$FASTDPI_WINDIVERT_DIR`, the
-    /// executable's directory, `<exe dir>/driver`, `extra` (typically
-    /// `Paths::driver_dir()`).
+    /// [`search_dirs_for`](Self::search_dirs_for) this process
+    /// ([`driver::Trust::current`]).
     pub fn search_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
-        let env_dir = std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        Self::search_dirs_for(extra, driver::Trust::current())
+    }
+
+    /// Directories searched under `trust`, in order: `$FASTDPI_WINDIVERT_DIR`
+    /// (only with [`driver::Trust::Verified`] in a process without
+    /// administrator rights, see [`DIR_ENV`]), the executable's directory,
+    /// `<exe dir>/driver`, `extra` (typically `Paths::driver_dir()`).
+    pub fn search_dirs_for(extra: Option<&Path>, trust: driver::Trust) -> Vec<PathBuf> {
+        let env_dir = dir_from_env(std::env::var_os(DIR_ENV), trust, fastdpi_sys::admin::is_elevated());
         let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
         search_order(env_dir, exe_dir, extra)
     }
@@ -540,7 +552,7 @@ impl WinDivert {
             return Err(Error::Unsupported);
         }
         let mut searched = Vec::new();
-        for dir in Self::search_dirs(extra) {
+        for dir in Self::search_dirs_for(extra, trust) {
             match driver::pin(&dir, trust) {
                 Ok(pinned) => return Self::load_pinned(pinned, trust),
                 Err(rejection) => {
@@ -568,8 +580,11 @@ impl WinDivert {
         }
     }
 
-    /// Maps the checked DLL by its canonical, absolute path (no search) and
-    /// keeps the files pinned.
+    /// Maps the checked DLL by the path the hashed file really has (no
+    /// search) and keeps the files pinned. Nobody can write, rename or
+    /// delete the held file, and with [`driver::Trust::Protected`] only
+    /// administrators can change the (local) folders on that path, so the
+    /// loader opens that very file.
     fn load_pinned(pinned: driver::Pinned, trust: driver::Trust) -> Result<Arc<WinDivert>, Error> {
         let api = ffi::Api::load(&pinned.dll)?;
         Ok(Arc::new(WinDivert { api, path: pinned.dll, _pinned: pinned.files, sys: pinned.sys, trust }))
@@ -635,6 +650,18 @@ impl WinDivert {
         }
         Ok(Handle { lib: Arc::clone(self), raw: RwLock::new(Some(OpenHandle(raw))) })
     }
+}
+
+/// The folder `FASTDPI_WINDIVERT_DIR` names (`value`), when it may be
+/// searched: never under [`driver::Trust::Protected`] or in an `elevated`
+/// process (see [`DIR_ENV`]).
+fn dir_from_env(value: Option<std::ffi::OsString>, trust: driver::Trust, elevated: bool) -> Option<PathBuf> {
+    let value = value.filter(|dir| !dir.is_empty())?;
+    if trust == driver::Trust::Protected || elevated {
+        tracing::debug!("ignoring {DIR_ENV}={}: not with administrator rights", value.display());
+        return None;
+    }
+    Some(PathBuf::from(value))
 }
 
 /// The search order, deduplicated.

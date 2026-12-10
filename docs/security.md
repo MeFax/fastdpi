@@ -200,10 +200,59 @@ refuses a quarantine folder, or a folder in one (see
 The engine loads `WinDivert.dll` and `WinDivert64.sys` only if they match
 the pinned SHA-256 hashes and sit in a folder non-administrators cannot
 change; copies next to the executable in a user folder are ignored.
+It looks in the folder of `fastdpi.exe`, its `driver` subfolder and the
+data directory's `driver` folder. `FASTDPI_WINDIVERT_DIR` adds a folder
+only for programs without administrator rights: elevated commands, the
+daemon and the service ignore it, with a warning (`ignoring
+FASTDPI_WINDIVERT_DIR=...`), since any program running as you can set it
+and it would choose the code the elevated engine loads.
+
+The folder must be on a local drive. A network (`\\server\share`) or
+device path, or a mapped network drive, is refused before anything there
+is opened: even checking it for links would make Windows sign in to that
+computer with the administrator's (or the machine's) credentials, and its
+server could hand the hash check the genuine files and the loader other
+ones. Each file is then opened folder by folder from the drive down, each
+folder by name inside the one opened before it, without following any
+link (a link on the way is refused), and with administrator rights each
+folder and the file are judged by their handles. The files stay open,
+without write or delete sharing, while WinDivert is in use, and the DLL
+is loaded by the path the hashed file really has: nobody can change or
+replace that file, and only administrators can change the folders on
+that path, so the loader maps the very file that was hashed. `driver
+install` and `driver remove` refuse such folders the same way.
+
 WinDivert starts a driver service that is already registered, whatever
 file it names, so the engine opens it only when that service names such a
-file. A service another program registered is refused (`fastdpi driver
-remove` clears it).
+file, checked the same way. A service another program registered is
+refused (`fastdpi driver remove` clears it).
+
+## Environment variables
+
+Your user environment (`HKCU\Environment`) reaches every program you
+elevate, and any program running as you can change it. So nothing an
+elevated fastdpi does with your rights is decided by an environment
+variable:
+
+* `FASTDPI_HOME` and `FASTDPI_WINDIVERT_DIR` are ignored with
+  administrator rights, with a warning; only `--home` on the command line
+  chooses the data directory (see [Another data directory](#another-data-directory)
+  and [The driver](#the-driver)).
+* `FASTDPI_PIPE` only names another pipe in the protected prefix (see
+  [Who controls the engine](#who-controls-the-engine)).
+* `VISUAL` and `EDITOR` are not started with administrator rights
+  (`profile edit` opens Notepad instead).
+* `%ProgramData%` and the Windows folder come from the system's own
+  definitions, never from `ProgramData`, `SystemDrive`, `SystemRoot` or
+  `windir` in your environment, and `%ProgramFiles%` from Windows'
+  known-folder API, not the `ProgramFiles` variable.
+
+What is still read: `NO_COLOR` (only the colors of the output), and the
+proxy variables (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) for downloads and
+DNS-over-HTTPS checks. A proxy only carries the TLS connection, which is
+verified against the built-in roots, and a downloaded driver must still
+match the pinned hashes, so it can block those requests but not change
+what they bring back.
 
 ## Who controls the engine
 

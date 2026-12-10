@@ -16,11 +16,23 @@
 //! without write or delete sharing for as long as the DLL is loaded, so what
 //! was verified is what the loader and the kernel get.
 //!
+//! The folder must be on a local drive: a network (UNC) or device path, or a
+//! network drive, is refused before anything there is opened, since even
+//! looking would hand an elevated process's credentials to that computer,
+//! and its server could give the hash check one file and the loader another.
+//! The files are opened through [`fastdpi_sys::datadir::open_outside`]
+//! (elevated) or [`open_local`](fastdpi_sys::datadir::open_local): folder by
+//! folder from the drive down, each by name inside the one opened before it,
+//! none followed, each judged by its handle. The DLL is then loaded by the
+//! path the hashed file really has, through folders only administrators can
+//! change, while that file is held: no other file can be at that path.
+//!
 //! Neither the folder nor the files may be junctions, symbolic links or other
-//! reparse points: whoever made the link could point it elsewhere. The same
-//! goes for the folder the files are installed into or removed from, so an
-//! elevated `driver install` never writes, and `driver remove` never
-//! deletes, through a link planted in the data directory.
+//! reparse points, nor may any folder above them: whoever made the link
+//! could point it elsewhere. The same goes for the folder the files are
+//! installed into or removed from, so an elevated `driver install` never
+//! writes, and `driver remove` never deletes, through a link planted in the
+//! data directory, nor on another computer.
 //!
 //! The DLL starts the `WinDivert` driver service that is already registered,
 //! whatever file it names (another program's WinDivert, another version),
@@ -69,9 +81,11 @@ pub enum DriverError {
     WinDivert(#[from] Error),
 }
 
-/// True when both driver files exist in `dir`.
+/// True when both driver files exist in `dir`; false, without looking,
+/// for a folder that is not on a local drive
+/// ([`fastdpi_sys::datadir::why_not_local`]).
 pub fn files_present(dir: &Path) -> bool {
-    dir.join(DLL_NAME).is_file() && dir.join(SYS_NAME).is_file()
+    fastdpi_sys::datadir::why_not_local(dir).is_none() && dir.join(DLL_NAME).is_file() && dir.join(SYS_NAME).is_file()
 }
 
 /// How far a directory must be trusted before WinDivert is loaded from it.
@@ -109,9 +123,13 @@ pub enum Rejection {
     Mismatch { file: &'static str },
     /// The files or their permissions could not be read.
     Unreadable(String),
-    /// The folder or a file is a junction, symbolic link or other reparse
-    /// point.
+    /// The folder, a folder above it or a file is a junction, symbolic
+    /// link or other reparse point.
     Link(PathBuf),
+    /// The folder is not on a local drive, but a network (UNC) or device
+    /// path, or on a network drive: nothing there is looked at. Says why
+    /// ([`fastdpi_sys::datadir::why_not_local`]).
+    NotLocal(&'static str),
 }
 
 impl fmt::Display for Rejection {
@@ -122,6 +140,7 @@ impl fmt::Display for Rejection {
             Rejection::Mismatch { file } => write!(f, "{file} is not the pinned WinDivert {WINDIVERT_VERSION} release"),
             Rejection::Unreadable(why) => write!(f, "cannot be checked: {why}"),
             Rejection::Link(path) => write!(f, "{} is a link or other reparse point", path.display()),
+            Rejection::NotLocal(why) => write!(f, "the folder {why}"),
         }
     }
 }
@@ -130,9 +149,9 @@ impl fmt::Display for Rejection {
 /// delete sharing, so they cannot be modified, renamed or deleted while the
 /// DLL is in use.
 pub(crate) struct Pinned {
-    /// Canonical path of the DLL.
+    /// Where the DLL that was hashed really is (its handle's final path).
     pub(crate) dll: PathBuf,
-    /// Canonical path of the driver file next to it.
+    /// Where the driver file next to it really is.
     pub(crate) sys: PathBuf,
     pub(crate) files: Vec<File>,
 }
@@ -262,34 +281,14 @@ fn judge_service(
 
 /// Checks one driver file the way [`pin`] checks the files of a directory.
 fn verify_driver_file(path: &Path, trust: Trust, expected: &str) -> Result<File, Rejection> {
-    match fastdpi_sys::fsacl::link_above(path) {
-        Ok(None) => {}
-        Ok(Some(link)) => return Err(Rejection::Link(link)),
-        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
+    if let Some(why) = fastdpi_sys::datadir::why_not_local(path) {
+        return Err(Rejection::NotLocal(why));
     }
-    match fastdpi_sys::fsacl::is_reparse_point(path) {
-        Ok(false) => {}
-        Ok(true) => return Err(Rejection::Link(path.to_path_buf())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
-        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
-    }
-    let file = open_locked(path).map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
-    if trust == Trust::Protected {
-        match fastdpi_sys::fsacl::writable_by_non_admins(path) {
-            Ok(None) => {}
-            Ok(Some(exposure)) => return Err(Rejection::Exposed(exposure.to_string())),
-            Err(e) => return Err(Rejection::Unreadable(e.to_string())),
-        }
-    }
-    let mut data = Vec::new();
-    (&file)
-        .take(MAX_ENTRY_SIZE + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
-    if sha256_hex(&data) != expected {
+    let held = open_checked(path, trust)?;
+    if !matches_hash(&held, expected)? {
         return Err(Rejection::Mismatch { file: SYS_NAME });
     }
-    Ok(file)
+    Ok(held.file)
 }
 
 /// Checks `dir` for `trust` and keeps the files open (see [`Pinned`]).
@@ -299,72 +298,65 @@ pub(crate) fn pin(dir: &Path, trust: Trust) -> Result<Pinned, Rejection> {
 
 /// [`pin`] with the expected `(file, sha256)` pairs as a parameter.
 fn pin_against(dir: &Path, trust: Trust, expected: &[(&'static str, &str)]) -> Result<Pinned, Rejection> {
-    // Nothing is looked at through a link, not even whether the files are
-    // there: the folder, and every folder above it from the top down, is
-    // shown to be none first (a link could lead an elevated process to
-    // another computer, which would get its credentials).
-    match fastdpi_sys::fsacl::link_above(dir) {
-        Ok(None) => {}
-        Ok(Some(link)) => return Err(Rejection::Link(link)),
-        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", dir.display()))),
+    // Nothing on another computer is looked at, not even whether it is a
+    // link: that alone would give it the credentials of this process.
+    if let Some(why) = fastdpi_sys::datadir::why_not_local(dir) {
+        return Err(Rejection::NotLocal(why));
     }
-    match fastdpi_sys::fsacl::is_reparse_point(dir) {
-        Ok(false) => {}
-        Ok(true) => return Err(Rejection::Link(dir.to_path_buf())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
-        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", dir.display()))),
-    }
-    for path in expected.iter().map(|(name, _)| dir.join(name)) {
-        match fastdpi_sys::fsacl::is_reparse_point(&path) {
-            Ok(false) => {}
-            Ok(true) => return Err(Rejection::Link(path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
-            Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
-        }
-    }
-    if !files_present(dir) {
-        return Err(Rejection::Missing);
-    }
-    let dir = fastdpi_sys::fsacl::canonical(dir).map_err(|e| Rejection::Unreadable(e.to_string()))?;
     let mut files = Vec::with_capacity(expected.len());
+    let mut folder: Option<PathBuf> = None;
     for &(name, hash) in expected {
-        let path = dir.join(name);
-        // Open first: the permissions and contents checked below are then
-        // those of the file that stays open.
-        let file = open_locked(&path).map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
-        if trust == Trust::Protected {
-            match fastdpi_sys::fsacl::writable_by_non_admins(&path) {
-                Ok(None) => {}
-                Ok(Some(exposure)) => return Err(Rejection::Exposed(exposure.to_string())),
-                Err(e) => return Err(Rejection::Unreadable(e.to_string())),
-            }
+        // The permissions and contents checked are those of the file that
+        // stays open, at the path it really has.
+        let held = open_checked(&dir.join(name), trust)?;
+        let real = held.path.parent().map(Path::to_path_buf);
+        if real.is_none() || folder.as_ref().is_some_and(|folder| Some(folder) != real.as_ref()) {
+            return Err(Rejection::Unreadable(format!("{} moved while it was checked", dir.display())));
         }
-        let mut data = Vec::new();
-        (&file)
-            .take(MAX_ENTRY_SIZE + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| Rejection::Unreadable(format!("{}: {e}", path.display())))?;
-        if sha256_hex(&data) != hash {
+        folder = real;
+        if !matches_hash(&held, hash)? {
             return Err(Rejection::Mismatch { file: name });
         }
-        files.push(file);
+        files.push(held.file);
     }
-    Ok(Pinned { dll: dir.join(DLL_NAME), sys: dir.join(SYS_NAME), files })
+    let folder = folder.ok_or(Rejection::Missing)?;
+    Ok(Pinned { dll: folder.join(DLL_NAME), sys: folder.join(SYS_NAME), files })
 }
 
-/// Opens `path` for reading while sharing read access only: nobody can
+/// Opens `path` for reading while sharing read access only (nobody can
 /// write, rename or delete it while the handle is open, and the image
-/// loader's own read/execute opens still succeed.
-fn open_locked(path: &Path) -> io::Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 0x1;
-        options.share_mode(FILE_SHARE_READ);
-    }
-    options.open(path)
+/// loader's own opens still succeed), from the drive down without following
+/// anything: [`fastdpi_sys::datadir::open_outside`] for
+/// [`Trust::Protected`], which also requires that only administrators can
+/// change the file and the folders above it, otherwise
+/// [`open_local`](fastdpi_sys::datadir::open_local).
+fn open_checked(path: &Path, trust: Trust) -> Result<fastdpi_sys::datadir::LocalFile, Rejection> {
+    use fastdpi_sys::datadir::{open_local, open_outside, refused_exposure, refused_link};
+    let opened = match trust {
+        Trust::Protected => open_outside(path),
+        Trust::Verified => open_local(path),
+    };
+    opened.map_err(|e| {
+        if let Some(link) = refused_link(&e) {
+            Rejection::Link(link.to_path_buf())
+        } else if let Some(exposure) = refused_exposure(&e) {
+            Rejection::Exposed(exposure.to_string())
+        } else if e.kind() == io::ErrorKind::NotFound {
+            Rejection::Missing
+        } else {
+            Rejection::Unreadable(e.to_string())
+        }
+    })
+}
+
+/// Whether the contents of `held` have the SHA-256 `expected`.
+fn matches_hash(held: &fastdpi_sys::datadir::LocalFile, expected: &str) -> Result<bool, Rejection> {
+    let mut data = Vec::new();
+    (&held.file)
+        .take(MAX_ENTRY_SIZE + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Rejection::Unreadable(format!("{}: {e}", held.path.display())))?;
+    Ok(sha256_hex(&data) == expected)
 }
 
 /// Checks `dir` the way [`crate::WinDivert::load`] does under `trust`.
@@ -372,10 +364,11 @@ pub fn check_dir(dir: &Path, trust: Trust) -> Result<(), Rejection> {
     pin(dir, trust).map(drop)
 }
 
-/// Every directory of [`crate::WinDivert::search_dirs`], in search order,
-/// with the verdict [`crate::WinDivert::load`] reaches under `trust`.
+/// Every directory of [`crate::WinDivert::search_dirs_for`] `trust`, in
+/// search order, with the verdict [`crate::WinDivert::load`] reaches under
+/// `trust`.
 pub fn candidates(extra: Option<&Path>, trust: Trust) -> Vec<(PathBuf, Result<(), Rejection>)> {
-    crate::WinDivert::search_dirs(extra)
+    crate::WinDivert::search_dirs_for(extra, trust)
         .into_iter()
         .map(|dir| {
             let verdict = check_dir(&dir, trust);
@@ -384,11 +377,11 @@ pub fn candidates(extra: Option<&Path>, trust: Trust) -> Vec<(PathBuf, Result<()
         .collect()
 }
 
-/// First directory of [`crate::WinDivert::search_dirs`] that
+/// First directory of [`crate::WinDivert::search_dirs_for`] `trust` that
 /// [`crate::WinDivert::load`] accepts under `trust`. The engine always runs
 /// elevated, so callers preparing it pass [`Trust::Protected`].
 pub fn locate(extra: Option<&Path>, trust: Trust) -> Option<PathBuf> {
-    crate::WinDivert::search_dirs(extra).into_iter().find(|dir| check_dir(dir, trust).is_ok())
+    crate::WinDivert::search_dirs_for(extra, trust).into_iter().find(|dir| check_dir(dir, trust).is_ok())
 }
 
 /// Downloads, verifies and extracts the driver files into `dir` (created if
@@ -497,10 +490,14 @@ fn extract(zip: &[u8], dir: &Path) -> Result<(), DriverError> {
     write_files(dir, &[(DLL_NAME, &dll), (SYS_NAME, &sys)])
 }
 
-/// Fails when `dir` exists and is a junction, symbolic link or other
-/// reparse point: files are never written or deleted through one.
+/// Fails when `dir` is not on a local drive (nothing there is looked at),
+/// or exists and is a junction, symbolic link or other reparse point:
+/// files are never written or deleted through one.
 fn refuse_link(dir: &Path) -> Result<(), DriverError> {
     let io = |source| DriverError::Io { path: dir.to_path_buf(), source };
+    if let Some(why) = fastdpi_sys::datadir::why_not_local(dir) {
+        return Err(io(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", dir.display()))));
+    }
     match fastdpi_sys::fsacl::is_reparse_point(dir) {
         Ok(false) => Ok(()),
         Ok(true) => Err(io(io::Error::other(
@@ -749,11 +746,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn protected_trust_refuses_folders_users_can_write() {
-        // The temp folder belongs to the user running the tests.
+        // The temp folder belongs to the user running the tests. The first
+        // folder from the drive down that the user can change is named.
         let dir = TempDir::new();
         extract(&standard_release(), &dir.0).unwrap();
         match pin_standard(&dir.0, Trust::Protected) {
-            Err(Rejection::Exposed(how)) => assert!(how.contains("fastdpi-windivert-test"), "{how}"),
+            Err(Rejection::Exposed(how)) => {
+                let dll = dir.0.join(DLL_NAME);
+                assert!(dll.ancestors().any(|on_the_way| how.ends_with(&*on_the_way.to_string_lossy())), "{how}");
+            }
             other => panic!("expected an exposure, got {:?}", other.err()),
         }
         assert!(pin_standard(&dir.0, Trust::Verified).is_ok());
@@ -788,6 +789,61 @@ mod tests {
         assert!(!real.join(SYS_NAME).exists());
         assert!(matches!(remove_files(&link), Err(DriverError::Io { .. })));
         assert!(real.join(DLL_NAME).exists());
+        let _ = fs::remove_dir(&link);
+    }
+
+    /// A folder on another computer (or a device path) is refused before
+    /// anything is opened: looking at it, a link check included, would hand
+    /// an elevated process's credentials to that computer, and its server
+    /// could hand the hash check one file and the loader another.
+    #[cfg(windows)]
+    #[test]
+    fn network_and_device_folders_are_refused_before_anything_is_opened() {
+        for dir in [
+            r"\\attacker.invalid\share\driver",
+            r"\\?\UNC\attacker.invalid\share\driver",
+            r"\\.\C:\driver",
+            r"\\?\GLOBALROOT\Device\Mup\attacker.invalid\share\driver",
+        ] {
+            let dir = Path::new(dir);
+            for trust in [Trust::Verified, Trust::Protected] {
+                match pin_standard(dir, trust) {
+                    Err(Rejection::NotLocal(why)) => assert!(why.contains("network or device path"), "{why}"),
+                    other => panic!("{}: expected a refusal, got {:?}", dir.display(), other.err()),
+                }
+                let sys = dir.join(SYS_NAME);
+                assert!(matches!(verify_driver_file(&sys, trust, SYS_SHA256), Err(Rejection::NotLocal(_))));
+            }
+            let text = Rejection::NotLocal("is a network or device path").to_string();
+            assert!(text.contains("network"), "{text}");
+            assert!(!files_present(dir));
+            for result in [remove_files(dir), extract(&standard_release(), dir)] {
+                match result {
+                    Err(DriverError::Io { source, .. }) => {
+                        assert!(source.to_string().contains("network or device path"), "{source}")
+                    }
+                    other => panic!("{}: expected a refusal, got {other:?}", dir.display()),
+                }
+            }
+        }
+    }
+
+    /// The files are opened folder by folder from the drive down, each
+    /// inside the one before: a link above the folder is refused too, and
+    /// the DLL is loaded by the path the opened file really has.
+    #[cfg(windows)]
+    #[test]
+    fn links_above_the_folder_are_refused_and_the_real_path_is_loaded() {
+        let dir = TempDir::new();
+        let real = dir.0.join("real");
+        extract(&standard_release(), &real.join("driver")).unwrap();
+        let link = dir.0.join("link");
+        junction(&link, &real);
+        assert_eq!(pin_standard(&link.join("driver"), Trust::Verified).err(), Some(Rejection::Link(link.clone())));
+        let pinned = pin_standard(&real.join("driver"), Trust::Verified).unwrap();
+        assert_eq!(pinned.dll, fastdpi_sys::fsacl::canonical(&real.join("driver")).unwrap().join(DLL_NAME));
+        assert_eq!(pinned.sys, pinned.dll.with_file_name(SYS_NAME));
+        drop(pinned);
         let _ = fs::remove_dir(&link);
     }
 
@@ -890,7 +946,7 @@ mod tests {
         let dir = TempDir::new();
         let listed = candidates(Some(&dir.0), Trust::Verified);
         assert_eq!(listed.last().map(|(d, v)| (d.clone(), v.clone())), Some((dir.0.clone(), Err(Rejection::Missing))));
-        assert_eq!(listed.len(), crate::WinDivert::search_dirs(Some(&dir.0)).len());
+        assert_eq!(listed.len(), crate::WinDivert::search_dirs_for(Some(&dir.0), Trust::Verified).len());
         assert_eq!(locate(Some(&dir.0), Trust::Verified).filter(|found| *found == dir.0), None);
     }
 

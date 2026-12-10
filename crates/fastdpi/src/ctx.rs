@@ -59,8 +59,9 @@ impl Ctx {
 
     fn with(global: GlobalArgs, service: bool) -> Ctx {
         let elevated = fastdpi_sys::admin::is_elevated();
-        let (ctx, warnings) =
+        let (ctx, mut warnings) =
             Ctx::build(global, service, elevated, std::env::var_os(HOME_ENV), std::env::var(PIPE_ENV).ok());
+        warnings.extend(ignored_driver_dir(std::env::var_os(fastdpi_windivert::DIR_ENV), ctx.privileged()));
         for warning in warnings {
             crate::ui::warning(&warning);
             tracing::warn!("{warning}");
@@ -378,6 +379,25 @@ fn control_pipe(value: Option<String>, privileged: bool) -> (String, Option<Stri
     (PIPE_NAME.to_string(), Some(warning))
 }
 
+/// A warning when `FASTDPI_WINDIVERT_DIR` (`value`) is set in a process
+/// with administrator rights (`privileged`: elevated, or the service),
+/// which ignores it ([`fastdpi_windivert::DIR_ENV`]): the variable may come
+/// from a user's environment (an elevated program gets it from HKCU), and
+/// it would decide where the elevated engine loads WinDivert from, or send
+/// it to a folder on another computer, which would get its credentials.
+fn ignored_driver_dir(value: Option<OsString>, privileged: bool) -> Option<String> {
+    use fastdpi_windivert::DIR_ENV;
+    let value = value.filter(|v| !v.is_empty())?;
+    privileged.then(|| {
+        format!(
+            "ignoring {DIR_ENV}={}: with administrator rights fastdpi only loads WinDivert from the folder of \
+             fastdpi.exe, its driver folder and the data directory's, since any program of yours can set the \
+             variable",
+            value.display()
+        )
+    })
+}
+
 /// The data directory from `--home` (`flag`) and [`HOME_ENV`] (`env`):
 /// where it comes from, the folder unless it is the default, and a warning
 /// when the variable was ignored. An empty value counts as none, and an
@@ -544,6 +564,16 @@ mod tests {
         assert!(!home.join("fastdpi").exists(), "nothing was created");
         assert!(Ctx::new(global(None)).protected_data(), "the default directory is always protected");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn administrators_ignore_the_driver_folder_variable() {
+        let set = || Some(OsString::from(r"\\attacker.invalid\share\driver"));
+        let warning = ignored_driver_dir(set(), true).expect("a warning");
+        assert!(warning.starts_with(r"ignoring FASTDPI_WINDIVERT_DIR=\\attacker.invalid\share\driver"), "{warning}");
+        assert_eq!(ignored_driver_dir(set(), false), None);
+        assert_eq!(ignored_driver_dir(Some(OsString::new()), true), None);
+        assert_eq!(ignored_driver_dir(None, true), None);
     }
 
     #[test]

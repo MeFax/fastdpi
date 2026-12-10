@@ -384,6 +384,27 @@ fn search_order_is_env_exe_driver_extra_without_duplicates() {
     assert!(search_order(None, None, None).is_empty());
 }
 
+/// `FASTDPI_WINDIVERT_DIR` comes from the user's environment (an elevated
+/// program gets it from HKCU), which any program of the user can set: it
+/// never decides where an elevated process, or one preparing the elevated
+/// engine, looks for the driver.
+#[test]
+fn the_driver_folder_variable_is_ignored_with_administrator_rights() {
+    let set = || Some(std::ffi::OsString::from(r"\\attacker.invalid\share\driver"));
+    assert_eq!(dir_from_env(set(), driver::Trust::Protected, false), None);
+    assert_eq!(dir_from_env(set(), driver::Trust::Verified, true), None);
+    assert_eq!(dir_from_env(set(), driver::Trust::Protected, true), None);
+    assert_eq!(
+        dir_from_env(set(), driver::Trust::Verified, false),
+        Some(PathBuf::from(r"\\attacker.invalid\share\driver"))
+    );
+    assert_eq!(dir_from_env(Some("".into()), driver::Trust::Verified, false), None);
+    assert_eq!(dir_from_env(None, driver::Trust::Verified, false), None);
+    // What the engine searches has no folder from the variable.
+    let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+    assert_eq!(WinDivert::search_dirs_for(None, driver::Trust::Protected), [exe_dir.clone(), exe_dir.join("driver")]);
+}
+
 #[test]
 fn search_dirs_include_the_executable_directory() {
     let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
@@ -466,10 +487,12 @@ fn handles_are_shareable_across_threads() {
     assert_send_sync::<Address>();
 }
 
-/// Loads the real DLL from `$FASTDPI_WINDIVERT_DIR` or the usual places.
+/// Loads the real DLL from the usual places or `$FASTDPI_WINDIVERT_DIR`,
+/// passed explicitly: an elevated process ignores the variable.
 #[cfg(windows)]
 fn real_dll() -> Arc<WinDivert> {
-    WinDivert::load(None).expect("set FASTDPI_WINDIVERT_DIR to a directory with the WinDivert 2.2 files")
+    let dir = std::env::var_os(DIR_ENV).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    WinDivert::load(dir.as_deref()).expect("set FASTDPI_WINDIVERT_DIR to a directory with the WinDivert 2.2 files")
 }
 
 #[cfg(windows)]
