@@ -339,9 +339,14 @@ fn judge_answer(state: &mut FlowState, signal: &Signal, auto: &AutoConfig, now: 
         // The server rejected a hello nothing touched: it is reachable, and
         // what it dislikes is no censorship.
         (Signal::Alert, RuleKind::Tls) => Verdict::Void,
+        // The client gave up before the answer: a tab closed, a request
+        // aborted, a slow server given up on. Nothing either way, unless
+        // its first flight was already sent again (a hello a DPI drops is):
+        // that one is still left to the handshake timeout.
+        (Signal::ClientClosed, _) if state.retransmissions == 0 && state.failed_at_level.is_none() => Verdict::Void,
         // A ServerHello on an HTTP flow or a response on a TLS flow says
         // nothing about the request fastdpi touched; data before the answer
-        // and a client closing before it are left to the handshake timeout.
+        // is left to the handshake timeout.
         _ => Verdict::Pending,
     }
 }

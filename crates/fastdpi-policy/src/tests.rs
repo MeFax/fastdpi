@@ -1381,6 +1381,35 @@ fn closed_reset_and_slow_connections() {
     assert_eq!(policy.stats().successes, 0);
 }
 
+/// A client that closes before the answer (a tab closed, a request
+/// aborted, a slow server given up on) says nothing about censorship:
+/// no failure when the handshake timeout comes, for a targeted host or an
+/// observed one. A hello retransmitted before that did show a symptom,
+/// and still fails at the timeout.
+#[test]
+fn a_client_closing_before_the_answer_is_no_failure() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    for (port, host) in
+        [(1u16, "discord.com"), (2, "discord.com"), (3, "newly-blocked.example"), (4, "newly-blocked.example")]
+    {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls(host));
+        assert!(policy.on_signal(&f, Signal::ClientClosed, now + SECOND).is_empty());
+    }
+    let out = policy.tick(now + policy.options.handshake_timeout + SECOND);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!((policy.stats().failures, policy.stats().escalations, policy.stats().auto_listed), (0, 0, 0));
+
+    // Retransmitted once, then closed: the timeout still says it failed.
+    let f = flow(5, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    policy.decide(&meta(f, 1, now + SECOND), &tls("discord.com"));
+    assert!(policy.on_signal(&f, Signal::ClientClosed, now + 2 * SECOND).is_empty());
+    let out = policy.tick(now + SECOND + policy.options.handshake_timeout);
+    assert_eq!(failure_reason(&out), "no answer (timeout)");
+}
+
 #[test]
 fn a_reset_after_a_complete_exchange_is_no_failure() {
     // Many servers close with an abortive reset once they answered (an API

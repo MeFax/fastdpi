@@ -20,7 +20,9 @@
 //! * **Failures**: a RST before the answer, a ClientHello retransmitted
 //!   twice (once is packet loss more often than not), no answer within the
 //!   timeout (for plain HTTP only after a desync, and weaker evidence: see
-//!   [`Evidence::Unanswered`]); for plain HTTP, a 451 or a redirect that
+//!   [`Evidence::Unanswered`]; a connection the client closes before the
+//!   answer is let go instead, unless its first flight was retransmitted);
+//!   for plain HTTP, a 451 or a redirect that
 //!   looks like a block page (see `blockpage`); a ServerHello that answers
 //!   one of the *fakes* (it echoes the fake's session id, see
 //!   [`fastdpi_desync::Plan`]): the fake reached the server, and when its

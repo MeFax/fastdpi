@@ -547,7 +547,10 @@ and freezes the connection after about 16 KB. Failures are:
   host's HTTP level like a stall, never lists it. A long poll or a slow
   upload gets no response head in time either, while a request a DPI drops
   is retransmitted and one it blocks gets a reset or a block page. A
-  request sent unchanged (only observed) that goes unanswered says nothing;
+  request sent unchanged (only observed) that goes unanswered says nothing,
+  and neither does a connection the client closes or resets before the
+  answer (a tab closed, a request aborted, a slow server given up on),
+  unless its first packet was already sent again;
 - a reset before the answer (`reset-is-failure`);
 - a first packet the client sends a third time (`retransmit-is-failure`).
   One retransmission is not enough: on a lossy link (Wi-Fi) a hello is
