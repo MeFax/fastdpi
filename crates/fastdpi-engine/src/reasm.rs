@@ -65,6 +65,19 @@
 //! retransmission) the flight is completed from memory, so the policy sees
 //! the retransmission of the same hello and the desync is applied to the
 //! whole hello again, as on the first attempt.
+//!
+//! **Edited bytes.** A strategy's HTTP host edits change bytes of a flight,
+//! and the server may already hold some of them when the client sends them
+//! again: every later copy must carry the same bytes, or the server's
+//! stream mixes both (`Host:exammple.com`). What an edit changed is kept
+//! per connection as a [`Patch`] ([`Flights::sent`]) and written into every
+//! segment that carries those bytes again: passed ones come back as
+//! [`Step::Rewrite`], released and held ones are rewritten in place. A
+//! flight that repeats bytes which went out before (a retransmission) is
+//! planned on the bytes as they went out, without edits ([`Flight::keep`],
+//! [`Step::Whole`]`::again`). Patches live as long as their connection is
+//! remembered ([`DONE_IDLE`] after its last packet), within
+//! [`PATCH_BUDGET`] per shard and [`MAX_PATCHES`] per connection.
 
 use crate::pipeline::Held;
 use fastdpi_desync::FlowPosition;
@@ -114,6 +127,12 @@ const MEMORY_TTL: Duration = Duration::from_secs(30);
 /// A hello this far past the furthest byte a connection sent belongs to a
 /// new connection on the same ports, not to the old one.
 const NEAR: usize = 1 << 20;
+/// Most patches kept per connection: one per edited request, the oldest
+/// dropped first (its bytes were acknowledged long before).
+const MAX_PATCHES: usize = 64;
+/// Bytes of patches kept per shard; past it the connections whose patches
+/// were used least recently lose them.
+const PATCH_BUDGET: usize = 256 * 1024;
 /// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
 /// mode sends before its second ClientHello.
 const CHANGE_CIPHER_SPEC_LEN: usize = fastdpi_proto::tls::CHANGE_CIPHER_SPEC_RECORD_LEN;
@@ -160,8 +179,82 @@ pub(crate) struct Flight {
     pub originals: Vec<Held>,
     /// Completed from memory for a retransmitted first segment.
     pub retransmission: bool,
+    /// Its bytes went out before (a retransmission): `stream` and
+    /// `originals` carry them as they went out, and the plan must keep them
+    /// so (no edits).
+    pub keep: bool,
     /// Where the flight starts in its connection.
     pub position: FlowPosition,
+}
+
+/// Bytes that went out other than the client sent them, at `seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Patch {
+    pub seq: u32,
+    pub bytes: Vec<u8>,
+}
+
+impl Patch {
+    /// What an edit of `before` into `after` (as long), starting at `seq`,
+    /// changed: from the first changed byte to the last. None when nothing.
+    pub(crate) fn between(seq: u32, before: &[u8], after: &[u8]) -> Option<Patch> {
+        let changed = |(a, b): (&u8, &u8)| a != b;
+        let first = before.iter().zip(after).position(changed)?;
+        let last = before.iter().zip(after).rposition(changed)?;
+        Some(Patch { seq: seq.wrapping_add(first as u32), bytes: after.get(first..=last)?.to_vec() })
+    }
+}
+
+/// Writes what `patches` cover into `payload`, whose first byte is at
+/// `seq`. Returns whether a byte changed.
+fn apply(payload: &mut [u8], seq: u32, patches: &[Patch]) -> bool {
+    let mut changed = false;
+    for patch in patches {
+        // Where the patch starts relative to the payload.
+        let at = i64::from(patch.seq.wrapping_sub(seq) as i32);
+        let from = at.max(0);
+        let to = (at + patch.bytes.len() as i64).min(payload.len() as i64);
+        if from >= to {
+            continue;
+        }
+        let src = &patch.bytes[(from - at) as usize..(to - at) as usize];
+        let dst = &mut payload[from as usize..to as usize];
+        if dst != src {
+            dst.copy_from_slice(src);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Whether `patches` cover any of `len` bytes at `seq`.
+fn overlaps(seq: u32, len: usize, patches: &[Patch]) -> bool {
+    patches.iter().any(|patch| {
+        let at = i64::from(patch.seq.wrapping_sub(seq) as i32);
+        at < len as i64 && at + patch.bytes.len() as i64 > 0
+    })
+}
+
+/// Rewrites what `patches` cover of the TCP segment `held`, with fresh
+/// checksums (and its address saying so). Returns whether it changed.
+pub(crate) fn rewrite(held: &mut Held, patches: &[Patch]) -> bool {
+    let Ok(packet) = Packet::from_slice(&held.bytes) else { return false };
+    let Some(seq) = packet.tcp().map(|t| t.seq) else { return false };
+    let mut payload = packet.payload().to_vec();
+    if !apply(&mut payload, seq, patches) {
+        return false;
+    }
+    let Ok(rewritten) = packet.try_with_payload(&payload) else { return false };
+    held.bytes = rewritten.into_bytes();
+    held.addr.set_checksums_valid();
+    true
+}
+
+/// The patches of a connection.
+struct Patches {
+    list: Vec<Patch>,
+    /// When the connection was last seen.
+    at: Instant,
 }
 
 /// What [`Flights::step`] made of a segment.
@@ -169,9 +262,12 @@ pub(crate) struct Flight {
 pub(crate) enum Step {
     /// Not part of a first flight (or past the cutoff): send it unchanged.
     Pass,
+    /// Carries bytes that went out edited before: send it as rewritten.
+    Rewrite(Held),
     /// Starts a first flight that is whole in this segment, at this
-    /// position in its connection.
-    Whole(FlowPosition),
+    /// position in its connection. `again` when its bytes went out before:
+    /// the segment as they went out, to be planned on without edits.
+    Whole { position: FlowPosition, again: Option<Held> },
     /// Held until the flight completes; nothing to send now.
     Held,
     /// Repeats bytes that are held; the held copy goes out with the flight.
@@ -179,8 +275,8 @@ pub(crate) enum Step {
     /// The flight is complete.
     Complete(Flight),
     /// The flight cannot complete (a gap, a cap, a malformed hello): send
-    /// these originals, in order and unchanged. The segment that triggered
-    /// it is the last one.
+    /// these originals, in order and unchanged (but for bytes that went out
+    /// edited before). The segment that triggered it is the last one.
     Release(Vec<Held>),
 }
 
@@ -296,6 +392,12 @@ impl Count {
         seq.wrapping_sub(self.origin) as usize <= self.reach.saturating_add(NEAR)
     }
 
+    /// Whether a segment at `seq` starts with bytes the connection sent
+    /// before (they went out).
+    fn repeats(&self, seq: u32) -> bool {
+        (seq.wrapping_sub(self.origin) as usize) < self.reach
+    }
+
     /// Notes a segment of `len` bytes at `seq` of this connection.
     fn reached(&mut self, seq: u32, len: usize) {
         if self.near(seq) {
@@ -318,6 +420,8 @@ struct Hold {
     held_bytes: usize,
     max_len: usize,
     deadline: Instant,
+    /// Its first segment repeats bytes that went out before.
+    keep: bool,
 }
 
 impl Hold {
@@ -362,6 +466,10 @@ struct Shard {
     done: HashMap<FlowKey, Done>,
     /// Bytes in `done[..].memory`.
     memory_bytes: usize,
+    /// What went out edited, by connection.
+    patches: HashMap<FlowKey, Patches>,
+    /// Bytes in `patches`.
+    patch_bytes: usize,
 }
 
 /// The flow table. `Send + Sync`; every method takes one shard lock.
@@ -388,7 +496,11 @@ impl Flights {
     /// profile cares about (a ClientHello to a TLS port, a request to an
     /// HTTP port).
     pub(crate) fn step(&self, key: FlowKey, seg: Segment<'_>, start: Option<Kind>, now: Instant) -> Step {
-        let mut shard = self.shard(&key).lock();
+        let mut guard = self.shard(&key).lock();
+        let shard = &mut *guard;
+        if let Some(patches) = shard.patches.get_mut(&key) {
+            patches.at = now;
+        }
         if shard.holds.contains_key(&key) {
             return shard.extend(key, seg, now);
         }
@@ -398,22 +510,28 @@ impl Flights {
                 done.count.bump();
                 done.follow(seg);
             }
-            return Step::Pass;
+            return shard.pass(&key, seg);
         };
         // What the connection saw before this segment (`start` counts it): a
         // new connection starts from scratch.
         let mut count = Count::new(seg.seq);
+        // Whether the segment repeats bytes that went out before.
+        let mut again = false;
         if let Some(done) = shard.done.get_mut(&key) {
             done.last_seen = now;
             let before = done.count;
             done.count.bump();
             let off = seg.seq.wrapping_sub(done.start_seq) as usize;
             if off == 0 {
-                if let Some(flight) = done.complete_from_memory(kind, seg) {
+                if let Some(mut flight) = done.complete_from_memory(kind, seg) {
+                    if let Some(patches) = shard.patches.get(&key) {
+                        flight.patch(&patches.list);
+                    }
                     return Step::Complete(flight);
                 }
                 // The first segment again, with nothing to complete it from.
                 count = before;
+                again = true;
             } else {
                 let next = match (done.kind, kind) {
                     // Only where the request before has ended: a body that
@@ -431,18 +549,32 @@ impl Flights {
                 if !next && before.near(seg.seq) {
                     // Data of the connection (a retransmission included).
                     done.follow(seg);
-                    return Step::Pass;
+                    return shard.pass(&key, seg);
                 }
                 if next {
-                    // The next flight of the same connection.
+                    // The next flight of the same connection; its bytes may
+                    // have gone out already, in a segment that carried the
+                    // flight before too.
                     count = before;
+                    again = before.repeats(seg.seq);
+                } else {
+                    // A new connection on the same ports: what went out
+                    // edited on the old one is nothing to it.
+                    shard.drop_patches(&key);
                 }
             }
             // The finished flight is replaced once the new one is decided
             // on or held: until then (a segment that turns out to start
             // nothing) it still stands.
         }
-        shard.start(key, kind, seg, count, now)
+        shard.start(key, kind, seg, count, again, now)
+    }
+
+    /// Remembers that `patch` went out edited on the connection of `key`
+    /// (a strategy's host edits of a flight): its bytes are written into
+    /// every later segment that carries them.
+    pub(crate) fn sent(&self, key: FlowKey, patch: Patch, now: Instant) {
+        self.shard(&key).lock().add_patch(key, patch, now);
     }
 
     /// The earliest deadline of a held flight.
@@ -472,7 +604,7 @@ impl Flights {
                     let (kind, start_seq, count) = (hold.kind, hold.start_seq, hold.count);
                     shard.mark_done(key, kind, start_seq, Framed::Request(&hold.stream), count, None, hold.deadline);
                     released += 1;
-                    emit(hold.release());
+                    emit(shard.release(&key, hold));
                 }
             }
         }
@@ -495,6 +627,13 @@ impl Flights {
                 keep
             });
             shard.memory_bytes -= freed;
+            let idle: Vec<FlowKey> = shard
+                .patches
+                .iter()
+                .filter(|(_, p)| now.saturating_duration_since(p.at) >= DONE_IDLE)
+                .map(|(k, _)| *k)
+                .collect();
+            idle.iter().for_each(|key| shard.drop_patches(key));
         }
     }
 
@@ -565,21 +704,56 @@ impl Done {
             max_len: memory.max_len.max(seg.bytes.len()),
             originals: vec![seg.held()],
             retransmission: true,
+            keep: true,
             position: self.count.position(seg.seq, self.count.packets),
         })
     }
 }
 
+impl Flight {
+    /// Writes what `patches` cover into the flight's bytes and originals:
+    /// it then carries them as they went out before, and is to be kept so.
+    fn patch(&mut self, patches: &[Patch]) {
+        if !overlaps(self.start_seq, self.stream.len(), patches) {
+            return;
+        }
+        self.keep = true;
+        apply(&mut self.stream, self.start_seq, patches);
+        for original in &mut self.originals {
+            rewrite(original, patches);
+        }
+    }
+}
+
 impl Shard {
     /// A segment that starts a first flight on a flow with nothing held;
-    /// `count` is what the flow saw before it.
-    fn start(&mut self, key: FlowKey, kind: Kind, seg: Segment<'_>, mut count: Count, now: Instant) -> Step {
+    /// `count` is what the flow saw before it, `again` whether the segment
+    /// repeats bytes that went out before.
+    fn start(
+        &mut self,
+        key: FlowKey,
+        kind: Kind,
+        seg: Segment<'_>,
+        mut count: Count,
+        again: bool,
+        now: Instant,
+    ) -> Step {
         count.bump();
         let position = count.position(seg.seq, count.packets);
+        let patches = self.patches.get(&key).map(|p| p.list.clone()).unwrap_or_default();
+        let keep = again || overlaps(seg.seq, seg.payload.len(), &patches);
+        // The segment as its bytes went out before.
+        let again = || {
+            keep.then(|| {
+                let mut held = seg.held();
+                rewrite(&mut held, &patches);
+                held
+            })
+        };
         match progress(kind, seg.payload) {
             Progress::Complete => {
                 self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
-                Step::Whole(position)
+                Step::Whole { position, again: again() }
             }
             // Not what it looked like; nothing to hold or decide. On a
             // connection with a finished flight, what it is cannot be told:
@@ -591,20 +765,20 @@ impl Shard {
                         requests.lose();
                     }
                 }
-                Step::Pass
+                self.pass(&key, seg)
             }
             // Larger than any flight held: it cannot complete within the
             // caps, so it goes out unchanged at once instead of after the
             // next segment.
             Progress::Incomplete if seg.bytes.len() > MAX_HELD_PER_FLIGHT || seg.payload.len() > MAX_FLIGHT => {
                 self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
-                Step::Pass
+                self.pass(&key, seg)
             }
             Progress::Incomplete
                 if self.holds.len() >= MAX_HOLDS || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET =>
             {
                 self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
-                Step::Whole(position)
+                Step::Whole { position, again: again() }
             }
             Progress::Incomplete => {
                 let hold = Hold {
@@ -618,6 +792,7 @@ impl Shard {
                     held_bytes: seg.bytes.len(),
                     max_len: seg.bytes.len(),
                     deadline: now + HOLD_TIMEOUT,
+                    keep,
                 };
                 self.held_bytes += hold.held_bytes;
                 self.holds.insert(key, hold);
@@ -643,7 +818,7 @@ impl Shard {
             // connection being retransmitted) precede everything held. A
             // segment that also carries held bytes must not go out ahead of
             // them: it straddles the start, below.
-            return Step::Pass;
+            return self.pass(&key, seg);
         }
         if start > held || start < 0 {
             // A gap (or data straddling the flight start): the bytes in
@@ -670,7 +845,7 @@ impl Shard {
             Progress::Invalid => {
                 let hold = self.take_hold(&key).expect("held above");
                 self.mark_done(key, hold.kind, hold.start_seq, Framed::Not(&hold.stream), hold.count, None, now);
-                Step::Release(hold.release())
+                Step::Release(self.release(&key, hold))
             }
             Progress::Complete => {
                 let hold = self.take_hold(&key).expect("held above");
@@ -678,7 +853,7 @@ impl Shard {
                     Memory { stream: hold.stream.clone(), bounds: hold.bounds.clone(), max_len: hold.max_len, at: now };
                 let stream = Framed::Request(&hold.stream);
                 self.mark_done(key, hold.kind, hold.start_seq, stream, hold.count, Some(memory), now);
-                Step::Complete(Flight {
+                let mut flight = Flight {
                     kind: hold.kind,
                     position: hold.count.position(hold.start_seq, hold.first_packet),
                     start_seq: hold.start_seq,
@@ -687,7 +862,12 @@ impl Shard {
                     max_len: hold.max_len,
                     originals: hold.segments,
                     retransmission: false,
-                })
+                    keep: hold.keep,
+                };
+                if let Some(patches) = self.patches.get(&key) {
+                    flight.patch(&patches.list);
+                }
+                Step::Complete(flight)
             }
         }
     }
@@ -702,9 +882,71 @@ impl Shard {
     fn give_up(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
         let Some(hold) = self.take_hold(&key) else { return Step::Pass };
         self.mark_done(key, hold.kind, hold.start_seq, Framed::Request(&hold.stream), hold.count, None, now);
-        let mut originals = hold.release();
-        originals.push(seg.held());
+        let mut last = seg.held();
+        if let Some(patches) = self.patches.get(&key) {
+            rewrite(&mut last, &patches.list);
+        }
+        let mut originals = self.release(&key, hold);
+        originals.push(last);
         Step::Release(originals)
+    }
+
+    /// A segment that starts no flight: unchanged, or rewritten where it
+    /// carries bytes that went out edited.
+    fn pass(&self, key: &FlowKey, seg: Segment<'_>) -> Step {
+        if let Some(patches) = self.patches.get(key)
+            && overlaps(seg.seq, seg.payload.len(), &patches.list)
+        {
+            let mut held = seg.held();
+            if rewrite(&mut held, &patches.list) {
+                return Step::Rewrite(held);
+            }
+        }
+        Step::Pass
+    }
+
+    /// The originals of a flight that is released, as its bytes went out
+    /// before where they did edited.
+    fn release(&self, key: &FlowKey, hold: Hold) -> Vec<Held> {
+        let mut originals = hold.release();
+        if let Some(patches) = self.patches.get(key) {
+            for original in &mut originals {
+                rewrite(original, &patches.list);
+            }
+        }
+        originals
+    }
+
+    fn add_patch(&mut self, key: FlowKey, patch: Patch, now: Instant) {
+        let len = patch.bytes.len();
+        let patches = self.patches.entry(key).or_insert_with(|| Patches { list: Vec::new(), at: now });
+        patches.at = now;
+        if patches.list.len() >= MAX_PATCHES {
+            self.patch_bytes -= patches.list.remove(0).bytes.len();
+        }
+        patches.list.push(patch);
+        self.patch_bytes += len;
+        while self.patch_bytes > PATCH_BUDGET {
+            // The connection seen least recently loses its patches; this
+            // one only its oldest, and only when it is alone.
+            let oldest = self.patches.iter().filter(|(k, _)| **k != key).min_by_key(|(_, p)| p.at).map(|(k, _)| *k);
+            match oldest {
+                Some(other) => self.drop_patches(&other),
+                None => {
+                    let Some(patches) = self.patches.get_mut(&key) else { break };
+                    if patches.list.is_empty() {
+                        break;
+                    }
+                    self.patch_bytes -= patches.list.remove(0).bytes.len();
+                }
+            }
+        }
+    }
+
+    fn drop_patches(&mut self, key: &FlowKey) {
+        if let Some(patches) = self.patches.remove(key) {
+            self.patch_bytes -= patches.list.iter().map(|p| p.bytes.len()).sum::<usize>();
+        }
     }
 
     fn forget(&mut self, key: &FlowKey) {

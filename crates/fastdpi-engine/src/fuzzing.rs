@@ -34,6 +34,8 @@ fn bytes(held: Vec<Held>) -> Originals {
 #[derive(Debug)]
 pub enum Step {
     Pass,
+    /// The segment, rewritten with bytes that went out edited before.
+    Rewrite(Vec<u8>),
     Whole(FlowPosition),
     Held,
     Duplicate,
@@ -73,7 +75,8 @@ impl Flights {
         let segment = reasm::Segment { seq: tcp.seq, payload, bytes: packet.as_bytes(), addr: Address::default() };
         Some(match self.0.step(FlowKey::from_info(info, true), segment, kind, now) {
             reasm::Step::Pass => Step::Pass,
-            reasm::Step::Whole(position) => Step::Whole(position),
+            reasm::Step::Rewrite(held) => Step::Rewrite(held.bytes),
+            reasm::Step::Whole { position, .. } => Step::Whole(position),
             reasm::Step::Held => Step::Held,
             reasm::Step::Duplicate => Step::Duplicate,
             reasm::Step::Release(held) => Step::Release(bytes(held)),
@@ -305,22 +308,38 @@ impl Pipeline {
 
     /// A diverted packet.
     pub fn process(&self, bytes: &[u8], outbound: bool, now: Instant) -> Action {
+        self.process_failing(bytes, outbound, now, usize::MAX)
+    }
+
+    /// A diverted packet, sent as the runtime sends what the engine makes
+    /// of it, while the built packet number `fail` (counted from 0) cannot
+    /// be sent: [`Action::Emit`] lists what went out.
+    pub fn process_failing(&self, bytes: &[u8], outbound: bool, now: Instant, fail: usize) -> Action {
         let mut addr = Address::default();
         addr.set_outbound(outbound);
-        match self.0.process(bytes, addr, now) {
-            crate::pipeline::Action::Reinject => Action::Reinject,
-            crate::pipeline::Action::Drop => Action::Drop,
-            crate::pipeline::Action::Hold => Action::Hold,
-            crate::pipeline::Action::Emit { out, .. } => Action::Emit(
-                out.into_iter()
-                    .map(|o| match o {
-                        crate::pipeline::Out::Current => Sent::Current,
-                        crate::pipeline::Out::Original(held) => Sent::Original(held.bytes),
-                        crate::pipeline::Out::Built(packet, _) => Sent::Built(packet),
-                    })
-                    .collect(),
-            ),
-        }
+        let (out, fallback) = match self.0.process(bytes, addr, now) {
+            crate::pipeline::Action::Reinject => return Action::Reinject,
+            crate::pipeline::Action::Drop => return Action::Drop,
+            crate::pipeline::Action::Hold => return Action::Hold,
+            crate::pipeline::Action::Emit { out, fallback } => (out, fallback),
+        };
+        let mut sent = Vec::new();
+        let mut built = 0;
+        crate::pipeline::send_emit(out, fallback, |item| {
+            match item {
+                crate::pipeline::Out::Current => sent.push(Sent::Current),
+                crate::pipeline::Out::Original(held) => sent.push(Sent::Original(held.bytes)),
+                crate::pipeline::Out::Built(packet, _) => {
+                    built += 1;
+                    if built - 1 == fail {
+                        return false;
+                    }
+                    sent.push(Sent::Built(packet));
+                }
+            }
+            true
+        });
+        Action::Emit(sent)
     }
 
     /// The flights and groups held past their deadline, released.

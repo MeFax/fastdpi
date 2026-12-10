@@ -232,6 +232,9 @@ pub fn engine_flights(data: &[u8]) {
                     );
                 }
             }
+            // Only bytes that went out edited are rewritten, and nothing is
+            // planned on here.
+            Step::Rewrite(_) => panic!("a segment rewritten while nothing went out edited"),
             Step::Whole(position) => {
                 assert!(!holds.contains_key(&flow), "a flight is whole while another is held");
                 assert!(starts_flight(payload), "a segment that starts nothing is whole");
@@ -1188,7 +1191,8 @@ pub struct PacketOp {
     /// Low nibble: what to do (see [`engine_pipeline`]). Bits 4-5: which
     /// of four connections of the kind. Bit 6: TLS or HTTP connection, the
     /// first or second QUIC datagram, another DNS server; for a raw packet,
-    /// inbound.
+    /// inbound. Bit 7: the first packet the engine builds for it cannot be
+    /// sent, so the runtime sends the fallback after the rest.
     pub kind: u8,
     pub at: u16,
     pub len: u16,
@@ -1207,6 +1211,8 @@ impl PacketOp {
     pub const EXPIRE: u8 = 11;
     pub const EXPIRE_DONE: u8 = 12;
     pub const WAIT: u8 = 13;
+    /// Flag: the first packet built for it cannot be sent.
+    pub const FAIL: u8 = 0x80;
 
     pub fn to_bytes(self) -> Vec<u8> {
         let mut out = vec![self.kind];
@@ -1237,6 +1243,10 @@ struct Connection {
     sent: Vec<bool>,
     /// Bytes that went out in a packet the server takes.
     delivered: Vec<bool>,
+    /// What the server got of each byte first: every later copy must be the
+    /// same, or its stream mixes two versions (a retransmission of bytes a
+    /// strategy edited).
+    received: Vec<Option<u8>>,
     /// Bytes a strategy may change: the Host header lines of the requests
     /// the engine may take for flights (see [`mark_host_lines`]).
     loose: Vec<bool>,
@@ -1336,11 +1346,14 @@ fn load_profiles() -> &'static [fastdpi_config::Profile] {
 /// carries other bytes than the client's at their place (but for the Host
 /// lines of HTTP requests that start where the request before ends, which
 /// strategies may tamper with: never those of a request body), or bytes
-/// the client has not sent; a planned packet with real data has valid checksums; every
-/// byte the client sent on a connection, and every QUIC datagram, goes out
-/// in such a packet unless something of the connection was dropped on
-/// purpose; a redirected DNS query or a restored answer is the same message
-/// with valid checksums.
+/// the client has not sent; and the server never gets a byte in two
+/// versions, Host lines included, whatever the client sends again and
+/// whichever built packet cannot be sent (bit 7 of an operation; the
+/// fallback follows), as long as the engine remembers the connection; a
+/// planned packet with real data has valid checksums; every byte the client
+/// sent on a connection, and every QUIC datagram, goes out in such a packet
+/// unless something of the connection was dropped on purpose; a redirected
+/// DNS query or a restored answer is the same message with valid checksums.
 pub fn engine_pipeline(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = PipelineHeader::arbitrary(&mut u).unwrap_or_default();
@@ -1372,6 +1385,7 @@ pub fn engine_pipeline(data: &[u8]) {
                 server: ip("203.0.113.9", "2001:db8::9", port),
                 sent: vec![false; stream.len()],
                 delivered: vec![false; stream.len()],
+                received: vec![None; stream.len()],
                 loose: vec![false; stream.len()],
                 stream,
                 origin: None,
@@ -1415,9 +1429,12 @@ pub fn engine_pipeline(data: &[u8]) {
                 // flight. The engine may have seen it last up to a hold
                 // timeout before its last packet (a flight held, then
                 // released).
+                // So may be what went out edited: the server's copy of the
+                // stream so far no longer binds the engine.
                 for c in connections.iter_mut() {
                     if elapsed.saturating_sub(c.last_seen) + HOLD_TIMEOUT >= DONE_IDLE {
                         c.forgotten = true;
+                        c.received.iter_mut().for_each(|r| *r = None);
                     }
                 }
                 continue;
@@ -1544,6 +1561,12 @@ pub fn engine_pipeline(data: &[u8]) {
                     && starts_request(packet.payload())
                     && (c.forgotten || c.origin.is_none_or(|origin| from < origin))
                 {
+                    // A new connection to the engine: what went out before
+                    // (unchanged, or edited on what it took for another
+                    // connection) it cannot know of. The client sends its
+                    // first segment first; only these inputs send bytes
+                    // before it.
+                    c.received.iter_mut().for_each(|r| *r = None);
                     c.origin = Some(from);
                     c.forgotten = false;
                     mark_host_lines(&c.stream, from, &mut c.loose);
@@ -1552,7 +1575,11 @@ pub fn engine_pipeline(data: &[u8]) {
             }
         }
         let stats = pipeline.stats();
-        let action = pipeline.process(packet.as_bytes(), is_outbound, now);
+        let action = if op.kind & PacketOp::FAIL != 0 {
+            pipeline.process_failing(packet.as_bytes(), is_outbound, now, 0)
+        } else {
+            pipeline.process(packet.as_bytes(), is_outbound, now)
+        };
         check_action(&action, &stats, &pipeline, is_outbound);
         match action {
             fuzzing::Action::Reinject => deliver(&[packet], &[], &mut connections, &mut quic_flows),
@@ -1695,6 +1722,10 @@ fn deliver(out: &[Packet], built: &[bool], connections: &mut [Connection], quic_
                     "{flow:?}: bytes {from}..{to} before the client sent them"
                 );
                 c.delivered[from..to].iter_mut().for_each(|d| *d = true);
+                for (at, (&byte, first)) in real.iter().zip(&mut c.received[from..to]).enumerate() {
+                    let first = *first.get_or_insert(byte);
+                    assert_eq!(first, byte, "{flow:?}: the server gets byte {} in two versions", from + at);
+                }
             }
         } else if p.info().is_udp() {
             let Some(f) = quic_flows.iter_mut().find(|f| (f.client, f.server) == flow) else { continue };

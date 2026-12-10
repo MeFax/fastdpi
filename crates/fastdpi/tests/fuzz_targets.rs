@@ -739,6 +739,30 @@ mod seeds {
                 ];
                 pipeline_input("aggressive", false, &ops, &Material { http: &upload, ..chrome })
             }),
+            // Two requests on a kept-alive connection, the Host value of the
+            // first cut by the segment edge; the host edits go out, then the
+            // client sends each segment again, the first and the whole
+            // stream too (the strategy may have moved up meanwhile). On a
+            // second connection the first packet built cannot be sent.
+            seed("aggressive_http_retransmitted_edits", {
+                let twice = [HTTP_CURL_IANA, HTTP_CURL_IANA].concat();
+                let end = HTTP_CURL_IANA.len();
+                let fail = PacketOp::FAIL;
+                let ops = [
+                    pop(http, 0, 0, 26),
+                    pop(http, 0, 26, end - 26),
+                    pop(http, 0, end, 4000),
+                    pop(again, 0, 1, 0),
+                    pop(again, 0, 2, 0),
+                    pop(again, 0, 0, 0),
+                    pop(http, 0, 0, 4000),
+                    pop(http, 1, 0, 26),
+                    pop(http | fail, 1, 26, end - 26),
+                    pop(http | fail, 1, end, 4000),
+                    pop(again | fail, 0, 7, 0),
+                ];
+                pipeline_input("aggressive", false, &ops, &Material { http: &twice, ..chrome })
+            }),
         ]
     }
 

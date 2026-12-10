@@ -1509,6 +1509,198 @@ fn after_a_chunked_body_nothing_on_the_connection_is_changed() {
     }
 }
 
+/// The payloads of `out`, as `(offset from seq, bytes)`.
+fn payloads_of(out: &[Packet], seq: u32) -> Vec<(usize, Vec<u8>)> {
+    out.iter().map(|p| (p.tcp().unwrap().seq.wrapping_sub(seq) as usize, p.payload().to_vec())).collect()
+}
+
+/// Asserts that every packet of `out` carries the bytes of `stream` (which
+/// starts at `seq`) at its place.
+fn carries(out: &[Packet], stream: &[u8], seq: u32, what: &str) {
+    assert!(!out.is_empty(), "{what}: nothing sent");
+    for (offset, data) in payloads_of(out, seq) {
+        let text = String::from_utf8_lossy(&data);
+        assert_eq!(&stream[offset..offset + data.len()], data, "{what}: {text:?} at {offset}");
+    }
+}
+
+/// The packets of `fallback`, the unchanged originals or `current`.
+fn fallback_of(action: &Action, current: &Packet) -> Vec<Packet> {
+    let Action::Emit { fallback, .. } = action else { panic!("expected Emit, got {action:?}") };
+    fallback
+        .iter()
+        .map(|o| match o {
+            Out::Current => current.clone(),
+            Out::Original(held) => Packet::from_slice(&held.bytes).unwrap(),
+            Out::Built(p, _) => p.clone(),
+        })
+        .collect()
+}
+
+const EDITED: &[u8] = b"GET / HTTP/1.1\r\nHost: blocked.test\r\nAccept: */*\r\n\r\n";
+
+/// Host edits change bytes of a flight; once they went out, every copy of
+/// those bytes the server may get carries them the same way: a
+/// retransmission of any segment of the flight (even after the strategy
+/// changed, say on an escalation), and the fallback sent when a planned
+/// packet cannot be injected.
+#[test]
+fn edited_bytes_go_out_the_same_way_every_time() {
+    let edited = b"GET / HTTP/1.1\r\nHost:blocked.test \r\nAccept: */*\r\n\r\n";
+    // The Host value straddles the two segments.
+    let cut = 26;
+    let pipeline = pipeline_with(blocked_http("hostspace split(host+1)"), None);
+    let now = Instant::now();
+    let segs = segments(EDITED, &[cut], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let action = run(&pipeline, &segs[1], now);
+    carries(&fallback_of(&action, &segs[1]), edited, 3000, "fallback");
+    carries(&sends(action, &segs[1]), edited, 3000, "first");
+
+    // The client sends either segment again (its edited copy was lost),
+    // after the strategy changed to one that edits differently.
+    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()));
+    let later = now + Duration::from_secs(1);
+    for (i, segment) in segs.iter().enumerate() {
+        let action = run(&pipeline, segment, later);
+        // A rewritten segment has no fallback: if it cannot be sent, the
+        // client sends it again.
+        if let Action::Emit { fallback, .. } = &action
+            && !fallback.is_empty()
+        {
+            carries(&fallback_of(&action, segment), edited, 3000, &format!("segment {i} again, fallback"));
+        }
+        carries(&sends(action, segment), edited, 3000, &format!("segment {i} again"));
+    }
+    // And both, in one segment.
+    let whole = &segments(EDITED, &[], 3000, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, whole, later), whole), edited, 3000, "both again");
+}
+
+/// The same for a flight that came whole: its retransmission, its
+/// fallback, and a retransmission cut differently.
+#[test]
+fn edited_bytes_of_a_whole_flight_go_out_the_same_way_every_time() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let whole = &segments(EDITED, &[], 3000, HTTP_SERVER)[0];
+    let action = run(&pipeline, whole, now);
+    carries(&fallback_of(&action, whole), edited, 3000, "fallback");
+    carries(&sends(action, whole), edited, 3000, "first");
+    pipeline.policy.set_override(Some("split(2)".parse().unwrap()));
+    for cuts in [&[][..], &[20], &[18]] {
+        let mut out = Vec::new();
+        for packet in segments(EDITED, cuts, 3000, HTTP_SERVER) {
+            out.extend(sends(run(&pipeline, &packet, now), &packet));
+        }
+        carries(&out, edited, 3000, &format!("again, cut at {cuts:?}"));
+        let mut seen = vec![false; EDITED.len()];
+        for (offset, data) in payloads_of(&out, 3000) {
+            seen[offset..offset + data.len()].iter_mut().for_each(|s| *s = true);
+        }
+        assert!(seen.iter().all(|&s| s), "again, cut at {cuts:?}: every byte");
+    }
+}
+
+/// Bytes that went out unchanged stay unchanged: a retransmission is not
+/// edited by a strategy the first copy did not get.
+#[test]
+fn bytes_that_went_out_unchanged_are_not_edited_on_a_retransmission() {
+    let pipeline = pipeline_with(blocked_http("split(host+1)"), None);
+    let now = Instant::now();
+    let segs = segments(EDITED, &[26], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    carries(&sends(run(&pipeline, &segs[1], now), &segs[1]), EDITED, 3000, "first");
+    pipeline.policy.set_override(Some("hostcase hostspace split(2)".parse().unwrap()));
+    for segment in &segs {
+        carries(&sends(run(&pipeline, segment, now), segment), EDITED, 3000, "again");
+    }
+}
+
+/// The edits of each request on a kept-alive connection are remembered:
+/// the first request's segments sent again after the second one carry the
+/// first request's edits.
+#[test]
+fn edits_of_earlier_requests_on_a_connection_are_remembered() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let stream = [EDITED, EDITED].concat();
+    let expected = [edited.as_slice(), edited].concat();
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let segs = segments(&stream, &[20, EDITED.len()], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    for (i, segment) in segs.iter().chain(&segs).enumerate().skip(1) {
+        carries(&sends(run(&pipeline, segment, now), segment), &expected, 3000, &format!("segment {i}"));
+    }
+}
+
+/// Two requests sent in one segment: only the first is a flight, the
+/// second goes out with it unchanged. Sent again in pieces, the first
+/// request is a flight once more, and the second is no new flight to edit
+/// where that one ends: its bytes went out already.
+#[test]
+fn a_request_that_went_out_with_the_one_before_is_not_edited_later() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let stream = [EDITED, EDITED].concat();
+    let expected = [edited.as_slice(), EDITED].concat();
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let both = &segments(&stream, &[], 3000, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, both, now), both), &expected, 3000, "both");
+    let again = segments(&stream, &[20, EDITED.len()], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &again[0], now), Action::Hold));
+    for segment in &again[1..] {
+        carries(&sends(run(&pipeline, segment, now), segment), &expected, 3000, "again");
+    }
+}
+
+/// What went out edited is remembered as long as the connection is: a
+/// retransmission long after, of a connection gone quiet, is no longer
+/// rewritten.
+#[test]
+fn edits_are_forgotten_with_their_connection() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let segs = segments(EDITED, &[20], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    let _ = run(&pipeline, &segs[1], now);
+    let later = now + crate::reasm::DONE_IDLE - Duration::from_secs(1);
+    pipeline.expire_done(later);
+    carries(&sends(run(&pipeline, &segs[1], later), &segs[1]), edited, 3000, "still remembered");
+    let gone = later + crate::reasm::DONE_IDLE;
+    pipeline.expire_done(gone);
+    assert!(matches!(run(&pipeline, &segs[1], gone), Action::Reinject));
+}
+
+/// The runtime sends an action's fallback after its packets only when a
+/// built one of them could not be sent.
+#[test]
+fn the_fallback_follows_a_built_packet_that_could_not_be_sent() {
+    let packet = |id: u16| TcpPacketBuilder::new(addr(CLIENT), addr(SERVER)).ip_id(id).payload(b"x").build();
+    let action = || {
+        let out = vec![Out::Current, Out::Built(packet(1), outbound()), Out::Built(packet(2), outbound())];
+        let held = Held { bytes: packet(3).as_bytes().to_vec(), addr: outbound() };
+        (out, vec![Out::Original(held)])
+    };
+    let ids = |out: &Out| match out {
+        Out::Current => 0,
+        Out::Original(held) => Packet::from_slice(&held.bytes).unwrap().info().ip_id,
+        Out::Built(p, _) => p.info().ip_id,
+    };
+    for (fail, expected) in [(None, vec![0, 1, 2]), (Some(1), vec![0, 1, 2, 3]), (Some(2), vec![0, 1, 2, 3])] {
+        let (out, fallback) = action();
+        let mut tried = Vec::new();
+        crate::pipeline::send_emit(out, fallback, |item| {
+            let id = ids(&item);
+            tried.push(id);
+            Some(id) != fail
+        });
+        assert_eq!(tried, expected, "packet {fail:?} fails");
+    }
+}
+
 // ----------------------------------------------------------------------
 // QUIC Initials split across datagrams.
 // ----------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 use crate::dns::{DnsRedirector, Scope, route_exists};
 use crate::guard::{GuardAction, GuardRunner, SystemProcesses};
-use crate::pipeline::{Action, Counters, Held, Out, Pipeline};
+use crate::pipeline::{Action, Counters, Held, Out, Pipeline, send_emit};
 use crate::plugins::Plugins;
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind, Stats};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -685,36 +685,34 @@ impl Inner {
             Action::Hold => self.notify_holds(),
             Action::Emit { out, fallback } => {
                 let mut built = 0u64;
-                let mut failed = false;
-                for item in out {
-                    match item {
-                        Out::Current => self.send(handle, bytes, &addr),
-                        Out::Original(held) => self.send(handle, &held.bytes, &held.addr),
-                        Out::Built(packet, mut out_addr) => {
-                            // Checksums were computed (or broken on purpose)
-                            // in software; offload must not touch them.
-                            out_addr.set_checksums_valid();
-                            match handle.send(packet.as_bytes(), &out_addr) {
-                                Ok(_) => built += 1,
-                                Err(e) => {
-                                    failed = true;
-                                    self.io_error("send", &e);
-                                }
+                // Never black-hole a connection because injection failed:
+                // the fallback carries every byte, as the packets that may
+                // have gone out already carry it; repeats are harmless.
+                send_emit(out, fallback, |item| match item {
+                    Out::Current => {
+                        self.send(handle, bytes, &addr);
+                        true
+                    }
+                    Out::Original(held) => {
+                        self.send(handle, &held.bytes, &held.addr);
+                        true
+                    }
+                    Out::Built(packet, mut out_addr) => {
+                        // Checksums were computed (or broken on purpose) in
+                        // software; offload must not touch them.
+                        out_addr.set_checksums_valid();
+                        match handle.send(packet.as_bytes(), &out_addr) {
+                            Ok(_) => {
+                                built += 1;
+                                true
+                            }
+                            Err(e) => {
+                                self.io_error("send", &e);
+                                false
                             }
                         }
                     }
-                }
-                if failed {
-                    // Never black-hole a connection because injection failed:
-                    // the originals carry every byte; repeats are harmless.
-                    for item in fallback {
-                        match item {
-                            Out::Current => self.send(handle, bytes, &addr),
-                            Out::Original(held) => self.send(handle, &held.bytes, &held.addr),
-                            Out::Built(..) => {}
-                        }
-                    }
-                }
+                });
                 counters.injected.fetch_add(built, Ordering::Relaxed);
             }
         }

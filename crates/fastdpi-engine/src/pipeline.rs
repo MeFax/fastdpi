@@ -12,7 +12,7 @@ use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
 use crate::initials::{Datagram, InitialStep, Initials, Outcome};
 use crate::plugins::Plugins;
-use crate::reasm::{Flight, Flights, Kind, Segment, Step};
+use crate::reasm::{Flight, Flights, Kind, Patch, Segment, Step};
 use crate::seqs::ServerSeqs;
 use crate::{EngineEvent, EventKind, Stats};
 use arc_swap::ArcSwapOption;
@@ -41,7 +41,9 @@ pub(crate) struct Held {
 pub(crate) enum Out {
     /// The packet being processed, unchanged.
     Current,
-    /// A held original, unchanged.
+    /// A held original, unchanged, but for bytes that went out edited
+    /// before: those are written into it (`reasm::rewrite`, checksums
+    /// computed and its address saying so).
     Original(Held),
     /// A packet the engine built: its checksums are final (and broken on
     /// purpose for `badsum` fakes), so offload must leave them alone.
@@ -58,8 +60,11 @@ pub(crate) enum Action {
     /// held bytes that go out with the held copy.
     Hold,
     /// Send `out` in order. If a built packet cannot be sent, `fallback`
-    /// (the unchanged originals) is sent after it, so the data still gets
-    /// through; repeated bytes are harmless to TCP and QUIC.
+    /// is sent after it, so the data still gets through; repeated bytes are
+    /// harmless to TCP and QUIC. The fallback carries every byte as the
+    /// packets of `out` do (the originals, with a strategy's edits written
+    /// into them), so whatever of `out` went out first, the server gets no
+    /// byte in two versions.
     Emit {
         out: Vec<Out>,
         fallback: Vec<Out>,
@@ -75,6 +80,22 @@ impl Action {
     /// Held originals, unchanged and in order.
     fn originals(held: Vec<Held>) -> Action {
         Action::Emit { out: held.into_iter().map(Out::Original).collect(), fallback: Vec::new() }
+    }
+}
+
+/// Sends what an [`Action::Emit`] says with `send`, which tells whether a
+/// packet went out: `out` in order, then `fallback` if a built packet of
+/// `out` did not.
+pub(crate) fn send_emit(out: Vec<Out>, fallback: Vec<Out>, mut send: impl FnMut(Out) -> bool) {
+    let mut failed = false;
+    for item in out {
+        let built = matches!(item, Out::Built(..));
+        failed |= !send(item) && built;
+    }
+    if failed {
+        fallback.into_iter().for_each(|item| {
+            send(item);
+        });
     }
 }
 
@@ -137,11 +158,12 @@ impl Counters {
 }
 
 /// What a first flight that was held (or came whole) gets: sent
-/// unchanged, dropped, or replaced by these packets.
+/// unchanged, dropped, or replaced by these packets, which carry bytes
+/// edited as the patch says (if the strategy edits any).
 enum Planned {
     Pass,
     Drop,
-    Emit(Vec<Packet>),
+    Emit(Vec<Packet>, Option<Patch>),
 }
 
 /// Outcome of deciding and planning on one first flight.
@@ -309,28 +331,65 @@ impl Pipeline {
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };
         match self.flights.step(key, segment, kind, now) {
             Step::Pass => Action::Reinject,
+            // If it cannot be sent, the client sends it again.
+            Step::Rewrite(held) => Action::originals(vec![held]),
             Step::Held | Step::Duplicate => Action::Hold,
             Step::Release(held) => Action::originals(held),
-            Step::Complete(flight) => self.flight(flight, now),
-            Step::Whole(position) => match kind {
-                Some(kind) => self.whole(bytes, kind, position, addr, now),
-                None => Action::Reinject,
+            Step::Complete(flight) => self.flight(key, flight, now),
+            Step::Whole { position, again } => match kind {
+                Some(kind) => self.whole(key, bytes, again, kind, position, addr, now),
+                None => again.map_or(Action::Reinject, |held| Action::originals(vec![held])),
             },
         }
     }
 
-    /// A TCP first flight that came whole in one segment, `bytes`. The plan
-    /// is cut so that nothing in it outgrows the path, as
+    /// A TCP first flight that came whole in one segment, `bytes`, or as
+    /// `again` when its bytes went out before (planned on so, without
+    /// edits). The plan is cut so that nothing in it outgrows the path, as
     /// [`crate::reasm::fit_single`] does.
-    fn whole(&self, bytes: &[u8], kind: Kind, position: FlowPosition, addr: Address, now: Instant) -> Action {
-        let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
+    #[allow(clippy::too_many_arguments)]
+    fn whole(
+        &self,
+        key: FlowKey,
+        bytes: &[u8],
+        again: Option<Held>,
+        kind: Kind,
+        position: FlowPosition,
+        addr: Address,
+        now: Instant,
+    ) -> Action {
+        let keep = again.is_some();
+        // What goes out when the plan does not replace it.
+        let unchanged = |again: Option<Held>| match again {
+            Some(held) if held.bytes != bytes => Action::originals(vec![held]),
+            _ => Action::Reinject,
+        };
+        let Ok(packet) = Packet::from_slice(again.as_ref().map_or(bytes, |held| &held.bytes)) else {
+            return unchanged(again);
+        };
         let lead = crate::reasm::lead(kind, packet.payload());
         let bounds = [packet.payload().len()];
         let max_len = packet.len().max(crate::reasm::MIN_PATH_MTU);
-        match self.plan_tcp(&packet, lead, &bounds, max_len, position, now) {
-            Planned::Pass => Action::Reinject,
+        match self.plan_tcp(&packet, lead, &bounds, max_len, position, keep, now) {
+            Planned::Pass => unchanged(again),
             Planned::Drop => Action::Drop,
-            Planned::Emit(packets) => Action::replace(packets, addr),
+            Planned::Emit(packets, patch) => {
+                let fallback = match (again, patch) {
+                    (Some(held), _) if held.bytes != bytes => Out::Original(held),
+                    (Some(_), _) => Out::Current,
+                    (None, Some(patch)) => {
+                        let mut held = Held { bytes: bytes.to_vec(), addr };
+                        crate::reasm::rewrite(&mut held, std::slice::from_ref(&patch));
+                        self.flights.sent(key, patch, now);
+                        Out::Original(held)
+                    }
+                    (None, None) => Out::Current,
+                };
+                Action::Emit {
+                    out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
+                    fallback: vec![fallback],
+                }
+            }
         }
     }
 
@@ -342,17 +401,26 @@ impl Pipeline {
     /// guard would re-inject only the packet being processed, the last of
     /// them. It is caught here instead, counted like the runtime counts its
     /// own, and the originals go out unchanged and in order.
-    fn flight(&self, flight: Flight, now: Instant) -> Action {
+    fn flight(&self, key: FlowKey, flight: Flight, now: Instant) -> Action {
         let Some(addr) = flight.originals.first().map(|h| h.addr) else { return Action::Reinject };
         let planned = std::panic::catch_unwind(AssertUnwindSafe(|| self.plan_flight(&flight, now)))
             .unwrap_or_else(|_| self.caught_panic("a reassembled TCP first flight"));
         match planned {
             Planned::Pass => Action::originals(flight.originals),
             Planned::Drop => Action::Drop,
-            Planned::Emit(packets) => Action::Emit {
-                out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
-                fallback: flight.originals.into_iter().map(Out::Original).collect(),
-            },
+            Planned::Emit(packets, patch) => {
+                let mut fallback = flight.originals;
+                if let Some(patch) = patch {
+                    for original in &mut fallback {
+                        crate::reasm::rewrite(original, std::slice::from_ref(&patch));
+                    }
+                    self.flights.sent(key, patch, now);
+                }
+                Action::Emit {
+                    out: packets.into_iter().map(|p| Out::Built(p, addr)).collect(),
+                    fallback: fallback.into_iter().map(Out::Original).collect(),
+                }
+            }
         }
     }
 
@@ -375,7 +443,7 @@ impl Pipeline {
             bump(&self.counters.reassembled);
         }
         let lead = crate::reasm::lead(flight.kind, &flight.stream);
-        self.plan_tcp(&combined, lead, &flight.bounds, flight.max_len, flight.position, now)
+        self.plan_tcp(&combined, lead, &flight.bounds, flight.max_len, flight.position, flight.keep, now)
     }
 
     /// Decides on a TCP first flight that `packet` carries whole, and plans
@@ -390,6 +458,10 @@ impl Pipeline {
     /// position of the strategy (split points, `sni` and `sld` markers,
     /// `ipfrag`, the `tlsrec` of fakes) counts from its first byte and fakes
     /// stand in for it, as for a hello at the start of a segment.
+    ///
+    /// With `keep` (its bytes went out before) the strategy's edits are
+    /// left out; otherwise what they change comes with the plan.
+    #[allow(clippy::too_many_arguments)]
     fn plan_tcp(
         &self,
         packet: &Packet,
@@ -397,6 +469,7 @@ impl Pipeline {
         bounds: &[usize],
         max_len: usize,
         position: FlowPosition,
+        keep: bool,
         now: Instant,
     ) -> Planned {
         let (records, hello, bounds, position) = match crate::reasm::split_lead(packet, lead) {
@@ -409,13 +482,18 @@ impl Pipeline {
             None => return Planned::Pass,
         };
         let l7 = fastdpi_proto::inspect(PROTO_TCP, hello.info().dst_port, hello.payload());
-        match self.judge(&hello, &l7, hello.tcp().map(|t| t.seq), Some(position), now) {
+        let seq = hello.tcp().map(|t| t.seq);
+        match self.judge(&hello, &l7, seq, Some(position), keep, now) {
             Judgement::Pass => Planned::Pass,
             Judgement::Drop => Planned::Drop,
             Judgement::Desync(packets, desynced) => {
                 let packets = crate::reasm::fit(packets, &hello, &bounds, max_len);
                 self.report_desync(&l7, &desynced, &packets, &hello);
-                Planned::Emit(records.into_iter().chain(packets).collect())
+                let patch = desynced
+                    .real
+                    .as_deref()
+                    .and_then(|real| Patch::between(seq.unwrap_or(0), hello.payload(), real.payload()));
+                Planned::Emit(records.into_iter().chain(packets).collect(), patch)
             }
         }
     }
@@ -431,7 +509,7 @@ impl Pipeline {
 
     /// A datagram decided on alone.
     fn single(&self, packet: &Packet, l7: &L7, addr: Address, now: Instant) -> Action {
-        match self.judge(packet, l7, None, None, now) {
+        match self.judge(packet, l7, None, None, false, now) {
             Judgement::Pass => Action::Reinject,
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
@@ -468,7 +546,7 @@ impl Pipeline {
         let datagram = Datagram { bytes, payload: range, addr };
         let decide_alone = |l7: L7| {
             let Ok(packet) = Packet::from_slice(bytes) else { return Action::Reinject };
-            let (outcome, action) = match self.judge(&packet, &l7, None, None, now) {
+            let (outcome, action) = match self.judge(&packet, &l7, None, None, false, now) {
                 Judgement::Pass => (Outcome::Pass, Action::Reinject),
                 Judgement::Drop => (Outcome::Drop, Action::Drop),
                 Judgement::Desync(packets, desynced) => {
@@ -504,7 +582,7 @@ impl Pipeline {
         match planned {
             Planned::Pass => Action::originals(datagrams),
             Planned::Drop => Action::Drop,
-            Planned::Emit(packets) => {
+            Planned::Emit(packets, _) => {
                 let mut out: Vec<Out> = packets.into_iter().map(|p| Out::Built(p, addr)).collect();
                 out.extend(datagrams.iter().skip(1).cloned().map(Out::Original));
                 Action::Emit { out, fallback: datagrams.into_iter().map(Out::Original).collect() }
@@ -521,7 +599,7 @@ impl Pipeline {
         let dcid = info.dcid.clone();
         let l7 = L7::Quic(info);
         let host = l7.host().map(str::to_string);
-        match self.judge(&lead, &l7, None, None, now) {
+        match self.judge(&lead, &l7, None, None, false, now) {
             Judgement::Pass => {
                 self.initials.record(flow, &dcid, Outcome::Pass, host, now);
                 Planned::Pass
@@ -533,20 +611,24 @@ impl Pipeline {
             Judgement::Desync(packets, desynced) => {
                 self.initials.record(flow, &dcid, Outcome::Desync, host, now);
                 self.report_desync(&l7, &desynced, &packets, &lead);
-                Planned::Emit(packets)
+                Planned::Emit(packets, None)
             }
         }
     }
 
     /// Policy decision (with plugin override) and desync plan for one first
     /// flight carried by `packet`, which starts at `position` in its TCP
-    /// connection (for `cutoff`).
+    /// connection (for `cutoff`). With `keep` its bytes went out before, as
+    /// they are: the strategy's edits (`hostcase`, `hostmixcase`,
+    /// `hostspace`) are left out, so that the server never gets a byte in
+    /// two versions.
     fn judge(
         &self,
         packet: &Packet,
         l7: &L7,
         tcp_seq: Option<u32>,
         position: Option<FlowPosition>,
+        keep: bool,
         now: Instant,
     ) -> Judgement {
         #[cfg(test)]
@@ -589,6 +671,7 @@ impl Pipeline {
                 Judgement::Drop
             }
             Decision::Desync { strategy, level, host } => {
+                let strategy = if keep { without_edits(strategy) } else { strategy };
                 let (hops, nearby_hops) = self.policy.hop_estimate(info.dst);
                 let ctx = DesyncContext {
                     hops,
@@ -951,6 +1034,22 @@ impl Pipeline {
             detail: detail.to_string(),
         });
     }
+}
+
+/// `strategy` without the actions that edit the real bytes (the HTTP host
+/// edits), for a flight whose bytes went out before.
+fn without_edits(strategy: Arc<Strategy>) -> Arc<Strategy> {
+    use fastdpi_desync::Action as Edit;
+    if !strategy.actions.iter().any(|a| matches!(a, Edit::HostCase | Edit::HostMixCase | Edit::HostRemoveSpace)) {
+        return strategy;
+    }
+    let actions = strategy
+        .actions
+        .iter()
+        .filter(|a| !matches!(a, Edit::HostCase | Edit::HostMixCase | Edit::HostRemoveSpace))
+        .cloned()
+        .collect();
+    Arc::new(Strategy { actions })
 }
 
 /// Whether `p` carries real stream data of `original` (as opposed to a
