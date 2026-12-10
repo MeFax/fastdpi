@@ -57,6 +57,17 @@ impl DataRoot {
         imp::read(self, path)
     }
 
+    /// [`read`](Self::read), only of a file that SYSTEM, Administrators,
+    /// TrustedInstaller or `also_trusted` (a SID) own (Windows):
+    /// `PermissionDenied` otherwise, read from the very handle whose owner
+    /// was checked. Another account may have created the file in a
+    /// directory it could write before the lockdown, and its owner is what
+    /// shows who did: nobody can give a file to an administrator without
+    /// administrator rights. Off Windows a plain [`read`](Self::read).
+    pub fn read_owned(&self, path: &Path, also_trusted: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+        imp::read_owned(self, path, also_trusted)
+    }
+
     /// Checks the file `path` inside the root like [`read`](Self::read)
     /// does, without reading it. `Ok(false)` when it does not exist.
     pub fn check_file(&self, path: &Path) -> io::Result<bool> {

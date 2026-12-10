@@ -378,16 +378,48 @@ pub fn record_start_failure(root: &Path, message: &str, controller: Option<&str>
     }
 }
 
-/// The start failure recorded at or after `since_ms`, if any (and if this
-/// account may read it, see [`record_start_failure`]). Read without
-/// following links ([`fastdpi_sys::datadir::DataRoot::read`]): `on` may run
-/// elevated.
-pub fn read_start_failure(root: &Path, since_ms: u64) -> Option<String> {
+/// The start failure recorded at or after `since_ms` by the engine `pid`
+/// (when `on` knows which process it started), if any, and if this account
+/// may read it (see [`record_start_failure`]); its control characters
+/// escaped ([`printable`]), so the message cannot drive the terminal.
+///
+/// Read without following links, from a handle whose owner is checked
+/// ([`fastdpi_sys::datadir::DataRoot::read_owned`]): only a record that
+/// SYSTEM, Administrators or this account owns is believed. Any user may
+/// have created the data directory before it was locked down and put a
+/// record there, and no standard user can give a file to an administrator
+/// or to another account. (Windows gives the daemon's files to
+/// Administrators, or, with UAC turned off, to its own account, which then
+/// is the account of the `on` that started it; this account's own
+/// programs could print anything to its console anyway.)
+pub fn read_start_failure(root: &Path, since_ms: u64, pid: Option<u32>) -> Option<String> {
     let data = fastdpi_sys::datadir::DataRoot::open(root, &[], false).ok()?;
-    let bytes = data.read(&root.join(START_ERROR_FILE)).ok()??;
+    let me = fastdpi_sys::admin::current_user_sid().ok();
+    let bytes = data.read_owned(&root.join(START_ERROR_FILE), me.as_deref()).ok()??;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let ts = value.get("ts_ms")?.as_u64()?;
-    (ts >= since_ms).then(|| value.get("error")?.as_str().map(str::to_string)).flatten()
+    if let Some(pid) = pid
+        && value.get("pid")?.as_u64()? != u64::from(pid)
+    {
+        return None;
+    }
+    (ts >= since_ms).then(|| value.get("error")?.as_str().map(printable)).flatten()
+}
+
+/// `text` with its control characters (escape sequences, line breaks)
+/// written out as Rust escapes (`\u{1b}`, `\n`): a message from a file is
+/// shown as text, and cannot move the cursor, recolor or rewrite the
+/// terminal.
+pub fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// Deletes the record of an earlier failed start, if there is one, never
@@ -420,12 +452,21 @@ mod tests {
         let before = now_ms();
         let me = fastdpi_sys::admin::current_user_sid().ok();
         record_start_failure(&dir, "no data directory yet", me.as_deref());
-        assert_eq!(read_start_failure(&dir, before), None, "nothing is created");
+        assert_eq!(read_start_failure(&dir, before, None), None, "nothing is created");
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(read_start_failure(&dir, before), None);
+        assert_eq!(read_start_failure(&dir, before, None), None);
         record_start_failure(&dir, "driver missing", me.as_deref());
-        assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
-        assert_eq!(read_start_failure(&dir, now_ms() + 60_000), None, "older than the spawn");
+        assert_eq!(read_start_failure(&dir, before, None).as_deref(), Some("driver missing"));
+        assert_eq!(read_start_failure(&dir, now_ms() + 60_000, None), None, "older than the spawn");
+        // Only the engine `on` started, when it knows which.
+        let pid = std::process::id();
+        assert_eq!(read_start_failure(&dir, before, Some(pid)).as_deref(), Some("driver missing"));
+        assert_eq!(read_start_failure(&dir, before, Some(pid.wrapping_add(1))), None, "another process");
+        // Shown as text, never as terminal controls.
+        record_start_failure(&dir, "bad\u{1b}[2J\u{1b}]0;title\u{7}\r\nnext", me.as_deref());
+        let shown = read_start_failure(&dir, before, Some(pid)).unwrap();
+        assert_eq!(shown, r"bad\u{1b}[2J\u{1b}]0;title\u{7}\r\nnext");
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
         clear_start_failure(&dir);
         assert!(!dir.join(START_ERROR_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -447,15 +488,15 @@ mod tests {
         let before = now_ms();
         record_start_failure(&dir, r"cannot load C:\Users\someone\secret.toml", None);
         assert!(dir.join(START_ERROR_FILE).exists());
-        assert_eq!(read_start_failure(&dir, before), None, "administrators only");
+        assert_eq!(read_start_failure(&dir, before, None), None, "administrators only");
         let err = std::fs::read(dir.join(START_ERROR_FILE)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
         let me = fastdpi_sys::admin::current_user_sid().unwrap();
         record_start_failure(&dir, "driver missing", Some(&me));
-        assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
+        assert_eq!(read_start_failure(&dir, before, None).as_deref(), Some("driver missing"));
         // Anything but a SID: administrators only, never entries of its own.
         record_start_failure(&dir, "not a sid", Some("S-1-1-0)(A;;FA;;;WD"));
-        assert_eq!(read_start_failure(&dir, before), None);
+        assert_eq!(read_start_failure(&dir, before, None), None);
         // Deleted (by the elevated lockdown; here with access to it again).
         record_start_failure(&dir, "driver missing", Some(&me));
         clear_start_failure(&dir);

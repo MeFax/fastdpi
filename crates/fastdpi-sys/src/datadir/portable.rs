@@ -93,6 +93,10 @@ pub(super) fn read(data: &DataRoot, path: &Path) -> io::Result<Option<Vec<u8>>> 
     }
 }
 
+pub(super) fn read_owned(data: &DataRoot, path: &Path, _: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+    read(data, path)
+}
+
 pub(super) fn check(data: &DataRoot, path: &Path, want: Want) -> io::Result<bool> {
     data.relative(path).ok_or_else(|| outside(&data.root, path))?;
     match std::fs::metadata(path) {

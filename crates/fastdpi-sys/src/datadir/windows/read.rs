@@ -46,6 +46,24 @@ pub(in crate::datadir) fn read(data: &DataRoot, path: &Path) -> io::Result<Optio
     Ok(Some(contents))
 }
 
+pub(in crate::datadir) fn read_owned(
+    data: &DataRoot,
+    path: &Path,
+    also_trusted: Option<&str>,
+) -> io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_checked(data, path, Want::File)? else { return Ok(None) };
+    let security = Security::of_handle(file.as_raw_handle())?;
+    if let Some((sid, account)) = crate::fsacl::untrusted_owner(security.owner, also_trusted)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} belongs to {}, not to an administrator", path.display(), account.unwrap_or(sid)),
+        ));
+    }
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).map_err(|e| with_path(path, "cannot read", e))?;
+    Ok(Some(contents))
+}
+
 pub(in crate::datadir) fn check(data: &DataRoot, path: &Path, want: Want) -> io::Result<bool> {
     Ok(open_checked(data, path, want)?.is_some())
 }
@@ -153,7 +171,9 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datadir::windows::testutil::{TempDir, junction, lock_exclusively, swap_for_junction, when_opened};
+    use crate::datadir::windows::testutil::{
+        TempDir, give_to, junction, lock_exclusively, swap_for_junction, when_opened,
+    };
     use std::fs::{self, OpenOptions};
 
     #[test]
@@ -215,6 +235,31 @@ mod tests {
         let err = data.read(&file).unwrap_err();
         assert!(err.to_string().contains("junction"), "{err}");
         assert!(profiles.with_extension("aside").join("deep").join("x.toml").exists());
+    }
+
+    /// A file is read only when an administrator (or the account named)
+    /// owns it: anybody may have put one in a directory they made.
+    #[test]
+    fn owned_reads_take_only_what_administrators_own() {
+        let home = TempDir::new("owned");
+        let root = home.0.join("fastdpi");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("record.json");
+        fs::write(&file, b"{}").unwrap();
+        let me = crate::admin::current_user_sid().unwrap();
+        // Whoever runs the tests, the file is theirs now (elevated, files
+        // are the Administrators' by default).
+        give_to(&file, &me);
+        let data = DataRoot::open(&root, &[], false).unwrap();
+        let err = data.read_owned(&file, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("not to an administrator"), "{err}");
+        assert_eq!(data.read_owned(&file, Some(&me)).unwrap().as_deref(), Some(&b"{}"[..]));
+        assert_eq!(data.read_owned(&root.join("missing.json"), None).unwrap(), None);
+        if crate::admin::is_elevated() {
+            give_to(&file, "BA");
+            assert_eq!(data.read_owned(&file, None).unwrap().as_deref(), Some(&b"{}"[..]));
+        }
     }
 
     #[test]

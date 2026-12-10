@@ -91,7 +91,7 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
                 warn_silent_upstream(ctx, &status);
             });
         }
-        if let Some(error) = host::read_start_failure(&ctx.paths.root, since) {
+        if let Some(error) = host::read_start_failure(&ctx.paths.root, since, pid) {
             return Err(Failure::new(format!("the engine failed to start: {error}")).hint(log_hint).into());
         }
         if let Some(pid) = pid

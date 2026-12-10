@@ -193,6 +193,19 @@ account, and nobody else can open it. It never exists with the folder's
 own permissions: the lockdown at the next elevated start deletes it first.
 The log in `logs` (administrators only) has the same message.
 
+Any user may have created the data directory before it was locked down
+and put a `daemon-error.json` of their own in it, so `on` believes a
+record only when it is read through a checked handle (no link on the
+way) whose owner is SYSTEM, Administrators, TrustedInstaller or the
+account running `on` (Windows gives the files of an elevated program to
+Administrators, or, with UAC turned off, to its own account); no other
+standard user can give a file to any of them, and programs of the
+account running `on` could print anything to its console anyway. It
+must also be newer than the start and, when `on` started the engine
+itself and knows its process ID (an elevated `on`), name that process. Control characters in the message are shown escaped
+(`\u{1b}`, `\n`), so it cannot move the cursor, recolor or rewrite the
+terminal.
+
 ### Another data directory
 
 `--home DIR` replaces the data directory with a folder you choose, and so
