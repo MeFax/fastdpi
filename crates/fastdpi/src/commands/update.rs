@@ -107,10 +107,11 @@ enum Running {
     /// The fastdpi service.
     Service,
     /// The background engine `fastdpi on` started, with this profile, on
-    /// or off.
+    /// or off, answering DNS over HTTPS or not (`on --doh`).
     Background {
         profile: String,
         enabled: bool,
+        doh: bool,
     },
     /// A foreground `fastdpi run`, which is left alone.
     Foreground,
@@ -144,14 +145,23 @@ impl Running {
         if !status.background {
             return Running::Foreground;
         }
-        Running::Background { profile: status.profile, enabled: status.state != EngineState::Disabled }
+        Running::Background {
+            enabled: status.state != EngineState::Disabled,
+            doh: status.stats.doh.is_some(),
+            profile: status.profile,
+        }
     }
 
     /// The arguments that start the background engine again as it was.
-    fn start_args(profile: &str, enabled: bool) -> Vec<OsString> {
+    /// `--doh` keeps an engine started with `on --doh` in doh mode; for a
+    /// profile in doh mode itself it changes nothing.
+    fn start_args(profile: &str, enabled: bool, doh: bool) -> Vec<OsString> {
         let mut args: Vec<OsString> = ["on", "-p", profile].iter().map(OsString::from).collect();
         if !enabled {
             args.push("--disabled".into());
+        }
+        if doh {
+            args.push("--doh".into());
         }
         args
     }
@@ -165,9 +175,9 @@ impl Running {
                 ui::success("restarted the fastdpi service");
                 Ok(0)
             }
-            Running::Background { profile, enabled } => {
+            Running::Background { profile, enabled, doh } => {
                 super::control::stop(ctx)?;
-                let mut args = Running::start_args(&profile, enabled);
+                let mut args = Running::start_args(&profile, enabled, doh);
                 args.extend(ctx.passthrough_args());
                 update::run_new(exe, &args)
             }
@@ -205,16 +215,23 @@ mod tests {
     fn only_the_background_engine_is_restarted_as_it_was() {
         assert_eq!(Running::of(status(false, EngineState::Running)), Running::Foreground);
         let on = Running::of(status(true, EngineState::Running));
-        assert_eq!(on, Running::Background { profile: "turkey".into(), enabled: true });
+        assert_eq!(on, Running::Background { profile: "turkey".into(), enabled: true, doh: false });
         let off = Running::of(status(true, EngineState::Disabled));
-        assert_eq!(off, Running::Background { profile: "turkey".into(), enabled: false });
+        assert_eq!(off, Running::Background { profile: "turkey".into(), enabled: false, doh: false });
         // Off stays off from the start: never on, then off.
-        assert_eq!(Running::start_args("turkey", true), ["on", "-p", "turkey"]);
-        assert_eq!(Running::start_args("turkey", false), ["on", "-p", "turkey", "--disabled"]);
+        assert_eq!(Running::start_args("turkey", true, false), ["on", "-p", "turkey"]);
+        assert_eq!(Running::start_args("turkey", false, false), ["on", "-p", "turkey", "--disabled"]);
+        // An engine answering over DoH (`on --doh`) keeps doing so.
+        let mut doh = status(true, EngineState::Running);
+        doh.stats.doh = Some(Default::default());
+        assert_eq!(Running::of(doh), Running::Background { profile: "turkey".into(), enabled: true, doh: true });
         let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from(
-            std::iter::once(OsString::from("fastdpi")).chain(Running::start_args("turkey", false)),
+            std::iter::once(OsString::from("fastdpi")).chain(Running::start_args("turkey", false, true)),
         )
         .unwrap();
-        assert!(matches!(parsed.command, Some(crate::cli::Command::On(crate::cli::OnArgs { disabled: true, .. }))));
+        assert!(matches!(
+            parsed.command,
+            Some(crate::cli::Command::On(crate::cli::OnArgs { disabled: true, doh: true, .. }))
+        ));
     }
 }
