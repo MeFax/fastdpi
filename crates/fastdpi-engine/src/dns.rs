@@ -609,10 +609,7 @@ impl DnsRedirector {
         if pending.len() < MAX_PENDING {
             return;
         }
-        let mut sent: Vec<Instant> = pending.values().map(|s| s.at).collect();
-        let cut = (sent.len() / 8).max(1);
-        let (_, &mut threshold, _) = sent.select_nth_unstable(cut - 1);
-        pending.retain(|_, s| s.at > threshold);
+        crate::table::drop_oldest_eighth(pending, |sent| sent.at);
     }
 
     /// Queries waiting for a reply (diagnostics).
@@ -1178,13 +1175,31 @@ mod tests {
         }
         assert_eq!(dns.pending(), MAX_PENDING);
         dns.redirect_query(&query("10.9.9.9:1", "192.168.1.1:53", 1), at(MAX_PENDING)).unwrap();
-        let left = dns.pending();
-        assert!(left > MAX_PENDING - MAX_PENDING / 8 - 2 && left < MAX_PENDING, "{left}");
+        assert_eq!(dns.pending(), MAX_PENDING - MAX_PENDING / 8 + 1);
         let restored =
             |i: usize| dns.restore_reply(&reply("77.88.8.8:1253", &client(i), i as u16), at(MAX_PENDING)).is_some();
         assert!(!restored(0), "the oldest went");
         assert!(restored(MAX_PENDING - 1), "the newest stayed");
         assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.9.9.9:1", 1), at(MAX_PENDING)).is_some());
+    }
+
+    /// Queries sent within one tick tie on their time: a full table still
+    /// loses exactly an eighth of them, not every one sent at the cut-off.
+    #[test]
+    fn a_full_table_of_queries_sent_at_once_loses_an_eighth() {
+        let dns = redirector();
+        let now = Instant::now();
+        let client = |i: usize| format!("10.0.{}.{}:{}", i / 65536 % 256, i / 256 % 256, 1024 + i % 256);
+        for i in 0..MAX_PENDING {
+            dns.redirect_query(&query(&client(i), "192.168.1.1:53", i as u16), now).unwrap();
+        }
+        dns.redirect_query(&query("10.9.9.9:1", "192.168.1.1:53", 1), now).unwrap();
+        assert_eq!(dns.pending(), MAX_PENDING - MAX_PENDING / 8 + 1);
+        let restored = (0..MAX_PENDING)
+            .filter(|&i| dns.restore_reply(&reply("77.88.8.8:1253", &client(i), i as u16), now).is_some())
+            .count();
+        assert_eq!(restored, MAX_PENDING - MAX_PENDING / 8, "the others keep their way back");
+        assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.9.9.9:1", 1), now).is_some());
     }
 
     /// A packet from the upstream that does not answer the query (another

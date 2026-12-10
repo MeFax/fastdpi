@@ -267,9 +267,14 @@ impl FlowTable {
             return;
         }
         // Evict the oldest eighth in one go so the next inserts are cheap.
-        let mut seen: Vec<Instant> = self.flows.values().map(|f| f.last_seen).collect();
+        // Exactly an eighth: flows seen within one tick tie on the time, so
+        // ties are broken by the key (keeping only the flows newer than the
+        // cut-off would drop every flow that ties it).
+        let mut seen: Vec<(Instant, FlowKey)> = self.flows.iter().map(|(key, f)| (f.last_seen, *key)).collect();
         let cut = (seen.len() / 8).max(1);
-        let (_, &mut threshold, _) = seen.select_nth_unstable(cut - 1);
-        self.flows.retain(|_, f| f.last_seen > threshold);
+        seen.select_nth_unstable(cut - 1);
+        for (_, key) in &seen[..cut] {
+            self.flows.remove(key);
+        }
     }
 }

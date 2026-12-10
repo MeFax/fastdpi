@@ -118,6 +118,7 @@ mod plugins;
 mod reasm;
 mod runtime;
 mod seqs;
+mod table;
 
 /// Engine errors.
 #[derive(Debug, thiserror::Error)]

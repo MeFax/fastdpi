@@ -1777,6 +1777,20 @@ fn flow_table_is_bounded_and_expires() {
     assert_eq!(policy.stats().tracked_flows, 0);
 }
 
+/// Flows seen within one tick tie on their time: a full table still drops
+/// exactly an eighth of them, not every flow seen at the cut-off.
+#[test]
+fn a_full_flow_table_of_flows_seen_at_once_drops_an_eighth() {
+    let compiled = CompiledProfile::compile(&base_profile(), &paths()).unwrap();
+    let options = PolicyOptions { max_flows: 64, ..PolicyOptions::default() };
+    let policy = Policy::new(compiled, LearnedStore::in_memory("default"), options);
+    let now = Instant::now();
+    for port in 0..=64 {
+        policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls("discord.com"));
+    }
+    assert_eq!(policy.stats().tracked_flows, 64 - 64 / 8 + 1);
+}
+
 #[test]
 fn compile_errors_name_the_problem() {
     let mut p = base_profile();

@@ -59,11 +59,7 @@ impl OwnerTable {
         if entries.len() < self.capacity {
             return;
         }
-        // Ties on the time are broken by the key, so exactly an eighth goes.
-        let mut ages: Vec<(Instant, Key)> = entries.iter().map(|(key, &(_, at))| (at, *key)).collect();
-        let cut = (ages.len() / 8).max(1);
-        let (_, &mut threshold, _) = ages.select_nth_unstable(cut - 1);
-        entries.retain(|key, (_, at)| (*at, *key) > threshold);
+        crate::table::drop_oldest_eighth(entries, |&(_, at)| at);
     }
     /// The socket of `pid` on `local:local_port` closed. A wildcard bind of
     /// the same process on the port goes with it: a socket that was bound
@@ -129,5 +125,19 @@ mod tests {
         assert_eq!(table.get(6, local, 0, now), None);
         assert_eq!(table.get(6, local, total - 1, now), Some(u32::from(total - 1)));
         assert!(table.get(6, local, total - (capacity - capacity / 8) as u16, now).is_some());
+    }
+
+    /// Bindings made within one tick tie on their time: still exactly an
+    /// eighth goes.
+    #[test]
+    fn bindings_made_at_once_lose_an_eighth() {
+        let capacity = 1024;
+        let table = OwnerTable::new(capacity, Duration::from_secs(600));
+        let now = Instant::now();
+        let local: IpAddr = "10.0.0.2".parse().unwrap();
+        for port in 0..=capacity as u16 {
+            table.insert(6, local, port, 1, now);
+        }
+        assert_eq!(table.len(), capacity - capacity / 8 + 1);
     }
 }

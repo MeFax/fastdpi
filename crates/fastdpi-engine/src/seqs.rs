@@ -173,15 +173,13 @@ fn make_room(windows: &mut HashMap<FlowKey, Window>, now: Instant) {
     if windows.len() < CAPACITY {
         return;
     }
-    let mut seen: Vec<Instant> = windows.values().map(|w| w.last_seen).collect();
-    let cut = (seen.len() / 8).max(1);
-    let (_, &mut threshold, _) = seen.select_nth_unstable(cut - 1);
-    windows.retain(|_, w| w.last_seen > threshold);
+    crate::table::drop_oldest_eighth(windows, |w| w.last_seen);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     fn flow(port: u16) -> FlowKey {
         FlowKey {
@@ -281,6 +279,28 @@ mod tests {
         let jump = far.wrapping_add(0x9000_0000);
         seqs.later_ack(&f, jump, now);
         assert!(seqs.admit(&f, jump, 0, false, now), "more than a window the engine saw nothing of");
+    }
+
+    /// Connections seen within one tick tie on their time: a full table
+    /// still forgets exactly an eighth of them. A forgotten connection is
+    /// trusted, so forgetting every one at the cut-off would let any reset
+    /// through.
+    #[test]
+    fn a_full_table_of_connections_seen_at_once_forgets_an_eighth() {
+        let seqs = ServerSeqs::default();
+        let now = Instant::now();
+        let key = |i: usize| FlowKey {
+            protocol: fastdpi_packet::PROTO_TCP,
+            local: SocketAddr::new([10, 0, (i >> 16) as u8, (i >> 8) as u8].into(), 1024 + (i & 0xff) as u16),
+            remote: "1.2.3.4:443".parse().unwrap(),
+        };
+        for i in 0..CAPACITY {
+            seqs.acked(key(i), 1000, now);
+        }
+        seqs.acked(key(CAPACITY), 1000, now);
+        assert_eq!(seqs.len(), CAPACITY - CAPACITY / 8 + 1);
+        let checked = (0..=CAPACITY).filter(|&i| !seqs.admit(&key(i), 0x8000_0000, 0, false, now)).count();
+        assert_eq!(checked, CAPACITY - CAPACITY / 8 + 1, "the others still have their resets checked");
     }
 
     #[test]
