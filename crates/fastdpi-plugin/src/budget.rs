@@ -58,6 +58,15 @@ pub(crate) struct Budget {
     host_bytes: AtomicUsize,
 }
 
+/// A call in progress (see [`Budget::armed`]).
+pub(crate) struct Armed<'a>(&'a Budget);
+
+impl Drop for Armed<'_> {
+    fn drop(&mut self) {
+        self.0.disarm();
+    }
+}
+
 /// What [`Budget::log_line`] allows.
 pub(crate) enum LogPermit {
     Emit,
@@ -93,6 +102,14 @@ impl Budget {
         self.exhausted.store(0, Relaxed);
         self.log_lines.store(0, Relaxed);
         self.nesting.store(0, Relaxed);
+    }
+
+    /// [`arm`](Self::arm) for one call that ends, with a
+    /// [`disarm`](Self::disarm), when the guard is dropped: also when the
+    /// call unwinds.
+    pub(crate) fn armed(&self, instructions: u32) -> Armed<'_> {
+        self.arm(instructions);
+        Armed(self)
     }
 
     /// Ends a call: any Lua code that runs before the next `arm` fails.
@@ -335,6 +352,17 @@ mod tests {
         let budget = Budget::new();
         budget.arm(1000);
         budget.disarm();
+        assert!(budget.on_hook(HOOK_STEP).is_err());
+    }
+
+    #[test]
+    fn an_unwinding_call_is_disarmed() {
+        let budget = Budget::new();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _armed = budget.armed(1000);
+            panic!("inside the call");
+        }));
+        assert!(unwound.is_err());
         assert!(budget.on_hook(HOOK_STEP).is_err());
     }
 

@@ -551,3 +551,72 @@ fn plugin_host_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<PluginHost>();
 }
+
+/// Fills the Lua state to its memory limit with many values already on the
+/// stack, then hands them all to `print`: mlua cannot grow its auxiliary
+/// stack for them and panics ("out of auxiliary stack space").
+/// `trigger` is the Lua statement that sets it off.
+fn runtime_crasher(trigger: &str) -> String {
+    format!(
+        "local vals, pieces = {{}}, {{}}\n\
+         for i = 1, 4000 do vals[i] = 'v' .. i end\n\
+         do local s = 'x'; for k = 1, 22 do pieces[k] = s; s = s .. s end end\n\
+         local function fill()\n\
+           local hog = {{}}\n\
+           local function grab(k) hog[#hog + 1] = pieces[k] .. 'a' end\n\
+           for k = 22, 1, -1 do while pcall(grab, k) do end end\n\
+           return hog\n\
+         end\n\
+         local function grow(...) return select('#', ...) end\n\
+         local function crash(...)\n\
+           grow(table.unpack(vals, 1, 9000))\n\
+           local hog = fill()\n\
+           print(...)\n\
+           return #hog\n\
+         end\n\
+         {trigger}\n\
+         return {{ name = 'crasher', on_connection = function() crash(table.unpack(vals)) end }}"
+    )
+}
+
+#[test]
+fn a_plugin_that_crashes_the_lua_runtime_is_disabled_and_the_state_rebuilt() {
+    let mut host = host();
+    load(
+        &mut host,
+        "local calls = 0\n\
+         return { name = 'steady', on_load = function() calls = 0 end, on_connection = function(ev)\n\
+           calls = calls + 1\n\
+           if ev.host == 'steady.example' then return 'pass' end\n\
+         end }",
+    );
+    load(&mut host, &runtime_crasher(""));
+    let host = bounded(Duration::from_secs(10), "a crashing call", move || {
+        let decision = host.on_connection(&event(Some("example.com")));
+        assert_eq!(decision, Decision::Default);
+        host
+    });
+    let mut host = host;
+    let crasher = host.plugins().into_iter().find(|p| p.name == "crasher").unwrap();
+    assert!(!crasher.active, "disabled at once: the state it shared with the others was rebuilt");
+    // The other plugin runs on, in a fresh state with memory to spare.
+    assert_eq!(host.on_connection(&event(Some("steady.example"))), Decision::Pass);
+    load(&mut host, "return { name = 'needy', on_load = function() local big = string.rep('y', 8000000) end }");
+    assert!(host.plugins().iter().all(|p| p.active || p.name == "crasher"), "{:?}", host.plugins());
+}
+
+#[test]
+fn a_plugin_that_crashes_the_lua_runtime_while_loading_is_refused() {
+    let mut host = host();
+    load(&mut host, "return { name = 'steady', on_connection = function() return 'pass' end }");
+    let source = runtime_crasher("crash(table.unpack(vals))");
+    let (host, err) = bounded(Duration::from_secs(10), "a crashing load", move || {
+        let err = host.load_source("crasher.lua", &source, None).unwrap_err();
+        (host, err)
+    });
+    let mut host = host;
+    assert!(matches!(&err, PluginError::Load { message, .. } if message.contains("panicked")), "{err}");
+    assert_eq!(host.plugins().len(), 1);
+    assert_eq!(host.on_connection(&event(None)), Decision::Pass);
+    load(&mut host, "return { name = 'needy', on_load = function() local big = string.rep('y', 8000000) end }");
+}

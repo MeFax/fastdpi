@@ -450,6 +450,14 @@ The limits are built in. Profiles cannot change them.
   row, counted across `on_connection` and `on_result`, the plugin is disabled with
   the error `disabled after 5 consecutive failures; it stays off until plugins are
   reloaded`. Its memory is then freed for the other plugins.
+- **A crash of the Lua runtime** (mlua can panic, for instance when memory is at
+  the limit and it needs room for the arguments of `print`) is caught. At load
+  time the load fails (`panicked inside the Lua runtime: ...`). At call time the
+  plugin is disabled at once (`disabled because it crashed the Lua runtime it
+  shares with the other plugins`), whatever its count. Either way the Lua state
+  all plugins share is replaced by a new one and the other active plugins are
+  loaded into it again: their `on_load` runs again and what they kept in Lua
+  variables is lost. A plugin that then fails to load is disabled too.
 
 Error messages are cut at 512 bytes and carry no stack traceback. Errors raised in
 plugin code include the file and line (`my-plugin.lua:12: ...`).

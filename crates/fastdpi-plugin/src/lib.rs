@@ -41,7 +41,11 @@
 //! `loadfile`, `dofile`, `debug`, `collectgarbage`). Every hook call has an
 //! instruction budget; exceeding it, erroring or returning a malformed value
 //! yields [`Decision::Default`] and is logged. A plugin that fails 5 times in
-//! a row is disabled until reload. Memory is capped per host.
+//! a row is disabled until reload. Memory is capped per host. A plugin that
+//! makes the Lua runtime itself panic (mlua can, when memory is at the
+//! limit) is disabled at once, and the other plugins are loaded again into
+//! a fresh Lua state: their `on_load` runs again, and what they kept in
+//! Lua is gone.
 //!
 //! # Details
 //!
@@ -76,8 +80,10 @@
 //! * Zero in [`PluginLimits::instructions_per_call`] or
 //!   [`PluginLimits::memory_bytes`] disables that limit.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::net::IpAddr;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -230,6 +236,17 @@ struct Plugin {
     on_result: Option<Function>,
     /// Consecutive failed calls.
     failures: u32,
+    /// What it was loaded from, to load it again into a new Lua state.
+    source: Source,
+    label: Arc<Label>,
+}
+
+/// A plugin's source and settings.
+struct Source {
+    origin: String,
+    fallback_name: String,
+    text: String,
+    settings: Option<serde_json::Value>,
 }
 
 /// What a plugin's chunk declared.
@@ -246,14 +263,14 @@ pub struct PluginHost {
     sandbox: Sandbox,
     limits: PluginLimits,
     plugins: Vec<Plugin>,
+    /// Set when a call into the Lua state panicked: the state may be left
+    /// exhausted or inconsistent and is replaced ([`PluginHost::rebuild`]).
+    crashed: Cell<bool>,
 }
 
 impl PluginHost {
     pub fn new(limits: PluginLimits) -> Self {
-        // Setup runs trusted code against a fresh state with no memory cap
-        // yet, so it can only fail if the process itself is out of memory.
-        let sandbox = Sandbox::new(&limits).expect("cannot set up the Lua plugin sandbox");
-        PluginHost { sandbox, limits, plugins: Vec::new() }
+        PluginHost { sandbox: new_sandbox(&limits), limits, plugins: Vec::new(), crashed: Cell::new(false) }
     }
 
     /// Loads one plugin from source. `settings` is passed to `on_load` (as a
@@ -327,39 +344,135 @@ impl PluginHost {
         source: &str,
         settings: Option<&serde_json::Value>,
     ) -> Result<PluginInfo, PluginError> {
+        let source = Source {
+            origin: origin.to_owned(),
+            fallback_name: fallback_name.to_owned(),
+            text: source.to_owned(),
+            settings: settings.cloned(),
+        };
         let label = Arc::new(Label::new(fallback_name));
-        let module = self.evaluate(origin, fallback_name, source, &label)?;
-        let name = module.info.name.clone();
-        if self.plugins.iter().any(|p| p.info.name == name) {
-            return Err(PluginError::Invalid { name, message: "a plugin with this name is already loaded".into() });
+        let module = self.instantiate(&source, &label, &self.plugins);
+        if self.crashed.get() {
+            self.rebuild();
         }
-        label.set_name(&name);
-
-        if let Some(on_load) = &module.on_load {
-            let lua = &self.sandbox.lua;
-            let settings = match settings {
-                Some(value) => json_to_lua(lua, value),
-                None => lua.create_table().map(Value::Table),
-            }
-            .map_err(|err| PluginError::Load {
-                name: name.clone(),
-                message: format!("invalid settings: {}", describe(&err)),
-            })?;
-            self.invoke(|| on_load.call::<()>(settings)).map_err(|message| PluginError::Load {
-                name: name.clone(),
-                message: format!("{} failed: {message}", Hook::Load.name()),
-            })?;
-        }
-
-        tracing::info!(target: LOG_TARGET, plugin = %name, version = %module.info.version, "plugin loaded");
+        let module = module?;
+        tracing::info!(target: LOG_TARGET, plugin = %module.info.name, version = %module.info.version, "plugin loaded");
         let info = module.info;
         self.plugins.push(Plugin {
             info: info.clone(),
             on_connection: module.on_connection,
             on_result: module.on_result,
             failures: 0,
+            source,
+            label,
         });
         Ok(info)
+    }
+
+    /// Evaluates a plugin's chunk and runs its `on_load`, in the current
+    /// Lua state. Its name must differ from those of `others`. A panic
+    /// inside the Lua runtime fails the load and sets [`Self::crashed`].
+    fn instantiate(&self, source: &Source, label: &Arc<Label>, others: &[Plugin]) -> Result<Module, PluginError> {
+        let fallback_name = &source.fallback_name;
+        let load = || {
+            let module = self.evaluate(&source.origin, fallback_name, &source.text, label)?;
+            let name = module.info.name.clone();
+            if others.iter().any(|p| p.info.name == name) {
+                return Err(PluginError::Invalid { name, message: "a plugin with this name is already loaded".into() });
+            }
+            label.set_name(&name);
+
+            if let Some(on_load) = &module.on_load {
+                let lua = &self.sandbox.lua;
+                let settings = match &source.settings {
+                    Some(value) => json_to_lua(lua, value),
+                    None => lua.create_table().map(Value::Table),
+                }
+                .map_err(|err| PluginError::Load {
+                    name: name.clone(),
+                    message: format!("invalid settings: {}", describe(&err)),
+                })?;
+                self.invoke(|| on_load.call::<()>(settings)).map_err(|message| PluginError::Load {
+                    name: name.clone(),
+                    message: format!("{} failed: {message}", Hook::Load.name()),
+                })?;
+            }
+            Ok(module)
+        };
+        self.catching(load).unwrap_or_else(|message| Err(PluginError::Load { name: fallback_name.clone(), message }))
+    }
+
+    /// Runs `f`, which uses the Lua state. A panic in it (mlua panics, for
+    /// one, when memory is at the limit and it cannot grow its auxiliary
+    /// stack) comes back as the message to log, and marks the state as
+    /// crashed.
+    fn catching<R>(&self, f: impl FnOnce() -> R) -> Result<R, String> {
+        panic::catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+            self.crashed.set(true);
+            let what = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            format!("panicked inside the Lua runtime: {what}")
+        })
+    }
+
+    /// Replaces a crashed Lua state with a new one and loads the active
+    /// plugins into it again (their `on_load` runs again; what they kept in
+    /// Lua is lost). One that fails to load now, or crashes the new state
+    /// too, is disabled; after a crash the reload starts over without it.
+    fn rebuild(&mut self) {
+        loop {
+            self.crashed.set(false);
+            for plugin in &mut self.plugins {
+                plugin.on_connection = None;
+                plugin.on_result = None;
+            }
+            self.sandbox = new_sandbox(&self.limits);
+            let mut crashed = false;
+            for mut plugin in std::mem::take(&mut self.plugins) {
+                if plugin.info.active && !crashed {
+                    match self.instantiate(&plugin.source, &plugin.label, &self.plugins) {
+                        Ok(module) => {
+                            plugin.on_connection = module.on_connection;
+                            plugin.on_result = module.on_result;
+                            plugin.failures = 0;
+                        }
+                        Err(err) => {
+                            crashed = self.crashed.get();
+                            disable(
+                                &mut plugin,
+                                &format!("because it cannot be loaded again into a new Lua state: {err}"),
+                            );
+                        }
+                    }
+                }
+                self.plugins.push(plugin);
+            }
+            if !crashed {
+                tracing::warn!(target: LOG_TARGET, "plugins restarted in a new Lua state");
+                return;
+            }
+        }
+    }
+
+    /// Disables the plugin whose call crashed the Lua state, then replaces
+    /// the state ([`Self::rebuild`]).
+    fn record_crash(&mut self, index: usize, hook: Hook, message: &str) {
+        let plugin = &mut self.plugins[index];
+        tracing::warn!(target: LOG_TARGET, plugin = %plugin.info.name, hook = hook.name(), "{message}");
+        disable(plugin, "because it crashed the Lua runtime it shares with the other plugins");
+        self.rebuild();
+    }
+
+    /// Handles a failed hook call: a crash, or one more failure.
+    fn failed(&mut self, index: usize, hook: Hook, message: &str) {
+        if self.crashed.get() {
+            self.record_crash(index, hook, message);
+        } else {
+            self.record_failure(index, hook, message);
+        }
     }
 
     /// Runs a plugin chunk in a fresh environment and reads what it returned.
@@ -395,13 +508,14 @@ impl PluginHost {
     }
 
     /// Runs plugin code under a fresh budget. Failures come back as the
-    /// message to log.
+    /// message to log; so does a panic, which also marks the state as
+    /// crashed ([`Self::catching`]). The budget is disarmed either way.
     fn invoke<R>(&self, call: impl FnOnce() -> mlua::Result<R>) -> Result<R, String> {
         let budget = &self.sandbox.budget;
-        budget.arm(self.limits.instructions_per_call);
-        let result = call();
+        let armed = budget.armed(self.limits.instructions_per_call);
+        let result = self.catching(call)?;
         let exhaustion = budget.exhaustion();
-        budget.disarm();
+        drop(armed);
         match (exhaustion, result) {
             (Some(Exhaustion::Instructions), _) => {
                 Err(format!("exceeded its budget of {} instructions", self.limits.instructions_per_call))
@@ -443,7 +557,7 @@ impl PluginHost {
                         return decision;
                     }
                 }
-                Some(Err(message)) => self.record_failure(index, Hook::Connection, &message),
+                Some(Err(message)) => self.failed(index, Hook::Connection, &message),
             }
         }
         Decision::Default
@@ -460,7 +574,13 @@ impl PluginHost {
             match self.call_connection(index, ev, &remote_ip) {
                 None | Some(Ok(Decision::Default)) => {}
                 Some(Ok(decision)) => return Ok(decision),
-                Some(Err(message)) => return Err(format!("{}: {message}", self.plugins[index].info.name)),
+                Some(Err(message)) => {
+                    let message = format!("{}: {message}", self.plugins[index].info.name);
+                    if self.crashed.get() {
+                        self.record_crash(index, Hook::Connection, &message);
+                    }
+                    return Err(message);
+                }
             }
         }
         Ok(Decision::Default)
@@ -474,9 +594,13 @@ impl PluginHost {
         remote_ip: &str,
     ) -> Option<Result<Decision, String>> {
         let hook = self.plugins[index].on_connection.as_ref()?;
+        // The answer is read inside the call too: reading a string out of a
+        // full state can panic as well.
         Some(
-            self.invoke(|| hook.call::<Value>(connection_table(&self.sandbox.lua, ev, remote_ip)?))
-                .and_then(decision_from),
+            self.invoke(|| {
+                Ok(decision_from(hook.call::<Value>(connection_table(&self.sandbox.lua, ev, remote_ip)?)?))
+            })
+            .and_then(|decision| decision),
         )
     }
 
@@ -486,7 +610,7 @@ impl PluginHost {
             let Some(hook) = &self.plugins[index].on_result else { continue };
             match self.invoke(|| hook.call::<()>(result_table(&self.sandbox.lua, ev)?)) {
                 Ok(()) => self.plugins[index].failures = 0,
-                Err(message) => self.record_failure(index, Hook::Result, &message),
+                Err(message) => self.failed(index, Hook::Result, &message),
             }
         }
     }
@@ -499,15 +623,8 @@ impl PluginHost {
         if plugin.failures < limit {
             return;
         }
-        plugin.info.active = false;
-        plugin.on_connection = None;
-        plugin.on_result = None;
-        tracing::error!(
-            target: LOG_TARGET,
-            plugin = %plugin.info.name,
-            "disabled after {} consecutive failures; it stays off until plugins are reloaded",
-            plugin.failures
-        );
+        let why = format!("after {} consecutive failures", plugin.failures);
+        disable(plugin, &why);
         // Nothing references the plugin's tables any more; give their
         // memory back to the plugins that are still running.
         self.collect_garbage();
@@ -521,6 +638,25 @@ impl PluginHost {
             }
         }
     }
+}
+
+/// Sets up the Lua state of a host. Setup runs trusted code against a
+/// fresh state with no memory cap yet, so it can only fail if the process
+/// itself is out of memory.
+fn new_sandbox(limits: &PluginLimits) -> Sandbox {
+    Sandbox::new(limits).expect("cannot set up the Lua plugin sandbox")
+}
+
+/// Turns a plugin off until plugins are reloaded.
+fn disable(plugin: &mut Plugin, why: &str) {
+    plugin.info.active = false;
+    plugin.on_connection = None;
+    plugin.on_result = None;
+    tracing::error!(
+        target: LOG_TARGET,
+        plugin = %plugin.info.name,
+        "disabled {why}; it stays off until plugins are reloaded"
+    );
 }
 
 /// Reads the metadata a plugin chunk returned. Uses raw access so no plugin
