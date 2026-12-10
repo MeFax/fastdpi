@@ -14,7 +14,7 @@ use crate::Strategy;
 /// TLS (HTTPS over TCP) candidates. Should include, among others, plain
 /// splits/disorders at 1, 2, sni+1, midsni, midsld; ttl-fooled fakes with fixed TTLs
 /// 3..8 and auto; badsum / badseq / md5sig / datanoack fakes; faked splits;
-/// and ipfrag variants. 25-45 entries.
+/// and ipfrag variants. 25-50 entries.
 pub fn tls_candidates() -> Vec<Strategy> {
     parse_all(&[
         // Segmentation only: no fakes, works against stateless DPI.
@@ -47,6 +47,12 @@ pub fn tls_candidates() -> Vec<Strategy> {
         "fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) disorder(1)",
         "fake(fooling=badseq, tlsmod=rndsni) split(1) seqovl(681)",
         // Fakes that must expire between the DPI box and the server.
+        // `universal`'s first level, the field tests' joint best (t6 in
+        // docs/field-tests.md): an MD5 option as well, so a fake that
+        // reaches a Linux or BSD server is dropped there.
+        "fake(ttl=auto, fooling=md5sig) split(1)",
+        // GoodbyeDPI -5 as it sends it, `universal`'s second level.
+        "fake(ttl=auto) disorder(2)",
         "fake disorder(1)",
         "fake split(midsni)",
         "fake(ttl=3) disorder(1)",

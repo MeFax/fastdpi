@@ -545,8 +545,10 @@ where zapret would send them as written.
   Windows servers, which take it as data, and `run` warns when the
   strategy has one.
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
-  fakes every server rejects, then TTL fakes, MD5-only fakes, faked splits
-  and IP fragmentation; MD5-only fakes are skipped when the site's server
+  fakes every server rejects, then TTL fakes, led by `universal`'s first
+  level `fake(ttl=auto, fooling=md5sig) split(1)` and GoodbyeDPI `-5`'s
+  `fake(ttl=auto) disorder(2)`, then MD5-only fakes, faked splits and IP
+  fragmentation; MD5-only fakes are skipped when the site's server
   looks like Windows, and like auto mode the tuner sends them only to
   servers whose SYN-ACK says Unix, so a Windows control site is probed
   untouched) and saves the first one that works as a profile (with

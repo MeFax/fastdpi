@@ -147,7 +147,7 @@ fn printing_is_idempotent_for_presets() {
 #[test]
 fn preset_sizes_and_coverage() {
     let tls = presets::tls_candidates();
-    assert!((25..=45).contains(&tls.len()), "{} TLS candidates", tls.len());
+    assert!((25..=50).contains(&tls.len()), "{} TLS candidates", tls.len());
     let text: Vec<String> = tls.iter().map(ToString::to_string).collect();
     for needle in ["split(1)", "split(2)", "split(sni+1)", "split(midsni)", "disorder(1)", "ipfrag", "fakedsplit"] {
         assert!(text.iter().any(|t| t.contains(needle)), "missing {needle}");
@@ -182,6 +182,23 @@ fn md5_only_candidates_come_after_the_ttl_limited_fakes() {
         let first_md5 = candidates.iter().position(Strategy::md5_only_fakes).unwrap();
         assert!(first_md5 > last_ttl, "{} comes before {}", candidates[first_md5], candidates[last_ttl]);
     }
+}
+
+#[test]
+fn the_field_tested_openers_are_candidates() {
+    // `universal`'s first level (t6 in docs/field-tests.md, joint best
+    // there) and GoodbyeDPI -5 as it sends it (its second), both
+    // TTL-limited: the first TTL-limited fakes tried, in that order, and
+    // before any fake only an MD5 option protects.
+    let tls = presets::tls_candidates();
+    let at = |text: &str| tls.iter().position(|s| *s == parse(text)).unwrap_or_else(|| panic!("missing {text}"));
+    let opener = at("fake(ttl=auto, fooling=md5sig) split(1)");
+    let goodbyedpi = at("fake(ttl=auto) disorder(2)");
+    let ttl_fake = |s: &Strategy| s.actions.iter().any(|a| matches!(a, Action::Fake(fake) if fake.has(Fooling::Ttl)));
+    assert_eq!(tls.iter().position(ttl_fake), Some(opener), "{}", tls[opener]);
+    assert_eq!(goodbyedpi, opener + 1, "{}", tls[goodbyedpi]);
+    assert!(goodbyedpi < tls.iter().position(Strategy::md5_only_fakes).unwrap());
+    assert!(!tls[opener].md5_only_fakes() && !tls[goodbyedpi].md5_only_fakes());
 }
 
 #[test]

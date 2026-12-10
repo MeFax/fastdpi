@@ -158,8 +158,11 @@ window would leave it off until `fastdpi on`.
 2. **Baseline** (`Without bypass:`): domains that already work are left
    out; if all work, nothing is tuned.
 3. **Candidates**, from the least invasive (plain splits and disorders)
-   through fakes every server rejects, TTL-limited fakes, fakes only an
-   MD5 option protects and faked splits to IP fragmentation. The tuner's
+   through fakes every server rejects, TTL-limited fakes (first the two
+   that did best in the field tests: `universal`'s first level
+   `fake(ttl=auto, fooling=md5sig) split(1)`, then GoodbyeDPI `-5`'s
+   `fake(ttl=auto) disorder(2)`), fakes only an MD5 option protects and
+   faked splits to IP fragmentation. The tuner's
    engine applies a candidate as auto mode would: fakes only an MD5
    option protects go only to servers whose SYN-ACK says Linux or BSD,
    and a connection to any other goes out untouched. An MD5-only
