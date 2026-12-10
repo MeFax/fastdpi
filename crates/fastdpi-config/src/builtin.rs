@@ -20,9 +20,10 @@
 //! * `game-safe`  – apps scope (browsers + Discord only), strict anti-cheat
 //!   pause with driver unload, never global.
 //! * `universal`  – every host, GoodbyeDPI-style (measured in Turkey only):
-//!   a low-TTL MD5-signed fake first (safe for servers that are not
-//!   blocked), the other kinds behind it for auto mode, DNS redirect to
-//!   OpenDNS:5353.
+//!   a low-TTL MD5-signed fake first (meant to spare servers that are not
+//!   blocked; in the field it partly broke two of them, see
+//!   `docs/field-tests.md`), the other kinds behind it for auto mode, DNS
+//!   redirect to OpenDNS:5353.
 
 /// What a built-in anti-cheat entry names, which decides how the engine's
 /// anti-cheat guard matches it.

@@ -144,8 +144,10 @@ From tests on a Türk Telekom line in December 2026, with this profile:
 
 ## Want every site, not only the listed ones?
 
-`fastdpi on -p universal` handles every site, like GoodbyeDPI without a
-blacklist, in Turkey and elsewhere. Auto mode finds the level each site
+`fastdpi on -p universal` applies to every site, like GoodbyeDPI without a
+blacklist. It was measured on one Turkish line only, and there its first
+levels cost some sites that are not blocked a request or all of them
+(see [field-tests.md](field-tests.md)). Auto mode finds the level each site
 needs and remembers it, so a blocked site that is not on any list may fail
 once or twice before it opens. It sends DNS to OpenDNS (port 5353) instead
 of Yandex.

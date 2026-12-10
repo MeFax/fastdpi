@@ -68,8 +68,13 @@ only been measured on one Turkish line (see
 [docs/field-tests.md](docs/field-tests.md)). Its `known` rule starts the
 sites of two built-in lists, `tr-blocked` (Turkey) and `common`, on the
 MD5-only fake. Every other new connection gets a fake hello with a low
-TTL and a TCP MD5 signature option, which expires before the server or is
-dropped by it, so sites that are not blocked are left working. When a
+TTL and a TCP MD5 signature option, meant to expire before the server or
+be dropped by it so that sites that are not blocked keep working. In the
+field (one line, two requests per site) it mostly did, but not always:
+it cost `www.osym.gov.tr` and `www.trendyol.com` one request of two, and
+the next level (GoodbyeDPI `-5`) broke `www.isbank.com.tr`; the SYN-ACK
+TTL check that keeps MD5-only fakes away from Windows servers was not
+tested there. When a
 site keeps failing, auto mode moves it up a chain of other kinds of fakes
 and cuts and remembers what worked. DNS goes to OpenDNS on port 5353,
 around ISPs that hijack DNS. `fastdpi on` names these machine-wide effects
