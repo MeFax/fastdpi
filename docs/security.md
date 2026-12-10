@@ -222,7 +222,14 @@ when a folder above it lets other accounts delete or rename what is in it
 (any folder in your user profile does), since they could then put another
 folder in its place, or when the folder it would be in does not exist
 yet: folders created for it would take whatever permissions the folder
-above passes on (create it from an elevated terminal first). These checks
+above passes on (create it from an elevated terminal first). With administrator rights (elevated commands, the daemon
+and the service) the folder must also be on a local drive: a network
+(`\\server\share`) or device path, or a mapped network drive, is refused
+by every command before anything there is opened (`refusing to use X as
+the data directory with administrator rights: it is a network or device
+path ...`), since even looking for links in it would make Windows sign
+in to that computer with the administrator's (or the machine's)
+credentials. These checks
 follow nothing: links are looked for first, from the root of the drive
 down, and every check opens each folder by its name inside the one
 opened before it, so a link that another account put on the way, or

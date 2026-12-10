@@ -216,8 +216,9 @@ impl Ctx {
     /// learned state and the logs. Failing that, nothing elevated may use
     /// it.
     ///
-    /// A quarantine folder, or anything below one, is refused first, with
-    /// or without elevation ([`crate::datadir::refuse_quarantine`]).
+    /// A data directory not on a local drive is refused first, when
+    /// elevated or the service, and a quarantine folder, or anything below
+    /// one, with or without elevation ([`crate::datadir::refuse_root`]).
     ///
     /// A directory chosen with `--home` gets the same,
     /// since an administrator's engine loads its profiles and plugins and
@@ -228,7 +229,7 @@ impl Ctx {
     /// down a folder with other contents).
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
         let root = &self.paths.root;
-        crate::datadir::refuse_quarantine(root)?;
+        crate::datadir::refuse_root(root, self.privileged())?;
         if !self.elevated {
             return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
         }
@@ -316,7 +317,7 @@ impl Ctx {
     /// themselves never follow links either ([`Self::writable_root`]). A
     /// quarantine folder is refused, with or without elevation.
     pub fn prepare_for_changes(&self) -> anyhow::Result<()> {
-        crate::datadir::refuse_quarantine(&self.paths.root)?;
+        crate::datadir::refuse_root(&self.paths.root, self.privileged())?;
         if self.elevated { self.prepare_data_dir() } else { Ok(()) }
     }
 
@@ -325,7 +326,7 @@ impl Ctx {
     /// ([`fastdpi_sys::datadir::DataRoot::write`]).
     pub fn writable_root(&self) -> anyhow::Result<fastdpi_sys::datadir::DataRoot> {
         let root = &self.paths.root;
-        crate::datadir::refuse_quarantine(root)?;
+        crate::datadir::refuse_root(root, self.privileged())?;
         if !root.exists() {
             std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
         }
@@ -457,7 +458,8 @@ fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined])
 }
 
 /// Refuses a data directory chosen with `--home` that an elevated process
-/// must not lock down and use: one reached through a link, one in a folder
+/// must not lock down and use: one not on a local drive (nothing there is
+/// opened, [`crate::datadir::refuse_root`]), one reached through a link, one in a folder
 /// that lets another account move it away and put its own in its place (no
 /// permissions on the directory itself can prevent that), one in a folder
 /// that does not exist yet (it would be created with what its parent
@@ -474,7 +476,8 @@ fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined])
 /// [`crate::datadir::foreign_entries`]). A link on the way could lead to
 /// another computer, which would get the administrator's credentials.
 pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
-    crate::datadir::refuse_quarantine(root)?;
+    // Only ever asked with administrator rights.
+    crate::datadir::refuse_root(root, true)?;
     let cannot_check = |e: std::io::Error| -> anyhow::Error {
         Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()
     };
@@ -685,6 +688,39 @@ mod tests {
         });
         std::fs::remove_dir(&link).unwrap();
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// With administrator rights (elevated, or the service) a data
+    /// directory on another computer is refused before anything there is
+    /// opened: even looking for links in it would sign in to that computer
+    /// with the administrator's, or the machine's, credentials.
+    #[cfg(windows)]
+    #[test]
+    fn privileged_processes_refuse_a_data_directory_off_local_drives() {
+        for root in
+            [r"\\attacker.invalid\share\fastdpi", r"\\?\UNC\attacker.invalid\share\fastdpi", r"\\.\pipe\fastdpi"]
+        {
+            let root = Path::new(root);
+            let refused = |err: anyhow::Error| {
+                let report = crate::error::report(&err);
+                assert!(report.message.starts_with("refusing to use"), "{}", report.message);
+                assert!(report.message.contains("network or device path"), "{}", report.message);
+                assert!(report.hint.unwrap().contains("local drive"));
+            };
+            refused(crate::datadir::refuse_root(root, true).unwrap_err());
+            refused(check_chosen_home(root).unwrap_err());
+            refused(crate::datadir::EngineFiles::open_at(&Paths::with_root(root), true).unwrap_err());
+            let mut ctx = crate::server::tests::test_ctx(root, "unused");
+            for service in [false, true] {
+                (ctx.elevated, ctx.service) = (!service, service);
+                refused(ctx.prepare_data_dir().unwrap_err());
+                refused(ctx.prepare_for_changes().unwrap_err());
+                refused(ctx.writable_root().unwrap_err());
+            }
+            // Without them it is the user's own choice, and their own
+            // credentials; the quarantine check still opens nothing there.
+            crate::datadir::refuse_root(root, false).unwrap();
+        }
     }
 
     #[test]

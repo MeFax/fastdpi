@@ -79,6 +79,35 @@ pub fn plain_root(root: &Path) -> bool {
         && !matches!(fastdpi_sys::fsacl::is_reparse_point(root), Ok(true))
 }
 
+/// [`refuse_remote_root`], then [`refuse_quarantine`]: the first thing
+/// every command, the daemon and the service do with the data directory.
+pub fn refuse_root(root: &Path, privileged: bool) -> anyhow::Result<()> {
+    refuse_remote_root(root, privileged)?;
+    refuse_quarantine(root)
+}
+
+/// Refuses `root` as the data directory of a process with administrator
+/// rights (`privileged`: elevated, or the service) unless it is a full
+/// path on a local drive ([`fastdpi_sys::datadir::why_not_local`], decided
+/// from the path alone): opening anything on another computer, even to
+/// look for links, would sign in to it with the administrator's (or the
+/// machine's) credentials.
+pub fn refuse_remote_root(root: &Path, privileged: bool) -> anyhow::Result<()> {
+    if privileged && let Some(why) = fastdpi_sys::datadir::why_not_local(root) {
+        return Err(Failure::new(format!(
+            "refusing to use {} as the data directory with administrator rights: it {why}",
+            root.display()
+        ))
+        .hint(
+            "fastdpi with administrator rights only uses a data directory on a local drive: opening one on another \
+             computer would sign in to it with this account's (or, for the service, the machine's) credentials; \
+             point --home at a local folder, or leave it out to use %ProgramData%\\fastdpi",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Refuses `root` as the data directory when it is a quarantine folder or
 /// lies in one ([`fastdpi_sys::datadir::quarantine_on_path`]), named so
 /// either as given or as the system resolves it (a short 8.3 name on the
@@ -209,7 +238,7 @@ impl EngineFiles {
     }
 
     pub fn open_at(paths: &Paths, protected: bool) -> anyhow::Result<EngineFiles> {
-        refuse_quarantine(&paths.root)?;
+        refuse_root(&paths.root, protected)?;
         let data = DataRoot::open(&paths.root, LAYOUT.private, protected).map_err(|e| unusable(&paths.root, &e))?;
         Ok(EngineFiles { data: Arc::new(data), paths: paths.clone() })
     }

@@ -24,8 +24,13 @@ pub mod service;
 pub mod summary;
 
 pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
-    // A quarantine folder is never a data directory, for any command;
+    // With administrator rights the data directory must be on a local
+    // drive, for every command, before anything there is opened. A
+    // quarantine folder is never a data directory, for any command;
     // `doctor` reports it as a finding.
+    if !matches!(command, Command::Completions { .. }) {
+        crate::datadir::refuse_remote_root(&ctx.paths.root, ctx.privileged())?;
+    }
     if !matches!(command, Command::Doctor | Command::Completions { .. }) {
         crate::datadir::refuse_quarantine(&ctx.paths.root)?;
     }
