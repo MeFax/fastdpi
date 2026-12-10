@@ -83,7 +83,10 @@
 //!   tree.
 //!
 //! * [`DataRoot`] checks each file before it is used: inside the root by
-//!   its path, no link or other reparse point on the way, a single name,
+//!   its path, no link or other reparse point on the way (each folder and
+//!   the file opened by name inside the folder handle opened before it,
+//!   never through a path, so a folder swapped for a link meanwhile is
+//!   never gone through), a single name,
 //!   opened while denying writers, actually located where its path says
 //!   (the final path of the handle), and, for a protected root, owned by
 //!   and changeable by administrators only (readable too, when private).
@@ -329,7 +332,8 @@ pub fn audit(root: &Path, layout: &Layout<'_>) -> io::Result<Vec<Finding>> {
 /// network share, would hand the credentials of the account running the
 /// engine (the machine's, for the service) to whoever runs that server.
 /// Then every folder from the volume root down is opened without
-/// following it and judged by its handle, like the file: nothing on the
+/// following it, by name inside the folder opened before it (never
+/// through a path), and judged by its handle, like the file: nothing on the
 /// way may be a link or other reparse point (so none is ever followed),
 /// and only SYSTEM, Administrators and TrustedInstaller may be able to
 /// change the file, add to its folder, or rename, delete or re-permission
@@ -345,8 +349,8 @@ pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
 /// before (or without) locking anything down: [`read_outside`] without its
 /// judgement of who may change the file. Refused, before anything is
 /// opened, unless `path` is a full path on a local drive; then every
-/// folder from the volume root down is opened without following it,
-/// nothing on the way may be a link or other reparse point, and the file
+/// folder from the volume root down is opened without following it, by
+/// name inside the folder opened before it, nothing on the way may be a link or other reparse point, and the file
 /// must be a plain file found where its path says. Nothing it reads can
 /// lead the process to another computer, which would hand that server the
 /// credentials of the account running it. `NotFound` when it does not

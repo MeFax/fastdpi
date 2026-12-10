@@ -2,7 +2,8 @@
 
 use super::SHARE_ALL;
 use super::handle::{
-    final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_no_follow, reparse_error, with_path,
+    final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow, reparse_error,
+    with_path,
 };
 use crate::fsacl::{Exposure, Role, Rules, Security, evaluate_with};
 use std::fs::File;
@@ -66,6 +67,9 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
     // following it (a link is never followed, least of all to another
     // computer) and judged by its handle: nobody but the trusted
     // accounts may rename it, or, for the file's own folder, add to it.
+    // Only the volume root is opened by its path; everything below by
+    // name inside the folder opened before it, so a folder renamed or
+    // swapped for a junction after it was opened leads nowhere else.
     let mut current = PathBuf::from(format!("{}:\\", char::from(letter)));
     let meta = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let judge = |file: &File, at: &Path, role: Role| -> io::Result<()> {
@@ -88,7 +92,8 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
     for (index, name) in names.iter().enumerate() {
         current.push(name);
         let (access, share) = if index == last { (GENERIC_READ | meta, FILE_SHARE_READ) } else { (meta, SHARE_ALL) };
-        let file = match open_no_follow(&current, access, share) {
+        let parent = folders.last().expect("the volume root is open");
+        let file = match open_child(parent, name, access, share) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())));
@@ -111,14 +116,15 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
         judge(&file, &current, role)?;
         if index != last {
             folders.push(file);
+            super::after_folder(&current);
             continue;
         }
         // Other names of the file (System32 shares its files with WinSxS)
         // change nothing: its own permissions, judged above, decide who
         // may write it, and nobody else could have made one.
         //
-        // Whatever the folders were when they were opened, this is where
-        // the file really is.
+        // Where the file really is: the folders on the way may have been
+        // moved since they were opened.
         let actual = final_path(&file)?.to_lowercase();
         let expected = format!(r"\\?\{}", long_names(&absolute).display()).to_lowercase();
         if actual != expected {
@@ -170,7 +176,7 @@ fn is_local_drive(letter: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datadir::windows::testutil::{TempDir, junction};
+    use crate::datadir::windows::testutil::{TempDir, junction, lock_exclusively, swap_for_junction, when_opened};
     use std::fs;
 
     #[test]
@@ -243,6 +249,31 @@ mod tests {
         let err = crate::datadir::read_local(&home.0.join("link").join("x.toml")).unwrap_err();
         assert!(err.to_string().contains("junction"), "{err}");
         fs::remove_dir(home.0.join("link")).unwrap();
+    }
+
+    /// As `checked_reads_never_pass_through_a_folder_swapped_for_a_link`
+    /// for a file outside the data directory.
+    #[test]
+    fn local_reads_never_pass_through_a_folder_swapped_for_a_link() {
+        let home = TempDir::new("local-swap");
+        let elsewhere = home.0.join("elsewhere");
+        fs::create_dir_all(home.0.join("lists").join("deep")).unwrap();
+        fs::create_dir_all(elsewhere.join("deep")).unwrap();
+        let file = home.0.join("lists").join("deep").join("x.txt");
+        fs::write(&file, b"mine").unwrap();
+        fs::write(elsewhere.join("deep").join("x.txt"), b"planted").unwrap();
+        let _locked = lock_exclusively(&elsewhere.join("deep").join("x.txt"));
+
+        let lists = home.0.join("lists");
+        let _swap = when_opened(&lists, {
+            let (lists, elsewhere) = (lists.clone(), elsewhere.clone());
+            move || swap_for_junction(&lists, &elsewhere)
+        });
+        let err = crate::datadir::read_local(&file).unwrap_err();
+        assert!(!err.to_string().contains("in use"), "went through the junction: {err}");
+        assert!(err.to_string().contains("leads to"), "{err}");
+        let err = crate::datadir::read_local(&file).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
     }
 
     /// The 8.3 short spelling of `path`, when the volume keeps one.

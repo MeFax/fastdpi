@@ -134,6 +134,46 @@ pub(super) fn junction(link: &Path, target: &Path) {
     assert!(status.success(), "mklink /J {} {}", link.display(), target.display());
 }
 
+/// Runs `swap` once, right after the walks of this thread have opened
+/// the folder `at` (and before they open what is in it), for as long as
+/// the guard lives: what an account that can change the folder above does
+/// at the worst moment.
+pub(super) fn when_opened(at: &Path, swap: impl FnOnce() + 'static) -> impl Drop {
+    let at = at.to_path_buf();
+    let mut swap = Some(swap);
+    super::AFTER_FOLDER.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |opened: &Path| {
+            if opened == at
+                && let Some(swap) = swap.take()
+            {
+                swap();
+            }
+        }))
+    });
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            super::AFTER_FOLDER.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    Clear
+}
+
+/// Moves the folder `folder` aside and puts a junction to `target` in
+/// its place.
+pub(super) fn swap_for_junction(folder: &Path, target: &Path) {
+    fs::rename(folder, folder.with_extension("aside")).unwrap();
+    junction(folder, target);
+}
+
+/// Opens `path` so that nobody else can open it at all: a walk that
+/// reaches it fails with a sharing violation ("in use"), which tells
+/// that it went there.
+pub(super) fn lock_exclusively(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+}
+
 pub(super) fn secure_as_me(root: &Path) -> io::Result<Secured> {
     secure(root, &LAYOUT, &Principals::current_user())
 }

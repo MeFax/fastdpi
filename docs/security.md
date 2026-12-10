@@ -53,12 +53,21 @@ has locked it down:
 * Every other elevated command (`status`, `profile`, `plugin`, `list`,
   `doctor`, ...) reads `config.toml`, profiles, plugins and lists through
   handles opened without following links, folder by folder from the data
-  directory down, and checks where each one really is before it reads.
+  directory down. Only the data directory itself is opened by its path;
+  every folder and file below it is opened by its name inside the folder
+  handle opened just before it, never through a path, and is refused if
+  it is a link. So a folder that another account renames, or swaps for a
+  junction, while fastdpi is between it and the next one cannot send the
+  read anywhere else: the next open looks only inside the folder already
+  in hand, and never reaches `\RPC Control` or another computer. Before
+  it reads, fastdpi also checks that the file really is where its path
+  says, and refuses it when a folder on the way was moved meanwhile.
   It lists the profiles, plugins and lists folders while holding every
   folder on the way, so none can be swapped for a link meanwhile, and
   never asks whether a file exists by opening it through a link. A file
-  you name outside the data directory is read the same way, and only from
-  a local drive. A data directory that is, or is reached through, a link
+  you name outside the data directory is read the same way, from the root
+  of its drive down, and only from a local drive. A data directory that
+  is, or is reached through, a link
   is refused (`fastdpi doctor` reports it without looking inside). Before
   that check, no folder above it is looked at through a link either.
 * On Windows 11 22H2 and later, elevated fastdpi also turns on Windows'

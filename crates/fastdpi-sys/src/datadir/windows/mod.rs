@@ -39,6 +39,28 @@ pub(super) const ATTEMPTS: usize = 3;
 pub(super) const IN_USE_RETRIES: usize = 10;
 pub(super) const IN_USE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// What tests run where [`after_folder`] is called.
+#[cfg(test)]
+pub(super) type FolderHook = Box<dyn FnMut(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// See [`after_folder`].
+    pub(super) static AFTER_FOLDER: std::cell::RefCell<Option<FolderHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Called by the checked walks right after they open a folder on the
+/// way, with the path it was opened as: tests swap folders there
+/// ([`testutil::when_opened`]). Nothing otherwise.
+pub(super) fn after_folder(_path: &std::path::Path) {
+    #[cfg(test)]
+    AFTER_FOLDER.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(_path)
+        }
+    });
+}
+
 /// Who [`secure`] makes the owner, and who besides the administrators
 /// counts as trusted (tests running without elevation).
 pub(super) struct Principals {

@@ -24,6 +24,73 @@ pub(super) fn open_no_follow(path: &Path, access: u32, share: u32) -> io::Result
     OpenOptions::new().access_mode(access).share_mode(share).custom_flags(NO_FOLLOW).open(path)
 }
 
+/// Opens `name`, one entry of the folder open as `parent`, without
+/// following it: [`open_no_follow`], but the name is looked up in that
+/// folder itself, not through a path. Whatever has become of the folder's
+/// path since it was opened (renamed, replaced by a junction), nothing is
+/// resolved through it: no link on the way is followed, so none can lead
+/// the open to another computer. `name` must be one plain name (no
+/// separator, stream, `.` or `..`). Errors as `CreateFileW` reports them
+/// (`NotFound` when there is no such entry).
+pub(super) fn open_child(parent: &File, name: &OsStr, access: u32, share: u32) -> io::Result<File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let units: Vec<u16> = name.encode_wide().collect();
+    let separator = |unit: &u16| matches!(*unit, 0 | 0x2f | 0x3a | 0x5c); // NUL / : \
+    if units.is_empty() || name == OsStr::new(".") || name == OsStr::new("..") || units.iter().any(separator) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain file or folder name", name.to_string_lossy()),
+        ));
+    }
+    let bytes = u16::try_from(units.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let object_name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: units.as_ptr().cast_mut() };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &raw const object_name,
+        // Names compare as for Win32 opens; no reparse point, of the
+        // file system or the object manager, is followed.
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `attributes` points at the open folder `parent` and at a name
+    // that outlives the call; the out-pointers are valid. The options are
+    // what `CreateFileW` passes for `NO_FOLLOW`, with synchronous I/O.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            access | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            std::ptr::null(),
+            0,
+            share,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: plain conversion of a status code.
+        return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32));
+    }
+    // SAFETY: a valid file handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 pub(super) fn handle_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION {
         dwFileAttributes: 0,
@@ -236,4 +303,47 @@ pub(super) type FileId = (u32, u32, u32);
 
 pub(super) fn file_id(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
     (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datadir::windows::SHARE_ALL;
+    use crate::datadir::windows::testutil::{TempDir, junction};
+    use std::io::Read;
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
+
+    /// An entry is found in the folder that was opened, whatever is at its
+    /// path by then; a link is opened itself.
+    #[test]
+    fn children_are_opened_in_the_folder_held_not_through_its_path() {
+        let home = TempDir::new("child");
+        let dir = home.0.join("dir");
+        let elsewhere = home.0.join("elsewhere");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(dir.join("x.txt"), b"real").unwrap();
+        fs::write(elsewhere.join("x.txt"), b"planted").unwrap();
+
+        let folder = open_no_follow(&dir, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap();
+        fs::rename(&dir, home.0.join("moved")).unwrap();
+        junction(&dir, &elsewhere);
+        let mut file = open_child(&folder, OsStr::new("X.TXT"), GENERIC_READ, FILE_SHARE_READ).unwrap();
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"real");
+
+        let top = open_no_follow(&home.0, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap();
+        let link = open_child(&top, OsStr::new("dir"), FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap();
+        assert!(is_reparse(&handle_info(&link).unwrap()) && is_link(&link).unwrap());
+        let err = open_child(&top, OsStr::new("missing"), FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        for name in ["", ".", "..", r"moved\x.txt", "moved/x.txt", "moved:stream", "a\0b"] {
+            let err = open_child(&top, OsStr::new(name), FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name:?}: {err}");
+        }
+        drop(link);
+        fs::remove_dir(&dir).unwrap();
+    }
 }

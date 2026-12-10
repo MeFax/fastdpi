@@ -2,8 +2,8 @@
 
 use super::SHARE_ALL;
 use super::handle::{
-    check_root_path, final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_no_follow, reparse_error,
-    with_path,
+    check_root_path, final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow,
+    reparse_error, with_path,
 };
 use crate::datadir::DataRoot;
 use crate::datadir::root::{Want, outside};
@@ -51,11 +51,27 @@ pub(in crate::datadir) fn check(data: &DataRoot, path: &Path, want: Want) -> io:
 /// Opens `path` inside the root, checking it and every folder on the
 /// way as described in the module docs; `None` when something on the
 /// way does not exist.
+///
+/// Only the root is opened by its path (as [`DataRoot::open`] checked
+/// it). Every entry below is opened by name inside the folder handle
+/// opened before it ([`open_child`]), never through a path, and none is
+/// followed: a folder on the way that is renamed, or swapped for a
+/// junction, after it was opened cannot send the walk anywhere else, to
+/// another computer least of all.
 fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<File>> {
     let relative = data.relative(path).ok_or_else(|| outside(&data.root, path))?;
     let private = data.is_private(&relative);
     let names: Vec<&OsStr> = relative.iter().collect();
     let mut current = data.root.clone();
+    let mut parent = match open_no_follow(&current, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) {
+        Ok(root) => root,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(with_path(&current, "cannot open the data directory", e)),
+    };
+    let info = handle_info(&parent)?;
+    if is_reparse(&info) {
+        return Err(if is_link(&parent)? { link_error(&current) } else { reparse_error(&current) });
+    }
     for (index, name) in names.iter().enumerate() {
         current.push(name);
         let last = index + 1 == names.len();
@@ -66,7 +82,7 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
         } else {
             (READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
         };
-        let file = match open_no_follow(&current, access, share) {
+        let file = match open_child(&parent, name, access, share) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(with_path(&current, "cannot open", e)),
@@ -109,8 +125,8 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
             }
         }
         if last {
-            // Whatever the folders on the way were when they were
-            // opened, this is where the file really is.
+            // Where the file really is: the folders on the way may have
+            // been moved since they were opened.
             let actual = final_path(&file)?.to_lowercase();
             let mut expected = data.final_root.clone();
             for name in &names {
@@ -125,6 +141,8 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
             }
             return Ok(Some(file));
         }
+        super::after_folder(&current);
+        parent = file;
     }
     Err(outside(&data.root, path))
 }
@@ -132,7 +150,7 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datadir::windows::testutil::{TempDir, junction};
+    use crate::datadir::windows::testutil::{TempDir, junction, lock_exclusively, swap_for_junction, when_opened};
     use std::fs::{self, OpenOptions};
 
     #[test]
@@ -163,6 +181,37 @@ mod tests {
         // Kinds are checked.
         assert!(data.check_file(&root.join("lists")).is_err());
         assert!(data.check_dir(&root.join("lists").join("mine.txt")).is_err());
+    }
+
+    /// A folder on the way swapped for a junction right after the walk
+    /// opened it: the walk never goes through the junction (it could
+    /// lead to `\RPC Control` and on to another computer). The file
+    /// behind it is locked, so going there would show as "in use".
+    #[test]
+    fn checked_reads_never_pass_through_a_folder_swapped_for_a_link() {
+        let home = TempDir::new("checked-swap");
+        let root = home.0.join("fastdpi");
+        let elsewhere = home.0.join("elsewhere");
+        fs::create_dir_all(root.join("profiles").join("deep")).unwrap();
+        fs::create_dir_all(elsewhere.join("deep")).unwrap();
+        let file = root.join("profiles").join("deep").join("x.toml");
+        fs::write(&file, b"mine").unwrap();
+        fs::write(elsewhere.join("deep").join("x.toml"), b"planted").unwrap();
+        let _locked = lock_exclusively(&elsewhere.join("deep").join("x.toml"));
+        let data = DataRoot::open(&root, &[], false).unwrap();
+
+        let profiles = root.join("profiles");
+        let _swap = when_opened(&profiles, {
+            let (profiles, elsewhere) = (profiles.clone(), elsewhere.clone());
+            move || swap_for_junction(&profiles, &elsewhere)
+        });
+        let err = data.read(&file).unwrap_err();
+        assert!(!err.to_string().contains("in use"), "went through the junction: {err}");
+        assert!(err.to_string().contains("outside the data directory"), "{err}");
+        // Now that it is there, the junction itself is refused.
+        let err = data.read(&file).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        assert!(profiles.with_extension("aside").join("deep").join("x.toml").exists());
     }
 
     #[test]
