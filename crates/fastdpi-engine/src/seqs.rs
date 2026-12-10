@@ -13,12 +13,17 @@
 //!
 //! The engine does not see every segment, so it keeps bounds that contain
 //! the client's `RCV.NXT`: `acked`, what the client's first flight (the
-//! diverted original, never a fake the engine built) acknowledged, and
-//! `high`, the furthest the server's sniffed data in the window got. A
-//! segment is the server's if it lies in `[acked, high + MAX_WINDOW)`. On
-//! a long transfer with no new client flight `acked` follows `high` to stay
-//! within `MAX_LAG`, the largest window TCP can advertise, so the bounds
-//! keep their meaning in modular arithmetic however much data passes.
+//! diverted original, never a fake the engine built) and its later data
+//! segments (diverted too) acknowledged, and `high`, the furthest the
+//! server's sniffed data in the window or the client's acknowledgments
+//! got. A segment is the server's if it lies in `[acked, high +
+//! MAX_WINDOW)`. Without progress sampling (`auto.success-bytes = 0`) none
+//! of the server's data is sniffed, and only the client's later ACKs move
+//! the window on: a genuine reset after more than a window of data would
+//! otherwise be ignored. On a long transfer with no new client segment
+//! `acked` follows `high` to stay within `MAX_LAG`, the largest window TCP
+//! can advertise, so the bounds keep their meaning in modular arithmetic
+//! however much data passes.
 //! `MAX_WINDOW` is the largest window Windows advertises at its default
 //! scale (receive-window auto-tuning "normal"), so no reset or data the
 //! client's stack takes is refused; an off-path sender needs about 256
@@ -59,6 +64,26 @@ struct Window {
 }
 
 impl Window {
+    /// The client acknowledges `ack`: its `RCV.NXT` is at least there. An
+    /// older value (a reordered segment) changes nothing; one outside the
+    /// window starts it afresh (a new connection on the same ports, or more
+    /// than a window of data that the engine saw nothing of).
+    fn ack(&mut self, ack: u32, now: Instant) {
+        let behind = -i64::from(ack.wrapping_sub(self.acked) as i32);
+        if self.admits(ack, 0) {
+            self.acked = ack;
+            if seq_after(ack, self.high) {
+                self.high = ack;
+            }
+        } else if (1..i64::from(MAX_WINDOW)).contains(&behind) {
+            // A reordered older segment: the client's stack has moved on
+            // since.
+        } else {
+            *self = Window { acked: ack, high: ack, last_seen: now };
+        }
+        self.last_seen = now;
+    }
+
     /// Whether a segment of `len` sequence numbers at `seq` overlaps
     /// `[acked, high + MAX_WINDOW)`; an empty one (a reset) must start in it.
     fn admits(&self, seq: u32, len: u32) -> bool {
@@ -86,25 +111,23 @@ impl ServerSeqs {
     pub(crate) fn acked(&self, flow: FlowKey, ack: u32, now: Instant) {
         let mut windows = self.windows.lock();
         if let Some(w) = windows.get_mut(&flow) {
-            let behind = -i64::from(ack.wrapping_sub(w.acked) as i32);
-            if w.admits(ack, 0) {
-                w.acked = ack;
-                if seq_after(ack, w.high) {
-                    w.high = ack;
-                }
-            } else if (1..i64::from(MAX_WINDOW)).contains(&behind) {
-                // A reordered older segment: the client's stack has moved
-                // on since.
-            } else {
-                *w = Window { acked: ack, high: ack, last_seen: now };
-            }
-            w.last_seen = now;
+            w.ack(ack, now);
             return;
         }
         if windows.len() >= CAPACITY {
             make_room(&mut windows, now);
         }
         windows.insert(flow, Window { acked: ack, high: ack, last_seen: now });
+    }
+
+    /// A later data segment of the client on `flow` acknowledges `ack`: the
+    /// server sent everything before it, so the window moves on to it, as
+    /// for a first flight ([`ServerSeqs::acked`]). A connection the table
+    /// does not know stays unknown (trusted).
+    pub(crate) fn later_ack(&self, flow: &FlowKey, ack: u32, now: Instant) {
+        if let Some(w) = self.windows.lock().get_mut(flow) {
+            w.ack(ack, now);
+        }
     }
 
     /// Whether a sniffed segment of the server on `flow` (`len` payload
@@ -233,6 +256,31 @@ mod tests {
         seqs.acked(f, next.wrapping_sub(1000), now);
         assert!(!seqs.admit(&f, next.wrapping_sub(1001), 0, false, now));
         assert!(seqs.admit(&f, next.wrapping_sub(1000), 0, false, now));
+    }
+
+    /// The client's later ACKs move the window on when the server's data is
+    /// not sniffed, but never back, and leave unknown connections unknown.
+    #[test]
+    fn the_clients_later_acks_move_the_window() {
+        let seqs = ServerSeqs::default();
+        let now = Instant::now();
+        let f = flow(6);
+        seqs.later_ack(&f, 1000, now);
+        assert_eq!(seqs.len(), 0, "an unknown connection stays unknown");
+        seqs.acked(f, 1000, now);
+        let far = 1000 + 3 * MAX_WINDOW;
+        assert!(!seqs.admit(&f, far, 0, false, now), "far past the first flight's window");
+        // Acknowledged step by step (one per window), then all at once.
+        for ack in (1..=3).map(|k| 1000 + k * MAX_WINDOW) {
+            seqs.later_ack(&f, ack, now);
+        }
+        assert!(seqs.admit(&f, far, 0, false, now), "the client acknowledged it");
+        assert!(!seqs.admit(&f, far - 1, 0, false, now), "before what the client acknowledged");
+        seqs.later_ack(&f, far - 1000, now);
+        assert!(!seqs.admit(&f, far - 1, 0, false, now), "a reordered older ACK changes nothing");
+        let jump = far.wrapping_add(0x9000_0000);
+        seqs.later_ack(&f, jump, now);
+        assert!(seqs.admit(&f, jump, 0, false, now), "more than a window the engine saw nothing of");
     }
 
     #[test]

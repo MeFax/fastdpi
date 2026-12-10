@@ -344,6 +344,11 @@ impl Pipeline {
             if tcp.flags.ack() {
                 self.server_seqs.acked(key, tcp.ack, now);
             }
+        } else if tcp.flags.ack() {
+            // Later data acknowledges what the server sent since: the
+            // window follows it even when none of the server's data is
+            // sniffed (`auto.success-bytes = 0`).
+            self.server_seqs.later_ack(&key, tcp.ack, now);
         }
         let segment = Segment { seq: tcp.seq, payload, bytes, addr };
         match self.flights.step(key, segment, kind, now) {

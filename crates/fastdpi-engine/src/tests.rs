@@ -2307,6 +2307,44 @@ fn the_servers_window_follows_its_data() {
     assert_eq!(pipeline.policy.stats().failures, 1, "{:?}", pipeline.policy.stats());
 }
 
+/// Without progress sampling (`success-bytes = 0`) none of the server's
+/// data is sniffed, but the client's later segments acknowledge it: the
+/// window follows their ACKs, so a genuine reset after more than a window
+/// of data is still the server's.
+#[test]
+fn the_servers_window_follows_the_clients_acks() {
+    let mut p = profile();
+    p.auto.success_bytes = 0;
+    let pipeline = pipeline_with(p, None);
+    let now = Instant::now();
+    let next = 7_000_001u32;
+    let mut conn = hello("discord.com");
+    conn.set_tcp_ack(next);
+    let _ = run(&pipeline, &conn, now);
+    let reset = |seq: u32| from_server(&conn, seq, TcpFlags::RST | TcpFlags::ACK, &[]);
+    // The client's data after its hello (an HTTP/2 frame, say), once the
+    // server sent it 20 MB.
+    let later_seq = conn.tcp().unwrap().seq + conn.payload().len() as u32;
+    let data = |seq: u32, ack: u32| {
+        TcpPacketBuilder::new(conn.src(), conn.dst())
+            .seq(seq)
+            .ack(ack)
+            .ttl(128)
+            .flags(TcpFlags(TcpFlags::ACK | TcpFlags::PSH))
+            .payload(&[0x17, 0x03, 0x03, 0x00, 0x01, 0x00][..])
+            .build()
+    };
+    let acked = next + 20_000_000;
+    assert!(matches!(run(&pipeline, &data(later_seq, acked), now), Action::Reinject));
+    // A segment that was sent before it, reordered, changes nothing.
+    assert!(matches!(run(&pipeline, &data(later_seq, acked - 1000), now), Action::Reinject));
+    // Before what the client acknowledged: not the server's.
+    pipeline.on_sniffed(reset(acked - 1).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 0);
+    pipeline.on_sniffed(reset(acked + 100).as_bytes(), false, now);
+    assert_eq!(pipeline.policy.stats().failures, 1, "{:?}", pipeline.policy.stats());
+}
+
 // ----------------------------------------------------------------------
 // Cutting plans back to the original sizes.
 // ----------------------------------------------------------------------
