@@ -29,7 +29,9 @@ clap_complete.workspace = true
 owo-colors.workspace = true
 comfy-table.workspace = true
 ctrlc.workspace = true
-# Releases: checksums signed with Ed25519 (`src/release.rs`).
+# Self-update: releases are fetched over HTTPS, their checksums signed
+# with Ed25519 (`src/release.rs`).
+ureq.workspace = true
 ring.workspace = true
 sha2.workspace = true
 hex.workspace = true

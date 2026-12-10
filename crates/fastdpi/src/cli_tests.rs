@@ -293,3 +293,11 @@ fn global_flags() {
     assert!(cli.global.quiet);
     assert_eq!(parse_err(&["status", "-q", "-v"]), ErrorKind::ArgumentConflict);
 }
+
+#[test]
+fn update_command() {
+    assert!(matches!(command(&["update"]), Command::Update(UpdateArgs { check: false, yes: false })));
+    assert!(matches!(command(&["update", "--check"]), Command::Update(UpdateArgs { check: true, yes: false })));
+    assert!(matches!(command(&["update", "-y"]), Command::Update(UpdateArgs { check: false, yes: true })));
+    assert_eq!(parse_err(&["update", "--check", "--yes"]), ErrorKind::ArgumentConflict);
+}

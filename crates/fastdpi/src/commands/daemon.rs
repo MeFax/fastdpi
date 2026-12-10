@@ -3,9 +3,21 @@
 use crate::cli::DaemonArgs;
 use crate::ctx::Ctx;
 use crate::datadir::EngineFiles;
+use crate::elevate::own_args;
 use crate::host::{self, EngineHost, HostOptions, ProfileOrigin};
+use crate::update::Installed;
 
 pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
+    // A release downloaded in the background is installed before the engine
+    // starts, and the new program runs the engine in place of this one.
+    match crate::update::install_staged(ctx) {
+        Ok(Installed::Done(_, exe)) => match fastdpi_sys::admin::spawn_detached_program(&exe, &own_args()) {
+            Ok(_) => return Ok(0),
+            Err(e) => tracing::warn!("cannot start {}: {e}; going on with this version", exe.display()),
+        },
+        Ok(_) => {}
+        Err(e) => tracing::warn!("cannot install the downloaded update: {e:#}"),
+    }
     let host = match start_background(ctx, &args, true) {
         Ok(host) => host,
         Err(e) => {
@@ -30,7 +42,9 @@ pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
 /// (not available to services).
 ///
 /// Nothing is read from the data directory before it has been secured and
-/// checked ([`EngineFiles`]); the log file is opened only then, too.
+/// checked ([`EngineFiles`]); the log file is opened only then, too. With
+/// `auto-update` on, the engine then looks for a newer release once a day
+/// ([`crate::update::spawn_checker`]).
 pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyhow::Result<EngineHost> {
     crate::elevate::require_admin("run the engine")?;
     for warning in crate::install::elevated_location_warnings(ctx) {
@@ -47,7 +61,7 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyh
     for warning in profile.validate()? {
         tracing::warn!("profile {name}: {warning}");
     }
-    EngineHost::start(
+    let host = EngineHost::start(
         ctx,
         HostOptions {
             origin: ProfileOrigin::Name(name),
@@ -60,7 +74,11 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyh
             files,
             remember_profile: true,
         },
-    )
+    )?;
+    if config.auto_update {
+        crate::update::spawn_checker(ctx.paths.root.clone(), ctx.protected_data());
+    }
+    Ok(host)
 }
 
 /// The profile a background engine starts with. A named one (`on` names

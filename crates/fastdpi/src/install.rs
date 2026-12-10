@@ -102,6 +102,8 @@ pub fn remove_binary(dir: &Path) -> io::Result<Removal> {
         }
         match fs::remove_file(&target) {
             Ok(()) => {
+                // What an update left behind ([`crate::update::replace_exe`]).
+                let _ = fs::remove_file(dir.join(format!("{EXE_NAME}.old")));
                 let _ = fs::remove_dir(dir);
                 return Ok(Removal::Removed);
             }

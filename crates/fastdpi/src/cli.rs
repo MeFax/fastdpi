@@ -119,6 +119,12 @@ pub enum Command {
     Service(ServiceCommand),
     /// Check the environment for common problems
     Doctor,
+    /// Install the latest signed release of fastdpi
+    ///
+    /// Downloads it from GitHub, checks its signature and checksum, replaces
+    /// this fastdpi.exe and restarts the engine or service that ran it.
+    /// Never installs an older release.
+    Update(UpdateArgs),
     /// Print shell completions
     Completions {
         #[arg(value_enum)]
@@ -381,6 +387,16 @@ pub enum ServiceCommand {
     Stop,
     /// Show service state
     Status,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Only say whether a newer release exists
+    #[arg(long)]
+    pub check: bool,
+    /// Do not ask before installing
+    #[arg(short = 'y', long, conflicts_with = "check")]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]

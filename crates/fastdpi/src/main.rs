@@ -16,6 +16,7 @@ mod install;
 mod logging;
 mod server;
 mod ui;
+mod update;
 
 use clap::{CommandFactory, Parser};
 use cli::Command;
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
     init_logging(&ctx, &command);
 
     // Commands that may run in a window of their own after a UAC relaunch.
-    let may_pause = matches!(command, Command::Run(_) | Command::Auto(_));
+    let may_pause = matches!(command, Command::Run(_) | Command::Auto(_) | Command::Update(_));
     let code = match commands::dispatch(&ctx, command) {
         Ok(code) => code,
         Err(e) => {

@@ -9,6 +9,7 @@
 //!   state/learned.json       auto-mode knowledge
 //!   logs/                    log files
 //!   driver/                  WinDivert.dll + WinDivert64.sys (if not next to the exe)
+//!   update/                  a downloaded fastdpi release waiting to be installed
 //! ```
 //!
 //! `%ProgramData%` is the folder the system defines, not the environment

@@ -9,6 +9,7 @@ use crate::error::Failure;
 use crate::host;
 use crate::ipc::{Request, Response};
 use crate::ui;
+use crate::update::{Installed, Refusal};
 use fastdpi_config::DnsMode;
 use fastdpi_engine::{EngineState, EngineStatus, EventKind};
 use std::time::{Duration, Instant};
@@ -36,8 +37,32 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         });
     }
 
-    // Nothing is running: start the background daemon, with the profile
-    // it ran last unless one is named. The daemon records it again.
+    // Nothing is running. A release the engine downloaded in the
+    // background is installed first, when this process may replace the
+    // executable, and the new one carries on with this command; otherwise
+    // the daemon started below installs it, or it waits.
+    match crate::update::install_staged(ctx) {
+        Ok(Installed::Done(version, exe)) => {
+            if !ctx.json() {
+                ui::success(format!("installed fastdpi v{version} (downloaded and verified in the background)"));
+            }
+            return crate::update::run_new(&exe, &crate::elevate::own_args());
+        }
+        Ok(Installed::Refused(version, refusal, exe)) if ctx.elevated || refusal != Refusal::NeedsAdmin => {
+            if !ctx.json() {
+                let failure = crate::update::refusal_failure(&refusal, &exe);
+                ui::note(format!("fastdpi v{version} is downloaded but not installed: {}", failure.message));
+                if let Some(hint) = failure.hint {
+                    ui::tip(hint);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => ui::warning(format!("cannot install the downloaded update: {e:#}")),
+    }
+
+    // Start the background daemon, with the profile it ran last unless one
+    // is named. The daemon records it again.
     //
     // Elevated, the data directory is secured before anything more is read
     // from it (`Ctx::read_paths` then reads only what administrators
@@ -260,6 +285,9 @@ pub fn status(ctx: &Ctx) -> anyhow::Result<u8> {
     } else {
         print_status(&status, Some(client.daemon_pid));
         warn_quarantine(ctx);
+        if let Some(note) = crate::update::ready_note(ctx) {
+            ui::note(note);
+        }
     }
     Ok(0)
 }

@@ -22,6 +22,7 @@ pub mod profile;
 pub mod run;
 pub mod service;
 pub mod summary;
+pub mod update;
 
 pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
     // With administrator rights the data directory must be on a local
@@ -53,6 +54,7 @@ pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
         Command::Driver(cmd) => driver::dispatch(ctx, cmd),
         Command::Service(cmd) => service::dispatch(ctx, cmd),
         Command::Doctor => doctor::doctor(ctx),
+        Command::Update(args) => update::update(ctx, args),
         Command::Completions { shell } => completions(shell),
         Command::Daemon(args) => daemon::daemon(ctx, args),
         Command::ServiceRun(args) => service::service_run(ctx, args),

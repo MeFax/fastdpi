@@ -54,12 +54,14 @@ pub const LAYOUT: Layout<'static> =
 
 /// True for a name that belongs at the top of a data directory: the
 /// [`LAYOUT`] folders, `config.toml`, the daemon's start-failure record,
+/// the folder of a downloaded update ([`crate::update::UPDATE_DIR`]),
 /// the quarantine folders of a rebuild ([`fastdpi_sys::datadir::is_quarantine`])
 /// and the temporary files of a write that was interrupted
 /// (`.<name>.<…>.tmp`).
 pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
-    let known = LAYOUT.dirs.iter().copied().chain(["config.toml", crate::host::START_ERROR_FILE]);
+    let known =
+        LAYOUT.dirs.iter().copied().chain(["config.toml", crate::host::START_ERROR_FILE, crate::update::UPDATE_DIR]);
     known.into_iter().any(|known| text.eq_ignore_ascii_case(known))
         || fastdpi_sys::datadir::is_quarantine(name)
         || (text.starts_with('.') && text.to_ascii_lowercase().ends_with(".tmp"))

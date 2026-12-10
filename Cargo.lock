@@ -411,6 +411,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "windows-service",
  "zip",
 ]

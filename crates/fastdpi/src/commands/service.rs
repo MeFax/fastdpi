@@ -17,7 +17,7 @@ use std::time::Duration;
 pub const SERVICE_NAME: &str = "fastdpi";
 const DISPLAY_NAME: &str = "fastdpi DPI bypass";
 const DESCRIPTION: &str = "Circumvents DPI-based blocking with the fastdpi engine (WinDivert).";
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn dispatch(ctx: &Ctx, command: ServiceCommand) -> anyhow::Result<u8> {
     if !cfg!(windows) {
@@ -352,6 +352,16 @@ mod imp {
                 1
             }
         };
+        // A release downloaded in the background replaces the executable
+        // now, so the next start of the service runs it.
+        match crate::update::install_staged(&ctx) {
+            Ok(crate::update::Installed::Refused(version, refusal, exe)) => {
+                let failure = crate::update::refusal_failure(&refusal, &exe);
+                tracing::warn!("fastdpi v{version} is downloaded but not installed: {}", failure.message);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("cannot install the downloaded update: {e:#}"),
+        }
         set_status(&handle, ServiceState::Stopped, exit);
     }
 }
