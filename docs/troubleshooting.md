@@ -123,7 +123,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |
 | `default profile` | Warning: loads with warnings; failure: does not load | `fastdpi profile validate NAME`, or `fastdpi profile default OTHER` |
 | `last profile` | Shown only when `fastdpi on` would resume a profile other than the default one (`last-profile` in `config.toml`). Warning: it no longer loads, so `on` starts the default profile | Fix it (`fastdpi profile validate NAME`), or forget it with `fastdpi profile default NAME` |
-| `dns resolvers` | Shown only when the profile `fastdpi on` starts redirects DNS with `private-resolvers = "gateway"`. Warning: a DNS server Windows uses is at a private address and is not the gateway of its network, so its queries are not redirected (adapter named) | Nothing, for a company DNS server or a Pi-hole; if it only passes queries on to the ISP (a second router, a mesh node) and answers are hijacked, set `[dns] private-resolvers = "all"` in your own profile |
+| `dns resolvers` | Shown only when the profile `fastdpi on` starts redirects DNS with `private-resolvers = "gateway"`. Warning: a DNS server Windows uses is at a private address and is not the gateway of its network (the next hop of one of its default routes, or a link-local IPv6 router on an adapter with a default route), so its queries are not redirected (adapter named) | Nothing, for a company DNS server or a Pi-hole; if it only passes queries on to the ISP (a second router, a mesh node) and answers are hijacked, set `[dns] private-resolvers = "all"` in your own profile |
 | `dns ipv6` | Shown only when the profile `fastdpi on` starts redirects DNS without `upstream-v6`, this machine reaches the IPv6 Internet, and an adapter with an IPv6 default route has an IPv6 DNS server. Warning: queries Windows sends to that server over IPv6 are not redirected (servers and adapters named) | Set `[dns] upstream-v6` in your own profile, e.g. `"[2a02:6b8::feed:ff]:1253"` as in `turkey` (see [profiles.md](profiles.md#dns)) |
 | `engine` | Failure: the engine failed (its error follows); warning: stopped, not answering, or cannot reach it | `fastdpi stop`, then `fastdpi on`; the engine log says why it failed |
 | `conflicts` | Warning: `also running: goodbyedpi.exe (pid N)` | Stop the other tool: two tools rewriting the same packets break each other |
@@ -903,7 +903,9 @@ disabled protocol).
   `dns.exclude-servers` and queries sent through a VPN or tunnel adapter
   are never redirected; `fastdpi status` counts them as `dns skipped`.
 - Queries to a resolver at a private address are redirected only when it
-  is the gateway of the network (the home router). Behind a second router
+  is the gateway of the network (the home router, at its IPv4 address or
+  at its IPv6 link-local one such as `fe80::1`, whether or not it gives an
+  IPv6 default route). Behind a second router
   or a mesh node whose DNS server is the main router, or a router that
   hands out another of its addresses as DNS server, `fastdpi doctor` warns
   that the resolver's queries are left alone; set `[dns] private-resolvers

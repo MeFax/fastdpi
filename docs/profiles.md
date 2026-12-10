@@ -441,11 +441,19 @@ either the home router, which passes queries on to the ISP's resolver (the
 one that hijacks answers), or a resolver of the local network that answers
 names of its own: a company DNS server with the intranet's names, a
 Pi-hole that filters on purpose. With `private-resolvers = "gateway"` (the
-default) the redirect tells them apart by the routing table: a query to
-the default gateway of the interface it leaves through (the router at
-`192.168.1.1` or `fe80::1`) is redirected, a query to any other private
-address is not. The gateways of each interface are looked up at most once
-a minute; when they cannot be looked up, the query is redirected.
+default) the redirect tells them apart by the routing and neighbor tables:
+a query to the gateway of the interface it leaves through is redirected, a
+query to any other private address is not. The gateway is the next hop of
+a default route of that interface (the router at `192.168.1.1`, or
+`fe80::1` with an IPv6 default route) and, on an interface that has a
+default route, an IPv6 link-local neighbor Windows has marked as a router
+(it sent a Router Advertisement): a home router without IPv6 from the ISP
+gives no IPv6 default route but still announces itself, often as the IPv6
+DNS server, at `fe80::1`. A link-local resolver that is not a router (a
+Pi-hole at `fe80::2`), and one on an interface without a default route or
+on a tunnel adapter, is not the gateway. The gateways of each interface
+are looked up at most once a minute; when they cannot be looked up, the
+query is redirected.
 
 - `"all"` redirects queries to every private resolver, as fastdpi did
   before the setting existed: use it behind a second router or a mesh node
