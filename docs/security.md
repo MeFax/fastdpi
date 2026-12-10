@@ -84,11 +84,16 @@ what you recognize.
 
 ### Writes and deletes
 
-Every write to the data directory, including the learned state the engine
-saves every 30 seconds, goes to a new file with a random name, which then
-replaces the old one through checked handles. Deletes go through checked
-handles too: a link that appears in the meantime is refused, never
-followed.
+Every file written to the data directory (profiles, plugins,
+`config.toml`, and the learned state the engine saves every 30 seconds)
+goes to a new file with a random name, which then replaces the old one
+through checked handles. Deletes go through checked handles too: a link
+that appears in the meantime is refused, never followed. The log is the
+exception: the engine appends to `logs\fastdpi.log` in place and rotates
+it by renaming. It opens the file only after checking that `logs` is a
+plain folder that only administrators can change or read, and opens it
+without following a link in its place, so nobody else can have put
+anything there to write through.
 
 ### Another data directory
 
@@ -96,10 +101,12 @@ followed.
 you choose. Elevated commands treat it like the default one: they lock it
 down (or rebuild it) before they use it, so afterwards even your own
 account needs an elevated terminal to change it. They refuse it, without
-changing anything, when it holds anything besides fastdpi's own files, or
+changing anything, when it holds anything besides fastdpi's own files,
 when a folder above it lets other accounts delete or rename what is in it
 (any folder in your user profile does), since they could then put another
-folder in its place. `FASTDPI_HOME` in your user environment also reaches
+folder in its place, or when the folder it would be in does not exist
+yet: folders created for it would take whatever permissions the folder
+above passes on (create it from an elevated terminal first). `FASTDPI_HOME` in your user environment also reaches
 the programs you elevate.
 
 ## The driver

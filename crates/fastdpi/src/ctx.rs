@@ -127,9 +127,9 @@ impl Ctx {
     /// since an administrator's engine loads its profiles and plugins and
     /// rewrites its learned state: it is refused instead, before anything
     /// changes, when a folder above it lets another account move it away
-    /// and put its own in its place, or when it holds anything but a data
-    /// directory's files (fastdpi does not lock down a folder with other
-    /// contents).
+    /// and put its own in its place, or does not exist yet, or when it
+    /// holds anything but a data directory's files (fastdpi does not lock
+    /// down a folder with other contents).
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
         let root = &self.paths.root;
         if !self.elevated {
@@ -303,13 +303,35 @@ fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined])
 /// Refuses a data directory chosen with `--home` that an elevated process
 /// must not lock down and use: one in a folder that lets another account
 /// move it away and put its own in its place (no permissions on the
-/// directory itself can prevent that), or one that holds anything but a
-/// data directory's files. Changes nothing.
+/// directory itself can prevent that), one in a folder that does not exist
+/// yet (it would be created with what its parent passes on, judged only
+/// afterwards), or one that holds anything but a data directory's files.
+/// Changes nothing.
 pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
     match fastdpi_sys::fsacl::ancestors_writable_by_non_admins(root) {
         Ok(None) => {}
         Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
         Err(e) => return Err(Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()),
+    }
+    // Folders made above it would take whatever the nearest existing one
+    // passes on (`C:\` lets every user change its subfolders' contents),
+    // and could only be judged once made.
+    if let Some(parent) = root.parent()
+        && matches!(std::fs::symlink_metadata(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(Failure::new(format!(
+            "refusing to use {} as the data directory with administrator rights: the folder it would be in, {}, \
+             does not exist, and folders created for it would take whatever permissions the folder above passes \
+             on",
+            root.display(),
+            parent.display()
+        ))
+        .hint(format!(
+            "create {} from an elevated terminal first (fastdpi then checks who can change it), or choose a \
+             --home (or FASTDPI_HOME) in a folder that exists",
+            parent.display()
+        ))
+        .into());
     }
     // A link in place of the directory is for `secure` to refuse, without
     // listing what it points to.
@@ -417,6 +439,27 @@ mod tests {
         {
             assert_eq!(control_pipe(Some(protected.into()), true), (protected.to_string(), None));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chosen_homes_whose_folder_is_missing_are_refused_before_it_is_made() {
+        // Only administrators can change the Windows folder: the folders
+        // above pass. What `secure` would create below it would take the
+        // permissions it passes on, and be judged only once made.
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let missing = windows.join(format!("fastdpi-missing-{}", std::process::id()));
+        let root = missing.join("deeper").join("fastdpi");
+        assert!(matches!(fastdpi_sys::fsacl::ancestors_writable_by_non_admins(&root), Ok(None)));
+        let err = check_chosen_home(&root).unwrap_err();
+        let report = crate::error::report(&err);
+        assert!(report.message.contains("does not exist"), "{}", report.message);
+        assert!(report.message.contains(&missing.join("deeper").display().to_string()), "{}", report.message);
+        assert!(report.hint.unwrap().contains("elevated terminal"));
+        assert!(!missing.exists(), "nothing was created");
+        // A missing data directory in a folder that exists is fine: it is
+        // what `secure` creates, with its final permissions.
+        check_chosen_home(&windows.join(format!("fastdpi-missing-{}", std::process::id()))).unwrap();
     }
 
     #[test]

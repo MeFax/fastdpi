@@ -738,17 +738,23 @@ reparse point inside it.
   terminal (under `%ProgramData%`, say), or leave `--home` out. They also
   refuse a folder holding anything but fastdpi's own files, which they
   would otherwise restrict to administrators: `refusing to use X as the
-  data directory: it holds Y, which is not part of one ...`. `FASTDPI_HOME`
+  data directory: it holds Y, which is not part of one ...`, and one whose
+  folder does not exist yet, rather than create folders that take what
+  their parent passes on: `refusing to use X as the data directory with
+  administrator rights: the folder it would be in, Y, does not exist ...`
+  (create Y from an elevated terminal first). `FASTDPI_HOME`
   set in your user environment reaches the programs you elevate as well.
   Without elevation, `on`, `run` and `auto` warn about such a folder before
   they ask for rights (`the data directory X can be changed by other
   accounts ...`).
 - Profile commands that read or write a user profile, the plugin commands
   and saving `config.toml` refuse links as well, for every user. Every
-  write, the learned state the engine saves every 30 seconds included,
-  goes to a new file with a random name that replaces the old one through
-  checked handles, and deletes go through checked handles: a link that
-  appears meanwhile is refused, never followed.
+  file written, the learned state the engine saves every 30 seconds
+  included, goes to a new file with a random name that replaces the old
+  one through checked handles, and deletes go through checked handles: a
+  link that appears meanwhile is refused, never followed. The log file is
+  appended to in place instead, in a `logs` folder checked to be one only
+  administrators can open, and never through a link.
 
 To fix it, replace the link with a plain folder or file holding the same
 content, from an elevated terminal. `fastdpi doctor`, run elevated, lists
