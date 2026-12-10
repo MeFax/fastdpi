@@ -34,6 +34,7 @@ pub enum Background {
     /// a release downloaded in the background before the engine starts.
     Daemon,
     /// The Windows service, which installs such a release when it stops.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows service starts it"))]
     Service,
 }
 
