@@ -24,10 +24,10 @@ needs no server or VPN.
 
 ## Installing
 
-1. Download `fastdpi-<version>-windows-x64.zip` from
-   [Releases](https://github.com/MeFax/fastdpi/releases) and check it
-   against the `.sha256` file next to it, or build `fastdpi.exe` yourself
-   (see [Building](#building)).
+1. Build `fastdpi.exe` (see [Building](#building)). Tagged versions will
+   also be published on [Releases](https://github.com/MeFax/fastdpi/releases)
+   as `fastdpi-<version>-windows-x64.zip` with a `.sha256` file next to it;
+   none is published yet.
 2. From an elevated terminal, put `fastdpi.exe` in
    `C:\Program Files\fastdpi\` and add that folder to `PATH`. It runs
    with administrator rights, so it must not sit in `Downloads` or another

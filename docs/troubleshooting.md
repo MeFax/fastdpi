@@ -399,7 +399,8 @@ with `auto.learn` on, saved every 30 seconds and at shutdown). A file
 edited by hand may be saved as UTF-8 with or without a byte order mark or
 as UTF-16 (Notepad's "Unicode", PowerShell's `Out-File`): all are read,
 and the next save writes UTF-8. One that still cannot be used (another
-encoding, invalid JSON, a `version` from a newer fastdpi) never stops the
+encoding, invalid JSON, a `version` from a newer fastdpi, larger than
+16 MiB) never stops the
 engine or `fastdpi learned`: it is renamed to
 `learned.json.bad-<UTC time>` (for example
 `learned.json.bad-20261209T153000Z`, never replacing an earlier one), a

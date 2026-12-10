@@ -13,8 +13,9 @@
 # - It starts with a fake that carries both a low TTL and a TCP MD5
 #   signature option. The TTL makes it expire before it reaches the server;
 #   if it lives that long anyway, a server without the MD5 key drops it.
-#   Of every strategy tried it broke none of the sites that work without
-#   fastdpi, and it opened most of the blocked ones.
+#   Of every strategy tried it hurt the fewest sites that work without
+#   fastdpi (www.osym.gov.tr and www.trendyol.com answered 1 of 2 requests,
+#   see docs/field-tests.md), and it opened most of the blocked ones.
 # - Second, GoodbyeDPI -5: a low-TTL fake without the MD5 option. A host
 #   only gets here after the first level failed there; one that only timed
 #   out at it (a slow server, not a blocked one) moves here, not onto the
