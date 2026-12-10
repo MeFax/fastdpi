@@ -436,6 +436,9 @@ fn loading_from_a_directory_without_the_dll_fails_cleanly() {
     let dir = TempDir::new("empty");
     match WinDivert::load_from(&dir.0) {
         Err(Error::LibraryNotFound { searched }) if cfg!(windows) => assert_eq!(searched, dir.0.display().to_string()),
+        // With administrator rights (CI) a folder other accounts can change
+        // is refused before anything in it is looked at.
+        Err(Error::Untrusted { .. }) if cfg!(windows) && fastdpi_sys::admin::is_elevated() => {}
         Err(Error::Unsupported) if !cfg!(windows) => {}
         other => panic!("unexpected result: {other:?}"),
     }
