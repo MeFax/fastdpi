@@ -543,6 +543,9 @@ fn learned_without_a_daemon() {
 #[test]
 fn learned_state_in_other_encodings_or_damaged() {
     let home = Home::new("learned-encodings");
+    // Elevated, the first command secures the data directory; files put in
+    // it before that would be quarantined as planted (as they should).
+    assert_eq!(home.run(&["learned", "--json"]).ok().json(), serde_json::json!([]));
     std::fs::create_dir_all(home.path("state")).unwrap();
     let json =
         r#"{ "version": 1, "profiles": { "universal": { "discord.com": { "level": 2, "updated": 1700000000 } } } }"#;
