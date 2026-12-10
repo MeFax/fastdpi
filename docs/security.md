@@ -22,6 +22,102 @@ administrators, checks the permissions of the copy and of every folder
 above it, and only then registers the service to run as SYSTEM.
 `fastdpi service uninstall` removes the service and the copy.
 
+## Updates
+
+A release is a GitHub release of `MeFax/fastdpi` with three files:
+`fastdpi-<version>-x86_64-pc-windows-msvc.zip` (`fastdpi.exe`, the
+licenses and the README; not WinDivert, which the engine downloads and
+checks against its pinned hashes as before), `SHA256SUMS`, and
+`SHA256SUMS.sig`, an Ed25519 signature of the exact bytes of
+`SHA256SUMS`. Releases are built and signed on the maintainer's computer
+(`scripts/release.ps1`, see CONTRIBUTING.md) with a key that is kept
+there, never in the repository or on GitHub; `fastdpi.exe` carries the
+public keys it accepts.
+
+Before `fastdpi update`, or the engine, installs a release:
+
+* `SHA256SUMS.sig` must be a signature of `SHA256SUMS` by one of the keys
+  built into the running `fastdpi.exe`.
+* `SHA256SUMS` must name exactly one archive for this platform, and the
+  version is part of that name, so a signed `SHA256SUMS` of an older
+  release cannot pass for a newer one. A release that is not newer than
+  the running version is never installed.
+* The archive must match its line in `SHA256SUMS` and hold `fastdpi.exe`.
+
+A release the engine downloaded is checked again, from the bytes that are
+then installed, when it is installed: what lies in the data directory is
+believed only as far as its signature goes.
+
+Where an update may go:
+
+* With administrator rights (an elevated terminal, the daemon, the
+  service) only to `%ProgramFiles%\fastdpi\fastdpi.exe`, and only when no
+  account but administrators can change it or any folder above it. A
+  `fastdpi.exe` in a folder other accounts can change
+  (`%USERPROFILE%\.cargo\bin`, `Downloads`) is never written or deleted
+  with administrator rights: whoever controls that folder could swap the
+  file in between, or have the write land elsewhere. `fastdpi update`
+  refuses and says to run it without elevation. A copy in another folder
+  that only administrators can change is left to whoever put it there.
+* Without administrator rights, only a `fastdpi.exe` in a folder of your
+  own; for `%ProgramFiles%\fastdpi`, `fastdpi update` asks for them (UAC).
+
+The running program cannot be overwritten, so it is renamed to
+`fastdpi.exe.old` and the new one takes its name; a failure puts the old
+one back. The next start deletes `fastdpi.exe.old`, with administrator
+rights only from a folder that only administrators can change.
+
+### Automatic updates
+
+With `auto-update` on (the default; `auto-update = false` in `config.toml`
+turns it off), the daemon and the service ask for the latest release two
+minutes after they start and then at most once a day (a failed attempt is
+tried again an hour later). That is one request to
+`https://api.github.com/repos/MeFax/fastdpi/releases/latest` with the
+header `User-Agent: fastdpi/<version>` and nothing else about you or the
+computer; fastdpi sends no other telemetry. When the release is newer, its
+three files are downloaded from
+`https://github.com/MeFax/fastdpi/releases/download/v<version>/`, checked
+as above, and kept in `%ProgramData%\fastdpi\update` together with the
+time of the last check. `fastdpi status` then says that an update is
+waiting. It is installed, after the checks above once more:
+
+* by `fastdpi on`, before it starts an engine, when it may replace the
+  executable; the new program then carries on with the command;
+* otherwise by the elevated daemon that `on` starts, which then starts the
+  new program in its place;
+* by the service when it stops, so that its next start runs the new
+  version.
+
+### When GitHub is compromised
+
+Someone who controls the repository, its releases or the downloads
+(GitHub itself, a stolen account or token, a proxy that breaks TLS) still
+cannot make `fastdpi update` or the engine install anything: without a
+private release key the signature does not check out, and the download is
+refused and deleted. They can withhold updates (keep an old release as the
+latest), which fastdpi cannot tell from no update, but not install an older
+release.
+
+The installer is weaker, and only used once. Windows PowerShell 5.1 cannot
+check Ed25519 signatures, so `install.ps1` relies on HTTPS and on GitHub:
+it checks the archive against `SHA256SUMS` from the same release, which
+catches a damaged download but not someone who controls the repository,
+its releases or `install.ps1` itself. To check a release yourself, verify
+the signature from a checkout with
+`cargo run --example release-sign -- verify DIR` (DIR holding the three
+files): it uses the keys and the checks `fastdpi update` uses.
+
+### Key rotation
+
+A new key (`cargo run --example release-sign -- keygen DIR`) is added to
+`RELEASE_KEYS` in `crates/fastdpi/src/release.rs` next to the old one, in a
+release signed with the old key. Later releases are signed with the new
+key, and the old one is removed once those are out. A build trusts exactly
+the keys it carries: if a private key leaks, the release that drops it must
+be signed with another key the builds out there already trust, and a copy
+that never installs that release keeps trusting the leaked key.
+
 ## The data directory
 
 Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
@@ -309,8 +405,8 @@ What is still read: `NO_COLOR` (only the colors of the output), and the
 proxy variables (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) for downloads and
 DNS-over-HTTPS checks. A proxy only carries the TLS connection, which is
 verified against the built-in roots, and a downloaded driver must still
-match the pinned hashes, so it can block those requests but not change
-what they bring back.
+match the pinned hashes (an update, its signature), so it can block those
+requests but not change what they bring back.
 
 ## Who controls the engine
 

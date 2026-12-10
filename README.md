@@ -24,16 +24,53 @@ needs no server or VPN.
 
 ## Installing
 
-1. Build `fastdpi.exe` (see [Building](#building)). Tagged versions will
-   also be published on [Releases](https://github.com/MeFax/fastdpi/releases)
-   as `fastdpi-<version>-windows-x64.zip` with a `.sha256` file next to it;
-   none is published yet.
-2. From an elevated terminal, put `fastdpi.exe` in
-   `C:\Program Files\fastdpi\` and add that folder to `PATH`. It runs
-   with administrator rights, so it must not sit in `Downloads` or another
-   folder your account can write (see [Security model](#security-model)).
-3. Optionally, `fastdpi service install` (elevated) runs it as a Windows
-   service at boot.
+In PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/MeFax/fastdpi/main/install.ps1 | iex
+```
+
+or in `cmd`:
+
+```bat
+curl -fsSL https://raw.githubusercontent.com/MeFax/fastdpi/main/install.ps1 -o "%TEMP%\fastdpi-install.ps1" && powershell -ExecutionPolicy Bypass -File "%TEMP%\fastdpi-install.ps1"
+```
+
+The installer asks for administrator rights, downloads the latest
+[release](https://github.com/MeFax/fastdpi/releases), checks the archive
+against the release's `SHA256SUMS`, puts `fastdpi.exe` in
+`C:\Program Files\fastdpi\` and adds that folder to `PATH`. Then open a
+new terminal and run `fastdpi on`. `-Service` also runs `fastdpi service
+install` (start at boot), `-Uninstall` removes fastdpi again (its data
+directory, `%ProgramData%\fastdpi`, stays) and `-DryRun` only says what
+would change; through `irm`, pass them like this:
+`& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MeFax/fastdpi/main/install.ps1))) -Service`.
+The installer checks the archive's hash over HTTPS only; fastdpi checks
+the signature of every update it installs afterwards (see
+[Updates](docs/security.md#updates)).
+
+**Updates** install themselves: the background engine (or the service)
+asks GitHub once a day for the latest release, downloads a newer one,
+checks its Ed25519 signature and checksum, and installs it the next time
+fastdpi starts; `fastdpi status` says when one is waiting. `fastdpi
+update` installs it at once and restarts the engine (`--check` only
+looks); no release older than the running one is ever installed.
+`auto-update = false` in `config.toml` turns the daily check off.
+
+**By hand:** download `fastdpi-<version>-x86_64-pc-windows-msvc.zip` and
+`SHA256SUMS` from [Releases](https://github.com/MeFax/fastdpi/releases),
+compare `Get-FileHash` of the archive with `SHA256SUMS`, and from an
+elevated terminal put `fastdpi.exe` in `C:\Program Files\fastdpi\` and
+add that folder to `PATH`. It runs with administrator rights, so it must
+not sit in `Downloads` or another folder your account can write (see
+[Security model](#security-model)). Optionally, `fastdpi service install`
+(elevated) runs it as a Windows service at boot.
+
+**With Cargo:** `cargo install --git https://github.com/MeFax/fastdpi
+fastdpi` builds it into `%USERPROFILE%\.cargo\bin`, a folder your account
+can write, which fastdpi warns about whenever it runs elevated: copy it
+into `C:\Program Files\fastdpi\` from an elevated terminal, or let
+`fastdpi service install` copy it there. See [Building](#building).
 
 ## Quick start
 
@@ -126,7 +163,7 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 | [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
 | [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
 | [Field tests](docs/field-tests.md) | the measurements behind the `turkey` and `universal` profiles |
-| [Security model](docs/security.md) | where the executable belongs, how the data directory, the driver and the control pipe are protected, who may control the engine |
+| [Security model](docs/security.md) | where the executable belongs, how the data directory, the driver and the control pipe are protected, who may control the engine, how updates are checked |
 
 ## Commands
 
@@ -145,6 +182,7 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 | `driver status\|install\|unload\|remove` | the WinDivert driver (`install --from-zip` for offline installs) |
 | `service install\|uninstall\|start\|stop\|status` | run fastdpi as a Windows service at boot |
 | `doctor` | checks elevation, driver, data directory, config, default and last used profile, DNS resolvers the redirect leaves alone, engine and conflicting tools |
+| `update [--check] [-y]` | install the latest signed release and restart the engine or service that ran the old one (`--check` only looks) |
 | `completions SHELL` | shell completion script |
 
 Global flags: `--home DIR` for the data directory (default
@@ -224,7 +262,9 @@ and loads:
 
 - **The executable** belongs in `C:\Program Files\fastdpi\` (see
   [Installing](#installing)); `fastdpi doctor` and the elevated commands
-  warn when it sits in a folder your account can write.
+  warn when it sits in a folder your account can write. Updates are
+  installed only when their Ed25519 signature checks out, and with
+  administrator rights only there.
 - **The data directory**, `%ProgramData%\fastdpi` (profiles, plugins, the
   WinDivert files), is restricted to administrators. The elevated start
   rebuilds it when another account could have changed it and quarantines
@@ -237,7 +277,7 @@ and loads:
   account that started it.
 
 [docs/security.md](docs/security.md) explains each of these, `--home` and
-`FASTDPI_HOME`, and the control pipe.
+`FASTDPI_HOME`, the control pipe and updates.
 
 ## Building
 
