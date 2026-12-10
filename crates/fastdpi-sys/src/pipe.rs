@@ -321,6 +321,18 @@ impl io::Write for PipeStream {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl PipeStream {
+    /// Writes all of `buf` while the calling thread impersonates ANONYMOUS
+    /// LOGON (S-1-5-7), as any process may: the client's identity is
+    /// tracked as of each write, so the server then finds that account in
+    /// the token rather than this process's. For tests that play such a
+    /// client.
+    pub fn write_all_as_anonymous(&mut self, buf: &[u8]) -> io::Result<()> {
+        imp::as_anonymous(|| io::Write::write_all(self, buf))?
+    }
+}
+
 fn full_name(name: &str) -> String {
     if name.starts_with(r"\\") { name.to_owned() } else { format!(r"\\.\pipe\{name}") }
 }
@@ -596,6 +608,25 @@ mod imp {
                 &attributes,
             ))
         }
+    }
+
+    /// Runs `f` while the calling thread impersonates ANONYMOUS LOGON (see
+    /// [`PipeStream::write_all_as_anonymous`](super::PipeStream::write_all_as_anonymous)).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn as_anonymous<R>(f: impl FnOnce() -> R) -> io::Result<R> {
+        use windows_sys::Win32::Security::ImpersonateAnonymousToken;
+        // SAFETY: the current thread's pseudo-handle; the impersonation
+        // ends below.
+        if unsafe { ImpersonateAnonymousToken(GetCurrentThread()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let value = f();
+        // SAFETY: plain call; ends the impersonation started above.
+        if unsafe { RevertToSelf() } == 0 {
+            // Going on would run under the anonymous identity.
+            std::process::abort();
+        }
+        Ok(value)
     }
 
     pub(crate) struct Stream {
@@ -1257,6 +1288,11 @@ mod imp {
     pub(crate) enum Listener {}
     /// Uninhabited: no stream can exist on this platform.
     pub(crate) enum Stream {}
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn as_anonymous<R>(_: impl FnOnce() -> R) -> io::Result<R> {
+        Err(crate::unsupported())
+    }
 
     impl Listener {
         pub(crate) fn bind(_: &str, _: Option<&[&str]>) -> io::Result<Self> {

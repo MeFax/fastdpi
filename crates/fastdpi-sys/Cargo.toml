@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Helpers for the tests of other crates (pipe clients under another identity).
+test-support = []
+
 [target."cfg(windows)".dependencies]
 # Only the Windows data-directory code logs.
 tracing.workspace = true

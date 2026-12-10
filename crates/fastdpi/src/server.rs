@@ -650,7 +650,7 @@ fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>, lane: Lane) {
                 }
             }
         };
-        let connection = Connection { shared: shared.clone(), lane, account };
+        let connection = Connection { shared: shared.clone(), lane, account, token_account: None };
         let spawned = std::thread::Builder::new().name("fastdpi-ipc-conn".into()).spawn(move || {
             let _slot = slot;
             let pid = stream.peer_pid();
@@ -698,8 +698,14 @@ impl io::Read for DeadlineReader {
 struct Connection {
     shared: Arc<Shared>,
     lane: Lane,
-    /// The account's share of the main pipe this connection holds.
+    /// The place this connection holds in the share of the main pipe of
+    /// the account its process runs as, for as long as it lasts.
     account: Option<AccountSlot>,
+    /// Its place in the share of the account of its token, when that is
+    /// another one: held as well, not instead, or a client writing as
+    /// ANONYMOUS LOGON (which any process may impersonate) would give its
+    /// own account's place back and could hold that share again and again.
+    token_account: Option<AccountSlot>,
 }
 
 /// Answers a client that is not served with `message` (read as the answer
@@ -738,9 +744,9 @@ impl Connection {
                 unknown => {
                     let identified = identify(&writer);
                     // Counted again for the account it connected as, when
-                    // that is not the one its process runs as. A client
-                    // whose token cannot be believed keeps the place it got
-                    // by its process.
+                    // that is not the one its process runs as, keeping the
+                    // place it got by its process. A client whose token
+                    // cannot be believed holds only that one.
                     let sid = identified.as_ref().map(|p| p.user_sid.as_str());
                     let holder = sid.map(|sid| Holder::of(Some(sid), None));
                     if self.lane == Lane::Main
@@ -753,7 +759,7 @@ impl Connection {
                             send(&mut writer, &Response::Error { message: TOO_MANY_FROM_ACCOUNT.into() })?;
                             return Ok(());
                         };
-                        self.account = Some(slot);
+                        self.token_account = Some(slot);
                     }
                     &*unknown.insert(identified)
                 }
@@ -1454,6 +1460,38 @@ pub mod tests {
                 (stream, reader)
             })
             .collect();
+        let err = Client::connect_to(&pipe).err().expect("this account's share is taken");
+        let report = crate::error::report(&err);
+        assert!(report.message.contains(TOO_MANY_FROM_ACCOUNT), "{}", report.message);
+        Client::connect(&pipe).unwrap().unwrap().status().unwrap();
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Client::connect_to(&pipe) {
+            assert!(Instant::now() < deadline, "{e:#}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A client may write its first line as ANONYMOUS LOGON, which any
+    /// process may impersonate, so that its token names another account
+    /// than its process. It counts for both: moving it out of its own
+    /// account's share would let one user hold that share several times.
+    #[cfg(windows)]
+    #[test]
+    fn clients_that_write_as_another_account_still_count_for_their_own() {
+        let (pipe, _server) = limited_server(FakeBackend::new(), |_| {});
+        let hello_as_anonymous = || {
+            let mut stream = PipeStream::connect(&pipe, Duration::from_secs(2)).ok()?;
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            stream
+                .write_all_as_anonymous(ipc::encode(&Request::Hello { version: PROTOCOL_VERSION }).as_bytes())
+                .unwrap();
+            let line = ipc::read_line(&mut reader, ipc::MAX_RESPONSE_LINE).ok()??;
+            matches!(ipc::decode::<Response>(&line).unwrap(), Response::Hello { .. }).then_some((stream, reader))
+        };
+        let held: Vec<_> =
+            (0..MAX_PER_ACCOUNT).map(|i| hello_as_anonymous().unwrap_or_else(|| panic!("connection {i}"))).collect();
+        assert!(hello_as_anonymous().is_none(), "the share is full");
         let err = Client::connect_to(&pipe).err().expect("this account's share is taken");
         let report = crate::error::report(&err);
         assert!(report.message.contains(TOO_MANY_FROM_ACCOUNT), "{}", report.message);

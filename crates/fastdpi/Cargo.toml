@@ -47,3 +47,5 @@ windows-service.workspace = true
 [dev-dependencies]
 # Header decoding of the runtime fuzz targets replayed by tests/fuzz_targets.rs.
 arbitrary = { version = "1", features = ["derive"] }
+# Control-pipe tests play clients that write under another identity.
+fastdpi-sys = { workspace = true, features = ["test-support"] }

@@ -87,7 +87,9 @@
 //! account of the process that opened it (a client is only identified by
 //! its token once it has sent a line, and silent clients must not get
 //! around the limit), and again for the account of its token once it is
-//! identified, if that differs; a client whose token cannot be believed
+//! identified, if that differs (it then holds both places: writing as
+//! ANONYMOUS LOGON, which any process may impersonate, frees nothing of its
+//! own account's share); a client whose token cannot be believed
 //! (it allows only identification) stays counted for its process's account.
 //! Clients whose account cannot be read at all, from their token or their
 //! process, share 4 more, at most 1 per process. The authorized pipe serves
