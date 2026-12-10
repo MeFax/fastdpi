@@ -36,8 +36,9 @@
 //!
 //! **Fallback.** A query no DoH server can take (all paused, or [`QUEUE`]
 //! queries already waiting) or answer within [`BUDGET`] goes to the
-//! redirect: to the profile's `upstream` (`upstream-v6`), or, while that
-//! cannot take it, unchanged to the server the system asked.
+//! redirect (`doh-fallback = "upstream"`): to the profile's `upstream`
+//! (`upstream-v6`), or, while that cannot take it, unchanged to the server
+//! the system asked; with `doh-fallback = "system"` straight to that server.
 //! A client that asks again while its query is with a DoH server (same
 //! address, port, server, id and question) is answered once, by that
 //! answer.

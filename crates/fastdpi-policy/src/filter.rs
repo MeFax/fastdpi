@@ -57,7 +57,8 @@
 //!
 //! The profile allows at most 16 such addresses (`MAX_DOH_ADDRS`): with
 //! every other part of the filter on, that is well within what WinDivert
-//! compiles.
+//! compiles. With `doh-fallback = "system"` the upstream's replies are
+//! not diverted either: nothing is redirected to it.
 //!
 //! **Continuation segments.** A post-quantum ClientHello (Chrome, Edge,
 //! Firefox: 1.8–2 KB) spans two TCP segments and its server_name may be in
@@ -143,7 +144,7 @@
 //! Generated filters must be accepted by `WinDivertHelperCompileFilter`.
 
 use crate::CompiledProfile;
-use fastdpi_config::{DnsMode, PortSet, Profile};
+use fastdpi_config::{DnsMode, DohFallback, PortSet, Profile};
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,9 +233,11 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     }
     if p.dns.mode != DnsMode::Off {
         parts.push("(outbound and udp and udp.DstPort == 53)".into());
-        parts.push(dns_reply(p.dns.upstream));
-        if let Some(v6) = p.dns.upstream_v6 {
-            parts.push(dns_reply(v6));
+        // doh mode with doh-fallback = "system" redirects nothing.
+        let redirects = p.dns.mode == DnsMode::Redirect || p.dns.doh_fallback == DohFallback::Upstream;
+        if redirects {
+            parts.push(dns_reply(p.dns.upstream));
+            parts.extend(p.dns.upstream_v6.map(dns_reply));
         }
     }
     if let Some(ports) = active(p.voice.enabled, &p.voice.ports) {
@@ -441,6 +444,14 @@ mod tests {
         assert!(balanced(&sniff));
         // WinDivert 2.2 cannot parse a negated parenthesized expression.
         assert!(!f.divert.contains("!(") && !sniff.contains("!("));
+        // With the system's resolver as the fallback nothing is redirected:
+        // the upstream's replies are not diverted.
+        let f = filters(|p| {
+            p.dns.mode = DnsMode::Doh;
+            p.dns.doh_fallback = DohFallback::System;
+        });
+        assert!(f.divert.contains("(outbound and udp and udp.DstPort == 53)"));
+        assert!(!f.divert.contains("udp.SrcPort == 1253"), "{}", f.divert);
         // Other modes leave the servers alone, and redirect mode diverts
         // queries as before.
         for mode in [DnsMode::Off, DnsMode::Redirect] {

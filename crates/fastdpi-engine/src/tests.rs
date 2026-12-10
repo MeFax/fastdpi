@@ -76,8 +76,9 @@ fn pipeline_with(profile: Profile, plugin: Option<&str>) -> Pipeline {
         host.load_source("test.lua", source, None).unwrap();
         Arc::new(Plugins::new(host))
     });
+    let (upstream, upstream_v6) = crate::runtime::redirect_upstreams(&profile.dns);
     let dns = (profile.dns.mode != DnsMode::Off)
-        .then(|| Arc::new(DnsRedirector::new(profile.dns.upstream, profile.dns.upstream_v6, Duration::from_secs(10))));
+        .then(|| Arc::new(DnsRedirector::new(upstream, upstream_v6, Duration::from_secs(10))));
     let doh = (profile.dns.mode == DnsMode::Doh).then(|| Arc::new(Doh::new(profile.dns.doh_servers())));
     Pipeline::new(
         policy,
@@ -527,6 +528,26 @@ fn doh_mode_falls_back_to_the_redirect_then_the_system() {
     let doh = stats.doh.unwrap();
     assert_eq!((doh.server, doh.fallback), (None, 3));
     assert_eq!(stats.dns_redirected, 2);
+}
+
+/// With `doh-fallback = "system"` nothing is ever redirected: a query no
+/// DoH server takes or answers goes to the server the system asked.
+#[test]
+fn doh_mode_can_leave_the_fallback_to_the_system() {
+    let mut p = profile();
+    p.dns.mode = DnsMode::Doh;
+    p.dns.doh_fallback = fastdpi_config::DohFallback::System;
+    let pipeline = pipeline_with(p, None);
+    let doh = pipeline.doh.load_full().unwrap();
+    let now = Instant::now();
+    run(&pipeline, &dns_query("discord.com", 1), now);
+    let job = doh.next(Duration::ZERO).unwrap();
+    assert!(matches!(pipeline.doh_answered(&job, None), Action::Reinject));
+    pipeline.doh.store(Some(Arc::new(Doh::new(Vec::new()))));
+    assert!(matches!(run(&pipeline, &dns_query("discord.com", 2), now), Action::Reinject));
+    let dns = pipeline.dns.load_full().unwrap();
+    assert!(dns.probes_due(now).is_empty(), "no test query to the upstream");
+    assert_eq!(pipeline.counters.snapshot().dns_redirected, 0);
 }
 
 #[test]

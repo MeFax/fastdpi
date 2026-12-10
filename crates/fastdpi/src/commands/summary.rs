@@ -227,6 +227,9 @@ pub fn system_wide(profile: &Profile, strategy_override: bool) -> Option<String>
 
 /// Where doh mode sends the queries no DoH server answers.
 fn fallback(dns: &fastdpi_config::DnsConfig) -> String {
+    if dns.doh_fallback == fastdpi_config::DohFallback::System {
+        return "the system's resolver".into();
+    }
     match dns.upstream_v6 {
         Some(v6) => format!("{} and {v6}, then the system's resolver", dns.upstream),
         None => format!("{}, then the system's resolver", dns.upstream),
@@ -436,5 +439,8 @@ mod tests {
             ),
             "{out}"
         );
+        profile.dns.doh_fallback = fastdpi_config::DohFallback::System;
+        let out = text(&rows(plain(), &profile, None));
+        assert!(out.contains("private resolvers; fallback the system's resolver\n"), "{out}");
     }
 }

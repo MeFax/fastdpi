@@ -591,6 +591,20 @@ pub enum DnsMode {
     Doh,
 }
 
+/// Where doh mode sends the queries no DoH server answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DohFallback {
+    /// Redirected to `upstream` (`upstream-v6`) as in redirect mode, then,
+    /// while that does not answer, to the server the system asked: plain
+    /// DNS to a third party, but past a resolver that hijacks answers.
+    #[default]
+    Upstream,
+    /// Unchanged to the server the system asked: no plain DNS to a third
+    /// party, nor test queries to `upstream`.
+    System,
+}
+
 /// Which queries to a resolver at a private address (RFC 1918, unique-local
 /// or link-local) the redirect takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -634,6 +648,8 @@ pub struct DnsConfig {
     /// DNS-over-HTTPS resolvers of `mode = "doh"`, in the order they are
     /// tried (see [`DohServer`] for the syntax).
     pub doh: Vec<String>,
+    /// Where doh mode sends the queries no DoH server answers.
+    pub doh_fallback: DohFallback,
 }
 
 impl Default for DnsConfig {
@@ -648,6 +664,7 @@ impl Default for DnsConfig {
             exclude_tunnels: true,
             private_resolvers: PrivateResolvers::Gateway,
             doh: vec!["https://1.1.1.1/dns-query".into(), "https://8.8.8.8/dns-query".into()],
+            doh_fallback: DohFallback::Upstream,
         }
     }
 }

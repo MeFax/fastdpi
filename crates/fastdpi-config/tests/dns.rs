@@ -91,8 +91,16 @@ doh = ["https://dns.example:8443/q#192.0.2.53", "https://[2001:db8::1]/dns-query
     assert_eq!(invalid_field(&format!("doh = [{}]", ["\"https://1.1.1.1/dns-query\""; 9].join(", "))), "dns.doh");
     // Entries are checked in every mode, as the other lists are.
     assert_eq!(invalid_field("doh = [\"https://1.1.1.1/dns-query\", \"https://dns.example/q\"]"), "dns.doh[1]");
-    // doh mode falls back to the redirect upstream: it must be real.
+    // doh mode falls back to the redirect upstream: it must be real,
+    // unless the fallback is the system's resolver.
     assert_eq!(invalid_field("mode = \"doh\"\nupstream = \"0.0.0.0:53\""), "dns.upstream");
+    let p = dns("mode = \"doh\"\nupstream = \"0.0.0.0:0\"\ndoh-fallback = \"system\"").unwrap();
+    assert_eq!(p.dns.doh_fallback, DohFallback::System);
+    assert_eq!(DnsConfig::default().doh_fallback, DohFallback::Upstream);
+    assert_eq!(
+        invalid_field("mode = \"redirect\"\nupstream = \"0.0.0.0:0\"\ndoh-fallback = \"system\""),
+        "dns.upstream"
+    );
 
     // One server is listed once, by host and port.
     let twice = "doh = [\"https://1.1.1.1/dns-query\", \"https://1.1.1.1/other\"]";

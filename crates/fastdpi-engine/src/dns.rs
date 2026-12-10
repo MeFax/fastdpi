@@ -333,12 +333,16 @@ impl DnsRedirector {
         self.active(1, now)
     }
 
-    /// The upstream of a [`family`], if there is a usable one.
+    /// The upstream of a [`family`], if there is a usable one (an
+    /// unspecified address or port 0 is none: doh mode's redirect when it
+    /// leaves queries to the system's resolver).
     fn upstream_of(&self, family: usize) -> Option<SocketAddr> {
+        let usable = |upstream: &SocketAddr| !upstream.ip().is_unspecified() && upstream.port() != 0;
         match family {
             0 => Some(self.upstream).filter(SocketAddr::is_ipv4),
             _ => self.upstream_v6.filter(SocketAddr::is_ipv6),
         }
+        .filter(usable)
     }
 
     /// The upstream of `family` exists, can be reached (IPv6: has a route)

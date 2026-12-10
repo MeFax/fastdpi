@@ -1,8 +1,8 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
 use crate::{
-    ConfigError, DnsMode, DohServer, IpRange, MAX_DOH_ADDRS, MAX_DOH_SERVERS, Profile, QuicAction, ScopeMode,
-    is_valid_label, is_valid_name,
+    ConfigError, DnsMode, DohFallback, DohServer, IpRange, MAX_DOH_ADDRS, MAX_DOH_SERVERS, Profile, QuicAction,
+    ScopeMode, is_valid_label, is_valid_name,
 };
 use fastdpi_hostlist::HostPattern;
 use std::ops::RangeInclusive;
@@ -196,11 +196,15 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     check_selectors("targets", &t.lists, &t.domains, &t.exclude, &t.ips, &t.ip_lists)?;
     rules(p, &mut warnings)?;
 
-    if p.dns.mode != DnsMode::Off {
-        // doh mode redirects to it while no DoH server answers.
+    // doh mode redirects to it while no DoH server answers, unless it
+    // leaves those queries to the system's resolver.
+    if p.dns.mode == DnsMode::Redirect || (p.dns.mode == DnsMode::Doh && p.dns.doh_fallback == DohFallback::Upstream) {
         let upstream = p.dns.upstream;
         if upstream.ip().is_unspecified() || upstream.port() == 0 {
-            return Err(invalid("dns.upstream", "redirect and doh modes need a real upstream address and port"));
+            return Err(invalid(
+                "dns.upstream",
+                "redirect mode, and doh mode with doh-fallback = \"upstream\", need a real upstream address and port",
+            ));
         }
         if !upstream.is_ipv4() {
             return Err(invalid("dns.upstream", "must be an IPv4 address; use upstream-v6 for IPv6"));

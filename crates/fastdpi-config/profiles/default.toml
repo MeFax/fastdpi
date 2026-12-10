@@ -91,6 +91,10 @@ private-resolvers = "gateway"
 # DNS-over-HTTPS servers of mode "doh", tried in order. A server named by
 # its host name needs its addresses after '#': "https://dns.example/dns-query#192.0.2.53".
 doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+# While no DoH server answers: "upstream" redirects to `upstream` (plain DNS
+# to a third party, past a resolver that hijacks answers), "system" leaves
+# queries to the system's resolver.
+doh-fallback = "upstream"
 
 [auto]
 enabled = true

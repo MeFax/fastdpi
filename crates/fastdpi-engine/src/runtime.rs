@@ -8,12 +8,13 @@ use crate::plugins::Plugins;
 use crate::{EngineError, EngineEvent, EngineOptions, EngineState, EngineStatus, EventKind, Stats};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use fastdpi_config::{DnsMode, Paths, Profile};
+use fastdpi_config::{DnsMode, DohFallback, Paths, Profile};
 use fastdpi_plugin::{PluginHost, PluginLimits};
 use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, OverrideMode, Policy, PolicyOptions};
 use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, ShutdownHow, WinDivert};
 use parking_lot::{Condvar, Mutex};
 use std::hash::{BuildHasher, RandomState};
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,16 +225,28 @@ fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Plugins>>
 }
 
 /// The DNS redirect of `profile`: in redirect mode, and as the fallback of
-/// doh mode.
+/// doh mode. With `doh-fallback = "system"` it has no upstream: it only
+/// holds the scope, redirects nothing and sends no test query.
 fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
     let dns = &profile.dns;
     if dns.mode == DnsMode::Off {
         return None;
     }
+    let (upstream, upstream_v6) = redirect_upstreams(dns);
     let redirector =
-        Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL).with_scope(Scope::from_config(dns)));
+        Arc::new(DnsRedirector::new(upstream, upstream_v6, DNS_ENTRY_TTL).with_scope(Scope::from_config(dns)));
     check_v6_route(&redirector);
     Some(redirector)
+}
+
+/// The upstreams the redirect of `dns` sends queries to: none (an
+/// unspecified address) in doh mode with `doh-fallback = "system"`.
+pub(crate) fn redirect_upstreams(dns: &fastdpi_config::DnsConfig) -> (SocketAddr, Option<SocketAddr>) {
+    if dns.mode == DnsMode::Doh && dns.doh_fallback == DohFallback::System {
+        (SocketAddr::from(([0, 0, 0, 0], 0)), None)
+    } else {
+        (dns.upstream, dns.upstream_v6)
+    }
 }
 
 /// The DoH servers of `profile`, in doh mode.
