@@ -278,6 +278,57 @@ impl Guard {
     }
 }
 
+/// The guard as the engine runs it, every few seconds with the profile's
+/// current settings: follows settings reloads without dropping a pause.
+#[derive(Default)]
+pub(crate) struct GuardRunner {
+    /// The guard with the `processes` and `resume_delay` it was built from;
+    /// `None` while the guard is off.
+    guard: Option<(Vec<String>, u64, Guard)>,
+}
+
+impl GuardRunner {
+    /// One pass with the settings in `config`: what the engine should do.
+    ///
+    /// A reload that changes `processes` or `resume_delay` while paused keeps
+    /// the pause and lets the next snapshot decide with the new settings: if
+    /// they still match a running process nothing happens; if not, the engine
+    /// resumes once the new delay has passed since the last sighting. It
+    /// never resumes and pauses again in one pass, which would reopen the
+    /// handles and reload the driver while the game runs.
+    pub(crate) fn pass(
+        &mut self,
+        config: &fastdpi_config::AntiCheatConfig,
+        source: &dyn ProcessSource,
+        now: Instant,
+    ) -> Option<GuardAction> {
+        if config.mode != fastdpi_config::AntiCheatMode::Pause {
+            return self.guard.take().is_some_and(|(_, _, g)| g.is_paused()).then_some(GuardAction::Resume);
+        }
+        let delay = Duration::from_secs(config.resume_delay);
+        match &mut self.guard {
+            Some((processes, resume_delay, guard))
+                if *processes != config.processes || *resume_delay != config.resume_delay =>
+            {
+                let mut fresh = Guard::new(&config.processes, delay);
+                fresh.paused_by = guard.paused_by.take();
+                fresh.last_seen = guard.last_seen;
+                fresh.blind = guard.blind;
+                fresh.ignored = std::mem::take(&mut guard.ignored);
+                *guard = fresh;
+                *processes = config.processes.clone();
+                *resume_delay = config.resume_delay;
+            }
+            Some(_) => {}
+            None => {
+                self.guard = Some((config.processes.clone(), config.resume_delay, Guard::new(&config.processes, delay)))
+            }
+        }
+        let (_, _, guard) = self.guard.as_mut().expect("guard set above");
+        guard.poll(source, now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +521,48 @@ mod tests {
         let game = listing(&[(2, "MyGame.exe")]);
         assert_eq!(guard.poll(&game, t0), Some(GuardAction::Pause { process: "MyGame.exe".into() }));
         assert!(!guard.blind);
+    }
+
+    fn settings(processes: &[&str], resume_delay: u64) -> fastdpi_config::AntiCheatConfig {
+        fastdpi_config::AntiCheatConfig {
+            processes: processes.iter().map(|p| p.to_string()).collect(),
+            resume_delay,
+            ..Default::default()
+        }
+    }
+
+    /// A reload while a game runs must not resume (reopening the handles
+    /// and loading the driver) only to pause again in the same pass.
+    #[test]
+    fn a_reload_while_paused_keeps_the_pause() {
+        let mut runner = GuardRunner::default();
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let game = listing(&[(1, "explorer.exe"), (2, "mygame.exe")]);
+        let pause = Some(GuardAction::Pause { process: "mygame.exe".into() });
+        assert_eq!(runner.pass(&settings(&["mygame.exe"], 10), &game, t0), pause);
+        // Another delay, another list that still matches: nothing happens.
+        assert_eq!(runner.pass(&settings(&["mygame.exe"], 30), &game, at(2)), None);
+        assert_eq!(runner.pass(&settings(&["other.exe", "MyGame*"], 30), &game, at(4)), None);
+        // A reload that no longer matches it resumes after the new delay.
+        let other = settings(&["other.exe"], 5);
+        assert_eq!(runner.pass(&other, &game, at(6)), None);
+        assert_eq!(runner.pass(&other, &game, at(8)), None);
+        assert_eq!(runner.pass(&other, &game, at(9)), Some(GuardAction::Resume));
+        // And one that matches again pauses again.
+        assert_eq!(runner.pass(&settings(&["mygame.exe"], 5), &game, at(10)), pause);
+    }
+
+    #[test]
+    fn turning_the_guard_off_resumes() {
+        let mut runner = GuardRunner::default();
+        let t0 = Instant::now();
+        let game = listing(&[(2, "mygame.exe")]);
+        assert!(runner.pass(&settings(&["mygame.exe"], 10), &game, t0).is_some());
+        let mut off = settings(&["mygame.exe"], 10);
+        off.mode = fastdpi_config::AntiCheatMode::Off;
+        assert_eq!(runner.pass(&off, &game, t0), Some(GuardAction::Resume));
+        assert_eq!(runner.pass(&off, &game, t0), None);
     }
 
     #[test]

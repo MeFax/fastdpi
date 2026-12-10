@@ -518,7 +518,10 @@ default), and reports `paused` (`anti-cheat: X is running`). It resumes
 the handles loads the driver again. If the running processes cannot be
 listed, nothing changes: a pause holds until a list shows the game gone for
 `resume-delay` seconds, and the log says `anti-cheat guard: cannot list
-running processes` once per failure streak.
+running processes` once per failure streak. A `fastdpi reload` while paused
+keeps the pause: with the new settings it holds as long as they still match
+a running process, and otherwise ends `resume-delay` seconds after the last
+match was seen.
 
 The default `processes`: `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`,
 `BEService.exe`, `BEService_x64.exe`, `EAAntiCheat.GameService.exe`,
