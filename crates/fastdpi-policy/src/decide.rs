@@ -293,11 +293,14 @@ impl Policy {
             _ => None,
         };
         if let Some(state) = flows.get_mut(&meta.flow) {
-            // Same connection, still waiting: refresh what applies now (the
-            // epoch stays the one it started with). A resolved flow seeing
-            // a new first segment (HTTP keep-alive, or a reused port) starts
-            // a new attempt below.
-            let new_attempt = state.resolved && meta.tcp_seq != state.first_seq;
+            // The same first segment again (a retransmission): refresh what
+            // applies now (the epoch stays the one it started with). A new
+            // first segment (HTTP keep-alive, or the port reused by another
+            // connection, perhaps to another host) starts a new attempt
+            // below, also while the previous one still waits for its
+            // verdict: that verdict would be charged to the wrong host and
+            // level, and timed from the wrong hello.
+            let new_attempt = meta.tcp_seq != state.first_seq;
             if !new_attempt {
                 state.strategy = strategy;
                 state.level = level;

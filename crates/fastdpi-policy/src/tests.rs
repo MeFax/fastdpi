@@ -2770,3 +2770,32 @@ fn the_proven_level_follows_its_strategy_when_the_chain_changes() {
     let proven = |host: &str| policy.learned_detailed().into_iter().find(|(e, _)| e.host == host).unwrap().1.proven;
     assert_eq!((proven("discord.com"), proven("blocked.test")), (Some(3), Some(2)));
 }
+
+fn failed_hosts(out: &[Outcome]) -> Vec<&str> {
+    out.iter().filter(|o| matches!(o.kind, OutcomeKind::Failure { .. })).map(|o| o.host.as_str()).collect()
+}
+
+/// A connection still waiting for its answer when its 4-tuple carries a
+/// new hello (the port reused for another connection to the same server):
+/// the new hello starts a flow of its own, so its failures are charged to
+/// its own host and timed from its own hello.
+#[test]
+fn a_new_hello_on_a_tracked_four_tuple_starts_a_new_flow() {
+    let policy = policy_with(base_profile());
+    let timeout = policy.options.handshake_timeout;
+    let t = Instant::now();
+    let f = flow(1, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, t), &tls("discord.com"));
+    policy.decide(&meta(f, 5000, t + SECOND), &tls("blocked.test"));
+    assert!(policy.tick(t + timeout).is_empty(), "timed from the new hello");
+    assert_eq!(failed_hosts(&policy.tick(t + SECOND + timeout)), ["blocked.test"]);
+
+    // Its retransmissions are its own too.
+    let f = flow(2, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, t), &tls("discord.com"));
+    for at in 1..=3 {
+        policy.decide(&meta(f, 5000, t + SECOND * at), &tls("blocked.test"));
+    }
+    assert_eq!(failed_hosts(&policy.tick(t + 3 * SECOND)), ["blocked.test"]);
+    assert!(policy.learned().iter().all(|e| e.host == "blocked.test"), "{:?}", policy.learned());
+}
