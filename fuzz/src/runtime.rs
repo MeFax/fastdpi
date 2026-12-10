@@ -17,7 +17,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use fastdpi::ipc::{self, Request, Response};
 use fastdpi_desync::{DesyncContext, Strategy, Verdict};
 use fastdpi_engine::EngineEvent;
-use fastdpi_engine::dns::{DnsRedirector, PAUSE, PROBE_EVERY, STRIKES};
+use fastdpi_engine::dns::{DnsRedirector, PAUSE, PROBE_EVERY, SERVERS_PER_ID, STRIKES};
 use fastdpi_engine::fuzzing::{
     self, DONE_IDLE, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, MAX_FLIGHT, Originals, Outcome, Step,
 };
@@ -1008,7 +1008,8 @@ impl HealthModel {
 /// one) (and for IPv6, while the IPv6 upstream is in use); a query the
 /// pipeline would redirect (one that parses) is; an answer from the upstream is restored
 /// to the address and port the client asked, unchanged otherwise, only for
-/// a query in flight and within the timeout, only when it echoes the
+/// a query in flight and within the timeout (of the client's queries with
+/// its id, one per server asked, the one asked longest ago that it answers), only when it echoes the
 /// query's question or is an error without one, never twice, and never when
 /// its checksum is bad (such an answer answers nothing: it is passed on as it
 /// came); an answer in time for a query in flight is never lost; nothing else
@@ -1035,11 +1036,13 @@ pub fn engine_dns(data: &[u8]) {
     dns_redirector.set_v6_route(route);
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
-    // (client, id) → (server it asked, when, its question if it parses).
+    // (client, id) → for each server it asked, the one asked longest ago
+    // first: (server, when, its question if it parses).
     type Question = Option<(String, u16, u16)>;
+    type Asked = (SocketAddr, Duration, Question);
     let question_of =
         |payload: &[u8]| -> Question { dns::parse_question(payload).ok().map(|q| (q.qname, q.qtype, q.qclass)) };
-    let mut pending: HashMap<(SocketAddr, u16), (SocketAddr, Duration, Question)> = HashMap::new();
+    let mut pending: HashMap<(SocketAddr, u16), Vec<Asked>> = HashMap::new();
     let mut health = [HealthModel::default(), HealthModel::default()];
     // The upstream of a family is configured and (IPv6) has a route.
     let reachable = |family: usize, route: bool| family == 0 || (header.v6_upstream && route);
@@ -1114,7 +1117,13 @@ pub fn engine_dns(data: &[u8]) {
                         assert!(changed <= 2, "a redirected query was changed beyond its EDNS size");
                         assert!(redirected.verify_checksums(), "a redirected query has a bad checksum");
                         assert_eq!(fastdpi_packet::parse(redirected.as_bytes()).as_ref(), Ok(redirected.info()));
-                        pending.insert((client, op.id), (query.dst(), elapsed, question_of(query.payload())));
+                        // Asked again: the query waits as sent now.
+                        let queries = pending.entry((client, op.id)).or_default();
+                        queries.retain(|(asked, _, _)| *asked != query.dst());
+                        if queries.len() >= SERVERS_PER_ID {
+                            queries.remove(0);
+                        }
+                        queries.push((query.dst(), elapsed, question_of(query.payload())));
                     }
                     None => {
                         let parses = dns::parse_query(query.payload()).is_ok();
@@ -1138,24 +1147,34 @@ pub fn engine_dns(data: &[u8]) {
                 // A damaged answer is no answer: it leaves its query pending
                 // and says nothing about the upstream.
                 let from_upstream = !damaged && (from == upstream || (header.v6_upstream && from == upstream_v6));
-                // An answer takes its query off the table only when it is a
+                // An answer takes a query off the table only when it is a
                 // response that echoes the query's question (when the query
                 // had one that parses), or an error with no question (RFC
-                // 1035 allows one); anything else leaves it pending.
+                // 1035 allows one); anything else leaves it pending. Of the
+                // client's queries with the id (one per server asked), it
+                // answers the one asked longest ago that it matches.
                 let key = (client, op.id);
                 let bare_error = dns::parse_header(answer.payload()).is_some_and(|(_, _, rcode)| rcode != 0)
                     && answer.payload()[4..6] == [0, 0];
-                let answers = from_upstream
-                    && dns::parse_header(answer.payload()).is_some_and(|(_, response, _)| response)
-                    && pending.get(&key).is_some_and(|(_, _, asked)| {
-                        asked.is_none() || bare_error || *asked == question_of(answer.payload())
-                    });
-                // A reply for a query that is too old takes it off the
-                // table whatever it says.
-                let late = from_upstream
-                    && dns::parse_header(answer.payload()).is_some()
-                    && pending.get(&key).is_some_and(|(_, at, _)| elapsed - *at > DNS_TTL);
-                let entry = if answers || late { pending.remove(&key) } else { None };
+                let response =
+                    from_upstream && dns::parse_header(answer.payload()).is_some_and(|(_, response, _)| response);
+                let matches = |(_, _, asked): &Asked| {
+                    response && (asked.is_none() || bare_error || *asked == question_of(answer.payload()))
+                };
+                let in_time = |(_, at, _): &Asked| elapsed - *at <= DNS_TTL;
+                let parses = from_upstream && dns::parse_header(answer.payload()).is_some();
+                let mut answers = false;
+                let mut entry = None;
+                if let Some(queries) = pending.get_mut(&key).filter(|_| parses) {
+                    answers = queries.iter().any(matches);
+                    entry = queries.iter().position(|q| matches(q) && in_time(q)).map(|i| queries.remove(i));
+                    // A reply for queries that are too old takes them off
+                    // the table whatever it says.
+                    queries.retain(in_time);
+                    if queries.is_empty() {
+                        pending.remove(&key);
+                    }
+                }
                 // Only an answer to a query in flight (a late one too) shows
                 // the upstream is there: anyone can send from its address.
                 if answers {
@@ -1174,9 +1193,7 @@ pub fn engine_dns(data: &[u8]) {
                         assert_eq!(fastdpi_packet::parse(restored.as_bytes()).as_ref(), Ok(restored.info()));
                     }
                     None => {
-                        if let Some((_, at, _)) = entry {
-                            assert!(elapsed - at > DNS_TTL, "an answer in time for a query in flight was lost");
-                        }
+                        assert!(entry.is_none(), "an answer in time for a query in flight was lost");
                     }
                 }
             }
@@ -1184,11 +1201,14 @@ pub fn engine_dns(data: &[u8]) {
                 elapsed += Duration::from_millis(u64::from(op.arg));
                 dns_redirector.expire(start + elapsed);
                 let mut lost = [0u32; 2];
-                pending.retain(|(client, _), (_, at, _)| {
-                    let keep = elapsed - *at <= DNS_TTL;
-                    let family = usize::from(client.is_ipv6());
-                    lost[family] += u32::from(!keep && health[family].answered.is_none_or(|a| a < *at));
-                    keep
+                pending.retain(|(client, _), queries| {
+                    queries.retain(|(_, at, _)| {
+                        let keep = elapsed - *at <= DNS_TTL;
+                        let family = usize::from(client.is_ipv6());
+                        lost[family] += u32::from(!keep && health[family].answered.is_none_or(|a| a < *at));
+                        keep
+                    });
+                    !queries.is_empty()
                 });
                 for (family, lost) in lost.into_iter().enumerate() {
                     health[family].lose(lost, elapsed);
@@ -1228,7 +1248,8 @@ pub fn engine_dns(data: &[u8]) {
                 }
             }
         }
-        assert!(dns_redirector.pending() >= pending.len(), "a query in flight was forgotten");
+        let in_flight = pending.values().map(Vec::len).sum::<usize>();
+        assert!(dns_redirector.pending() >= in_flight, "a query in flight was forgotten");
         let now = start + elapsed;
         let active = |family: usize| reachable(family, route) && !health[family].paused(elapsed);
         assert_eq!(dns_redirector.v4_active(now), active(0), "IPv4 redirection is not as expected: {health:?}");

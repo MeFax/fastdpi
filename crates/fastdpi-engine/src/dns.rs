@@ -2,9 +2,11 @@
 //!
 //! Outbound UDP/53 queries the policy wants redirected get their destination
 //! rewritten to the configured upstream (e.g. `77.88.8.8:1253`). The original
-//! destination is remembered under `(client address, txid)`; when the reply
-//! comes back from the upstream, its source is rewritten to the original
-//! server so the OS resolver accepts it. Entries expire after 10 s.
+//! destination is remembered under `(client address, txid)`, next to those of
+//! the client's other queries with that id (a resolver may ask several
+//! servers at once with one id); when the reply comes back from the
+//! upstream, its source is rewritten to the original server of the query it
+//! answers so the OS resolver accepts it. Entries expire after 10 s.
 //!
 //! IPv6 queries go to the IPv6 upstream only while it is reachable: the
 //! engine checks that this machine has a route to it ([`route_exists`]) when
@@ -73,9 +75,15 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Outstanding queries are few (one per lookup in flight); the cap only
-/// guards against a flood of queries that never get answered.
+/// Outstanding queries are few (one per lookup in flight); the cap, on
+/// `(client address, txid)` pairs, only guards against a flood of queries
+/// that never get answered.
 const MAX_PENDING: usize = 8192;
+/// Servers a client's queries with one id are remembered for at once: a
+/// resolver that asks several servers at once may use one id for all of
+/// them. A query to another server beyond them takes the place of the one
+/// sent longest ago.
+pub const SERVERS_PER_ID: usize = 4;
 /// Redirected queries in a row that may be lost, with no answer from the
 /// upstream since they left, before its redirect pauses for [`PAUSE`].
 pub const STRIKES: u32 = 3;
@@ -91,8 +99,10 @@ pub const PROBE_NAME: &str = "example.com";
 /// so they are never fragmented (DNS Flag Day 2020).
 pub const EDNS_UDP_SIZE: u16 = 1232;
 
-/// Queries on their way to the upstream, by `(client address, txid)`.
-type Pending = HashMap<(SocketAddr, u16), Sent>;
+/// Queries on their way to the upstream, by `(client address, txid)`: one
+/// per server the client asked (at most [`SERVERS_PER_ID`]), the one sent
+/// longest ago first.
+type Pending = HashMap<(SocketAddr, u16), Vec<Sent>>;
 
 /// A query on its way to the upstream.
 #[derive(Debug, Clone)]
@@ -514,7 +524,13 @@ impl DnsRedirector {
         if pending.len() >= MAX_PENDING && !pending.contains_key(&key) {
             self.make_room(&mut pending, now);
         }
-        pending.insert(key, Sent { server: packet.dst(), upstream, question, at: now, edns });
+        let queries = pending.entry(key).or_default();
+        // Asked again (a retransmission): the query waits as sent now.
+        queries.retain(|sent| sent.server != packet.dst());
+        if queries.len() >= SERVERS_PER_ID {
+            queries.remove(0);
+        }
+        queries.push(Sent { server: packet.dst(), upstream, question, at: now, edns });
         Some(redirected)
     }
 
@@ -527,7 +543,8 @@ impl DnsRedirector {
     /// REFUSED, ...) with no question at all, which RFC 1035 allows. Only
     /// then is the query taken off the table: a packet that fails any of
     /// these, spoofed or stray, is passed on and the query still waits for
-    /// its answer.
+    /// its answer. Of the client's queries with the id (one per server it
+    /// asked), the reply answers the one sent longest ago that it matches.
     ///
     /// Only such an answer, whatever its rcode and even when too late to be
     /// given back, shows the upstream is there (see the module docs).
@@ -542,26 +559,33 @@ impl DnsRedirector {
             return None;
         }
         let (id, is_response, rcode) = fastdpi_proto::dns::parse_header(packet.payload())?;
-        let (answers, late, sent) = {
+        let (answers, sent) = {
             let mut pending = self.pending.lock();
             let key = (packet.dst(), id);
-            let sent = pending.get(&key)?;
+            let queries = pending.get_mut(&key)?;
             // The header parsed: it is all there.
             let no_question = packet.payload()[4..6] == [0, 0];
-            let answers = is_response
-                && packet.src() == sent.upstream
-                && (sent.question.is_none()
-                    || (rcode != 0 && no_question)
-                    || question_of(packet.payload()) == sent.question);
-            let late = now.saturating_duration_since(sent.at) > self.ttl;
-            // A late reply takes the query off the table whatever it says.
-            let sent = if answers || late { pending.remove(&key) } else { None };
-            (answers, late, sent)
+            let question = question_of(packet.payload());
+            let answered = |sent: &Sent| {
+                is_response
+                    && packet.src() == sent.upstream
+                    && (sent.question.is_none() || (rcode != 0 && no_question) || question == sent.question)
+            };
+            let late = |sent: &Sent| now.saturating_duration_since(sent.at) > self.ttl;
+            let answers = queries.iter().any(answered);
+            let sent = queries.iter().position(|sent| answered(sent) && !late(sent)).map(|i| queries.remove(i));
+            // A late reply takes the late queries off the table whatever it
+            // says.
+            queries.retain(|sent| !late(sent));
+            if queries.is_empty() {
+                pending.remove(&key);
+            }
+            (answers, sent)
         };
         if answers {
             self.alive(family(&packet.src()), now);
         }
-        let sent = sent.filter(|_| answers && !late)?;
+        let sent = sent?;
         if packet.info().is_fragment {
             // The first fragment of an answer too large for one packet (see
             // the module docs): send the client to TCP instead.
@@ -588,14 +612,18 @@ impl DnsRedirector {
         self.scope.expire(now);
         let answered = [0, 1].map(|family| self.health[family].lock().answered);
         let mut lost = [0u32; 2];
-        self.pending.lock().retain(|_, sent| {
-            let keep = now.saturating_duration_since(sent.at) <= self.ttl;
-            if !keep {
-                // Lost only when the upstream has said nothing since it left.
-                let family = family(&sent.server);
-                lost[family] += u32::from(answered[family].is_none_or(|at| at < sent.at));
-            }
-            keep
+        self.pending.lock().retain(|_, queries| {
+            queries.retain(|sent| {
+                let keep = now.saturating_duration_since(sent.at) <= self.ttl;
+                if !keep {
+                    // Lost only when the upstream has said nothing since it
+                    // left.
+                    let family = family(&sent.server);
+                    lost[family] += u32::from(answered[family].is_none_or(|at| at < sent.at));
+                }
+                keep
+            });
+            !queries.is_empty()
         });
         for (family, lost) in lost.into_iter().enumerate() {
             self.lose(family, lost, now);
@@ -603,18 +631,22 @@ impl DnsRedirector {
     }
 
     /// Drops the oldest eighth of a full table (after the expired entries),
-    /// so a flood costs the oldest queries, not every query in flight.
+    /// so a flood costs the oldest queries, not every query in flight. A
+    /// client's queries with one id go together, by the latest of them.
     fn make_room(&self, pending: &mut Pending, now: Instant) {
-        pending.retain(|_, sent| now.saturating_duration_since(sent.at) <= self.ttl);
+        pending.retain(|_, queries| {
+            queries.retain(|sent| now.saturating_duration_since(sent.at) <= self.ttl);
+            !queries.is_empty()
+        });
         if pending.len() < MAX_PENDING {
             return;
         }
-        crate::table::drop_oldest_eighth(pending, |sent| sent.at);
+        crate::table::drop_oldest_eighth(pending, |queries| queries.iter().map(|sent| sent.at).max());
     }
 
     /// Queries waiting for a reply (diagnostics).
     pub fn pending(&self) -> usize {
-        self.pending.lock().len()
+        self.pending.lock().values().map(Vec::len).sum()
     }
 }
 
@@ -1181,6 +1213,27 @@ mod tests {
         assert!(!restored(0), "the oldest went");
         assert!(restored(MAX_PENDING - 1), "the newest stayed");
         assert!(dns.restore_reply(&reply("77.88.8.8:1253", "10.9.9.9:1", 1), at(MAX_PENDING)).is_some());
+    }
+
+    /// One socket may ask two servers with the same id (a resolver asking
+    /// several at once): each query keeps its own way back, and the
+    /// answers are given back as from the servers asked, the first to the
+    /// query sent longest ago. A retransmission to the same server is one
+    /// query, sent anew.
+    #[test]
+    fn one_id_to_two_servers_keeps_both_ways_back() {
+        let dns = redirector();
+        let now = Instant::now();
+        let client = "10.0.0.2:5000";
+        dns.redirect_query(&query(client, "192.168.1.1:53", 7), now).unwrap();
+        dns.redirect_query(&query(client, "8.8.8.8:53", 7), now).unwrap();
+        dns.redirect_query(&query(client, "192.168.1.1:53", 7), now).unwrap();
+        assert_eq!(dns.pending(), 2);
+        let answer = || dns.restore_reply(&reply("77.88.8.8:1253", client, 7), now).map(|p| p.src());
+        assert_eq!(answer(), Some("8.8.8.8:53".parse().unwrap()));
+        assert_eq!(answer(), Some("192.168.1.1:53".parse().unwrap()));
+        assert_eq!(answer(), None, "never twice");
+        assert_eq!(dns.pending(), 0);
     }
 
     /// Queries sent within one tick tie on their time: a full table still

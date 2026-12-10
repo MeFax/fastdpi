@@ -402,6 +402,24 @@ mod seeds {
                     &a,
                 ),
             ),
+            // One socket asks two servers with one id, then one of them
+            // again: each answer goes back as from a server asked.
+            seed(
+                "one_id_to_two_servers",
+                dns_input(
+                    false,
+                    false,
+                    &[
+                        dns_op(q, 0, 0, 7, 0),
+                        dns_op(q, 0, 1, 7, 0),
+                        dns_op(q, 0, 0, 7, 0),
+                        dns_op(r, 0, 0, 7, 0),
+                        dns_op(r, 0, 0, 7, 0),
+                        dns_op(r, 0, 0, 7, 0),
+                    ],
+                    &a,
+                ),
+            ),
             seed(
                 "v6_with_route",
                 dns_input(true, true, &[dns_op(q, 2, 1, 9, 0), dns_op(q, 3, 0, 9, 0), dns_op(r, 2, 0, 9, 0)], &aaaa),
