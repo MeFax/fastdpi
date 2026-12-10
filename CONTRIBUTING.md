@@ -38,7 +38,7 @@ the planner, and for the engine's state machines on the packet path:
 | `engine_flights` | TCP first-flight reassembly: segments in any order, with any sequence numbers and lengths, repeats, timeouts; then `fit` on a plan for the flight |
 | `engine_initials` | grouping of QUIC Initials whose hello spans datagrams, and the decisions that follow |
 | `engine_dns` | the DNS redirect: queries rewritten to the upstream, answers restored to the server the client asked |
-| `engine_pipeline` | the whole per-packet path under built-in profiles: TLS and HTTP segments, QUIC Initials, DNS, the server's packets and arbitrary ones, in both directions; every byte of the client's goes out, nothing the server takes is not the client's |
+| `engine_pipeline` | the whole per-packet path under built-in profiles: TLS and HTTP segments, QUIC Initials, DNS, the server's packets and arbitrary ones, in both directions, what the sniffer sees, passive-DPI dropping; every byte of the client's goes out, nothing the server takes is not the client's |
 | `control_pipe` | the control pipe's line reader and message decoding, both ends |
 
 The targets assert what the engine relies on (offsets inside the payload,

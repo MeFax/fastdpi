@@ -809,6 +809,48 @@ mod seeds {
                 ];
                 pipeline_input("aggressive", false, &ops, &Material { http: &twice, ..chrome })
             }),
+            // With drop-passive-dpi on: what the sniffer sees of a desynced
+            // TLS connection (the server's reset, one forged by passive DPI,
+            // the client's FIN) and of an HTTP one (a block-page redirect,
+            // forged and not); a forged reset on the divert handle; the
+            // hello sent again after what auto mode learned.
+            seed("universal_sniffed_and_passive_dpi", {
+                let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/\r\nConnection: close\r\n\r\n";
+                let sniffed = PacketOp::SNIFFED;
+                let flags = |f: u8, ip_id: u16| (usize::from(ip_id) << 8) | usize::from(f);
+                let ops = [
+                    pop(PacketOp::SYN_ACK, 0, 52, 0),
+                    pop(tls, 0, 0, 1460),
+                    pop(tls, 0, 1460, 4000),
+                    pop(sniffed, 0, 0, flags(TcpFlags::RST | TcpFlags::ACK, 0x40)),
+                    pop(sniffed, 0, 0, flags(TcpFlags::RST, 5)),
+                    pop(sniffed | 0x80, 0, 0, flags(TcpFlags::FIN | TcpFlags::ACK, 0x40)),
+                    pop(http, 1, 0, 4000),
+                    pop(sniffed | other, 1, redirect.len(), flags(TcpFlags::PSH | TcpFlags::ACK, 3)),
+                    pop(sniffed | other, 1, redirect.len(), flags(TcpFlags::PSH | TcpFlags::ACK, 0x40)),
+                    pop(PacketOp::FROM_SERVER, 0, 0, usize::from(TcpFlags::RST)),
+                    pop(again, 0, 0, 0),
+                    pop(tls, 0, 0, 4000),
+                ];
+                let mut input = pipeline_input("universal", false, &ops, &Material { raw: redirect, ..chrome });
+                input[0] |= 0x80;
+                input
+            }),
+            // What the sniffer sees of a TLS connection: a SYN-ACK, the
+            // client's write, a plaintext alert from the server.
+            seed("default_sniffed_alert", {
+                let alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+                let sniffed = PacketOp::SNIFFED;
+                let ops = [
+                    pop(sniffed, 0, 0, usize::from(TcpFlags::SYN | TcpFlags::ACK)),
+                    pop(tls, 0, 0, 1460),
+                    pop(tls, 0, 1460, 4000),
+                    pop(sniffed | 0x80, 0, 0, usize::from(TcpFlags::PSH | TcpFlags::ACK)),
+                    pop(sniffed, 0, alert.len(), usize::from(TcpFlags::PSH | TcpFlags::ACK)),
+                    pop(tls, 0, 0, 4000),
+                ];
+                pipeline_input("default", false, &ops, &Material { raw: &alert, ..chrome })
+            }),
         ]
     }
 

@@ -1254,7 +1254,8 @@ pub const PIPELINE_PROFILES: &[&str] = &["default", "turkey", "aggressive", "min
 /// Header of [`engine_pipeline`].
 #[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PipelineHeader {
-    /// Which of [`PIPELINE_PROFILES`].
+    /// Low seven bits: which of [`PIPELINE_PROFILES`]. Bit 7: with
+    /// `advanced.drop-passive-dpi` on.
     pub profile: u8,
     /// Operations after the header (modulo [`MAX_OPS`] + 1).
     pub ops: u8,
@@ -1274,7 +1275,8 @@ pub struct PacketOp {
     /// of four connections of the kind. Bit 6: TLS or HTTP connection, the
     /// first or second QUIC datagram, another DNS server; for a raw packet,
     /// inbound. Bit 7: the first packet the engine builds for it cannot be
-    /// sent, so the runtime sends the fallback after the rest.
+    /// sent, so the runtime sends the fallback after the rest; for a
+    /// sniffed packet, the client's rather than the server's.
     pub kind: u8,
     pub at: u16,
     pub len: u16,
@@ -1293,6 +1295,7 @@ impl PacketOp {
     pub const EXPIRE: u8 = 11;
     pub const EXPIRE_DONE: u8 = 12;
     pub const WAIT: u8 = 13;
+    pub const SNIFFED: u8 = 15;
     /// Flag: the first packet built for it cannot be sent.
     pub const FAIL: u8 = 0x80;
 
@@ -1412,14 +1415,18 @@ fn load_profiles() -> &'static [fastdpi_config::Profile] {
 /// `u16` length): the TLS stream, the HTTP stream, two QUIC datagrams, a
 /// DNS message, and bytes for raw packets.
 ///
-/// Operations (low nibble of `kind`): 0-1 and 14-15 send `stream[at..at +
+/// Operations (low nibble of `kind`): 0-1 and 14 send `stream[at..at +
 /// len]` of a TLS connection, 2-3 of an HTTP one, at its place; 4 sends an
 /// earlier outbound segment again; 5 a SYN-ACK of a connection (TTL `at`);
 /// 6 a packet from its server (TCP flags `len`, the first `at` raw bytes as
 /// payload); 7 a QUIC datagram; 8 the DNS message as a query, 9 as an
 /// answer from the profile's upstream; 10 `raw[at..at + len]` as a packet;
 /// 11 lets `at` ms pass and expires what is held; 12 lets `at` seconds pass
-/// (modulo 300) and expires finished flows; 13 lets `at` ms pass.
+/// (modulo 300) and expires finished flows; 13 lets `at` ms pass; 15 a
+/// packet of a connection seen on the sniff handle (`Pipeline::on_sniffed`,
+/// which feeds auto mode and the hop cache), from its server or (bit 7) its
+/// client, with TCP flags the low byte of `len`, IPv4 identification its
+/// high byte and the first `at` raw bytes as payload.
 ///
 /// Checked: nothing panics; every packet the engine builds parses as what
 /// it is; a drop is counted; nothing inbound is held; what the engine holds
@@ -1448,8 +1455,9 @@ pub fn engine_pipeline(data: &[u8]) {
     };
 
     let profiles = load_profiles();
-    let profile = &profiles[usize::from(header.profile) % profiles.len()];
-    let pipeline = fuzzing::Pipeline::new(profile).expect("a built-in profile compiles");
+    let mut profile = profiles[usize::from(header.profile & 0x7f) % profiles.len()].clone();
+    profile.advanced.drop_passive_dpi = header.profile & 0x80 != 0;
+    let pipeline = fuzzing::Pipeline::new(&profile).expect("a built-in profile compiles");
     let events = pipeline.subscribe(4096);
     let start = Instant::now();
     let mut elapsed = Duration::ZERO;
@@ -1547,6 +1555,35 @@ pub fn engine_pipeline(data: &[u8]) {
                     .payload(payload)
                     .build();
                 (packet, false)
+            }
+            PacketOp::SNIFFED => {
+                // A copy: the engine sends nothing for it, and what it
+                // learns from it (auto mode, the hop cache) must keep every
+                // check below.
+                let c = &connections[which + if other { 4 } else { 0 }];
+                let client = op.kind & 0x80 != 0;
+                let (from, to, seq, ack) = if client {
+                    (c.client, c.server, CLIENT_ISN, SERVER_ISN.wrapping_add(1))
+                } else {
+                    (c.server, c.client, SERVER_ISN.wrapping_add(1), CLIENT_ISN)
+                };
+                let packet = TcpPacketBuilder::new(from, to)
+                    .seq(seq)
+                    .ack(ack)
+                    .ttl(if client { CLIENT_TTL } else { 64 })
+                    .ip_id(op.len >> 8)
+                    .flags(TcpFlags(op.len as u8))
+                    .payload(take_at(raw, 0, usize::from(op.at)))
+                    .build();
+                let stats = pipeline.stats();
+                pipeline.sniffed(packet.as_bytes(), client, now);
+                let after = pipeline.stats();
+                assert_eq!(
+                    (after.dropped, after.passive_dropped, after.injected),
+                    (stats.dropped, stats.passive_dropped, stats.injected),
+                    "a sniffed packet was acted on"
+                );
+                continue;
             }
             PacketOp::QUIC => {
                 let datagram = if other { quic_two } else { quic_one };

@@ -355,6 +355,13 @@ impl Pipeline {
         Action::Emit(sent)
     }
 
+    /// A packet seen on the sniff handle (`Pipeline::on_sniffed`): the
+    /// server's answers, resets and progress, the client's writes and
+    /// closing. A copy: nothing is sent for it.
+    pub fn sniffed(&self, bytes: &[u8], outbound: bool, now: Instant) {
+        self.0.on_sniffed(bytes, outbound, now);
+    }
+
     /// The flights and groups held past their deadline, released.
     pub fn expire(&self, now: Instant) -> Vec<Originals> {
         let mut out = Vec::new();
