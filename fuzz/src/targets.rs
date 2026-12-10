@@ -83,6 +83,20 @@ pub fn packet(data: &[u8]) {
             }
         }
     }
+    if !info.is_fragment {
+        // Fragment offsets count from behind the headers every fragment
+        // repeats; whatever lies between there and the payload (the
+        // transport header, IPv6 extension headers for the destination)
+        // goes whole into a first fragment cut behind it.
+        let from = p.fragmentable_offset().expect("the headers of a parsed packet can be walked");
+        assert!(from <= info.transport_offset, "fragmentable from {from}: {info:?}");
+        let behind = (info.payload_offset - from + 7) & !7;
+        if let Ok([first, _]) = p.ip_fragment(behind) {
+            let first = first.info();
+            assert_eq!((first.is_tcp(), first.is_udp()), (info.is_tcp(), info.is_udp()), "a cut transport header");
+            assert_eq!((first.src_port, first.dst_port), (info.src_port, info.dst_port));
+        }
+    }
 
     p.set_ttl(1);
     p.set_ip_id(7);

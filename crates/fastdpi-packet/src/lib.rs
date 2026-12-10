@@ -343,20 +343,40 @@ impl Packet {
         Ok(segment)
     }
 
+    /// Where the fragmentable part of the packet starts, from which
+    /// [`Packet::ip_fragment`] counts its `offset`: behind the headers that
+    /// every fragment repeats. IPv4: the IP header. IPv6: the fixed header
+    /// and the extension headers that nodes on the way process (RFC 8200
+    /// §4.5: Hop-by-Hop Options, a Routing header and the Destination
+    /// Options in front of it). Extension headers past those (Destination
+    /// Options for the final destination, an Authentication header) belong
+    /// to the fragmentable part, ahead of the transport header, which is why
+    /// this can be less than [`PacketInfo::transport_offset`]. None when the
+    /// IPv6 header chain runs past the packet.
+    pub fn fragmentable_offset(&self) -> Option<usize> {
+        match self.info.version {
+            IpVersion::V4 => Some(self.info.ip_header_len),
+            IpVersion::V6 => fragment::v6_per_fragment(&self.buf).ok().map(|(_, end)| end),
+        }
+    }
+
     /// IP-level fragmentation into exactly two fragments.
     ///
-    /// `offset` counts bytes of the IP payload (transport header included)
-    /// that go into the first fragment; it is rounded **down** to a multiple
-    /// of 8 and must leave at least 8 bytes in each fragment, otherwise
-    /// [`PacketError::Invalid`]. IPv4: MF/offset fields, same IP ID on both
-    /// fragments (if the original ID is 0 a non-zero one is chosen). IPv6: a
-    /// Fragment extension header is inserted with a fresh identification.
-    /// The transport checksum is computed over the whole datagram before
-    /// splitting. Already-fragmented packets are rejected.
+    /// `offset` counts bytes of the fragmentable part (see
+    /// [`Packet::fragmentable_offset`]: the IP payload, transport header
+    /// included, less the IPv6 extension headers that every fragment
+    /// repeats) that go into the first fragment; it is rounded **down** to a
+    /// multiple of 8 and must leave at least 8 bytes in each fragment,
+    /// otherwise [`PacketError::Invalid`]. IPv4: MF/offset fields, same IP
+    /// ID on both fragments (if the original ID is 0 a non-zero one is
+    /// chosen). IPv6: a Fragment extension header is inserted with a fresh
+    /// identification. The transport checksum is computed over the whole
+    /// datagram before splitting. Already-fragmented packets are rejected.
     ///
     /// IPv4 options without the "copied" bit stay in the first fragment only
-    /// (RFC 791); IPv6 hop-by-hop and routing headers form the unfragmentable
-    /// part and are repeated in both fragments (RFC 8200).
+    /// (RFC 791); IPv6 hop-by-hop and routing headers (and destination
+    /// options in front of a routing header) form the unfragmentable part
+    /// and are repeated in both fragments (RFC 8200).
     ///
     /// A cut inside the transport header is allowed (tests build such tiny
     /// fragments, RFC 1858), but a caller that sends fragments should keep

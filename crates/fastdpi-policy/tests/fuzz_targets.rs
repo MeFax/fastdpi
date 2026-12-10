@@ -282,6 +282,14 @@ mod seeds {
         hop[6] = 0;
         hop.splice(40..40, [17, 0, 1, 4, 0, 0, 0, 0]);
         out.push(seed("ip6_hop_by_hop", hop));
+        // IPv6 Destination Options (PadN) in front of TCP: fragmentable,
+        // unlike hop-by-hop options.
+        let mut dest = tcp(true, 443, TLS_CHROME_DISCORD).into_bytes();
+        let payload_len = u16::from_be_bytes([dest[4], dest[5]]) + 8;
+        dest[4..6].copy_from_slice(&payload_len.to_be_bytes());
+        dest[6] = 60;
+        dest.splice(40..40, [6, 0, 1, 4, 0, 0, 0, 0]);
+        out.push(seed("ip6_destination_options", dest));
         for (v6, name) in [(false, "ip4"), (true, "ip6")] {
             let frags = tcp(v6, 443, TLS_OPENSSL_IANA).ip_fragment(64).expect("fragments");
             for (i, frag) in frags.into_iter().enumerate() {

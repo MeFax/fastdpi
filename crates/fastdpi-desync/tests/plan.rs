@@ -803,6 +803,77 @@ fn ipfrag_after_split_fragments_the_segment_holding_the_position() {
     assert_eq!(parts[1].len(), 20 + ((20 + sni_at - 1) & !7));
 }
 
+const EXT_ROUTING: u8 = 43;
+const EXT_AUTH: u8 = 51;
+const EXT_DEST_OPTS: u8 = 60;
+
+/// An IPv6 hello with extension headers between the fixed header and TCP:
+/// `chain` lists their types and lengths, each header naming the next.
+fn hello_v6_behind(chain: &[(u8, usize)]) -> (Packet, L7) {
+    let hello = client_hello();
+    let l7 = L7::Tls(tls::parse_client_hello(&hello).unwrap());
+    let plain = TcpPacketBuilder::new(addr("[2001:db8::2]:50000"), addr("[2001:db8::9]:443"))
+        .seq(SEQ)
+        .ack(ACK)
+        .ttl(TTL)
+        .payload(hello)
+        .build();
+    let bytes = plain.as_bytes();
+    let mut raw = bytes[..40].to_vec();
+    raw[6] = chain.first().map_or(6, |&(kind, _)| kind);
+    for (i, &(kind, len)) in chain.iter().enumerate() {
+        let mut header = vec![0u8; len];
+        header[0] = chain.get(i + 1).map_or(6, |&(next, _)| next);
+        // The length past the first 8 bytes, in 8-byte units; an
+        // Authentication header counts 4-byte units past the first 8.
+        header[1] = if kind == EXT_AUTH { (len / 4 - 2) as u8 } else { (len / 8 - 1) as u8 };
+        raw.extend_from_slice(&header);
+    }
+    raw.extend_from_slice(&bytes[40..]);
+    let payload_len = (raw.len() - 40) as u16;
+    raw[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    let mut packet = Packet::parse(raw).unwrap();
+    packet.recompute_checksums();
+    assert_eq!(packet.info().payload_offset, 40 + chain.iter().map(|&(_, len)| len).sum::<usize>() + 20);
+    assert_eq!(packet.payload(), plain.payload());
+    (packet, l7)
+}
+
+/// RFC 8200 §4.5 repeats in every fragment only the headers that nodes on
+/// the way process: up to a Routing header, with the Destination Options in
+/// front of it. Destination Options for the final destination and an
+/// Authentication header come after, in the fragmentable part, ahead of
+/// TCP: counted as if they were not there, the cut of `ipfrag(sni)` came 8
+/// bytes before the server name, and the one of `ipfrag(1)` inside the TCP
+/// header.
+#[test]
+fn ipfrag_counts_the_ipv6_extension_headers_in_front_of_tcp() {
+    for (chain, repeated) in [
+        (&[(EXT_DEST_OPTS, 8)][..], 0),
+        (&[(EXT_DEST_OPTS, 16)], 0),
+        (&[(EXT_AUTH, 24)], 0),
+        (&[(EXT_DEST_OPTS, 8), (EXT_ROUTING, 8), (EXT_DEST_OPTS, 8)], 16),
+        (&[(EXT_DEST_OPTS, 8), (EXT_ROUTING, 8)], 16),
+        (&[], 0),
+    ] {
+        let (packet, l7) = hello_v6_behind(chain);
+        let (sni_at, _) = sni(&l7);
+        // A fragment: the fixed header, the repeated headers, a Fragment
+        // header, then its share of the fragmentable part.
+        let headers = packet.info().payload_offset - 40 - repeated;
+        let parts = plan("ipfrag(sni)", &packet, &l7);
+        assert_eq!(parts.len(), 2, "{chain:?}");
+        let carried = parts[0].len() - 40 - repeated - 8 - headers;
+        assert!(carried <= sni_at && sni_at - carried < 8, "{chain:?}: cut at {carried}, the name at {sni_at}");
+        assert_eq!(parts[0].payload(), &packet.payload()[..carried], "{chain:?}");
+
+        // At the very start, the first fragment still has the whole header.
+        let parts = plan("ipfrag(1)", &packet, &l7);
+        assert!(parts[0].tcp().is_some(), "{chain:?}: the TCP header is cut");
+        assert_eq!(parts[0].len() - 40 - repeated - 8, (headers + 7) & !7, "{chain:?}");
+    }
+}
+
 fn session_id_of(payload: &[u8]) -> tls::SessionId {
     tls::parse_client_hello(payload).unwrap().session_id.unwrap()
 }

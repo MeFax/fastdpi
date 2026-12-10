@@ -220,15 +220,20 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         real_at.sort_by_key(|&(_, start)| start);
         let (index, start) = real_at.iter().copied().rev().find(|&(_, start)| start <= at).unwrap_or((first_real, 0));
         let target = &out[index];
-        let transport_header = target.info().payload_offset - target.info().transport_offset;
+        // The cut counts from the fragmentable part: the headers in front of
+        // the payload there are the transport header and, on IPv6, the
+        // extension headers that are not repeated in every fragment
+        // (Destination Options for the final destination, Authentication).
+        let headers = target.fragmentable_offset().and_then(|from| target.info().payload_offset.checked_sub(from));
         // The first segment's payload starts with the `seqovl` decoy: the
         // position counts from its real data, behind the decoy.
         let decoy = if start == 0 { overlap } else { 0 };
         // Fragments split at multiples of 8 bytes; a position close to the
-        // segment's start would put the cut inside the TCP header, so the
-        // first fragment always ends after it.
-        let first_cut = (transport_header + 7) & !7;
-        if let Ok([a, b]) = target.ip_fragment((transport_header + decoy + (at - start)).max(first_cut)) {
+        // segment's start would put the cut inside those headers, so the
+        // first fragment always ends after them.
+        if let Some(headers) = headers
+            && let Ok([a, b]) = target.ip_fragment((headers + decoy + (at - start)).max((headers + 7) & !7))
+        {
             out.splice(index..=index, [a, b]);
         }
     }

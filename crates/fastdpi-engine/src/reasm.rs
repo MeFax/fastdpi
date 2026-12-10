@@ -1251,12 +1251,14 @@ fn fit_fragments(
     }) {
         let piece = &pieces[i];
         let from = offset(piece);
-        let header = piece.info().payload_offset - piece.info().transport_offset;
-        // As in the planner: fragments split at multiples of 8 bytes, and a
-        // split near the piece's start must not cut its TCP header (found by
-        // fuzzing), so the first fragment always ends after it.
-        let first_cut = (header + 7) & !7;
-        if let Ok([a, b]) = piece.ip_fragment((header + (split - from) as usize).max(first_cut))
+        // As in the planner: the cut counts from the fragmentable part, with
+        // the headers in front of the payload there (TCP's, and IPv6
+        // extension headers not repeated in every fragment); fragments split
+        // at multiples of 8 bytes, and a split near the piece's start must
+        // not cut those headers (found by fuzzing), so the first fragment
+        // always ends after them.
+        if let Some(header) = piece.fragmentable_offset().and_then(|at| piece.info().payload_offset.checked_sub(at))
+            && let Ok([a, b]) = piece.ip_fragment((header + (split - from) as usize).max((header + 7) & !7))
             && a.len() <= max_len
             && b.len() <= max_len
         {

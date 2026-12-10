@@ -2212,6 +2212,41 @@ fn fit_rebuilds_ip_fragments_that_cross_an_edge() {
     assert_eq!(out, vec![a, b]);
 }
 
+/// The same on IPv6 with Destination Options in front of TCP. They are not
+/// repeated in every fragment (RFC 8200 §4.5) but fragmented with TCP, so
+/// the cut, counted from them, lies 8 bytes further than from TCP's header:
+/// counted from that, it came 8 bytes early.
+#[test]
+fn fit_rebuilds_ip_fragments_behind_ipv6_destination_options() {
+    let payload: Vec<u8> = (0..1829u32).map(|i| (i * 7) as u8).collect();
+    let plain = TcpPacketBuilder::new(addr("[2001:db8::2]:50000"), addr("[2001:db8::9]:443"))
+        .seq(1000)
+        .ack(77)
+        .ttl(128)
+        .payload(&payload[..])
+        .build();
+    let bytes = plain.as_bytes();
+    let mut raw = bytes[..40].to_vec();
+    raw[6] = 60;
+    raw.extend_from_slice(&[6, 0, 1, 4, 0, 0, 0, 0]);
+    raw.extend_from_slice(&bytes[40..]);
+    let payload_len = (raw.len() - 40) as u16;
+    raw[4..6].copy_from_slice(&payload_len.to_be_bytes());
+    let whole = Packet::parse(raw).unwrap();
+    assert_eq!((whole.fragmentable_offset(), whole.info().payload_offset), (Some(40), 40 + 8 + 20));
+
+    let bounds = [1400, payload.len()];
+    let max_len = 40 + 8 + 20 + 1400;
+    // ipfrag at payload byte 1500, past the first segment's edge.
+    let [a, b] = whole.ip_fragment(8 + 20 + 1500).unwrap();
+    let out = crate::reasm::fit(vec![a, b], &whole, &bounds, max_len);
+    assert!(out.iter().all(|p| p.len() <= max_len), "{:?}", out.iter().map(Packet::len).collect::<Vec<_>>());
+    assert_eq!(out.len(), 3, "first segment whole, second fragmented at the same byte");
+    assert!(!out[0].info().is_fragment && out[1].info().is_fragment && out[2].info().is_fragment);
+    assert_eq!(out[1].payload(), &payload[1400..1500], "cut where the plan cut");
+    assert_eq!(stream_of(&out, &whole), payload);
+}
+
 #[test]
 fn fit_cuts_a_seqovl_segment_at_segment_edges() {
     // A request whose first segment ended before the Host header, planned

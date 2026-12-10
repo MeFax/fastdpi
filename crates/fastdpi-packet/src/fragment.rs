@@ -96,22 +96,22 @@ fn copied_options_header(header: &[u8]) -> Vec<u8> {
     out
 }
 
-/// IPv6: a Fragment header is inserted after the unfragmentable part
-/// (hop-by-hop, routing, and destination options that precede routing).
-pub(crate) fn split_v6(buf: &[u8], offset: usize) -> Result<[Packet; 2], PacketError> {
-    // `next_at` is the byte that names the header following the
-    // unfragmentable part; it will point at the new Fragment header.
+/// The unfragmentable (per-fragment) part of the IPv6 packet `buf`: the
+/// fixed header, hop-by-hop, routing, and destination options that precede
+/// routing (RFC 8200 §4.5). Returns the offset of the byte that names the
+/// header following it, and where it ends.
+pub(crate) fn v6_per_fragment(buf: &[u8]) -> Result<(usize, usize), PacketError> {
     let mut next_at = 6;
     let mut end = 40;
     loop {
-        let next = buf[next_at];
+        let next = *buf.get(next_at).ok_or(PacketError::Truncated)?;
         let unfragmentable = match next {
             EXT_HOP_BY_HOP | EXT_ROUTING => true,
             EXT_DEST_OPTS => buf.get(end) == Some(&EXT_ROUTING),
             _ => false,
         };
         if !unfragmentable {
-            break;
+            return Ok((next_at, end));
         }
         let len = buf.get(end + 1).map(|&l| (usize::from(l) + 1) * 8).ok_or(PacketError::Truncated)?;
         next_at = end;
@@ -120,7 +120,14 @@ pub(crate) fn split_v6(buf: &[u8], offset: usize) -> Result<[Packet; 2], PacketE
             return Err(PacketError::Truncated);
         }
     }
+}
 
+/// IPv6: a Fragment header is inserted after the unfragmentable part
+/// (see [`v6_per_fragment`]).
+pub(crate) fn split_v6(buf: &[u8], offset: usize) -> Result<[Packet; 2], PacketError> {
+    // `next_at` is the byte that names the header following the
+    // unfragmentable part; it will point at the new Fragment header.
+    let (next_at, end) = v6_per_fragment(buf)?;
     let (unfragmentable, data) = buf.split_at(end);
     let cut = split_point(offset, data.len())?;
     let next_header = buf[next_at];
