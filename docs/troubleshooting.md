@@ -716,7 +716,11 @@ reparse point inside it.
   the data directory: X is a junction, symbolic link or other reparse
   point; fastdpi does not follow those in its data directory (replace it
   with a plain file or folder)`. With administrator rights, so is a file
-  that other accounts can change. Switching profiles and `reload` go
+  that other accounts can change. The engine then reads each profile (its
+  `extends` bases and a `--profile-file` included), plugin and list from
+  the handle it checked, so a file swapped in after the checks, through a
+  link or as a second name of another file, is refused rather than loaded
+  or run. Switching profiles, `reload` and the base profile of `auto` go
   through the same checks. A linked `logs` folder only costs the log file:
   the engine starts without one.
 - **A `--home` directory** (or `FASTDPI_HOME`) is locked down, or rebuilt,

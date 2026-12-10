@@ -300,8 +300,25 @@ impl PluginHost {
         names: &[String],
         settings: &dyn Fn(&str) -> Option<serde_json::Value>,
     ) -> Result<Vec<PluginInfo>, PluginError> {
+        self.load_named_with(dir, names, settings, &read_plain)
+    }
+
+    /// [`load_named`](Self::load_named), with every file read by `read`
+    /// (its contents, or an error of kind `NotFound` when it does not
+    /// exist). The engine passes one that checks the handle it reads from,
+    /// so a file swapped in after the plugins were checked is refused
+    /// rather than run. Files over the size limit are refused after the
+    /// read.
+    pub fn load_named_with(
+        &mut self,
+        dir: &Path,
+        names: &[String],
+        settings: &dyn Fn(&str) -> Option<serde_json::Value>,
+        read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Vec<PluginInfo>, PluginError> {
         let before = self.plugins.len();
-        let loaded: Result<Vec<_>, _> = names.iter().map(|name| self.load_from_dir(dir, name, settings)).collect();
+        let loaded: Result<Vec<_>, _> =
+            names.iter().map(|name| self.load_from_dir(dir, name, settings, read)).collect();
         if loaded.is_err() && self.plugins.len() > before {
             self.plugins.truncate(before);
             self.collect_garbage();
@@ -314,6 +331,7 @@ impl PluginHost {
         dir: &Path,
         name: &str,
         settings: &dyn Fn(&str) -> Option<serde_json::Value>,
+        read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
     ) -> Result<PluginInfo, PluginError> {
         if !is_valid_plugin_name(name) {
             return Err(PluginError::Invalid {
@@ -325,7 +343,7 @@ impl PluginHost {
         }
         let file = format!("{name}.lua");
         let path = dir.join(&file);
-        let source = read_source(&path).map_err(|err| match err {
+        let source = read_source(&path, read).map_err(|err| match err {
             ReadError::NotFound => PluginError::NotFound(name.to_owned()),
             ReadError::Io(source) => PluginError::Io { path: path.display().to_string(), source },
             ReadError::Invalid(message) => PluginError::Invalid { name: name.to_owned(), message },
@@ -786,13 +804,20 @@ enum ReadError {
     Invalid(String),
 }
 
-fn read_source(path: &Path) -> Result<String, ReadError> {
-    let file = std::fs::File::open(path).map_err(|err| match err.kind() {
+/// Reads a plugin file by its path, no more than one byte over the size
+/// limit.
+fn read_plain(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_source(path: &Path, read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>) -> Result<String, ReadError> {
+    let bytes = read(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => ReadError::NotFound,
         _ => ReadError::Io(err),
     })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes).map_err(ReadError::Io)?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
         return Err(ReadError::Invalid(format!("the file is larger than {MAX_SOURCE_BYTES} bytes")));
     }
@@ -805,7 +830,7 @@ pub fn inspect_file(path: &Path) -> Result<PluginInfo, PluginError> {
     let display = path.display().to_string();
     let stem = path.file_stem().map_or_else(|| display.clone(), |s| s.to_string_lossy().into_owned());
     let origin = path.file_name().map_or_else(|| display.clone(), |s| s.to_string_lossy().into_owned());
-    let source = read_source(path).map_err(|err| match err {
+    let source = read_source(path, &read_plain).map_err(|err| match err {
         ReadError::NotFound => PluginError::NotFound(display.clone()),
         ReadError::Io(source) => PluginError::Io { path: display.clone(), source },
         ReadError::Invalid(message) => PluginError::Invalid { name: stem.clone(), message },

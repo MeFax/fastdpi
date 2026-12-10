@@ -631,3 +631,53 @@ fn every_unusable_host_pattern_is_an_error_naming_key_and_pattern() {
     p.targets.exclude = one("=private.example.com");
     assert!(p.validate().is_ok());
 }
+
+/// A store whose paths carry a reader ([`Paths::with_reader`], what the
+/// engine gets) reads every profile file through it: the profile, each
+/// `extends` base and a profile file named by path. What the reader
+/// refuses is not loaded, whatever the file on disk says; `NotFound` from
+/// it falls back to the built-in profile of that name.
+#[test]
+fn a_store_with_a_reader_reads_every_profile_file_through_it() {
+    use std::sync::{Arc, Mutex};
+    let root = TempRoot::new("reader");
+    root.write_profile("base", "extends = \"minimal\"\n[quic]\naction = \"desync\"\n");
+    root.write_profile("mine", "extends = \"base\"\n");
+    let outside = root.0.join("outside.toml");
+    std::fs::write(&outside, "extends = \"mine\"\n").unwrap();
+    let refused = Arc::new(Mutex::new(None::<PathBuf>));
+    let read = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let paths = {
+        let (refused, read) = (refused.clone(), read.clone());
+        Paths::with_root(&root.0).with_reader(Arc::new(move |path: &std::path::Path| {
+            read.lock().unwrap().push(path.to_path_buf());
+            if refused.lock().unwrap().as_deref() == Some(path) {
+                return Err(std::io::Error::other("refused by the reader"));
+            }
+            std::fs::read(path)
+        }))
+    };
+    let store = ProfileStore::new(paths.clone());
+
+    assert_eq!(store.load("mine").unwrap().quic.action, QuicAction::Desync);
+    assert_eq!(store.load_file(&outside).unwrap().quic.action, QuicAction::Desync);
+    let profile_file = |name: &str| paths.profile_file(name);
+    let seen = read.lock().unwrap().clone();
+    for path in [profile_file("mine"), profile_file("base"), profile_file("minimal"), outside.clone()] {
+        assert!(seen.contains(&path), "{} was not read through the reader: {seen:?}", path.display());
+    }
+
+    for path in [profile_file("mine"), profile_file("base"), outside.clone()] {
+        *refused.lock().unwrap() = Some(path.clone());
+        let err = store.load_file(&outside).unwrap_err();
+        assert!(err.to_string().contains("refused by the reader"), "{}: {err}", path.display());
+    }
+    // A refused user file never falls back to the built-in it would shadow.
+    root.write_profile("minimal", "extends = \"default\"\n");
+    *refused.lock().unwrap() = Some(profile_file("minimal"));
+    assert!(store.load("minimal").unwrap_err().to_string().contains("refused by the reader"));
+    *refused.lock().unwrap() = None;
+    std::fs::remove_file(profile_file("minimal")).unwrap();
+    assert_eq!(store.load("minimal").unwrap().name, "minimal", "missing: the built-in");
+    assert!(store.load_file(&root.0.join("missing.toml")).is_err());
+}

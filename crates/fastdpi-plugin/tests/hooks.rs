@@ -444,6 +444,42 @@ fn load_named_is_all_or_nothing() {
     assert_eq!(host.plugins().len(), 1);
 }
 
+/// `load_named_with` reads every file through the reader it is given (the
+/// engine's checks the handle it reads from): what the reader returns is
+/// what runs, what it refuses is not loaded, and its `NotFound` and the size
+/// limit are reported as for plain reads.
+#[test]
+fn load_named_with_reads_through_the_reader() {
+    let dir = temp_dir("load-named-with");
+    std::fs::write(dir.join("one.lua"), "return { name = 'one', on_connection = function() return 'drop' end }")
+        .expect("write");
+    let checked = dir.join("one.lua");
+    let read = |path: &std::path::Path| -> std::io::Result<Vec<u8>> {
+        if path == checked {
+            Ok(b"return { name = 'one', on_connection = function() return 'pass' end }".to_vec())
+        } else if path.file_name().is_some_and(|n| n == "big.lua") {
+            Ok(vec![b' '; 1024 * 1024 + 1])
+        } else if path.file_name().is_some_and(|n| n == "gone.lua") {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        } else {
+            Err(std::io::Error::other("refused by the reader"))
+        }
+    };
+    let mut host = host();
+    host.load_named_with(&dir, &["one".into()], &|_| None, &read).expect("load");
+    assert_eq!(host.on_connection(&event(None)), Decision::Pass, "the reader's contents run");
+
+    let mut host = common::host();
+    std::fs::write(dir.join("two.lua"), "return { name = 'two' }").expect("write");
+    let err = host.load_named_with(&dir, &["two".into()], &|_| None, &read).expect_err("refused");
+    assert!(matches!(&err, PluginError::Io { source, .. } if source.to_string().contains("refused")), "{err:?}");
+    let err = host.load_named_with(&dir, &["gone".into()], &|_| None, &read).expect_err("missing");
+    assert!(matches!(&err, PluginError::NotFound(name) if name == "gone"), "{err:?}");
+    let err = host.load_named_with(&dir, &["big".into()], &|_| None, &read).expect_err("too large");
+    assert!(matches!(&err, PluginError::Invalid { .. }) && err.to_string().contains("larger"), "{err}");
+    assert!(host.plugins().is_empty());
+}
+
 #[test]
 fn inspect_file_reads_metadata_without_running_hooks() {
     let dir = temp_dir("inspect");

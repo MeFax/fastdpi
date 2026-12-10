@@ -25,18 +25,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Reads a list file named by a profile (see [`Paths::read_list`]).
-pub type ListReader = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
+/// Reads a file the engine loads: a list, profile or plugin (see
+/// [`Paths::read_file`]). A file that does not exist is an error of kind
+/// `NotFound`.
+pub type FileReader = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
-    /// How list files are read; plain reads when `None`.
-    list_reader: Option<ListReader>,
+    /// How lists, profiles and plugins are read; plain reads when `None`.
+    reader: Option<FileReader>,
 }
 
-/// Two layouts are equal when their roots are: the list reader is how
-/// files are read, not where they are.
+/// Two layouts are equal when their roots are: the reader is how files are
+/// read, not where they are.
 impl PartialEq for Paths {
     fn eq(&self, other: &Self) -> bool {
         self.root == other.root
@@ -47,7 +49,7 @@ impl Eq for Paths {}
 
 impl std::fmt::Debug for Paths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Paths").field("root", &self.root).field("checked_lists", &self.list_reader.is_some()).finish()
+        f.debug_struct("Paths").field("root", &self.root).field("checked_reads", &self.reader.is_some()).finish()
     }
 }
 
@@ -84,27 +86,35 @@ impl Paths {
     }
 
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), list_reader: None }
+        Self { root: root.into(), reader: None }
     }
 
-    /// These paths, with list files read by `reader` ([`read_list`](Self::read_list)):
-    /// the elevated engine passes one that opens each file once, checks
-    /// that handle (no link, inside the data directory or only changeable
-    /// by administrators) and reads from it, so nothing can be swapped in
-    /// between the check and the read.
-    pub fn with_list_reader(mut self, reader: ListReader) -> Self {
-        self.list_reader = Some(reader);
+    /// These paths, with list files, profiles (`extends` bases and a profile
+    /// file named by path included) and plugins read by `reader`
+    /// ([`read_file`](Self::read_file)): the engine passes one that opens
+    /// each file once, checks that handle (no link, inside the data
+    /// directory or, elevated, only changeable by administrators) and reads
+    /// from it, so nothing can be swapped in between the check and the
+    /// read.
+    pub fn with_reader(mut self, reader: FileReader) -> Self {
+        self.reader = Some(reader);
         self
     }
 
-    /// The contents of the list file `path` (from [`resolve_list`](Self::resolve_list)),
-    /// through the reader given with [`with_list_reader`](Self::with_list_reader),
-    /// else read plainly.
-    pub fn read_list(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        match &self.list_reader {
+    /// The contents of `path`, a list, profile or plugin file, through the
+    /// reader given with [`with_reader`](Self::with_reader), else read
+    /// plainly. `NotFound` when it does not exist.
+    pub fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match &self.reader {
             Some(reader) => reader(path),
             None => std::fs::read(path),
         }
+    }
+
+    /// The contents of the list file `path` (from [`resolve_list`](Self::resolve_list)),
+    /// read like [`read_file`](Self::read_file).
+    pub fn read_list(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        self.read_file(path)
     }
     pub fn config_file(&self) -> PathBuf {
         self.root.join("config.toml")

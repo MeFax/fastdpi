@@ -204,13 +204,16 @@ pub(crate) struct Inner {
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// The plugins `profile` enables, each file read through `paths`
+/// ([`Paths::read_file`]): the host gives the engine paths whose reader
+/// checks the handle it reads from, at start and on every reload.
 fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Plugins>>, EngineError> {
     if profile.plugins.enabled.is_empty() {
         return Ok(None);
     }
     let mut host = PluginHost::new(PluginLimits::default());
     let settings = |name: &str| profile.plugins.settings.get(name).and_then(|v| serde_json::to_value(v).ok());
-    host.load_named(&paths.plugins_dir(), &profile.plugins.enabled, &settings)
+    host.load_named_with(&paths.plugins_dir(), &profile.plugins.enabled, &settings, &|path| paths.read_file(path))
         .map_err(|e| EngineError::Plugin(e.to_string()))?;
     Ok(Some(Arc::new(Plugins::new(host))))
 }
@@ -933,4 +936,30 @@ fn check_filters(windivert: &WinDivert, filters: &KernelFilters) -> Result<(), E
         windivert.check_filter(socket, Layer::Socket)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Plugin files are read through the reader of the engine's paths:
+    /// what it refuses is not loaded, whatever the file on disk says.
+    #[test]
+    fn plugins_are_read_through_the_paths_reader() {
+        let root = std::env::temp_dir().join(format!("fastdpi-engine-plugin-reader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::with_root(&root);
+        std::fs::create_dir_all(paths.plugins_dir()).unwrap();
+        std::fs::write(paths.plugin_file("mine"), "return { name = 'mine' }").unwrap();
+        let mut profile = Profile::default();
+        profile.plugins.enabled = vec!["mine".into()];
+        assert!(load_plugins(&profile, &paths).unwrap().is_some(), "plain reads without a reader");
+
+        let refusing = paths.clone().with_reader(Arc::new(|path: &std::path::Path| {
+            Err(std::io::Error::other(format!("{} refused by the reader", path.display())))
+        }));
+        let err = load_plugins(&profile, &refusing).err().expect("refused");
+        assert!(err.to_string().contains("refused by the reader"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

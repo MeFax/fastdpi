@@ -6,8 +6,15 @@
 //! would let whoever made it choose what it loads. Writes and deletes go
 //! through [`fastdpi_sys::datadir::DataRoot`] besides, so a link swapped in
 //! after that check does not redirect them either.
+//!
+//! Every profile file is read through [`Paths::read_file`]: the engine's
+//! store comes with a reader that checks the handle it reads from (see
+//! [`Paths::with_reader`]), so a file swapped in after the engine checked
+//! the profiles is refused rather than loaded, for a profile, each of its
+//! `extends` bases and a profile file named by path alike. Without a reader
+//! (the CLI's own commands) they are read plainly.
 
-use crate::fsutil::{self, io_error, read_optional};
+use crate::fsutil::{self, io_error};
 use crate::{ConfigError, Paths, Profile, builtin, from_table, is_valid_name, merge, parse_error, template};
 use std::path::PathBuf;
 
@@ -90,8 +97,7 @@ impl ProfileStore {
     /// The name comes from the file's `name` key, else from the file stem.
     pub fn load_file(&self, path: &std::path::Path) -> Result<Profile, ConfigError> {
         let origin = path.display().to_string();
-        self.paths.check_no_links(path).map_err(|e| io_error(path, e))?;
-        let text = std::fs::read_to_string(path).map_err(|e| io_error(path, e))?;
+        let text = self.read_text(path).map_err(|e| io_error(path, e))?;
         let own = parse_table(&text, &origin)?;
         // Read the name before merging, or the base profile's name would win.
         let name = match own.get("name").and_then(toml::Value::as_str).filter(|n| !n.is_empty()) {
@@ -175,10 +181,23 @@ impl ProfileStore {
 
     // ------------------------------------------------------------------
 
-    /// Reads a user file of the store, refusing links on the way.
+    /// Reads a user file of the store, refusing links on the way;
+    /// `Ok(None)` when it does not exist.
     fn read_user(&self, path: &std::path::Path) -> Result<Option<String>, ConfigError> {
-        self.paths.check_no_links(path).map_err(|e| io_error(path, e))?;
-        read_optional(path)
+        match self.read_text(path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(path, e)),
+        }
+    }
+
+    /// The text of the profile file `path`, refusing links on the way, read
+    /// through the reader of the store's paths ([`Paths::read_file`]).
+    fn read_text(&self, path: &std::path::Path) -> std::io::Result<String> {
+        self.paths.check_no_links(path)?;
+        let bytes = self.paths.read_file(path)?;
+        String::from_utf8(bytes)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
     }
 
     fn source_of(&self, name: &str) -> ProfileSource {

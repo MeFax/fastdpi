@@ -15,11 +15,14 @@
 //! `--profile-file` (outside the data directory: only administrators may be
 //! able to change it, its folder or any folder above), the plugins and host
 //! lists the profile names, the learned state and the folders for logs and
-//! the driver. The engine reads list files through
-//! [`EngineFiles::engine_paths`], which opens each once, checks that handle
-//! and reads from it: nothing swapped in after a check is read, and a list
-//! outside the data directory must be on a local drive (no network path,
-//! which would hand the engine's credentials to that server).
+//! the driver. The engine reads list files, profiles (their `extends` bases
+//! and a `--profile-file` included) and plugins through
+//! [`EngineFiles::engine_paths`] and [`EngineFiles::store`], which open each
+//! file once, check that handle and read from it
+//! ([`EngineFiles::read_file`]): nothing swapped in after a check is read
+//! or run, and a file outside the data directory must be on a local drive
+//! (no network path, which would hand the engine's credentials to that
+//! server).
 //! Nothing may be reached through a link or another reparse point, and in
 //! an elevated process (or the service) nothing may be changeable by other
 //! accounts either.
@@ -190,7 +193,11 @@ impl EngineFiles {
     }
 
     /// The profile store, after checking the profiles folder and every
-    /// profile in it (any of them may be a base of the one loaded).
+    /// profile in it (any of them may be a base of the one loaded). It
+    /// reads every profile file, `extends` bases and a profile file named
+    /// by path included, through [`read_file`](Self::read_file)
+    /// ([`engine_paths`](Self::engine_paths)), so one swapped in after
+    /// these checks is refused, not loaded.
     pub fn store(&self) -> anyhow::Result<ProfileStore> {
         let dir = self.paths.profiles_dir();
         if self.data.check_dir(&dir).map_err(|e| unusable(&dir, &e))? {
@@ -202,7 +209,7 @@ impl EngineFiles {
                 }
             }
         }
-        Ok(ProfileStore::new(self.paths.clone()))
+        Ok(ProfileStore::new(self.engine_paths()))
     }
 
     /// Checks what `profile` makes the engine read or write: its plugins,
@@ -280,7 +287,7 @@ impl EngineFiles {
     }
 
     /// A list file, checked before the engine starts, as
-    /// [`read_list`](Self::read_list) reads it then.
+    /// [`read_file`](Self::read_file) reads it then.
     fn check_list(&self, path: &Path) -> anyhow::Result<()> {
         if self.data.relative(path).is_some() {
             // A missing list is the engine's error to report, by its name.
@@ -293,15 +300,17 @@ impl EngineFiles {
         fastdpi_sys::datadir::read_outside(path).map(drop).map_err(|e| outside_list(path, &e))
     }
 
-    /// The contents of the list file `path` (resolved from a profile), read
-    /// from a handle that was checked first: inside the data directory like
-    /// any other file there ([`DataRoot::read`]); outside it, when the data
-    /// directory is protected (always for the elevated engine and the
-    /// service), only a file on a local drive that exists, is reached
-    /// without links and that only administrators can change
+    /// The contents of `path`, a list file (resolved from a profile), a
+    /// profile (a `--profile-file` too) or a plugin, read from a handle that
+    /// was checked first: inside the data directory like any other file
+    /// there ([`DataRoot::read`]); outside it, when the data directory is
+    /// protected (always for the elevated engine and the service), only a
+    /// file on a local drive that exists, is reached without links and
+    /// that only administrators can change
     /// ([`fastdpi_sys::datadir::read_outside`]). Unprotected (a run without
-    /// elevation on a directory of its own) a plain read.
-    pub fn read_list(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+    /// elevation on a directory of its own) a plain read. `NotFound` when
+    /// it does not exist.
+    pub fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         if self.data.relative(path).is_some() {
             return self.data.read(path)?.ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} does not exist", path.display()))
@@ -313,12 +322,13 @@ impl EngineFiles {
         fastdpi_sys::datadir::read_outside(path)
     }
 
-    /// The data directory's paths, with list files read through
-    /// [`read_list`](Self::read_list): what the engine compiles profiles
-    /// with, at start and on every reload.
+    /// The data directory's paths, with list files, profiles and plugins
+    /// read through [`read_file`](Self::read_file): what the engine
+    /// compiles profiles and loads plugins with, at start and on every
+    /// reload, and what [`store`](Self::store) reads profiles with.
     pub fn engine_paths(&self) -> Paths {
         let files = self.clone();
-        self.paths.clone().with_list_reader(Arc::new(move |path: &Path| files.read_list(path)))
+        self.paths.clone().with_reader(Arc::new(move |path: &Path| files.read_file(path)))
     }
 }
 
@@ -599,6 +609,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// The engine loads profiles (bases and a profile file named by path
+    /// included) through [`EngineFiles::store`] and plugins through
+    /// [`EngineFiles::engine_paths`]: from checked handles, so a file
+    /// swapped in after the checks is refused when it is read, not loaded
+    /// or run. A second name (hard link) slips past a check by path (it is
+    /// no link), and a junction swapped in after the check would be
+    /// followed by a plain read; the handle refuses both.
+    #[cfg(windows)]
+    #[test]
+    fn the_engine_reads_profiles_and_plugins_through_checked_handles() {
+        let home = temp_home("engine-profiles");
+        let root = home.join("fastdpi");
+        let paths = Paths::with_root(&root);
+        paths.ensure().unwrap();
+        std::fs::write(paths.profile_file("base"), "extends = \"minimal\"\n[quic]\naction = \"desync\"\n").unwrap();
+        std::fs::write(paths.profile_file("mine"), "extends = \"base\"\n[plugins]\nenabled = [\"mine\"]\n").unwrap();
+        std::fs::write(paths.plugin_file("mine"), "return { name = 'mine', version = '1' }").unwrap();
+        let outside = home.join("outside.toml");
+        std::fs::write(&outside, "extends = \"mine\"\n").unwrap();
+        let attacker = home.join("attacker");
+        std::fs::create_dir_all(&attacker).unwrap();
+        std::fs::write(attacker.join("base.toml"), "extends = \"minimal\"\n[dns]\nmode = \"redirect\"\n").unwrap();
+        std::fs::write(attacker.join("mine.lua"), "return { name = 'mine', version = 'planted' }").unwrap();
+
+        let files = EngineFiles::open_at(&paths, false).unwrap();
+        let store = files.store().unwrap();
+        let profile = store.load("mine").unwrap();
+        files.check_profile(&profile).unwrap();
+        assert_eq!(store.load_file(&outside).unwrap().quic.action, fastdpi_config::QuicAction::Desync);
+        let engine_paths = files.engine_paths();
+        let load_plugins = |paths: &Paths| {
+            let mut host = fastdpi_plugin::PluginHost::new(fastdpi_plugin::PluginLimits::default());
+            host.load_named_with(&paths.plugins_dir(), &profile.plugins.enabled, &|_| None, &|p| paths.read_file(p))
+                .map(|infos| infos[0].version.clone())
+        };
+        assert_eq!(load_plugins(&engine_paths).unwrap(), "1");
+
+        // A base swapped for a second name of another file after the
+        // checks: refused for the profile and for a file extending it.
+        std::fs::remove_file(paths.profile_file("base")).unwrap();
+        std::fs::hard_link(attacker.join("base.toml"), paths.profile_file("base")).unwrap();
+        let hard_linked = |err: fastdpi_config::ConfigError| {
+            let text = err.to_string();
+            assert!(text.contains("hard links"), "{text}");
+        };
+        hard_linked(store.load("mine").unwrap_err());
+        hard_linked(store.load_file(&outside).unwrap_err());
+        hard_linked(store.load("base").unwrap_err());
+        // A store without the reader (the CLI's) reads it: that is the point.
+        let plain = ProfileStore::new(paths.clone()).load("mine").unwrap();
+        assert_eq!(plain.dns.mode, fastdpi_config::DnsMode::Redirect);
+        std::fs::remove_file(paths.profile_file("base")).unwrap();
+
+        // The plugins folder swapped for a junction after the checks.
+        std::fs::remove_dir_all(paths.plugins_dir()).unwrap();
+        junction(&paths.plugins_dir(), &attacker);
+        let err = load_plugins(&engine_paths).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        assert_eq!(load_plugins(&paths).unwrap(), "planted", "a plain read follows the junction");
+        std::fs::remove_dir(paths.plugins_dir()).unwrap();
+
+        // So is the profiles folder.
+        std::fs::remove_dir_all(paths.profiles_dir()).unwrap();
+        junction(&paths.profiles_dir(), &attacker);
+        assert!(store.load("base").unwrap_err().to_string().contains("junction"));
+        std::fs::remove_dir(paths.profiles_dir()).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     /// Elevated, a list outside the data directory must be a local file
     /// only administrators can change; a missing one is refused too, rather
     /// than read once someone creates it. Needs a protected data directory,
@@ -620,11 +699,20 @@ mod tests {
         let missing = system32.join("fastdpi-no-such-list.txt");
         let err = crate::error::report(&files.check_list(&missing).unwrap_err());
         assert!(err.message.contains("does not exist"), "{}", err.message);
-        assert!(files.read_list(&missing).is_err());
+        assert!(files.read_file(&missing).is_err());
         let user_file = std::env::temp_dir().join(format!("fastdpi-user-list-{}.txt", std::process::id()));
         std::fs::write(&user_file, "*\n").unwrap();
         let err = crate::error::report(&files.check_list(&user_file).unwrap_err());
         assert!(err.message.contains("can be changed by other accounts"), "{}", err.message);
+        // A profile file the store reads is held to the same rules, even
+        // without the check before it (`check_profile_file`).
+        let user_profile = user_file.with_extension("toml");
+        std::fs::write(&user_profile, "extends = \"minimal\"\n").unwrap();
+        let err = files.store().unwrap().load_file(&user_profile).unwrap_err().to_string();
+        assert!(err.contains("can be changed by other accounts"), "{err}");
+        assert!(files.store().unwrap().load_file(&missing.with_extension("toml")).is_err());
+        assert_eq!(files.store().unwrap().load("minimal").unwrap().name, "minimal");
+        let _ = std::fs::remove_file(&user_profile);
         let err = crate::error::report(&files.check_list(Path::new(r"\\attacker.invalid\share\x.txt")).unwrap_err());
         assert!(err.message.contains("network"), "{}", err.message);
         files.check_list(&system32.join("drivers").join("etc").join("hosts")).unwrap_or_else(|e| {
@@ -647,6 +735,12 @@ mod tests {
         let inside = paths.profile_file("mine");
         std::fs::write(&inside, "extends = \"minimal\"\n").unwrap();
         files.check_profile_file(&inside).unwrap();
+        // The engine's store reads both, and the built-in bases, as before.
+        let store = files.store().unwrap();
+        assert_eq!(store.load_file(&outside).unwrap().name, "mine");
+        assert_eq!(store.load_file(&inside).unwrap().name, "mine");
+        assert_eq!(store.load("minimal").unwrap().name, "minimal");
+        assert!(store.load("absent").is_err());
         let _ = std::fs::remove_dir_all(&home);
     }
 
