@@ -903,6 +903,7 @@ mod seeds {
             plugins: vec!["youtube-boost".into()],
             workers: 2,
             controllers: vec![],
+            background: false,
         };
         let entry = LearnedEntry {
             host: "discord.com#discord".into(),

@@ -256,6 +256,7 @@ mod tests {
             plugins: vec!["youtube-boost".into()],
             workers: 2,
             controllers: vec![],
+            background: false,
         }
     }
 

@@ -70,7 +70,8 @@ impl EngineBackend {
 
 impl Backend for EngineBackend {
     fn status(&self) -> EngineStatus {
-        self.engine.status()
+        // The background engine is the one that records its profile.
+        EngineStatus { background: self.remember, ..self.engine.status() }
     }
     fn is_enabled(&self) -> bool {
         self.engine.is_enabled()
@@ -142,6 +143,7 @@ impl Backend for LateBackend {
                 plugins: Vec::new(),
                 workers: 0,
                 controllers: Vec::new(),
+                background: false,
             },
         }
     }
@@ -180,6 +182,8 @@ pub struct HostOptions {
     pub profile: Profile,
     pub plugins: bool,
     pub strategy_override: Option<String>,
+    /// Start with bypass on (or off: [`crate::cli::OnArgs::disabled`]).
+    pub enabled: bool,
     /// Register the configured toggle hotkey (interactive sessions only).
     pub hotkey: Option<String>,
     /// Fail when the control pipe is taken (daemon / service); otherwise
@@ -245,6 +249,7 @@ impl EngineHost {
         let mut options = EngineOptions::new(opts.profile, opts.files.engine_paths());
         options.plugins = opts.plugins;
         options.strategy_override = opts.strategy_override;
+        options.enabled = opts.enabled;
         let engine = match Engine::start(options) {
             Ok(engine) => engine,
             Err(e) => {

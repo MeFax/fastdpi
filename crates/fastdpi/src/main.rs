@@ -32,9 +32,13 @@ fn main() -> ExitCode {
     // standard user made is followed, whatever opens it (Windows 11 22H2
     // and later; older systems go on without it). fastdpi's own reads
     // refuse links in the data directory anyway (`Ctx::read_paths`).
-    if fastdpi_sys::admin::is_elevated() {
+    let elevated = fastdpi_sys::admin::is_elevated();
+    if elevated {
         fastdpi_sys::process::enforce_redirection_trust();
     }
+    // An update killed between its two renames (the service, at shutdown)
+    // left no fastdpi.exe: the previous one takes the name back.
+    update::restore_missing(elevated);
     let cli = match parse_cli(std::env::args_os().collect()) {
         Ok(cli) => cli,
         Err(Parse::GroupHelp(help)) => {

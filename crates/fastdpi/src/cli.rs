@@ -145,6 +145,10 @@ pub struct OnArgs {
     /// else config.toml default-profile)
     #[arg(short, long)]
     pub profile: Option<String>,
+    /// Start the background engine with bypass off (`fastdpi update`
+    /// restarts an engine that was off this way)
+    #[arg(long, hide = true)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Args)]
@@ -407,4 +411,7 @@ pub struct DaemonArgs {
     /// (set by `on` and `service install` to the user who ran them)
     #[arg(long, value_name = "SID")]
     pub controller: Option<String>,
+    /// Start with bypass off
+    #[arg(long)]
+    pub disabled: bool,
 }

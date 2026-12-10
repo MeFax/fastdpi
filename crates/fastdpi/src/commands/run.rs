@@ -89,6 +89,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     let host = EngineHost::start(
         ctx,
         HostOptions {
+            enabled: true,
             origin,
             profile: profile.clone(),
             plugins: !args.no_plugins,

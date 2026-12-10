@@ -339,6 +339,7 @@ mod tests {
             plugins: vec![],
             workers: 2,
             controllers: vec![],
+            background: false,
         };
         let text = |status: &EngineStatus| {
             status_rows(ui::out(), status)

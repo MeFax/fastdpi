@@ -1,5 +1,6 @@
 //! `fastdpi update`: installs the latest signed release (see
-//! [`crate::update`]) and restarts what ran the old one.
+//! [`crate::update`]) and restarts the background engine or service that
+//! ran the old one.
 
 use super::service::{SERVICE_NAME, TIMEOUT};
 use crate::cli::UpdateArgs;
@@ -16,24 +17,21 @@ use std::path::Path;
 
 pub fn update(ctx: &Ctx, args: UpdateArgs) -> anyhow::Result<u8> {
     let current = release::current();
-    // Whether this process may replace its executable, before anything is
-    // downloaded.
-    let exe = if args.check {
-        None
-    } else {
-        update::remove_old(ctx.privileged());
-        match update::target(ctx.privileged())? {
-            Ok(exe) => Some(exe),
-            Err((Refusal::NeedsAdmin, _)) => return crate::elevate::relaunch_and_wait(ctx, "`fastdpi update`"),
-            Err((refusal, exe)) => return Err(update::refusal_failure(&refusal, &exe).into()),
+    let latest = match update::latest() {
+        Ok(Some(latest)) => latest,
+        Ok(None) => {
+            ui::note(format!("no release of fastdpi is published yet; this is v{current}"));
+            return Ok(0);
+        }
+        Err(e) => {
+            return Err(Failure::new(format!("cannot find out the latest release: {e:#}"))
+                .hint(format!(
+                    "check the connection; the releases are at https://github.com/{}/releases",
+                    release::REPOSITORY
+                ))
+                .into());
         }
     };
-    let latest = update::latest().map_err(|e| {
-        Failure::new(format!("cannot find out the latest release: {e:#}")).hint(format!(
-            "check the connection; the releases are at https://github.com/{}/releases",
-            release::REPOSITORY
-        ))
-    })?;
     match latest.cmp(&current) {
         Ordering::Less => {
             ui::note(format!(
@@ -45,26 +43,36 @@ pub fn update(ctx: &Ctx, args: UpdateArgs) -> anyhow::Result<u8> {
             ui::success(format!("fastdpi v{current} is up to date"));
             return Ok(0);
         }
+        Ordering::Greater if args.check => {
+            ui::note(format!("fastdpi v{latest} is available (this is v{current}); `fastdpi update` installs it"));
+            return Ok(0);
+        }
         Ordering::Greater => {}
     }
-    let Some(exe) = exe else {
-        ui::note(format!("fastdpi v{latest} is available (this is v{current}); `fastdpi update` installs it"));
-        return Ok(0);
+    // Only now that there is something to install: whether this process may
+    // replace its executable, and if rights are missing, ask for them.
+    let exe = match update::target(ctx.privileged())? {
+        Ok(exe) => exe,
+        Err((Refusal::NeedsAdmin, _)) => return crate::elevate::relaunch_and_wait(ctx, "`fastdpi update`"),
+        Err((refusal, exe)) => return Err(update::refusal_failure(&refusal, &exe).into()),
     };
     if !args.yes && !ui::confirm(&format!("Install fastdpi v{latest} into {}?", exe.display())) {
         ui::note("nothing changed");
         return Ok(crate::error::EXIT_ERROR);
     }
+    // With administrator rights, the release kept in the data directory is
+    // read only once that is locked down.
+    ctx.prepare_for_changes()?;
     let program = release::extract_exe(&archive(ctx, &latest)?)?;
     let running = Running::find(ctx, &exe);
     update::replace_exe(&exe, &program)
         .map_err(|e| Failure::new(format!("cannot replace {}: {e}", exe.display())).hint("nothing was changed"))?;
     // Whatever was kept ready is not newer any more.
-    if let Ok(staging) = Staging::open(&ctx.paths.root, false) {
+    if let Ok(staging) = Staging::open(&ctx.paths.root, ctx.protected_data()) {
         let _ = staging.clear();
     }
     ui::success(format!("updated fastdpi v{current} to v{latest} ({})", exe.display()));
-    running.restart(ctx, &exe).map_err(|e| {
+    running.restart(ctx, &exe, &current).map_err(|e| {
         let report = crate::error::report(&e);
         Failure::new(format!("fastdpi v{latest} is installed, but restarting it failed: {}", report.message))
             .hint("restart it yourself: `fastdpi stop`, then `fastdpi on` (or `fastdpi service start`)")
@@ -75,7 +83,7 @@ pub fn update(ctx: &Ctx, args: UpdateArgs) -> anyhow::Result<u8> {
 /// The archive of release `version`: the one the background engine kept
 /// ready when it is that version, else downloaded; checked either way.
 fn archive(ctx: &Ctx, version: &Version) -> anyhow::Result<Vec<u8>> {
-    if let Ok(staging) = Staging::open(&ctx.paths.root, false)
+    if let Ok(staging) = Staging::open(&ctx.paths.root, ctx.protected_data())
         && let Staged::Ready(found) = staging.inspect(&release::current(), release::RELEASE_KEYS)
         && found.version == *version
         && let Ok(archive) = staging.archive(&found)
@@ -93,16 +101,19 @@ fn archive(ctx: &Ctx, version: &Version) -> anyhow::Result<Vec<u8>> {
 }
 
 /// What ran the replaced executable, to start the new one in its place.
+#[derive(Debug, PartialEq, Eq)]
 enum Running {
     Nothing,
     /// The fastdpi service.
     Service,
     /// The background engine `fastdpi on` started, with this profile, on
     /// or off.
-    Daemon {
+    Background {
         profile: String,
         enabled: bool,
     },
+    /// A foreground `fastdpi run`, which is left alone.
+    Foreground,
 }
 
 impl Running {
@@ -123,12 +134,29 @@ impl Running {
             && fastdpi_sys::process::exe_path(client.daemon_pid).is_some_and(|path| same(&path))
             && let Ok(status) = client.status()
         {
-            return Running::Daemon { profile: status.profile, enabled: status.state != EngineState::Disabled };
+            return Running::of(status);
         }
         Running::Nothing
     }
 
-    fn restart(self, ctx: &Ctx, exe: &Path) -> anyhow::Result<u8> {
+    /// The engine that answered with `status`.
+    fn of(status: fastdpi_engine::EngineStatus) -> Running {
+        if !status.background {
+            return Running::Foreground;
+        }
+        Running::Background { profile: status.profile, enabled: status.state != EngineState::Disabled }
+    }
+
+    /// The arguments that start the background engine again as it was.
+    fn start_args(profile: &str, enabled: bool) -> Vec<OsString> {
+        let mut args: Vec<OsString> = ["on", "-p", profile].iter().map(OsString::from).collect();
+        if !enabled {
+            args.push("--disabled".into());
+        }
+        args
+    }
+
+    fn restart(self, ctx: &Ctx, exe: &Path, old: &Version) -> anyhow::Result<u8> {
         match self {
             Running::Nothing => Ok(0),
             Running::Service => {
@@ -137,19 +165,56 @@ impl Running {
                 ui::success("restarted the fastdpi service");
                 Ok(0)
             }
-            Running::Daemon { profile, enabled } => {
+            Running::Background { profile, enabled } => {
                 super::control::stop(ctx)?;
-                let with = |command: &[&str]| {
-                    let mut args: Vec<OsString> = command.iter().map(OsString::from).collect();
-                    args.extend(ctx.passthrough_args());
-                    args
-                };
-                let code = update::run_new(exe, &with(&["on", "-p", &profile]))?;
-                if code != 0 || enabled {
-                    return Ok(code);
-                }
-                update::run_new(exe, &with(&["off"]))
+                let mut args = Running::start_args(&profile, enabled);
+                args.extend(ctx.passthrough_args());
+                update::run_new(exe, &args)
+            }
+            Running::Foreground => {
+                ui::note(format!(
+                    "the `fastdpi run` that is running is still v{old}; end it and start it again to use the new \
+                     version"
+                ));
+                Ok(0)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastdpi_engine::EngineStatus;
+
+    fn status(background: bool, state: EngineState) -> EngineStatus {
+        EngineStatus {
+            state,
+            profile: "turkey".into(),
+            uptime_secs: 1,
+            stats: Default::default(),
+            windivert: None,
+            plugins: vec![],
+            workers: 1,
+            controllers: vec![],
+            background,
+        }
+    }
+
+    #[test]
+    fn only_the_background_engine_is_restarted_as_it_was() {
+        assert_eq!(Running::of(status(false, EngineState::Running)), Running::Foreground);
+        let on = Running::of(status(true, EngineState::Running));
+        assert_eq!(on, Running::Background { profile: "turkey".into(), enabled: true });
+        let off = Running::of(status(true, EngineState::Disabled));
+        assert_eq!(off, Running::Background { profile: "turkey".into(), enabled: false });
+        // Off stays off from the start: never on, then off.
+        assert_eq!(Running::start_args("turkey", true), ["on", "-p", "turkey"]);
+        assert_eq!(Running::start_args("turkey", false), ["on", "-p", "turkey", "--disabled"]);
+        let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from(
+            std::iter::once(OsString::from("fastdpi")).chain(Running::start_args("turkey", false)),
+        )
+        .unwrap();
+        assert!(matches!(parsed.command, Some(crate::cli::Command::On(crate::cli::OnArgs { disabled: true, .. }))));
     }
 }

@@ -8,18 +8,10 @@ use crate::host::{self, EngineHost, HostOptions, ProfileOrigin};
 use crate::update::Installed;
 
 pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
-    // A release downloaded in the background is installed before the engine
-    // starts, and the new program runs the engine in place of this one.
-    match crate::update::install_staged(ctx) {
-        Ok(Installed::Done(_, exe)) => match fastdpi_sys::admin::spawn_detached_program(&exe, &own_args()) {
-            Ok(_) => return Ok(0),
-            Err(e) => tracing::warn!("cannot start {}: {e}; going on with this version", exe.display()),
-        },
-        Ok(_) => {}
-        Err(e) => tracing::warn!("cannot install the downloaded update: {e:#}"),
-    }
-    let host = match start_background(ctx, &args, true) {
-        Ok(host) => host,
+    let host = match start_background(ctx, &args, Background::Daemon) {
+        Ok(Some(host)) => host,
+        // A new version took over.
+        Ok(None) => return Ok(0),
         Err(e) => {
             let report = crate::error::report(&e);
             tracing::error!("cannot start the engine: {}", report.message);
@@ -35,17 +27,28 @@ pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+/// Which background engine starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    /// The daemon `fastdpi on` starts: it registers the hotkey, and installs
+    /// a release downloaded in the background before the engine starts.
+    Daemon,
+    /// The Windows service, which installs such a release when it stops.
+    Service,
+}
+
 /// Common start-up of the daemon and the Windows service: data directory,
 /// profile, engine and control pipe. The profile is recorded as the last
 /// one run, for the next start without a named profile
-/// ([`HostOptions::remember_profile`]). `interactive` enables the hotkey
-/// (not available to services).
+/// ([`HostOptions::remember_profile`]).
 ///
 /// Nothing is read from the data directory before it has been secured and
-/// checked ([`EngineFiles`]); the log file is opened only then, too. With
-/// `auto-update` on, the engine then looks for a newer release once a day
+/// checked ([`EngineFiles`]); the log file is opened only then, too. The
+/// daemon then installs a release kept ready ([`crate::update::install_staged`])
+/// and starts the new program in its place: `None`. With `auto-update` on,
+/// the engine looks for a newer release once a day
 /// ([`crate::update::spawn_checker`]).
-pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyhow::Result<EngineHost> {
+pub fn start_background(ctx: &Ctx, args: &DaemonArgs, role: Background) -> anyhow::Result<Option<EngineHost>> {
     crate::elevate::require_admin("run the engine")?;
     for warning in crate::install::elevated_location_warnings(ctx) {
         tracing::warn!("{warning}");
@@ -53,6 +56,20 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyh
     ctx.prepare_data_dir()?;
     let files = EngineFiles::open(ctx)?;
     crate::logging::attach_file(&files);
+    if role == Background::Daemon {
+        match crate::update::install_staged(ctx) {
+            Ok(Installed::Done(_, exe)) => match fastdpi_sys::admin::spawn_detached_program(&exe, &own_args()) {
+                Ok(_) => return Ok(None),
+                Err(e) => tracing::warn!("cannot start {}: {e}; going on with this version", exe.display()),
+            },
+            Ok(Installed::Refused(version, refusal, exe)) => {
+                let failure = crate::update::refusal_failure(&refusal, &exe);
+                tracing::info!("fastdpi v{version} is downloaded but not installed: {}", failure.message);
+            }
+            Ok(Installed::Nothing) => {}
+            Err(e) => tracing::warn!("cannot install the downloaded update: {e:#}"),
+        }
+    }
     let config = files.config()?;
     let store = files.store()?;
     let name = startup_profile(&files, &store, &config, args.profile.as_deref());
@@ -68,17 +85,20 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, interactive: bool) -> anyh
             profile,
             plugins: true,
             strategy_override: None,
-            hotkey: if interactive { config.hotkey } else { None },
+            enabled: !args.disabled,
+            hotkey: if role == Background::Daemon { config.hotkey } else { None },
             require_pipe: true,
             controller: args.controller.clone(),
             files,
             remember_profile: true,
         },
     )?;
+    // This version works: the one before it can go.
+    crate::update::remove_old(true);
     if config.auto_update {
         crate::update::spawn_checker(ctx.paths.root.clone(), ctx.protected_data());
     }
-    Ok(host)
+    Ok(Some(host))
 }
 
 /// The profile a background engine starts with. A named one (`on` names

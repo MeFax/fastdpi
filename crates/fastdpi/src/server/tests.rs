@@ -68,6 +68,7 @@ impl Backend for FakeBackend {
             plugins: vec![],
             workers: 1,
             controllers: vec![],
+            background: false,
         }
     }
     fn is_enabled(&self) -> bool {

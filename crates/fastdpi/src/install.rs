@@ -88,42 +88,58 @@ pub enum Removal {
     AtReboot(PathBuf),
 }
 
-/// Removes `dir\fastdpi.exe`, then `dir` if that leaves it empty.
+/// Removes `dir\fastdpi.exe` and the `fastdpi.exe.old` an update left next
+/// to it, then `dir` if that leaves it empty.
 pub fn remove_binary(dir: &Path) -> io::Result<Removal> {
     let target = dir.join(EXE_NAME);
-    if !target.exists() {
+    // What an update left behind ([`crate::update::replace_exe`]).
+    let old = dir.join(format!("{EXE_NAME}.old"));
+    if !target.exists() && !old.exists() {
         return Ok(Removal::Absent);
     }
     let running = std::env::current_exe().is_ok_and(|exe| same_file(&exe, &target));
+    let mut parked = None;
+    for (index, path) in [&target, &old].into_iter().enumerate() {
+        if !path.exists() || (!(running && path == &target) && remove_retrying(path)?) {
+            continue;
+        }
+        // A mapped image cannot be deleted, but it can be renamed: the name
+        // is free for a reinstall at once, and the reboot deletes only the
+        // old copy, never a newer binary installed under the same name.
+        let park = dir.join(format!(".{EXE_NAME}.{}.{index}.old", std::process::id()));
+        fs::rename(path, &park)?;
+        fastdpi_sys::install::delete_at_reboot(&park)?;
+        parked = Some(park);
+    }
+    match parked {
+        None => {
+            let _ = fs::remove_dir(dir);
+            Ok(Removal::Removed)
+        }
+        Some(park) => {
+            // Deleted at the reboot as well if nothing else is in it by then.
+            let _ = fastdpi_sys::install::delete_at_reboot(dir);
+            Ok(Removal::AtReboot(park))
+        }
+    }
+}
+
+/// Deletes `path`, trying again for a while when it is in use (a service
+/// that just stopped can hold its image a moment): `false` when it still is.
+fn remove_retrying(path: &Path) -> io::Result<bool> {
     let mut attempts = 0;
     loop {
-        if running {
-            break;
-        }
-        match fs::remove_file(&target) {
-            Ok(()) => {
-                // What an update left behind ([`crate::update::replace_exe`]).
-                let _ = fs::remove_file(dir.join(format!("{EXE_NAME}.old")));
-                let _ = fs::remove_dir(dir);
-                return Ok(Removal::Removed);
-            }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempts < REMOVE_RETRIES => {
                 attempts += 1;
                 std::thread::sleep(REMOVE_RETRY_DELAY);
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => break,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(false),
             Err(e) => return Err(e),
         }
     }
-    // A mapped image cannot be deleted, but it can be renamed: the name is
-    // free for a reinstall at once, and the reboot deletes only the old
-    // copy, never a newer binary installed under the same name.
-    let parked = dir.join(format!(".{EXE_NAME}.{}.old", std::process::id()));
-    fs::rename(&target, &parked)?;
-    fastdpi_sys::install::delete_at_reboot(&parked)?;
-    // Deleted at the reboot as well if nothing else is in it by then.
-    let _ = fastdpi_sys::install::delete_at_reboot(dir);
-    Ok(Removal::AtReboot(parked))
 }
 
 /// Creates `%ProgramFiles%\fastdpi` with the administrators-only DACL of the
@@ -234,6 +250,8 @@ mod tests {
         assert_eq!(place_binary(&installed, || fs::read(&installed), &dir).unwrap(), installed);
         assert_eq!(fs::read(&installed).unwrap(), b"binary v2");
 
+        // With what an update left next to it.
+        fs::write(dir.join("fastdpi.exe.old"), b"binary v1").unwrap();
         assert_eq!(remove_binary(&dir).unwrap(), Removal::Removed);
         assert!(!dir.exists(), "the empty folder goes too");
         assert_eq!(remove_binary(&dir).unwrap(), Removal::Absent);

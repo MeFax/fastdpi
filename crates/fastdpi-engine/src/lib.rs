@@ -285,6 +285,11 @@ pub struct EngineStatus {
     /// fills it in for the clients it authorizes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<String>,
+    /// This engine is the background one (`fastdpi on`'s daemon or the
+    /// service), not a foreground `fastdpi run`. The engine leaves it false;
+    /// the process hosting it sets it.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// Live event for `fastdpi run` / `fastdpi logs`.

@@ -600,6 +600,7 @@ mod tests {
             plugins: vec![],
             workers: 1,
             controllers: vec![],
+            background: false,
         };
         let failed = engine_finding(7, &status(EngineState::Failed { error: "no handle".into() }));
         assert_eq!(failed.level, Level::Fail);

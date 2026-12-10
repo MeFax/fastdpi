@@ -30,17 +30,28 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         if let Some(name) = &args.profile {
             client.expect_status(&Request::Use { profile: name.clone() })?;
         }
-        let status = client.expect_status(&Request::Enable)?;
+        let status = if args.disabled { client.status()? } else { client.expect_status(&Request::Enable)? };
         return report_state(ctx, &status).inspect(|_| {
             note_system_wide(ctx, &status);
             warn_silent_upstream(ctx, &status);
         });
     }
 
-    // Nothing is running. A release the engine downloaded in the
-    // background is installed first, when this process may replace the
-    // executable, and the new one carries on with this command; otherwise
-    // the daemon started below installs it, or it waits.
+    // Nothing is running: start the background daemon, with the profile it
+    // ran last unless one is named. The daemon records it again.
+    //
+    // Elevated, the data directory is secured before anything more is read
+    // from it (`Ctx::read_paths` then reads only what administrators
+    // control) and before the driver is downloaded into it (the daemon
+    // secures it again before it starts).
+    if ctx.elevated {
+        crate::install::warn_if_unsafe_location(ctx);
+        ctx.prepare_for_changes()?;
+    }
+    // A release the engine downloaded in the background is installed first,
+    // when this process may replace the executable, and the new one carries
+    // on with this command; otherwise the daemon started below installs it,
+    // or it waits.
     match crate::update::install_staged(ctx) {
         Ok(Installed::Done(version, exe)) => {
             if !ctx.json() {
@@ -61,17 +72,6 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         Err(e) => ui::warning(format!("cannot install the downloaded update: {e:#}")),
     }
 
-    // Start the background daemon, with the profile it ran last unless one
-    // is named. The daemon records it again.
-    //
-    // Elevated, the data directory is secured before anything more is read
-    // from it (`Ctx::read_paths` then reads only what administrators
-    // control) and before the driver is downloaded into it (the daemon
-    // secures it again before it starts).
-    if ctx.elevated {
-        crate::install::warn_if_unsafe_location(ctx);
-        ctx.prepare_for_changes()?;
-    }
     let next = ctx.starting_profile(args.profile.as_deref())?;
     let name = next.name;
     let profile = ctx.store().load(&name)?;
@@ -91,6 +91,9 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     daemon_args.extend(ctx.passthrough_args());
     daemon_args.push("--profile".into());
     daemon_args.push(name.clone().into());
+    if args.disabled {
+        daemon_args.push("--disabled".into());
+    }
     // Whoever turns the engine on may turn it off without elevation, even
     // when the elevation prompt switched to another (administrator) account.
     if let Ok(sid) = fastdpi_sys::admin::current_user_sid() {
@@ -114,6 +117,8 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
                 note_system_wide(ctx, &status);
                 note_controller(ctx, &status);
                 warn_silent_upstream(ctx, &status);
+                // An engine started: the version before this one can go.
+                crate::update::remove_old(ctx.privileged());
             });
         }
         if let Some(error) = host::read_start_failure(&ctx.paths.root, since, pid) {
@@ -419,7 +424,7 @@ mod tests {
         assert_eq!(reload(&ctx).unwrap(), 0);
         // `on` with a running daemon: switch profile, then enable.
         off(&ctx, OffArgs { unload: true }).unwrap();
-        assert_eq!(on(&ctx, OnArgs { profile: Some("minimal".into()) }).unwrap(), 0);
+        assert_eq!(on(&ctx, OnArgs { profile: Some("minimal".into()), disabled: false }).unwrap(), 0);
         assert_eq!(fake_state(&fake), ("minimal".into(), true));
 
         // `stop` asks for a shutdown and waits until the pipe is gone.

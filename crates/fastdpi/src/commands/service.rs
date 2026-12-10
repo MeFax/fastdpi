@@ -25,7 +25,7 @@ pub fn dispatch(ctx: &Ctx, command: ServiceCommand) -> anyhow::Result<u8> {
     }
     match command {
         ServiceCommand::Install { profile, manual } => install(ctx, profile.as_deref(), manual),
-        ServiceCommand::Uninstall => uninstall(),
+        ServiceCommand::Uninstall => uninstall(ctx),
         ServiceCommand::Start => start(),
         ServiceCommand::Stop => stop(),
         ServiceCommand::Status => status(ctx),
@@ -134,9 +134,13 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
 }
 
 /// Stops and removes the service, then the binary `service install` copied
-/// to `%ProgramFiles%\fastdpi`.
-fn uninstall() -> anyhow::Result<u8> {
+/// to `%ProgramFiles%\fastdpi`. A release downloaded in the background is
+/// deleted first, so the service does not install it as it stops.
+fn uninstall(ctx: &Ctx) -> anyhow::Result<u8> {
     require_admin("remove the service")?;
+    if let Ok(staging) = crate::update::Staging::open(&ctx.paths.root, true) {
+        let _ = staging.clear();
+    }
     match service::query(SERVICE_NAME)? {
         ServiceState::NotInstalled => ui::note("the fastdpi service is not installed"),
         state => {
@@ -226,6 +230,7 @@ pub use imp::service_run;
 mod imp {
     use super::SERVICE_NAME;
     use crate::cli::DaemonArgs;
+    use crate::commands::daemon::Background;
     use crate::ctx::Ctx;
     use crate::error::Failure;
     use crate::server::StopReason;
@@ -322,9 +327,16 @@ mod imp {
         };
         set_status(&handle, ServiceState::StartPending, 0);
 
-        let args = DaemonArgs { profile: config.profile.clone(), controller: config.controller.clone() };
-        let host = match crate::commands::daemon::start_background(&ctx, &args, false) {
-            Ok(host) => host,
+        let args =
+            DaemonArgs { profile: config.profile.clone(), controller: config.controller.clone(), disabled: false };
+        let started = crate::commands::daemon::start_background(&ctx, &args, Background::Service);
+        let host = match started {
+            Ok(Some(host)) => host,
+            // Only the daemon hands over to a new version.
+            Ok(None) => {
+                set_status(&handle, ServiceState::Stopped, 0);
+                return;
+            }
             Err(e) => {
                 let report = crate::error::report(&e);
                 tracing::error!("cannot start the engine: {}", report.message);

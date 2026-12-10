@@ -616,6 +616,7 @@ impl Inner {
             plugins: plugins.unwrap_or_default(),
             workers: self.workers,
             controllers: Vec::new(),
+            background: false,
         }
     }
 

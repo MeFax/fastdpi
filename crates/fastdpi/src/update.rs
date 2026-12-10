@@ -6,17 +6,20 @@
 //! false` in `config.toml` turns it off). It downloads one, checks its
 //! signature and checksum, and keeps it in `<data>\update` ([`Staging`]).
 //! The next `fastdpi on` (or the daemon it starts), and the service when it
-//! stops, install it after checking it again ([`install_staged`]);
-//! `fastdpi update` installs one at once.
+//! stops, install it after locking the data directory down and checking it
+//! again ([`install_staged`]); `fastdpi update` installs one at once.
 //!
 //! Who may replace the executable ([`judge`]): a process with administrator
 //! rights only `%ProgramFiles%\fastdpi\fastdpi.exe`, which only
 //! administrators can change, and never a file in a folder other accounts
 //! can change (whoever controls that folder could swap what it writes, or
 //! have it delete something else); a process without them only a file in
-//! such a folder, its own. The running program is renamed to
-//! `fastdpi.exe.old` and the new one takes its name ([`replace_exe`]); the
-//! old one is deleted at the next start ([`remove_old`]).
+//! such a folder, its own; and only while the file there is still the
+//! program that runs, whose version decides what is newer. The running
+//! program is renamed to `fastdpi.exe.old` and the new one takes its name
+//! ([`replace_exe`]). The old one stays until the new one has started an
+//! engine ([`remove_old`]), and is put back if the new one is missing
+//! ([`restore_missing`]).
 
 use crate::ctx::Ctx;
 use crate::error::Failure;
@@ -82,19 +85,22 @@ fn get(
     }
 }
 
-/// The latest release on GitHub, from its tag: the API request is all that
-/// is sent, with nothing but fastdpi's version in it.
-pub fn latest() -> anyhow::Result<Version> {
+/// The latest release on GitHub, from its tag; `None` when none is
+/// published. The API request is all that is sent, with nothing but
+/// fastdpi's version in it.
+pub fn latest() -> anyhow::Result<Option<Version>> {
     let url = format!("https://api.github.com/repos/{}/releases/latest", release::REPOSITORY);
     let mut response =
         match agent(Duration::from_secs(60)).get(&url).header("Accept", "application/vnd.github+json").call() {
-            Err(ureq::Error::StatusCode(404)) => anyhow::bail!("{} has no published release", release::REPOSITORY),
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
             response => response?,
         };
     let body: serde_json::Value =
         serde_json::from_reader(response.body_mut().with_config().limit(1024 * 1024).reader())?;
     let tag = body["tag_name"].as_str().unwrap_or_default();
-    Version::from_tag(tag).ok_or_else(|| anyhow::anyhow!("the latest release has an unexpected tag {tag:?}"))
+    let version =
+        Version::from_tag(tag).ok_or_else(|| anyhow::anyhow!("the latest release has an unexpected tag {tag:?}"))?;
+    Ok(Some(version))
 }
 
 /// A release downloaded and verified: its signed checksums, and an archive
@@ -244,30 +250,33 @@ pub fn spawn_checker(root: PathBuf, protected: bool) {
 }
 
 /// One round of [`spawn_checker`]: when a check is due, asks for the latest
-/// release and keeps it when it is newer.
+/// release and keeps it when it is newer. The check counts as done (for a
+/// day) once it is known that there is nothing newer, or no release at all,
+/// or a newer one is kept; a failed request or download is tried again at
+/// the next wake.
 fn check_once(root: &Path, protected: bool) -> anyhow::Result<()> {
     let staging = Staging::open(root, protected)?;
     let now = crate::ui::now_unix();
     if !check_due(staging.last_check(), now) {
         return Ok(());
     }
-    let latest = latest()?;
-    staging.record_check(now)?;
     let current = release::current();
     match staging.inspect(&current, release::RELEASE_KEYS) {
-        Staged::Ready(found) if found.version == latest => return Ok(()),
         Staged::Stale(why) => {
             tracing::info!("deleting the downloaded update: {why}");
             staging.clear()?;
         }
-        _ => {}
+        Staged::Ready(_) | Staged::Nothing => {}
     }
-    if latest <= current {
-        return Ok(());
+    let Some(latest) = latest()? else { return staging.record_check(now).map_err(Into::into) };
+    let kept =
+        matches!(staging.inspect(&current, release::RELEASE_KEYS), Staged::Ready(found) if found.version == latest);
+    if latest > current && !kept {
+        let fetched = fetch(&latest, &mut |_, _| {})?;
+        staging.store(&fetched)?;
+        tracing::info!("fastdpi v{latest} is downloaded and verified; it is installed at the next start");
     }
-    let fetched = fetch(&latest, &mut |_, _| {})?;
-    staging.store(&fetched)?;
-    tracing::info!("fastdpi v{latest} is downloaded and verified; it is installed at the next start");
+    staging.record_check(now)?;
     Ok(())
 }
 
@@ -303,13 +312,20 @@ pub enum Refusal {
     NotInstallDir,
     /// It is fastdpi's own installation, and this process lacks the rights.
     NeedsAdmin,
+    /// The file is no longer the program that runs (another update replaced
+    /// it): what is newer than this build may be older than that file.
+    Replaced,
 }
 
 /// Whether a process may replace its executable (see the module docs):
-/// `exposed` when accounts other than administrators can change it,
-/// `in_install_dir` when it is `%ProgramFiles%\fastdpi\fastdpi.exe`,
-/// `privileged` when the process has administrator rights.
-pub fn judge(exposed: bool, in_install_dir: bool, privileged: bool) -> Result<(), Refusal> {
+/// `running` when the file is the program this process runs, `exposed` when
+/// accounts other than administrators can change it, `in_install_dir` when
+/// it is `%ProgramFiles%\fastdpi\fastdpi.exe`, `privileged` when the
+/// process has administrator rights.
+pub fn judge(running: bool, exposed: bool, in_install_dir: bool, privileged: bool) -> Result<(), Refusal> {
+    if !running {
+        return Err(Refusal::Replaced);
+    }
     match (exposed, in_install_dir, privileged) {
         (true, _, true) => Err(Refusal::ElevatedInUserFolder),
         (true, _, false) => Ok(()),
@@ -324,13 +340,15 @@ pub fn judge(exposed: bool, in_install_dir: bool, privileged: bool) -> Result<()
 pub fn target(privileged: bool) -> anyhow::Result<Result<PathBuf, (Refusal, PathBuf)>> {
     use fastdpi_sys::datadir::real_path;
     let exe = real_path(&std::env::current_exe()?)?;
+    // Opened and closed at once: it keeps the file from being renamed.
+    let running = fastdpi_sys::install::RunningImage::open().is_ok();
     let exposed = fastdpi_sys::fsacl::writable_by_non_admins(&exe)?.is_some();
     let install_dir = crate::install::install_dir().and_then(|dir| real_path(&dir));
     let in_install_dir = match (exe.parent(), install_dir) {
         (Some(dir), Ok(install_dir)) => dir.as_os_str().eq_ignore_ascii_case(install_dir.as_os_str()),
         _ => false,
     };
-    Ok(judge(exposed, in_install_dir, privileged).map(|()| exe.clone()).map_err(|refusal| (refusal, exe)))
+    Ok(judge(running, exposed, in_install_dir, privileged).map(|()| exe.clone()).map_err(|refusal| (refusal, exe)))
 }
 
 /// The failure that explains a [`Refusal`] for `exe`.
@@ -352,6 +370,11 @@ pub fn refusal_failure(refusal: &Refusal, exe: &Path) -> Failure {
         ))
         .hint("install it with the installer (see Installing in the README), or replace it yourself"),
         Refusal::NeedsAdmin => Failure::needs_admin(format!("update {}", exe.display()).as_str()),
+        Refusal::Replaced => Failure::new(format!(
+            "{} is no longer the program that is running (another update replaced it?)",
+            exe.display()
+        ))
+        .hint("run the command again: the program there decides what is newer"),
     }
 }
 
@@ -395,20 +418,55 @@ pub fn replace_exe(exe: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// Deletes the `fastdpi.exe.old` an update left next to the running
-/// program; with administrator rights only from a folder that only
+/// program, once that program, the new one, has started an engine: until
+/// then it is the way back. Not from the old program (it may still run from
+/// that file), and with administrator rights only from a folder that only
 /// administrators can change.
 pub fn remove_old(privileged: bool) {
     let Ok(exe) = std::env::current_exe() else { return };
     let old = old_path(&exe);
-    if std::fs::symlink_metadata(&old).is_err() {
+    if std::fs::symlink_metadata(&old).is_err() || fastdpi_sys::install::RunningImage::open().is_err() {
         return;
     }
     if privileged && !matches!(fastdpi_sys::fsacl::writable_by_non_admins(&exe), Ok(None)) {
         return;
     }
-    if let Err(e) = std::fs::remove_file(&old) {
-        tracing::debug!("cannot delete {}: {e}", old.display());
+    match std::fs::remove_file(&old) {
+        Ok(()) => tracing::info!("deleted {}, the version before this one", old.display()),
+        Err(e) => tracing::debug!("cannot delete {}: {e}", old.display()),
     }
+}
+
+/// Puts `fastdpi.exe.old` back when there is no `fastdpi.exe` next to it:
+/// an update stopped between its two renames (the process was killed)
+/// leaves no program under the name. Run at every start, by any copy of the
+/// program in that folder (`fastdpi.exe.old` itself included); with
+/// administrator rights only in a folder that only administrators can
+/// change.
+pub fn restore_missing(privileged: bool) {
+    let Ok(running) = std::env::current_exe() else { return };
+    let name = running.file_name().unwrap_or_default().to_string_lossy();
+    let exe = match name.strip_suffix(".old") {
+        Some(exe) => running.with_file_name(exe),
+        None => running.clone(),
+    };
+    if let Err(e) = restore(&exe, privileged) {
+        tracing::warn!("cannot put {} back: {e}", exe.display());
+    }
+}
+
+/// [`restore_missing`] for the program `exe`: whether it was put back.
+fn restore(exe: &Path, privileged: bool) -> io::Result<bool> {
+    let old = old_path(exe);
+    if std::fs::symlink_metadata(exe).is_ok() || std::fs::symlink_metadata(&old).is_err() {
+        return Ok(false);
+    }
+    if privileged && !matches!(fastdpi_sys::fsacl::writable_by_non_admins(&old), Ok(None)) {
+        return Ok(false);
+    }
+    std::fs::rename(&old, exe)?;
+    tracing::warn!("put {} back: an update did not finish", exe.display());
+    Ok(true)
 }
 
 /// What [`install_staged`] did.
@@ -426,15 +484,20 @@ pub enum Installed {
 /// process may replace its executable, after checking its signature and
 /// checksum again. A release that no longer checks out, or is not newer
 /// than this build, is deleted when this process may.
+///
+/// With administrator rights the data directory must be locked down first
+/// ([`Ctx::prepare_data_dir`]): `config.toml` and the release are read only
+/// then, and only what administrators alone can change
+/// ([`Ctx::protected_data`]). Without them, a data directory that is not
+/// (yet) limited to administrators holds nothing to install.
 pub fn install_staged(ctx: &Ctx) -> anyhow::Result<Installed> {
-    remove_old(ctx.privileged());
     if !ctx.config()?.auto_update {
         return Ok(Installed::Nothing);
     }
     // Looked at only through checked handles, which follow no link.
-    let staging = match Staging::open(&ctx.paths.root, false) {
+    let staging = match Staging::open(&ctx.paths.root, ctx.protected_data()) {
         Ok(staging) => staging,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Installed::Nothing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || !ctx.privileged() => return Ok(Installed::Nothing),
         Err(e) => return Err(e.into()),
     };
     let found = match staging.inspect(&release::current(), release::RELEASE_KEYS) {
@@ -513,15 +576,20 @@ mod tests {
     #[test]
     fn only_the_protected_installation_is_replaced_with_administrator_rights() {
         // Administrator rights: never in a folder others can change.
-        assert_eq!(judge(true, false, true), Err(Refusal::ElevatedInUserFolder));
-        assert_eq!(judge(true, true, true), Err(Refusal::ElevatedInUserFolder));
-        assert_eq!(judge(false, true, true), Ok(()));
-        assert_eq!(judge(false, false, true), Err(Refusal::NotInstallDir));
+        assert_eq!(judge(true, true, false, true), Err(Refusal::ElevatedInUserFolder));
+        assert_eq!(judge(true, true, true, true), Err(Refusal::ElevatedInUserFolder));
+        assert_eq!(judge(true, false, true, true), Ok(()));
+        assert_eq!(judge(true, false, false, true), Err(Refusal::NotInstallDir));
         // Without them: a program in a folder of the user's own, not the
         // protected installation (nor another protected folder).
-        assert_eq!(judge(true, false, false), Ok(()));
-        assert_eq!(judge(false, true, false), Err(Refusal::NeedsAdmin));
-        assert_eq!(judge(false, false, false), Err(Refusal::NotInstallDir));
+        assert_eq!(judge(true, true, false, false), Ok(()));
+        assert_eq!(judge(true, false, true, false), Err(Refusal::NeedsAdmin));
+        assert_eq!(judge(true, false, false, false), Err(Refusal::NotInstallDir));
+        // A file that is no longer the running program (a newer one, maybe)
+        // is never replaced, whoever asks.
+        for (exposed, in_install_dir, privileged) in [(false, true, true), (true, false, false)] {
+            assert_eq!(judge(false, exposed, in_install_dir, privileged), Err(Refusal::Replaced));
+        }
     }
 
     #[cfg(windows)]
@@ -566,6 +634,29 @@ mod tests {
         assert!(replace_exe(&exe, b"v5").is_err());
         assert!(!exe.exists());
         assert_eq!(fs::read_dir(&home).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_interrupted_swap_is_undone() {
+        let home = temp_home("update-restore");
+        let exe = home.join("fastdpi.exe");
+        let old = home.join("fastdpi.exe.old");
+        // Nothing to do while the program is there, or nothing to put back.
+        assert!(!restore(&exe, false).unwrap());
+        fs::write(&exe, b"v2").unwrap();
+        fs::write(&old, b"v1").unwrap();
+        assert!(!restore(&exe, false).unwrap());
+        assert_eq!(fs::read(&exe).unwrap(), b"v2");
+        // Killed between the renames: the old program takes its name back.
+        fs::remove_file(&exe).unwrap();
+        assert!(restore(&exe, false).unwrap());
+        assert_eq!(fs::read(&exe).unwrap(), b"v1");
+        assert!(!old.exists());
+        // With administrator rights, not in a folder others can change.
+        fs::rename(&exe, &old).unwrap();
+        #[cfg(windows)]
+        assert!(!restore(&exe, true).unwrap());
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -642,7 +733,7 @@ mod tests {
     #[test]
     #[ignore = "needs the network"]
     fn the_latest_release_is_signed_and_complete() {
-        let latest = latest().unwrap();
+        let latest = latest().unwrap().expect("a published release");
         let fetched = fetch(&latest, &mut |_, _| {}).unwrap();
         assert_eq!(fetched.release.version, latest);
         assert!(release::extract_exe(&fetched.archive).unwrap().starts_with(b"MZ"));

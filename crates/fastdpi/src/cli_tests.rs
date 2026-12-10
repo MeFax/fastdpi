@@ -63,8 +63,10 @@ fn help_and_version() {
 
 #[test]
 fn control_commands() {
-    assert!(matches!(command(&["on"]), Command::On(OnArgs { profile: None })));
-    assert!(matches!(command(&["on", "-p", "turkey"]), Command::On(OnArgs { profile: Some(p) }) if p == "turkey"));
+    assert!(matches!(command(&["on"]), Command::On(OnArgs { profile: None, disabled: false })));
+    assert!(
+        matches!(command(&["on", "-p", "turkey"]), Command::On(OnArgs { profile: Some(p), disabled: false }) if p == "turkey")
+    );
     assert!(matches!(command(&["off"]), Command::Off(OffArgs { unload: false })));
     assert!(matches!(command(&["off", "--unload"]), Command::Off(OffArgs { unload: true })));
     assert!(matches!(command(&["toggle"]), Command::Toggle));
@@ -262,7 +264,7 @@ fn misc_commands() {
     assert_eq!(parse_err(&["completions", "tcsh"]), ErrorKind::InvalidValue);
     assert!(matches!(
         command(&["daemon", "-p", "x"]),
-        Command::Daemon(DaemonArgs { profile: Some(_), controller: None })
+        Command::Daemon(DaemonArgs { profile: Some(_), controller: None, disabled: false })
     ));
     assert!(matches!(command(&["service-run"]), Command::ServiceRun(DaemonArgs { profile: None, .. })));
     assert!(matches!(
