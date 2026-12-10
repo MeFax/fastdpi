@@ -607,6 +607,7 @@ upstream = "77.88.8.8:1253"
             since: Some(1_764_250_000),
             streak: 4,
             proven: Some(2),
+            proven_strategy: Some("fake(fooling=md5sig) split(1)".into()),
             was_listed: false,
             backoff: 1,
             restarts: 1,
@@ -616,7 +617,7 @@ upstream = "77.88.8.8:1253"
         let dir = std::env::temp_dir().join(format!("fastdpi-learned-seed-{}", std::process::id()));
         let path = dir.join("state").join("learned.json");
         let mut store = LearnedStore::load(&path, "universal").unwrap();
-        store.upsert_with(learned("discord.com", 2, RuleKind::Tls, "fake(ttl=auto) disorder(2)"), decay);
+        store.upsert_with(learned("discord.com", 2, RuleKind::Tls, "fake(ttl=auto) disorder(2)"), decay.clone());
         store.upsert(learned("http:discord.com", 1, RuleKind::Http, "hostcase split(2)"));
         store.upsert(learned("gateway.discord.gg#discord", 1, RuleKind::Tls, "split(1) seqovl(681)"));
         store.upsert(learned("http:www.example.co.uk#rules[1]", 0, RuleKind::Http, "hostcase"));
@@ -664,7 +665,8 @@ upstream = "77.88.8.8:1253"
     "Example.COM.": { "level": 18446744073709551615, "auto_listed": true, "successes": 4294967295,
                       "failures": 4294967295, "last_success": null, "last_failure": 18446744073709551615,
                       "updated": 18446744073709551615, "backoff": 255, "restarts": 255, "streak": 7,
-                      "proven": 18446744073709551615, "was_listed": true, "note": [1, 2] },
+                      "proven": 18446744073709551615, "proven_strategy": "nonsense(", "was_listed": true,
+                      "note": [1, 2] },
     "co.uk": { "level": 1 }, "192.0.2.1": { "level": 1 }, "[2001:db8::1]": { "level": 1 },
     "http:": { "level": 0 }, "#": { "level": 0 }, "\u00e9.example": { "level": 1 } } } }"##,
         ));

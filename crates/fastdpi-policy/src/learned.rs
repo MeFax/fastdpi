@@ -13,6 +13,7 @@
 //!                            "strategy": { "chain": "tls",
 //!                                          "text": "fake(ttl=auto) disorder(2)" },
 //!                            "since": 1764250000, "streak": 4, "proven": 2,
+//!                            "proven_strategy": "fake(fooling=md5sig) split(1)",
 //!                            "was_listed": false, "backoff": 1, "restarts": 1 }
 //!     } } }
 //! ```
@@ -21,8 +22,10 @@
 //! indexes and the strategy there, as fastdpi writes it. When a profile's
 //! chain is reordered or edited the level follows its strategy to its new
 //! place, or starts again at 0 when the strategy is gone (see
-//! [`crate::Policy::swap_profile`]). `since`, `streak`, `proven`,
-//! `was_listed`, `backoff` and `restarts` are the [`DecayState`] (see
+//! [`crate::Policy::swap_profile`]); the proven level follows its own
+//! strategy, `proven_strategy`, likewise. `since`, `streak`, `proven`,
+//! `proven_strategy`, `was_listed`, `backoff` and `restarts` are the
+//! [`DecayState`] (see
 //! [`crate::decay`]). All of them are optional: files written before they
 //! existed load with defaults (an entry without `strategy` keeps its bare
 //! level), and older readers ignore them.
@@ -212,6 +215,8 @@ struct StoredEntry {
     streak: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proven: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proven_strategy: Option<String>,
     #[serde(default, skip_serializing_if = "is_default")]
     was_listed: bool,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -242,6 +247,7 @@ impl StoredEntry {
                 since: self.since,
                 streak: self.streak,
                 proven: self.proven,
+                proven_strategy: self.proven_strategy,
                 was_listed: self.was_listed,
                 backoff: self.backoff.min(decay::MAX_BACKOFF),
                 restarts: self.restarts.min(decay::MAX_BACKOFF),
@@ -263,6 +269,7 @@ impl StoredEntry {
             since: d.since,
             streak: d.streak,
             proven: d.proven,
+            proven_strategy: d.proven_strategy.clone(),
             was_listed: d.was_listed,
             backoff: d.backoff,
             restarts: d.restarts,
@@ -511,7 +518,7 @@ impl LearnedStore {
 
     /// Entries with their decay state, sorted by host.
     pub fn detailed(&self) -> Vec<(LearnedEntry, DecayState)> {
-        let mut entries: Vec<_> = self.entries.values().map(|r| (r.entry.clone(), r.decay)).collect();
+        let mut entries: Vec<_> = self.entries.values().map(|r| (r.entry.clone(), r.decay.clone())).collect();
         entries.sort_by(|a, b| a.0.host.cmp(&b.0.host));
         entries
     }
@@ -1050,9 +1057,16 @@ mod tests {
     fn decay_state_round_trips_and_survives_upsert() {
         let path = temp_file("decay");
         let mut store = LearnedStore::load(&path, "default").unwrap();
-        let state =
-            DecayState { since: Some(20), streak: 4, proven: Some(3), was_listed: true, backoff: 2, restarts: 1 };
-        store.upsert_with(entry("a.com", 2), state);
+        let state = DecayState {
+            since: Some(20),
+            streak: 4,
+            proven: Some(3),
+            proven_strategy: Some("fake disorder(2)".into()),
+            was_listed: true,
+            backoff: 2,
+            restarts: 1,
+        };
+        store.upsert_with(entry("a.com", 2), state.clone());
         store.upsert(entry("b.com", 1));
         // A plain upsert (as the CLI does) keeps what decay knows.
         store.upsert(LearnedEntry { successes: 9, ..entry("a.com", 2) });
@@ -1060,6 +1074,7 @@ mod tests {
         store.save().unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"proven\": 3") && text.contains("\"restarts\": 1"), "{text}");
+        assert!(text.contains("\"proven_strategy\": \"fake disorder(2)\""), "{text}");
 
         let store = LearnedStore::load(&path, "default").unwrap();
         assert_eq!(store.decay("a.com"), Some(&state));

@@ -17,6 +17,7 @@
         "since": 1764250000,
         "streak": 4,
         "proven": 2,
+        "proven_strategy": "fake(fooling=md5sig) split(1)",
         "backoff": 1,
         "restarts": 1
       }
@@ -37,12 +38,11 @@
         "since": 1764250000,
         "streak": 4,
         "proven": 2,
+        "proven_strategy": "fake(fooling=md5sig) split(1)",
         "backoff": 1,
         "restarts": 1
       },
       "gateway.discord.gg#discord": {
         "level": 1,
         "auto_listed": true,
-        "successes": 12,
-        "failures": 1,
-        "last_su
+    

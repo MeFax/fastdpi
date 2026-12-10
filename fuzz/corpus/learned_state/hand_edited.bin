@@ -2,6 +2,7 @@
     "Example.COM.": { "level": 18446744073709551615, "auto_listed": true, "successes": 4294967295,
                       "failures": 4294967295, "last_success": null, "last_failure": 18446744073709551615,
                       "updated": 18446744073709551615, "backoff": 255, "restarts": 255, "streak": 7,
-                      "proven": 18446744073709551615, "was_listed": true, "note": [1, 2] },
+                      "proven": 18446744073709551615, "proven_strategy": "nonsense(", "was_listed": true,
+                      "note": [1, 2] },
     "co.uk": { "level": 1 }, "192.0.2.1": { "level": 1 }, "[2001:db8::1]": { "level": 1 },
     "http:": { "level": 0 }, "#": { "level": 0 }, "\u00e9.example": { "level": 1 } } } }

@@ -740,7 +740,7 @@ fn an_outage_undoes_the_escalations_it_caused_before_it_showed() {
     // On probation at level 1, lowered from 3: its first failure goes
     // straight back to 3 (and doubles the next quiet period).
     let probation =
-        DecayState { since: Some(unix_now()), streak: 2, proven: Some(3), was_listed: false, backoff: 1, restarts: 0 };
+        DecayState { since: Some(unix_now()), streak: 2, proven: Some(3), backoff: 1, ..DecayState::default() };
     let seen = LearnedEntry { last_success: Some(unix_now()), updated: unix_now(), ..learned(&site(0), 1) };
     store.upsert_with(LearnedEntry { strategy: Some(tls_strategy(&chain[1])), ..seen }, probation);
     let policy = policy_with_store(universal, store);
@@ -2711,4 +2711,62 @@ fn successes_on_the_level_skipped_to_count_for_the_learned_level() {
     );
     assert_eq!(state("example.com").unwrap().0.level, 1);
     assert!(state("www.wattpad.com#known").is_none());
+}
+
+/// Escalates discord.com to level 2 of `base_profile`, then lets a quiet
+/// day lower it to 1: level 2 is proven.
+fn decayed_from_level_2(policy: &Policy, t: Instant) {
+    for port in 1..=4 {
+        failing_connection(policy, port, "discord.com", t + 10 * SECOND * u32::from(port));
+    }
+    for port in 10..13 {
+        succeeding_connection(policy, port, "discord.com", t + 50 * SECOND);
+    }
+    policy.advance_clock(DAY + MINUTES);
+    policy.tick(t + MINUTES);
+    let (entry, decay) = policy.learned_detailed().pop().unwrap();
+    assert_eq!((entry.level, decay.proven), (1, Some(2)));
+}
+
+#[test]
+fn the_proven_level_follows_its_strategy_when_the_chain_changes() {
+    let policy = policy_with(base_profile());
+    let t = Instant::now();
+    decayed_from_level_2(&policy, t);
+
+    // A strategy is inserted above the level the host is on: that level
+    // stays, the proven one moves up with its strategy.
+    let mut p = base_profile();
+    p.tls.fallback = vec!["disorder(1)".into(), "split(2)".into(), "fake disorder(2)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(policy.learned_detailed()[0].1.proven, Some(3));
+    let out = failing_connection(&policy, 20, "discord.com", t + 2 * MINUTES);
+    assert_eq!(escalations(&out), [(1, 3)], "{out:?}");
+    assert_eq!(level_and_strategy(&policy, 21, "discord.com"), (Some(3), "fake disorder(2)".into()));
+
+    // A proven strategy that left the chain is no longer proven: one
+    // failure is below the threshold again.
+    let policy = policy_with(base_profile());
+    decayed_from_level_2(&policy, t);
+    p.tls.fallback = vec!["disorder(1)".into(), "split(2)".into()];
+    policy.swap_profile(CompiledProfile::compile(&p, &paths()).unwrap());
+    assert_eq!(policy.learned_detailed()[0].1.proven, None);
+    let out = failing_connection(&policy, 20, "discord.com", t + 2 * MINUTES);
+    assert!(escalations(&out).is_empty(), "{out:?}");
+
+    // The same when the engine starts with the edited chain. A proven
+    // level written before its strategy was kept stays where it was.
+    let mut store = LearnedStore::in_memory("default");
+    let proven = DecayState {
+        proven: Some(2),
+        proven_strategy: Some("fake disorder(2)".into()),
+        ..DecayState::changed_at(unix_now())
+    };
+    store.upsert_with(pinned("discord.com", 1, tls_strategy("disorder(1)")), proven);
+    let old = DecayState { proven: Some(2), ..DecayState::changed_at(unix_now()) };
+    store.upsert_with(pinned("blocked.test", 1, tls_strategy("disorder(1)")), old);
+    p.tls.fallback = vec!["disorder(1)".into(), "split(2)".into(), "fake disorder(2)".into()];
+    let policy = policy_with_store(p, store);
+    let proven = |host: &str| policy.learned_detailed().into_iter().find(|(e, _)| e.host == host).unwrap().1.proven;
+    assert_eq!((proven("discord.com"), proven("blocked.test")), (Some(3), Some(2)));
 }

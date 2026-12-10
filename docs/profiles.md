@@ -732,7 +732,10 @@ profile's chains. Each level is stored with the strategy it stands for
 or a profile is reloaded or switched, a level whose strategy moved in its
 chain (a reordered or edited profile) follows it, and one whose strategy
 left the chain starts again at level 0; strategies are compared as
-`fastdpi` writes them, so spacing does not matter. Entries written before
+`fastdpi` writes them, so spacing does not matter. The level a decayed
+host goes straight back to follows its own strategy
+(`"proven_strategy"`) the same way, and is forgotten when that strategy
+left the chain. Entries written before
 fastdpi kept the strategy keep their bare level until a connection at that
 level succeeds or the level changes. Hosts learned under a rule use the key
 `host#rule`; files written before rules existed load unchanged. While the

@@ -60,7 +60,7 @@ impl DecayRules {
 }
 
 /// Decay bookkeeping kept with every learned entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecayState {
     /// When the level or the listing last changed (Unix seconds). None for
@@ -71,6 +71,11 @@ pub struct DecayState {
     /// The level the host was proven to need before its last de-escalation.
     /// While the host is below it, one failure returns there.
     pub proven: Option<usize>,
+    /// The strategy at `proven` when it was proven, as fastdpi writes it:
+    /// `proven` follows it when the chain is edited (see `rebase` in
+    /// `learning`). None for entries whose level kept no strategy, and in
+    /// files written before it was kept.
+    pub proven_strategy: Option<String>,
     /// The host was auto-listed until it expired; one failure re-lists it.
     pub was_listed: bool,
     /// Failed probes in a row; each doubles the next quiet period.
@@ -91,6 +96,12 @@ impl DecayState {
     pub(crate) fn restart(&mut self, now: u64) {
         self.since = Some(now);
         self.streak = 0;
+    }
+
+    /// Forgets the proven level.
+    pub(crate) fn clear_proven(&mut self) {
+        self.proven = None;
+        self.proven_strategy = None;
     }
 
     /// Records a failed probe: the next quiet period doubles.
@@ -189,10 +200,11 @@ pub(crate) fn maintain(
         }
         if entry.level > 0 {
             state.proven = Some(entry.level);
+            state.proven_strategy = entry.strategy.as_ref().map(|s| s.text.clone());
             entry.level -= 1;
             events.push(DecayEvent::Deescalated { host: host.clone(), from: entry.level + 1, to: entry.level });
         } else {
-            state.proven = None;
+            state.clear_proven();
         }
         entry.failures = 0;
         entry.updated = now;

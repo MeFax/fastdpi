@@ -102,7 +102,7 @@ impl Learning {
         if self.journal.len() >= MAX_JOURNAL {
             self.journal.pop_front();
         }
-        let before = self.store.get(key).cloned().map(|e| (e, self.store.decay(key).copied().unwrap_or_default()));
+        let before = self.store.get(key).cloned().map(|e| (e, self.store.decay(key).cloned().unwrap_or_default()));
         let run = self.runs.get(key).copied();
         self.journal.push_back(Change { at: now, key: key.to_string(), before, run });
     }
@@ -232,7 +232,7 @@ impl Policy {
         self.successes.fetch_add(1, Ordering::Relaxed);
         let fresh = state.epoch == learning.epoch_of(host);
         if let Some(mut entry) = learning.store.get(host).cloned() {
-            let mut decay = learning.store.decay(host).copied().unwrap_or_default();
+            let mut decay = learning.store.decay(host).cloned().unwrap_or_default();
             let now = self.unix_now();
             entry.successes = entry.successes.saturating_add(1);
             entry.failures = 0;
@@ -299,7 +299,7 @@ impl Policy {
                     {
                         let strategy = profile.learned_chain(chain, host).and_then(|c| c.get(*to));
                         entry.strategy = strategy.map(|s| LearnedStrategy::new(chain, s));
-                        let decay = learning.store.decay(host).copied().unwrap_or_default();
+                        let decay = learning.store.decay(host).cloned().unwrap_or_default();
                         learning.store.upsert_with(entry, decay);
                     }
                 }
@@ -322,9 +322,13 @@ impl Policy {
 /// Moves every learned level to where its strategy is in `profile`'s
 /// chains: it stays when the chain still has the strategy at that level,
 /// follows it when it moved, and starts again at level 0 when it is gone.
-/// A moved or reset level forgets its proven level, which indexed the old
-/// chain. Entries without a strategy (written before levels kept one) and
-/// entries of rules the profile does not have are left alone.
+/// The proven level follows its own strategy the same way, and is
+/// forgotten when that strategy left the chain or is no longer above the
+/// level, or when the level started again. A proven level whose strategy
+/// is not known (files written before it was kept) stays while the level
+/// stays and is forgotten when the level moves. Entries without a strategy
+/// (written before levels kept one) and entries of rules the profile does
+/// not have are left alone.
 pub(crate) fn rebase(profile: &CompiledProfile, store: &mut LearnedStore, unix: u64) {
     // Chains as text, by rule label and kind.
     let mut texts: HashMap<(Option<String>, RuleKind), Vec<String>> = HashMap::new();
@@ -333,26 +337,37 @@ pub(crate) fn rebase(profile: &CompiledProfile, store: &mut LearnedStore, unix: 
         let Some(chain) = profile.learned_chain(pin.chain, &entry.host) else { return false };
         let label = rules::rule_of(&entry.host).map(str::to_string);
         let texts = texts.entry((label, pin.chain)).or_insert_with(|| chain.iter().map(ToString::to_string).collect());
-        if texts.get(entry.level) == Some(&pin.text) {
+        let position = |text: &str| texts.iter().position(|t| t == text);
+        let stays = texts.get(entry.level) == Some(&pin.text);
+        // Where the proven strategy is now; None when it is not known.
+        let proven = decay.proven.and(decay.proven_strategy.as_deref()).map(position);
+        if stays && proven.is_none_or(|to| to == decay.proven) {
             return false;
         }
         let (host, from) = (entry.host.as_str(), entry.level);
-        match texts.iter().position(|t| *t == pin.text) {
-            Some(to) => {
-                tracing::info!(host, from, to, strategy = %pin.text, "the learned strategy moved in its chain: the level follows it");
-                entry.level = to;
+        let mut reset = false;
+        if !stays {
+            match position(&pin.text) {
+                Some(to) => {
+                    tracing::info!(host, from, to, strategy = %pin.text, "the learned strategy moved in its chain: the level follows it");
+                    entry.level = to;
+                }
+                None => {
+                    tracing::info!(host, from, strategy = %pin.text, "the learned strategy left its chain: back to level 0");
+                    entry.level = 0;
+                    entry.strategy = chain.first().map(|s| LearnedStrategy::new(pin.chain, s));
+                    decay.restart(unix);
+                    decay.restarts = 0;
+                    reset = true;
+                }
             }
-            None => {
-                tracing::info!(host, from, strategy = %pin.text, "the learned strategy left its chain: back to level 0");
-                entry.level = 0;
-                entry.strategy = chain.first().map(|s| LearnedStrategy::new(pin.chain, s));
-                decay.restart(unix);
-                decay.restarts = 0;
-            }
+            entry.failures = 0;
+            entry.updated = unix;
         }
-        decay.proven = None;
-        entry.failures = 0;
-        entry.updated = unix;
+        match proven.flatten().filter(|&to| !reset && to > entry.level) {
+            Some(to) => decay.proven = Some(to),
+            None => decay.clear_proven(),
+        }
         true
     });
 }

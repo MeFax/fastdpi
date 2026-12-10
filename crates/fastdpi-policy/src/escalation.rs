@@ -142,7 +142,7 @@ impl Policy {
         let auto = &profile.profile.auto;
         let chain = profile.chain_for(state.rule, host);
         let entry = learning.store.get(host).cloned();
-        let decay = learning.store.decay(host).copied().unwrap_or_default();
+        let decay = learning.store.decay(host).cloned().unwrap_or_default();
         let current = failed_level(entry.as_ref(), state.level, chain.len().max(1));
         let strong = evidence == Evidence::Strong;
         let tally = learning.count_failure(host, strong, now, Duration::from_secs(auto.window));
@@ -190,7 +190,7 @@ impl Policy {
                 entry.failures = 0;
                 entry.last_failure = Some(unix);
                 entry.updated = unix;
-                decay.proven = None;
+                decay.clear_proven();
                 decay.probe_failed(unix);
                 learning.store.upsert_with(entry, decay);
                 self.escalations.fetch_add(1, Ordering::Relaxed);
@@ -263,7 +263,7 @@ impl Policy {
                 entry.level = to;
                 entry.strategy = pin(to);
                 entry.failures = 0;
-                decay.proven = None;
+                decay.clear_proven();
                 decay.restart(unix);
                 self.escalations.fetch_add(1, Ordering::Relaxed);
                 if transition == Transition::Restart {
