@@ -7,7 +7,7 @@
 //! `divert` (NETWORK layer, normal mode) is the OR of the enabled parts:
 //!
 //! ```text
-//! !impostor and !loopback and (
+//! !impostor and !loopback and [!(<doh servers>) and] (
 //!   (outbound and tcp and <tls ports on tcp.DstPort> and tcp.PayloadLength > 5
 //!      and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01)
 //!   or (outbound and tcp and <http ports> and tcp.PayloadLength > 4
@@ -19,7 +19,7 @@
 //!                                                         -- SYN-ACKs, for auto-TTL
 //!   or (outbound and udp and <quic ports> and udp.PayloadLength >= 1200
 //!      and udp.Payload[0] >= 0xC0)                -- quic.action or a rule's != pass
-//!   or (outbound and udp and udp.DstPort == 53)                     -- dns redirect
+//!   or (outbound and udp and udp.DstPort == 53)                -- dns redirect, doh
 //!   or (inbound and udp and udp.SrcPort == <up port> and ip.SrcAddr == <up ip>)
 //!                                         -- dns replies (first fragment only)
 //!   or (inbound and udp and udp.SrcPort == <up6 port> and ipv6.SrcAddr == <up6 ip>)
@@ -36,6 +36,15 @@
 //!      and (<public ip.SrcAddr> or <public ipv6.SrcAddr>))
 //! )
 //! ```
+//!
+//! **DNS-over-HTTPS.** With `[dns] mode = "doh"` the engine itself talks
+//! TLS to the DoH servers, over the TLS port. Those connections must not
+//! come back to it: it would desync its own hello (the server's address as
+//! the URL's host leaves it without a server name, and the profile may
+//! target such connections) and sit in the path of its own answers. So TCP
+//! to and from each server's addresses and port is never diverted or
+//! sniffed (`<doh servers>`), other programs' connections to them included.
+//! The DoH servers are never looked up: their addresses are in the profile.
 //!
 //! **Continuation segments.** A post-quantum ClientHello (Chrome, Edge,
 //! Firefox: 1.8–2 KB) spans two TCP segments and its server_name may be in
@@ -121,7 +130,7 @@
 //! Generated filters must be accepted by `WinDivertHelperCompileFilter`.
 
 use crate::CompiledProfile;
-use fastdpi_config::{DnsMode, PortSet};
+use fastdpi_config::{DnsMode, PortSet, Profile};
 use std::net::SocketAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +217,7 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
             ports.filter_expr("udp.DstPort")
         ));
     }
-    if p.dns.mode == DnsMode::Redirect {
+    if p.dns.mode != DnsMode::Off {
         parts.push("(outbound and udp and udp.DstPort == 53)".into());
         parts.push(dns_reply(p.dns.upstream));
         if let Some(v6) = p.dns.upstream_v6 {
@@ -233,13 +242,14 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     if p.advanced.drop_passive_dpi {
         parts.extend(passive_dpi(tls, http));
     }
+    let own = doh_servers(p).map(|servers| format!("!{servers} and ")).unwrap_or_default();
     let divert = if parts.is_empty() {
         "false".to_string()
     } else {
-        format!("!impostor and !loopback and ({})", parts.join(" or "))
+        format!("!impostor and !loopback and {own}({})", parts.join(" or "))
     };
 
-    let sniff = sniff_filter(tls, http, p.auto.success_bytes > 0);
+    let sniff = sniff_filter(tls, http, p.auto.success_bytes > 0).map(|parts| format!("!loopback and {own}{parts}"));
     let socket = profile
         .needs_process_info()
         .then(|| "!loopback and (event == CONNECT or event == BIND or event == CLOSE) and (tcp or udp)".to_string());
@@ -259,6 +269,29 @@ fn either(a: Option<&PortSet>, b: Option<&PortSet>, field: &str) -> Option<Strin
         (Some(x), Some(y)) if x == y => Some(x.filter_expr(field)),
         (Some(x), Some(y)) => Some(format!("({} or {})", x.filter_expr(field), y.filter_expr(field))),
     }
+}
+
+/// TCP to and from the DoH servers of a profile in doh mode (see the
+/// module docs), or None.
+fn doh_servers(p: &Profile) -> Option<String> {
+    if p.dns.mode != DnsMode::Doh {
+        return None;
+    }
+    let mut ends: Vec<String> = Vec::new();
+    for server in p.dns.doh_servers() {
+        for ip in &server.addrs {
+            let field = if ip.is_ipv4() { "ip" } else { "ipv6" };
+            for end in [
+                format!("({field}.DstAddr == {ip} and tcp.DstPort == {})", server.port),
+                format!("({field}.SrcAddr == {ip} and tcp.SrcPort == {})", server.port),
+            ] {
+                if !ends.contains(&end) {
+                    ends.push(end);
+                }
+            }
+        }
+    }
+    (!ends.is_empty()).then(|| format!("(tcp and ({}))", ends.join(" or ")))
 }
 
 /// Replies from the DNS upstream come back to the diverted query's socket
@@ -332,7 +365,7 @@ fn sniff_filter(tls: Option<&PortSet>, http: Option<&PortSet>, progress: bool) -
         }
         None => parts.push(format!("(inbound and {ports} and ({}))", signals.join(" or "))),
     }
-    Some(format!("!loopback and tcp and ({})", parts.join(" or ")))
+    Some(format!("tcp and ({})", parts.join(" or ")))
 }
 
 /// `random8` below this: the share of a server's segments (out of 256)
@@ -353,6 +386,40 @@ mod tests {
 
     fn balanced(filter: &str) -> bool {
         filter.matches('(').count() == filter.matches(')').count()
+    }
+
+    /// The engine's own TLS to its DoH servers is neither diverted nor
+    /// sniffed; the queries it answers and the fallback's replies are.
+    #[test]
+    fn doh_servers_are_left_out_and_queries_taken() {
+        let f = filters(|p| {
+            p.dns.mode = DnsMode::Doh;
+            p.dns.doh = vec![
+                "https://1.1.1.1/dns-query".into(),
+                "https://dns.example:8443/q#192.0.2.53,2001:db8::53".into(),
+                "https://1.1.1.1/other".into(),
+            ];
+        });
+        let own = "!(tcp and ((ip.DstAddr == 1.1.1.1 and tcp.DstPort == 443) \
+                   or (ip.SrcAddr == 1.1.1.1 and tcp.SrcPort == 443) \
+                   or (ip.DstAddr == 192.0.2.53 and tcp.DstPort == 8443) \
+                   or (ip.SrcAddr == 192.0.2.53 and tcp.SrcPort == 8443) \
+                   or (ipv6.DstAddr == 2001:db8::53 and tcp.DstPort == 8443) \
+                   or (ipv6.SrcAddr == 2001:db8::53 and tcp.SrcPort == 8443)))";
+        assert!(f.divert.starts_with(&format!("!impostor and !loopback and {own} and (")), "{}", f.divert);
+        assert!(f.divert.contains("(outbound and udp and udp.DstPort == 53)"));
+        assert!(f.divert.contains("udp.SrcPort == 1253 and ip.SrcAddr == 77.88.8.8"), "the fallback's replies");
+        assert!(balanced(&f.divert));
+        let sniff = f.sniff.unwrap();
+        assert!(sniff.starts_with(&format!("!loopback and {own} and tcp and (")), "{sniff}");
+        assert!(balanced(&sniff));
+        // Other modes leave the servers alone, and redirect mode diverts
+        // queries as before.
+        for mode in [DnsMode::Off, DnsMode::Redirect] {
+            let f = filters(|p| p.dns.mode = mode);
+            assert!(f.divert.starts_with("!impostor and !loopback and ((outbound"), "{}", f.divert);
+            assert_eq!(f.divert.contains("udp.DstPort == 53"), mode == DnsMode::Redirect);
+        }
     }
 
     #[test]

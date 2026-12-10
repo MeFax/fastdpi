@@ -440,12 +440,13 @@ impl Policy {
         }
     }
 
-    /// Whether a DNS query for `qname` should be redirected (dns.mode =
-    /// redirect and, with only-targets, the name is targeted or auto-listed).
+    /// Whether a DNS query for `qname` should be redirected, or answered
+    /// over DNS-over-HTTPS (dns.mode = redirect or doh and, with
+    /// only-targets, the name is targeted or auto-listed).
     pub fn dns_should_redirect(&self, qname: &str) -> bool {
         let profile = self.profile.load();
         let dns = &profile.profile.dns;
-        if dns.mode != DnsMode::Redirect {
+        if dns.mode == DnsMode::Off {
             return false;
         }
         if !dns.only_targets {
