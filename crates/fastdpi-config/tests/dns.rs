@@ -88,7 +88,7 @@ doh = ["https://dns.example:8443/q#192.0.2.53", "https://[2001:db8::1]/dns-query
     assert_eq!(parse_profile(&p.to_toml(), "t.toml").unwrap().dns, p.dns);
 
     assert_eq!(invalid_field("mode = \"doh\"\ndoh = []"), "dns.doh");
-    assert_eq!(invalid_field(&format!("doh = [{}]", vec!["\"https://1.1.1.1/dns-query\""; 9].join(", "))), "dns.doh");
+    assert_eq!(invalid_field(&format!("doh = [{}]", ["\"https://1.1.1.1/dns-query\""; 9].join(", "))), "dns.doh");
     // Entries are checked in every mode, as the other lists are.
     assert_eq!(invalid_field("doh = [\"https://1.1.1.1/dns-query\", \"https://dns.example/q\"]"), "dns.doh[1]");
     // doh mode falls back to the redirect upstream: it must be real.
