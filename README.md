@@ -7,23 +7,6 @@ name, in the same family as [zapret](https://github.com/bol-van/zapret) and
 [GoodbyeDPI](https://github.com/ValdikSS/GoodbyeDPI). It runs locally and
 needs no server or VPN.
 
-Its kernel filter diverts outbound TCP segments that carry data to the
-profile's TLS and HTTP ports (443 and 80 by default), the SYN-ACKs that
-answer them and outbound QUIC Initials (blocked by default), plus DNS
-queries, voice-chat probes or forged resets when the profile turns those
-features on. fastdpi parses only the first flight of each connection (its
-ClientHello or HTTP request head) and desyncs it for the hosts the profile
-targets; every other diverted segment goes back unchanged after one
-flow-table lookup. Inbound data, other ports, other UDP traffic and
-loopback stay in the kernel fast path. Auto mode reads copies of some
-packets without holding them, for every connection on the machine to the
-TLS and HTTP ports: the server's resets, ServerHellos, TLS alerts and HTTP
-response heads; on the TLS ports also every segment that ends a server
-write (PSH), about 1 in 16 of the others, and the client's write ends and
-closes. That is how it tells a connection a DPI froze after the handshake
-from one that works. The cost is small: about one copy per server write,
-plus one per 16 packets of a download.
-
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
   silent drops, IP blocks and (with `--http`) HTTP block pages apart,
   without admin rights.
@@ -39,21 +22,24 @@ plus one per 16 packets of a download.
 - **Scriptable:** sandboxed Lua plugins can override decisions per
   connection.
 
-## Documentation
+## Installing
 
-| Guide | Contents |
-|---|---|
-| [Strategies](docs/strategies.md) | the strategy language: every action and option, positions and markers (`sni`, `midsld`, ...), fooling methods and when a fake is safe to send, examples |
-| [Profiles](docs/profiles.md) | every profile key with its default, inheritance, `[[rules]]`, IP sets, DNS redirect, auto mode and decay |
-| [Plugins](docs/plugins.md) | the Lua plugin API, the sandbox and its limits, the example plugins |
-| [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
-| [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
-| [Field tests](docs/field-tests.md) | the measurements behind the `turkey` and `universal` profiles |
+1. Download `fastdpi-<version>-windows-x64.zip` from
+   [Releases](https://github.com/MeFax/fastdpi/releases) and check it
+   against the `.sha256` file next to it, or build `fastdpi.exe` yourself
+   (see [Building](#building)).
+2. From an elevated terminal, put `fastdpi.exe` in
+   `C:\Program Files\fastdpi\` and add that folder to `PATH`. It runs
+   with administrator rights, so it must not sit in `Downloads` or another
+   folder your account can write (see [Security model](#security-model)).
+3. Optionally, `fastdpi service install` (elevated) runs it as a Windows
+   service at boot.
 
 ## Quick start
 
 ```text
 fastdpi on                     start the background engine: every site (profile universal)
+fastdpi status                 is it on, with which profile, and what it has done so far
 fastdpi off                    turn bypass off instantly (fastdpi on turns it back on)
 fastdpi check discord.com      diagnose how a site is blocked (no admin needed)
 fastdpi auto discord.com       find a strategy that works on your network and save it as profile "auto"
@@ -86,8 +72,8 @@ TTL and a TCP MD5 signature option, which expires before the server or is
 dropped by it, so sites that are not blocked are left working. When a
 site keeps failing, auto mode moves it up a chain of other kinds of fakes
 and cuts and remembers what worked. DNS goes to OpenDNS on port 5353,
-around ISPs that hijack DNS. A blocked site may need a reload or two the
-first time.
+around ISPs that hijack DNS. `fastdpi on` names these machine-wide effects
+when it starts. A blocked site may need a reload or two the first time.
 
 Every DNS query goes to that one resolver, so a network that lets UDP out
 only to its own resolver (a hotel or captive-portal Wi-Fi, a company
@@ -123,82 +109,17 @@ are quarantined, restore them and allow them in Defender, or install from a
 zip you downloaded yourself with `fastdpi driver install --from-zip FILE`.
 More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
-## Installing
+## Documentation
 
-`on`, `run`, `auto` and the service run `fastdpi.exe` with administrator
-rights, so keep it where only administrators can change it:
-
-- Put `fastdpi.exe` in `C:\Program Files\fastdpi\` (from an elevated
-  terminal) and add that folder to `PATH`. In `Downloads` or any other
-  folder your account can write, any program running as you could replace
-  it or drop a DLL next to it, and so take over those rights. `fastdpi
-  doctor` and the elevated commands warn about this.
-- `fastdpi service install` copies the running binary into
-  `%ProgramFiles%\fastdpi`, holding the file so it cannot be swapped
-  meanwhile (this needs an NTFS drive). It restricts that folder to
-  administrators, checks the permissions of the copy and of every folder
-  above it, and only then registers the service to run as SYSTEM.
-  `fastdpi service uninstall` removes the service and the copy.
-- Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
-  which elevated commands restrict to administrators. It is the
-  `ProgramData` folder Windows defines: a `ProgramData` or `SystemDrive`
-  variable in your environment does not move it. Other users can read it,
-  except `state` (learned hosts) and `logs`, which name the sites people
-  visit and are readable by administrators only. Junctions and symbolic
-  links in it are removed or refused, never followed (see
-  [troubleshooting](docs/troubleshooting.md#links-in-the-data-directory)).
-- Any user can create that folder before fastdpi first runs elevated, and
-  a program that opened it then keeps its access after the permissions
-  change. So the elevated start rebuilds the folder when another account
-  owns something in it or could change one of its folders or files: new
-  folders and files take its place and the old ones are deleted, so a
-  handle opened earlier only reaches the deleted copy. Only files that
-  SYSTEM, Administrators or TrustedInstaller own, and that no other account
-  could have written, keep their place. Files your own account made without
-  elevation count as another account's too: your unelevated programs must
-  not decide what the elevated engine loads. If a program has something in
-  the folder open, Windows does not let it be replaced, and the start fails
-  until that program closes or Windows restarts.
-- Any other file there may have been planted (say, a
-  `profiles\default.toml` that sends your DNS elsewhere). It goes to a
-  `quarantine-<date>-<time>` folder in the data directory that only
-  administrators can open and fastdpi never loads. The start goes on
-  without it and says so on the console and, at error level, in the log;
-  `fastdpi status` and `fastdpi doctor` point at the folder until you
-  delete it. Review what is in it and copy back (from an elevated
-  terminal) only what you recognize.
-- The engine loads `WinDivert.dll` and `WinDivert64.sys` only if they match
-  the pinned SHA-256 hashes and sit in a folder non-administrators cannot
-  change; copies next to the executable in a user folder are ignored.
-  WinDivert starts a driver service that is already registered, whatever
-  file it names, so the engine opens it only when that service names such a
-  file. A service another program registered is refused (`fastdpi driver
-  remove` clears it).
-- `--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
-  you choose. Elevated commands treat it like the default one: they lock it
-  down (or rebuild it) before they use it, so afterwards even your own
-  account needs an elevated terminal to change it. They refuse it, without
-  changing anything, when it holds anything besides fastdpi's own files, or
-  when a folder above it lets other accounts delete or rename what is in it
-  (any folder in your user profile does), since they could then put
-  another folder in its place. `FASTDPI_HOME` in your user environment
-  also reaches the programs you elevate.
-- Every write to the data directory, including the learned state the
-  engine saves every 30 seconds, goes to a new file with a random name,
-  which then replaces the old one through checked handles. Deletes go
-  through checked handles too: a link that appears in the meantime is
-  refused, never followed.
-- Every user signed in to the PC can see `status`. Seeing which hosts the
-  engine handles (`logs`, and `learned` while it runs) and changing it
-  (`on`, `off` with or without `--unload`, `toggle`, `use`, `reload`,
-  `stop`, `learned --forget`) takes an elevated terminal or the account
-  that started it; `driver unload` always takes an elevated terminal.
-- Only SYSTEM and elevated administrators can create the control pipe,
-  `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
-  checks who serves it before it believes an answer. Authorized clients
-  use a second pipe, `...\fastdpi-authorized`, which Windows opens for
-  nobody else, so other users cannot lock them out by opening many
-  connections; on the main pipe each account may hold 4 at once.
+| Guide | Contents |
+|---|---|
+| [Strategies](docs/strategies.md) | the strategy language: every action and option, positions and markers (`sni`, `midsld`, ...), fooling methods and when a fake is safe to send, examples |
+| [Profiles](docs/profiles.md) | every profile key with its default, inheritance, `[[rules]]`, IP sets, DNS redirect, auto mode and decay |
+| [Plugins](docs/plugins.md) | the Lua plugin API, the sandbox and its limits, the example plugins |
+| [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
+| [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
+| [Field tests](docs/field-tests.md) | the measurements behind the `turkey` and `universal` profiles |
+| [Security model](docs/security.md) | where the executable belongs, how the data directory, the driver and the control pipe are protected, who may control the engine |
 
 ## Commands
 
@@ -267,6 +188,48 @@ but `minimal` uses them in its HTTP chain (`aggressive` from its first
 strategy on, the others in fallbacks). The
 [strategy reference](docs/strategies.md) and the
 [profile reference](docs/profiles.md) cover everything else.
+
+## How it works
+
+fastdpi's kernel filter diverts outbound TCP segments that carry data to the
+profile's TLS and HTTP ports (443 and 80 by default), the SYN-ACKs that
+answer them and outbound QUIC Initials (blocked by default), plus DNS
+queries, voice-chat probes or forged resets when the profile turns those
+features on. fastdpi parses only the first flight of each connection (its
+ClientHello or HTTP request head) and desyncs it for the hosts the profile
+targets; every other diverted segment goes back unchanged after one
+flow-table lookup. Inbound data, other ports, other UDP traffic and
+loopback stay in the kernel fast path. Auto mode reads copies of some
+packets without holding them, for every connection on the machine to the
+TLS and HTTP ports: the server's resets, ServerHellos, TLS alerts and HTTP
+response heads; on the TLS ports also every segment that ends a server
+write (PSH), about 1 in 16 of the others, and the client's write ends and
+closes. That is how it tells a connection a DPI froze after the handshake
+from one that works. The cost is small: about one copy per server write,
+plus one per 16 packets of a download.
+
+## Security model
+
+`on`, `run`, `auto` and the service run `fastdpi.exe` with administrator
+rights, so fastdpi lets only administrators decide what that process runs
+and loads:
+
+- **The executable** belongs in `C:\Program Files\fastdpi\` (see
+  [Installing](#installing)); `fastdpi doctor` and the elevated commands
+  warn when it sits in a folder your account can write.
+- **The data directory**, `%ProgramData%\fastdpi` (profiles, plugins, the
+  WinDivert files), is restricted to administrators. The elevated start
+  rebuilds it when another account could have changed it and quarantines
+  files it did not expect instead of loading them; learned hosts and logs
+  are readable by administrators only.
+- **The driver** is loaded only if its files match pinned SHA-256 hashes
+  and sit in a folder non-administrators cannot change.
+- **Control**: every signed-in user can see `status`; seeing which hosts
+  the engine handles and changing it takes an elevated terminal or the
+  account that started it.
+
+[docs/security.md](docs/security.md) explains each of these, `--home` and
+`FASTDPI_HOME`, and the control pipe.
 
 ## Building
 

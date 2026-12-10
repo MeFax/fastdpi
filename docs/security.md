@@ -1,0 +1,107 @@
+# Security model
+
+`on`, `run`, `auto` and the service run `fastdpi.exe` with administrator
+rights, and the engine they start changes traffic for the whole machine.
+So fastdpi only lets administrators decide what that elevated process runs
+and loads: the executable, the data directory, the driver and the control
+pipe. This page says how.
+
+## The executable
+
+Keep `fastdpi.exe` where only administrators can change it:
+`C:\Program Files\fastdpi\` (see [Installing](../README.md#installing)).
+In `Downloads` or any other folder your account can write, any program
+running as you could replace it or drop a DLL next to it, and so take over
+the administrator rights it is started with. `fastdpi doctor` and the
+elevated commands warn about this.
+
+`fastdpi service install` copies the running binary into
+`%ProgramFiles%\fastdpi`, holding the file so it cannot be swapped
+meanwhile (this needs an NTFS drive). It restricts that folder to
+administrators, checks the permissions of the copy and of every folder
+above it, and only then registers the service to run as SYSTEM.
+`fastdpi service uninstall` removes the service and the copy.
+
+## The data directory
+
+Profiles, plugins and the WinDivert files live in `%ProgramData%\fastdpi`,
+which elevated commands restrict to administrators. It is the `ProgramData`
+folder Windows defines: a `ProgramData` or `SystemDrive` variable in your
+environment does not move it. Other users can read it, except `state`
+(learned hosts) and `logs`, which name the sites people visit and are
+readable by administrators only. Junctions and symbolic links in it are
+removed or refused, never followed (see
+[troubleshooting](troubleshooting.md#links-in-the-data-directory)).
+
+### Rebuilt when another account could have touched it
+
+Any user can create that folder before fastdpi first runs elevated, and a
+program that opened it then keeps its access after the permissions change.
+So the elevated start rebuilds the folder when another account owns
+something in it or could change one of its folders or files: new folders
+and files take its place and the old ones are deleted, so a handle opened
+earlier only reaches the deleted copy.
+
+Only files that SYSTEM, Administrators or TrustedInstaller own, and that
+no other account could have written, keep their place. Files your own
+account made without elevation count as another account's too: your
+unelevated programs must not decide what the elevated engine loads. If a
+program has something in the folder open, Windows does not let it be
+replaced, and the start fails until that program closes or Windows
+restarts.
+
+### Quarantine
+
+Any other file there may have been planted (say, a
+`profiles\default.toml` that sends your DNS elsewhere). It goes to a
+`quarantine-<date>-<time>` folder in the data directory that only
+administrators can open and fastdpi never loads. The start goes on without
+it and says so on the console and, at error level, in the log;
+`fastdpi status` and `fastdpi doctor` point at the folder until you delete
+it. Review what is in it and copy back (from an elevated terminal) only
+what you recognize.
+
+### Writes and deletes
+
+Every write to the data directory, including the learned state the engine
+saves every 30 seconds, goes to a new file with a random name, which then
+replaces the old one through checked handles. Deletes go through checked
+handles too: a link that appears in the meantime is refused, never
+followed.
+
+### Another data directory
+
+`--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
+you choose. Elevated commands treat it like the default one: they lock it
+down (or rebuild it) before they use it, so afterwards even your own
+account needs an elevated terminal to change it. They refuse it, without
+changing anything, when it holds anything besides fastdpi's own files, or
+when a folder above it lets other accounts delete or rename what is in it
+(any folder in your user profile does), since they could then put another
+folder in its place. `FASTDPI_HOME` in your user environment also reaches
+the programs you elevate.
+
+## The driver
+
+The engine loads `WinDivert.dll` and `WinDivert64.sys` only if they match
+the pinned SHA-256 hashes and sit in a folder non-administrators cannot
+change; copies next to the executable in a user folder are ignored.
+WinDivert starts a driver service that is already registered, whatever
+file it names, so the engine opens it only when that service names such a
+file. A service another program registered is refused (`fastdpi driver
+remove` clears it).
+
+## Who controls the engine
+
+Every user signed in to the PC can see `status`. Seeing which hosts the
+engine handles (`logs`, and `learned` while it runs) and changing it
+(`on`, `off` with or without `--unload`, `toggle`, `use`, `reload`,
+`stop`, `learned --forget`) takes an elevated terminal or the account that
+started it; `driver unload` always takes an elevated terminal.
+
+Only SYSTEM and elevated administrators can create the control pipe,
+`\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
+checks who serves it before it believes an answer. Authorized clients use
+a second pipe, `...\fastdpi-authorized`, which Windows opens for nobody
+else, so other users cannot lock them out by opening many connections; on
+the main pipe each account may hold 4 at once.
