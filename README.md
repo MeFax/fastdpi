@@ -130,7 +130,7 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 | `use NAME`, `reload`, `stop` | switch profile, re-read profile and plugins, stop the engine |
 | `run` | foreground engine with live events (`--strategy`, `--profile-file`, `--compact`, `--no-plugins`) |
 | `check DOMAINS [--list L]` | DNS / TLS diagnosis per domain (`--http` adds plain HTTP) |
-| `auto [DOMAINS]` | strategy tuner; saves the winner into the chain (rule or profile level) the domains use (`--full`, `--protocol http`, `--save-as`, `--base`, `--dry-run`, `--apply`) |
+| `auto [DOMAINS]` | strategy tuner; saves the winner into the chain (rule or profile level) the domains use (`--full`, `--protocol http`, `--save-as`, `--base`, `--dry-run`, `--apply`, `--control`, `--no-controls`) |
 | `profile list\|show\|new\|edit\|delete\|validate\|default` | profiles (built-in ones are read-only; `profile new X --from NAME` makes one that extends NAME) |
 | `plugin list\|new\|enable\|disable\|test` | Lua plugins in the data directory |
 | `list show\|cat\|match` | host lists; `match HOST\|IP [--ip IP]` explains why a host is (not) targeted, by which list or rule, and with which chain |

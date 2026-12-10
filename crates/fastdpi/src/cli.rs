@@ -236,6 +236,19 @@ pub struct AutoArgs {
     /// Switch the running engine to the new profile afterwards
     #[arg(long)]
     pub apply: bool,
+    /// Control site the winner must not break (repeatable; replaces the
+    /// built-in ones)
+    ///
+    /// A candidate that unblocks every domain is also tried on the given
+    /// domains that already work and on these sites (by default
+    /// www.wikipedia.org, www.cloudflare.com, www.office.com and
+    /// outlook.live.com) when they work without bypass; one that breaks
+    /// any of them is refused and the next candidate tried.
+    #[arg(long = "control", value_name = "DOMAIN", conflicts_with = "no_controls")]
+    pub controls: Vec<String>,
+    /// Do not try the winner on sites that work without bypass
+    #[arg(long)]
+    pub no_controls: bool,
 }
 
 #[derive(Debug, Subcommand)]

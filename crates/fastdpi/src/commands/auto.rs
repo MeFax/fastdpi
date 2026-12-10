@@ -23,6 +23,7 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
     // Everything that can fail without rights is checked here, before a
     // new elevated window opens.
     let domains = target_domains(&args.domains)?;
+    let controls = control_hosts(&args)?;
     let store = ctx.store();
     require_profile(&store, &args.base)?;
     store.load(&args.base)?;
@@ -63,7 +64,7 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
         });
     }
 
-    let result = tune(ctx, &args, &base, &domains, &cancel);
+    let result = tune(ctx, &args, &base, &domains, controls, &cancel);
     pause.resume();
     let report = result?;
     if cancel.load(Ordering::SeqCst) {
@@ -87,6 +88,27 @@ fn target_domains(inputs: &[String]) -> anyhow::Result<Vec<String>> {
         }
     }
     Ok(domains)
+}
+
+/// The control sites a winner is tried on (see
+/// [`fastdpi_check::tune::CONTROL_HOSTS`]): `--control` ones, normalized,
+/// or the built-in ones; None with `--no-controls`.
+fn control_hosts(args: &AutoArgs) -> anyhow::Result<Option<Vec<String>>> {
+    if args.no_controls {
+        return Ok(None);
+    }
+    if args.controls.is_empty() {
+        return Ok(Some(fastdpi_check::tune::CONTROL_HOSTS.iter().map(ToString::to_string).collect()));
+    }
+    let mut hosts = Vec::new();
+    for input in &args.controls {
+        let host = fastdpi_hostlist::normalize_host_input(input)
+            .ok_or_else(|| Failure::usage(format!("'{input}' (--control) is not a domain name or URL")))?;
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    Ok(Some(hosts))
 }
 
 fn check_save_name(name: &str) -> anyhow::Result<()> {
@@ -251,6 +273,7 @@ fn tune(
     args: &AutoArgs,
     base: &Profile,
     domains: &[String],
+    controls: Option<Vec<String>>,
     cancel: &AtomicBool,
 ) -> anyhow::Result<TuneReport> {
     // Lists are read through checked handles, as by the engine of `on`.
@@ -276,6 +299,7 @@ fn tune(
         // Accept what auto mode accepts: a candidate that lets the
         // handshake through but freezes the connection does not work.
         success_bytes: base.auto.success_bytes,
+        controls,
     };
     let json = ctx.json();
     if !json {
@@ -291,6 +315,15 @@ fn tune(
             opts.attempts,
             if opts.stop_at_first { ", stopping at the first that works" } else { "" }
         );
+        if opts.controls.is_some() {
+            println!(
+                "{}",
+                p.dim(
+                    "A candidate that works is also tried on sites that work without bypass, and refused if it \
+                     breaks one"
+                )
+            );
+        }
     }
     let mut controller = EngineController { engine: &engine, cancel, apply_error: None };
     let mut printer = ProgressPrinter::new(json);
@@ -350,12 +383,22 @@ impl ProgressPrinter {
                 print!("{} {:<52} ", p.dim(format!("[{:>width$}/{total}]", index + 1)), strategy);
                 self.open_line = true;
             }
-            TuneProgress::Probe { outcome, .. } => {
+            TuneProgress::ControlBaseline { domain, outcome } => {
+                let tone = if outcome.is_ok() { Tone::Ok } else { Tone::Dim };
+                let note = if outcome.is_ok() { "control" } else { "control, not used" };
+                println!("  {} {domain:<24} {} {}", p.mark(tone), outcome_text(&outcome), p.dim(format!("({note})")));
+            }
+            TuneProgress::Probe { outcome, .. } | TuneProgress::ControlProbe { outcome, .. } => {
                 print!("{}", p.mark(if outcome.is_ok() { Tone::Ok } else { Tone::Bad }));
             }
-            TuneProgress::CandidateDone { successes, total, .. } => {
-                let tone = if total > 0 && successes == total { Tone::Ok } else { Tone::Dim };
-                println!(" {}", p.tone(tone, format!("{successes}/{total}")));
+            TuneProgress::CandidateDone { successes, total, broke, .. } => {
+                let unblocked = total > 0 && successes == total;
+                let tone = if unblocked && broke.is_empty() { Tone::Ok } else { Tone::Dim };
+                let mut text = format!("{successes}/{total}");
+                if !broke.is_empty() {
+                    text.push_str(&format!(", refused: breaks {}", broke.join(", ")));
+                }
+                println!(" {}", p.tone(tone, text));
                 self.open_line = false;
             }
             TuneProgress::Skipped { index, total, strategy, reason } => {
@@ -395,6 +438,16 @@ fn no_winner_hint(report: &TuneReport) -> String {
     let tuned = report.targets.iter().filter(|(d, ip)| ip.is_some() && !report.already_ok.contains(d)).count();
     let partial = report.results.iter().any(|r| r.successes > 0);
     let mut hint = String::new();
+    let refused: Vec<&str> =
+        report.results.iter().filter(|r| r.unblocked() && !r.broke.is_empty()).map(|r| r.strategy.as_str()).collect();
+    if !refused.is_empty() {
+        hint.push_str(&format!(
+            "{} unblocked every domain but broke sites that work without bypass, so {} refused; `--no-controls` \
+             accepts such a candidate, at the risk of breaking those sites wherever its chain applies; ",
+            refused.join(" | "),
+            if refused.len() == 1 { "it was" } else { "they were" }
+        ));
+    }
     if tuned > 1 && partial {
         hint.push_str(
             "a candidate must unblock every domain at once, and some got part of the way: tune the domains one \
@@ -562,6 +615,26 @@ fn placement_lines(placements: &[Placement], protocol: TuneProto) -> (Vec<String
     (lines, excluded)
 }
 
+/// With a base that targets every site (`targets.all`, as `universal`
+/// does), the profile-level chain is every site's: a winner placed there
+/// becomes level 0 for all of them, not only for the tuned domains. Says
+/// so, with the control sites it was tried on.
+fn every_site_warning(base: &Profile, placements: &[Placement], best: &str, report: &TuneReport) -> Option<String> {
+    if !base.targets.all || !placements.iter().any(|p| p.index.is_none() && !p.excluded) {
+        return None;
+    }
+    let tried = if report.controls.is_empty() {
+        "it was not tried on any site that works without bypass".to_string()
+    } else {
+        format!("of the sites that work without bypass it was tried on {}", report.controls.join(", "))
+    };
+    Some(format!(
+        "profile {} targets every site, so {best} becomes level 0 for every site, not only for the tuned domains; \
+         {tried}",
+        base.name
+    ))
+}
+
 fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report: &TuneReport) -> anyhow::Result<u8> {
     let unresolved: Vec<&str> = report.targets.iter().filter(|(_, ip)| ip.is_none()).map(|(d, _)| d.as_str()).collect();
     let nothing_blocked = report.results.is_empty() && unresolved.len() < report.targets.len();
@@ -595,6 +668,7 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
             "saved": saved,
             "profile": saved.as_ref().map(|_| args.save_as.clone()),
             "placements": placements,
+            "every_site": report.best.as_deref().and_then(|best| every_site_warning(base, &placements, best, report)),
             "applied": applied,
         }))?;
         return Ok(if report.best.is_some() || nothing_blocked { 0 } else { crate::error::EXIT_ERROR });
@@ -623,7 +697,14 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
             table.add_row(vec![
                 ui::cell(i + 1, Tone::Dim),
                 ui::cell(&result.strategy, tone),
-                ui::cell(format!("{}/{}", result.successes, result.total), tone),
+                ui::cell(
+                    if result.broke.is_empty() {
+                        format!("{}/{}", result.successes, result.total)
+                    } else {
+                        format!("{}/{}, breaks {}", result.successes, result.total, result.broke.join(", "))
+                    },
+                    tone,
+                ),
                 ui::cell(result.avg_latency_ms.map_or("-".to_string(), |ms| format!("{ms} ms")), Tone::Plain),
             ]);
         }
@@ -650,6 +731,9 @@ fn finish(ctx: &Ctx, args: &AutoArgs, base: &Profile, domains: &[String], report
     let lead = if saved.is_some() { "leads" } else { "would lead" };
     for line in lines {
         ui::note(format!("  it {lead} {line}"));
+    }
+    if let Some(warning) = every_site_warning(base, &placements, best, report) {
+        ui::warning(warning);
     }
     if !excluded.is_empty() {
         ui::warning(format!(
@@ -688,6 +772,7 @@ mod tests {
                 successes: 2,
                 total: 2,
                 avg_latency_ms: Some(5),
+                broke: vec![],
             }],
             best: best.map(str::to_string),
             alternatives: alternatives.iter().map(|s| s.to_string()).collect(),
@@ -792,15 +877,67 @@ mod tests {
         let mut report = report_for(&[("a.example", Some([192, 0, 2, 1])), ("b.example", Some([192, 0, 2, 2]))], &[]);
         report.best = None;
         report.alternatives.clear();
-        report.results =
-            vec![CandidateResult { strategy: "split(1)".into(), successes: 0, total: 4, avg_latency_ms: None }];
+        report.results = vec![CandidateResult {
+            strategy: "split(1)".into(),
+            successes: 0,
+            total: 4,
+            avg_latency_ms: None,
+            broke: vec![],
+        }];
         let hint = no_winner_hint(&report);
         assert!(!hint.contains("--full") && hint.contains("IP block") && !hint.contains("one at a time"), "{hint}");
+        assert!(!hint.contains("--no-controls"), "{hint}");
         report.results[0].successes = 2;
         assert!(no_winner_hint(&report).contains("one at a time"));
         // A single tuned domain: nothing to split.
         report.already_ok = vec!["b.example".into()];
         assert!(!no_winner_hint(&report).contains("one at a time"));
+        // One unblocked it but broke a site that works.
+        report.results[0].successes = 4;
+        report.results[0].broke = vec!["b.example".into()];
+        let hint = no_winner_hint(&report);
+        assert!(hint.starts_with("split(1) unblocked every domain but broke sites") && hint.contains("--no-controls"));
+    }
+
+    #[test]
+    fn control_sites_from_the_arguments() {
+        let args = |extra: &[&str]| {
+            let mut argv = vec!["fastdpi", "auto"];
+            argv.extend_from_slice(extra);
+            let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(argv).unwrap();
+            let Some(crate::cli::Command::Auto(auto)) = cli.command else { panic!() };
+            auto
+        };
+        let builtin: Vec<String> = fastdpi_check::tune::CONTROL_HOSTS.iter().map(ToString::to_string).collect();
+        assert_eq!(control_hosts(&args(&[])).unwrap(), Some(builtin));
+        assert_eq!(control_hosts(&args(&["--no-controls"])).unwrap(), None);
+        let given = control_hosts(&args(&["--control", "https://Example.org/x", "--control", "example.org"])).unwrap();
+        assert_eq!(given, Some(vec!["example.org".to_string()]));
+        assert!(control_hosts(&args(&["--control", "not a domain"])).is_err());
+    }
+
+    #[test]
+    fn a_winner_for_every_site_says_so() {
+        let universal = fastdpi_config::parse_profile(builtin::get("universal").unwrap(), "universal").unwrap();
+        assert!(universal.targets.all);
+        let mut report = report_for(&[("blocked.example", Some([192, 0, 2, 1]))], &[]);
+        report.controls = vec!["www.wikipedia.org".into(), "www.office.com".into()];
+        let placed = placements(&universal, &paths(), &report).unwrap();
+        let warning = every_site_warning(&universal, &placed, "split(1)", &report).unwrap();
+        assert!(warning.contains("split(1) becomes level 0 for every site"), "{warning}");
+        assert!(warning.contains("tried on www.wikipedia.org, www.office.com"), "{warning}");
+        report.controls.clear();
+        let warning = every_site_warning(&universal, &placed, "split(1)", &report).unwrap();
+        assert!(warning.contains("not tried on any site"), "{warning}");
+
+        // A base that targets listed sites, or a winner that goes into a
+        // rule's chain: only the sites using that chain get it.
+        let turkey = turkey();
+        let placed = placements(&turkey, &paths(), &report).unwrap();
+        assert!(every_site_warning(&turkey, &placed, "split(1)", &report).is_none());
+        let in_rule =
+            [Placement { domain: "discord.com".into(), index: Some(0), rule: Some("x".into()), excluded: false }];
+        assert!(every_site_warning(&universal, &in_rule, "split(1)", &report).is_none());
     }
 
     #[test]

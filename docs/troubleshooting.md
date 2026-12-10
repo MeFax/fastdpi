@@ -179,7 +179,22 @@ window would leave it off until `fastdpi on`.
    that (`stalled after N bytes`, the DPI that freezes connections after
    about 16 KB) or is reset fails. HTTP probes use the block-page rules of
    `check`.
-4. By default the run stops at the first passing candidate and saves it:
+4. **Control sites.** A candidate that unblocks every domain is also tried
+   on sites that work without bypass, `--attempts` times each: the given
+   domains that already work, then `www.wikipedia.org`,
+   `www.cloudflare.com`, `www.office.com` and `outlook.live.com` (or the
+   `--control` ones), each checked without bypass first (shown as
+   `(control)` below the baseline) and used only if it works then. A
+   candidate that makes any of them fail is refused (`refused: breaks
+   ...`) and the next one is tried: the domains being tuned may need the
+   strategy, but it may go into a chain far more sites use (with
+   `--base universal`, every site), and the candidates are otherwise only
+   tried on the sites that need them. In the field tests an MD5-only fake
+   broke 11 of 49 sites that work without it (see
+   [field-tests.md](field-tests.md)); `www.office.com` and
+   `outlook.live.com` were among them. `--no-controls` skips this check
+   (offline, or when a control site is unreliable on your line).
+5. By default the run stops at the first passing candidate and saves it:
    the least invasive strategy that works, not necessarily the fastest. A
    candidate is dropped at its first failed probe. With `--full` every
    probe of every candidate runs, the winner is the passing candidate with
@@ -197,11 +212,15 @@ window would leave it off until `fastdpi on`.
 | `--base NAME` | `default` | Profile the result is based on |
 | `--dry-run` | off | Report only, save nothing |
 | `--apply` | off | Switch the running engine to the saved profile |
+| `--control DOMAIN` | the four above | A control site the winner must not break (repeatable; replaces the built-in ones) |
+| `--no-controls` | off | Do not try the winner on sites that work without bypass |
 
 **Output.** One line per candidate, `[ 3/N] strategy`, a mark per probe and
 `k/n`: passed probes out of blocked domains times attempts (most lines stop
-after one mark because of the early drop). A table of `Passed` and
-`Avg latency` follows, then `best strategy: ...` and, with `--full`,
+after one mark because of the early drop). The marks of a candidate that
+unblocked every domain go on with its probes of the control sites, and
+`refused: breaks ...` follows `k/n` when it broke one. A table of `Passed`
+and `Avg latency` follows, then `best strategy: ...` and, with `--full`,
 `also working: ...`. Ctrl+C stops without saving (exit 130).
 
 **What it saves.** `<data dir>\profiles\<save-as>.toml`: a complete copy of
@@ -220,7 +239,11 @@ turkey` changes the `discord` rule and leaves the profile-level chain
 alone. Domains under different chains change each of them. The output
 says where the strategy went (`it leads rule discord's tls chain for
 discord.com`; `--json`: `placements`), and warns about domains the base's
-`targets.exclude` names, which no chain reaches.
+`targets.exclude` names, which no chain reaches. When the base targets
+every site (`targets.all`, as `universal` does) and the winner goes into
+the profile-level chain, a warning says that it becomes level 0 for every
+site and names the control sites it was tried on (`--json`:
+`every_site`).
 
 **When nothing works** (`no candidate unblocked every domain`, exit 1):
 
@@ -230,6 +253,10 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
   `--base auto` to keep the first result; a domain that a `[[rules]]` entry
   covers ([profiles.md](profiles.md)) gets its strategy in that rule.
 - `--full` shows which candidates came close (`k/n` above zero).
+- A candidate that unblocked every domain but broke a control site is
+  listed with `breaks ...`; the hint names it. Check that site with
+  `fastdpi check`; `--no-controls` accepts such a candidate, at the risk of
+  breaking that site wherever the chain applies.
 - Raise `--timeout` on slow or lossy links.
 - Stop other DPI tools and VPNs: `auto` measures the path traffic takes now.
 - `the engine could not apply the candidate strategies` means the tuner's

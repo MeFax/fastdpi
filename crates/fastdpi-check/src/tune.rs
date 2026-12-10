@@ -13,12 +13,26 @@
 //! cannot read a TTL without raw access). The engine sees a server's
 //! SYN-ACK only once it probed it with a candidate applied, so a winner
 //! with such a fake whose servers are not all known comes with a warning.
+//!
+//! **Sites that work without it.** The winner may go into a chain every
+//! site uses (the profile level of `universal`), yet the candidates are
+//! only tried on the domains that need them. So a candidate that unblocks
+//! them is also tried on control sites that worked without any bypass
+//! (the given domains that already work, and [`CONTROL_HOSTS`] unless
+//! replaced), and is refused when it breaks any of them: the next
+//! candidate gets its chance. An MD5-only fake broke 11 of 49 such sites
+//! in the field tests (docs/field-tests.md).
 
 use crate::{CheckOptions, ProbeOutcome, Resolution, dns, probe, verdict};
 use fastdpi_policy::ServerOs;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
+
+/// Control sites a winner is also tried on (see the module docs): stable,
+/// served from different networks, and two (Office and Outlook) that the
+/// MD5-only fake broke in the field tests, as it breaks Windows servers.
+pub const CONTROL_HOSTS: [&str; 4] = ["www.wikipedia.org", "www.cloudflare.com", "www.office.com", "outlook.live.com"];
 
 /// Applies strategies for the duration of a tuning run.
 pub trait BypassController {
@@ -60,6 +74,12 @@ pub struct TuneOptions {
     /// auto mode accepts (see [`probe::probe_tls_tuning`]).
     #[serde(default = "default_success_bytes")]
     pub success_bytes: u32,
+    /// Control sites (see the module docs): with Some, a candidate that
+    /// unblocks every domain must not break the given domains that already
+    /// work, nor these hosts when they work without bypass. None: no
+    /// control check.
+    #[serde(default)]
+    pub controls: Option<Vec<String>>,
 }
 
 /// `[auto] success-bytes` of the default profile.
@@ -93,6 +113,19 @@ pub enum TuneProgress {
         strategy: String,
         successes: u32,
         total: u32,
+        /// Control sites the candidate broke: it is refused.
+        broke: Vec<String>,
+    },
+    /// A control site without bypass; only those that work count.
+    ControlBaseline {
+        domain: String,
+        outcome: ProbeOutcome,
+    },
+    /// A candidate that unblocked every domain, tried on a control site.
+    ControlProbe {
+        strategy: String,
+        domain: String,
+        outcome: ProbeOutcome,
     },
     /// The candidate was not tried (see the module docs).
     Skipped {
@@ -109,10 +142,20 @@ pub struct CandidateResult {
     pub successes: u32,
     pub total: u32,
     pub avg_latency_ms: Option<u64>,
+    /// Control sites that work without bypass and failed with this
+    /// candidate: it is refused even when it unblocked every domain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broke: Vec<String>,
 }
 
 impl CandidateResult {
+    /// Unblocked every domain and broke no control site.
     pub fn passed(&self) -> bool {
+        self.unblocked() && self.broke.is_empty()
+    }
+
+    /// Every probe of the domains being tuned succeeded.
+    pub fn unblocked(&self) -> bool {
         self.total > 0 && self.successes == self.total
     }
 }
@@ -135,6 +178,10 @@ pub struct TuneReport {
     /// Tuned domains whose server looks like Windows.
     #[serde(default)]
     pub windows_servers: Vec<String>,
+    /// Control sites that worked without bypass, which the winner was
+    /// tried on too (see the module docs).
+    #[serde(default)]
+    pub controls: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -208,6 +255,31 @@ pub(crate) fn tune_with(
         }
     }
 
+    // Control sites: the given domains that already work, then the hosts
+    // of `opts.controls` that work without bypass. Only needed when there
+    // is something to tune.
+    let mut controls: Vec<(String, IpAddr)> = Vec::new();
+    if let Some(hosts) = opts.controls.as_ref().filter(|_| !blocked.is_empty()) {
+        for (domain, ip) in &targets {
+            if let Some(ip) = ip.filter(|_| already_ok.contains(domain)) {
+                controls.push((domain.clone(), ip));
+            }
+        }
+        for host in hosts {
+            if opts.domains.contains(host) || controls.iter().any(|(d, _)| d == host) {
+                continue;
+            }
+            progress(TuneProgress::Resolving { domain: host.clone() });
+            let Some(ip) = resolve(host) else { continue };
+            let outcome = probe(ip, host);
+            let ok = outcome.is_ok();
+            progress(TuneProgress::ControlBaseline { domain: host.clone(), outcome });
+            if ok {
+                controls.push((host.clone(), ip));
+            }
+        }
+    }
+
     let attempts = opts.attempts.max(1);
     let total_per_candidate = u32::try_from(blocked.len()).unwrap_or(u32::MAX).saturating_mul(attempts);
     let mut results = Vec::new();
@@ -257,11 +329,43 @@ pub(crate) fn tune_with(
                     }
                 }
             }
-            progress(TuneProgress::CandidateDone { strategy: strategy.clone(), successes, total: total_per_candidate });
+            // It unblocks every domain: it must not break what works.
+            let mut broke = Vec::new();
+            if successes == total_per_candidate {
+                'controls: for (domain, ip) in &controls {
+                    for _ in 0..attempts {
+                        let outcome = probe(*ip, domain);
+                        let failed = !outcome.is_ok();
+                        progress(TuneProgress::ControlProbe {
+                            strategy: strategy.clone(),
+                            domain: domain.clone(),
+                            outcome,
+                        });
+                        if failed {
+                            broke.push(domain.clone());
+                            if opts.stop_at_first {
+                                break 'controls;
+                            }
+                            continue 'controls;
+                        }
+                    }
+                }
+            }
+            progress(TuneProgress::CandidateDone {
+                strategy: strategy.clone(),
+                successes,
+                total: total_per_candidate,
+                broke: broke.clone(),
+            });
             let avg_latency_ms =
                 (!latencies.is_empty()).then(|| latencies.iter().sum::<u64>() / latencies.len() as u64);
-            let result =
-                CandidateResult { strategy: strategy.clone(), successes, total: total_per_candidate, avg_latency_ms };
+            let result = CandidateResult {
+                strategy: strategy.clone(),
+                successes,
+                total: total_per_candidate,
+                avg_latency_ms,
+                broke,
+            };
             let passed = result.passed();
             results.push(result);
             if passed && opts.stop_at_first {
@@ -289,7 +393,8 @@ pub(crate) fn tune_with(
             ));
         }
     }
-    TuneReport { targets, already_ok, results, best, alternatives, skipped, windows_servers, warnings }
+    let controls = controls.into_iter().map(|(domain, _)| domain).collect();
+    TuneReport { targets, already_ok, results, best, alternatives, skipped, windows_servers, controls, warnings }
 }
 
 /// Whether the candidate `strategy` sends fakes only an MD5 option protects.
@@ -340,12 +445,25 @@ mod tests {
             stop_at_first,
             check: CheckOptions::default(),
             success_bytes: DEFAULT_SUCCESS_BYTES,
+            controls: None,
         }
     }
 
     /// Runs the tuner against a fake network in which `working` strategies
     /// (with their latency) unblock `blocked.test`.
     fn run(opts: &TuneOptions, ctrl: &mut Recorder, working: &[(&str, u64)]) -> (TuneReport, Vec<TuneProgress>) {
+        run_breaking(opts, ctrl, working, &[])
+    }
+
+    /// [`run`], in which the `breaking` strategies also break every site
+    /// that works without bypass (`fine.test`, `control.test`), and
+    /// `down.test` never works.
+    fn run_breaking(
+        opts: &TuneOptions,
+        ctrl: &mut Recorder,
+        working: &[(&str, u64)],
+        breaking: &[&str],
+    ) -> (TuneReport, Vec<TuneProgress>) {
         let working: HashMap<String, u64> = working.iter().map(|(s, l)| (s.to_string(), *l)).collect();
         let active = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
         let mut events = Vec::new();
@@ -354,8 +472,11 @@ mod tests {
             let active_for_probe = active.clone();
             let mut probe = |_: IpAddr, domain: &str| {
                 let current = active_for_probe.borrow().clone();
+                let breaks = current.as_deref().is_some_and(|s| breaking.contains(&s));
                 match (domain, current.as_deref().and_then(|s| working.get(s))) {
-                    ("fine.test", _) => ProbeOutcome::Ok { latency_ms: 10, detail: "TLSv1.3".into() },
+                    ("down.test", _) => ProbeOutcome::Timeout,
+                    ("fine.test" | "control.test", _) if breaks => ProbeOutcome::Reset,
+                    ("fine.test" | "control.test", _) => ProbeOutcome::Ok { latency_ms: 10, detail: "TLSv1.3".into() },
                     (_, Some(&latency_ms)) => ProbeOutcome::Ok { latency_ms, detail: "TLSv1.3".into() },
                     _ => ProbeOutcome::Reset,
                 }
@@ -442,6 +563,59 @@ mod tests {
     }
 
     const MD5_ONLY: &str = "fake(fooling=md5sig) split(1)";
+
+    /// A candidate that unblocks the domain but breaks sites that work
+    /// without bypass is refused, also when it is the fastest; the next one
+    /// wins.
+    #[test]
+    fn a_winner_must_not_break_sites_that_work_without_it() {
+        let candidates = ["split(1)", MD5_ONLY, "fake disorder(1)"];
+        let working = [(MD5_ONLY, 5), ("fake disorder(1)", 50)];
+        for stop_at_first in [true, false] {
+            let mut opts = options(&candidates, stop_at_first);
+            opts.controls = Some(vec!["control.test".into(), "down.test".into(), "fine.test".into()]);
+            let mut ctrl = Recorder::default();
+            let (report, events) = run_breaking(&opts, &mut ctrl, &working, &[MD5_ONLY]);
+            assert_eq!(report.best.as_deref(), Some("fake disorder(1)"), "stop_at_first {stop_at_first}");
+            // The given domain that works comes first; a control host that
+            // does not work without bypass is no control.
+            assert_eq!(report.controls, ["fine.test", "control.test"]);
+            let md5 = &report.results[1];
+            assert!(md5.unblocked() && !md5.passed(), "{md5:?}");
+            let broke: &[&str] = if stop_at_first { &["fine.test"] } else { &["fine.test", "control.test"] };
+            assert_eq!(md5.broke, broke);
+            assert!(report.alternatives.is_empty(), "{:?}", report.alternatives);
+            assert!(report.results[2].passed() && report.results[2].broke.is_empty());
+            assert!(events.iter().any(|e| matches!(
+                e,
+                TuneProgress::ControlBaseline { domain, outcome: ProbeOutcome::Timeout } if domain == "down.test"
+            )));
+            assert!(events.iter().any(|e| matches!(
+                e,
+                TuneProgress::CandidateDone { strategy, broke, .. } if strategy == MD5_ONLY && broke[0] == "fine.test"
+            )));
+            // A failing candidate is never tried on the controls.
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, TuneProgress::ControlProbe { strategy, .. } if strategy == "split(1)"))
+            );
+        }
+
+        // Nothing else works: no winner.
+        let mut opts = options(&candidates, true);
+        opts.controls = Some(vec!["control.test".into()]);
+        let (report, _) = run_breaking(&opts, &mut Recorder::default(), &[(MD5_ONLY, 5)], &[MD5_ONLY]);
+        assert_eq!(report.best, None);
+
+        // Without the control check, the fastest wins as before.
+        let mut opts = options(&candidates, false);
+        opts.controls = None;
+        let (report, events) = run_breaking(&opts, &mut Recorder::default(), &working, &[MD5_ONLY]);
+        assert_eq!(report.best.as_deref(), Some(MD5_ONLY));
+        assert!(report.controls.is_empty());
+        assert!(!events.iter().any(|e| matches!(e, TuneProgress::ControlProbe { .. })));
+    }
 
     #[test]
     fn md5_only_candidates_are_skipped_for_a_windows_server() {

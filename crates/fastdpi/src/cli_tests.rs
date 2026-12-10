@@ -122,6 +122,14 @@ fn auto_command() {
     assert_eq!(auto.save_as, "auto");
     assert_eq!(auto.base, "default");
     assert!(!auto.full && !auto.dry_run && !auto.apply);
+    assert!(auto.controls.is_empty() && !auto.no_controls);
+    let Command::Auto(auto) = command(&["auto", "--control", "example.org", "--control", "example.net"]) else {
+        panic!()
+    };
+    assert_eq!(auto.controls, ["example.org", "example.net"]);
+    let Command::Auto(auto) = command(&["auto", "--no-controls"]) else { panic!() };
+    assert!(auto.no_controls);
+    assert_eq!(parse_err(&["auto", "--no-controls", "--control", "example.org"]), ErrorKind::ArgumentConflict);
     let Command::Auto(auto) = command(&[
         "auto",
         "discord.com",
