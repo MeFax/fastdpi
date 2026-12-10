@@ -26,11 +26,12 @@
 //!
 //! A complete flight is decided on as a whole and planned on a combined
 //! packet; [`fit`] then cuts the plan so that no real segment crosses an
-//! original segment boundary and nothing is longer than the largest original
-//! packet. On a pass, a timeout or an error the held originals go out
-//! unchanged and in order. Segments that repeat held bytes are swallowed,
-//! because the held copy goes out anyway: nothing is sent twice, nothing is
-//! lost.
+//! original segment boundary or is longer than the largest original packet,
+//! no fake is longer than that or [`MIN_PATH_MTU`], and the plan keeps
+//! within its packet cap. On a pass, a timeout or an error the held
+//! originals go out unchanged and in order. Segments that repeat held bytes
+//! are swallowed, because the held copy goes out anyway: nothing is sent
+//! twice, nothing is lost.
 //!
 //! **Per-flow cutoff.** Once a flight is done the flow is marked, and later
 //! segments are passed without being parsed, even if they happen to look
@@ -89,7 +90,7 @@
 //! [`PATCH_BUDGET`] per shard and [`MAX_PATCHES`] per connection.
 
 use crate::pipeline::Held;
-use fastdpi_desync::FlowPosition;
+use fastdpi_desync::{FlowPosition, MAX_PLAN_PACKETS};
 use fastdpi_packet::{FlowKey, Packet};
 use fastdpi_proto::http::RequestFraming;
 use fastdpi_windivert::Address;
@@ -1048,19 +1049,28 @@ impl Shard {
     }
 }
 
-/// Cuts a plan made on `combined` (all of a flight's bytes in one packet)
-/// back to sizes the network took from the client:
+/// Cuts a plan made on `combined` (all of a flight's bytes in one packet,
+/// as the plan's real segments carry them: with the strategy's HTTP edits,
+/// see [`fastdpi_desync::real_packet`]) back to sizes the network took from
+/// the client:
 ///
-/// * a packet carrying flight bytes (real data, a `seqovl` segment that
-///   starts early with its decoy, and fakes that reuse the real sequence
-///   numbers) is cut at every original segment boundary it spans, so a
-///   real segment never carries more than the original did;
-/// * anything still longer than the largest original packet (`max_len`) is
-///   cut into pieces that fit (fakes with a different `seq`, or with a TCP
-///   option added);
+/// * a packet carrying real data (a `seqovl` segment that starts early
+///   with its decoy included) is cut at every original segment boundary it
+///   spans, so a real segment never carries more than the original did, and
+///   anything of it still longer than the largest original packet
+///   (`max_len`) is cut into pieces that fit;
+/// * a fake (told from real data by [`crate::pipeline::is_real`]) need not
+///   follow the client's segments: it is cut only into pieces no longer
+///   than `max_len` or [`MIN_PATH_MTU`], whichever is more (as for a flight
+///   in one packet, see [`fit_single`]). Cut to the client's segments, one
+///   large fake would make dozens of packets, too small for a DPI to take
+///   for a hello; and a fake whose headers leave no room still carries as
+///   much as the client's segments;
 /// * the IP fragment pair of `ipfrag` is rebuilt the same way when either
 ///   fragment is too long or the real data crosses a boundary, and the
-///   piece that contains the cut is fragmented again there.
+///   piece that contains the cut is fragmented again there;
+/// * the plan stays within [`MAX_PLAN_PACKETS`]: the fakes' pieces past it
+///   are left out, never real data (which alone may need more).
 ///
 /// Fooling survives the cut: TTL, flags and options are copied, sequence
 /// numbers advance with the offset, and a deliberately broken checksum is
@@ -1068,17 +1078,39 @@ impl Shard {
 pub(crate) fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max_len: usize) -> Vec<Packet> {
     let Some(start) = combined.tcp().map(|t| t.seq) else { return packets };
     let stream_len = combined.payload().len();
-    let mut out = Vec::with_capacity(packets.len() + bounds.len());
+    let fake_len = max_len.max(MIN_PATH_MTU);
+    // What a piece of a fake carries when its headers alone take that much.
+    let fake_room = max_len.saturating_sub(combined.len() - stream_len).max(1);
+    // Real data is cut first: what it leaves of the cap is the fakes'.
+    let mut parts = Vec::with_capacity(packets.len());
+    let mut real = 0;
     let mut packets = packets.into_iter().peekable();
     while let Some(packet) = packets.next() {
-        if packet.info().is_fragment
+        let pieces = if packet.info().is_fragment
             && packet.tcp().is_some()
             && let Some(second) = packets.next_if(|p| p.info().is_fragment && p.tcp().is_none())
         {
-            out.extend(fit_fragments(packet, second, combined, start, bounds, max_len));
+            fit_fragments(packet, second, combined, start, bounds, max_len)
+        } else if crate::pipeline::is_real(&packet, combined) {
+            cut(packet, start, stream_len, bounds, max_len, 0, usize::MAX)
+        } else {
+            parts.push(Err(packet));
             continue;
+        };
+        real += pieces.len();
+        parts.push(Ok(pieces));
+    }
+    let mut room = MAX_PLAN_PACKETS.saturating_sub(real);
+    let mut out = Vec::with_capacity(real + room);
+    for part in parts {
+        match part {
+            Ok(pieces) => out.extend(pieces),
+            Err(fake) => {
+                let pieces = cut(fake, start, stream_len, &[], fake_len, fake_room, room);
+                room -= pieces.len();
+                out.extend(pieces);
+            }
         }
-        out.extend(cut(packet, start, stream_len, bounds, max_len));
     }
     out
 }
@@ -1087,7 +1119,8 @@ pub(crate) fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max
 /// carries them (RFC 8200), and IPv4 paths narrower than that are rare.
 pub(crate) const MIN_PATH_MTU: usize = 1280;
 
-/// [`fit`] for a first flight that came in one packet, `original`. A plan
+/// [`fit`] for a first flight that came in one packet, `original` (as the
+/// plan's real segments carry it, like `combined` for [`fit`]). A plan
 /// can be larger than what it was made from (a TCP option on `md5sig`
 /// fakes, a longer name in a fake hello, the `seqovl` prefix), and past
 /// the path MTU it would be dropped on the way. Nothing goes out longer
@@ -1106,8 +1139,22 @@ pub(crate) fn fit_single(packets: Vec<Packet>, original: &Packet) -> Vec<Packet>
     }
 }
 
-/// Pieces of one unfragmented TCP packet (see [`fit`]).
-fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len: usize) -> Vec<Packet> {
+/// Pieces of one unfragmented TCP packet (see [`fit`]): cut at `bounds`,
+/// and into pieces no longer than `max_len`, or of `min_room` bytes of
+/// payload when its headers alone take that much (0: then left whole); the
+/// first `most` of them.
+fn cut(
+    packet: Packet,
+    start: u32,
+    stream_len: usize,
+    bounds: &[usize],
+    max_len: usize,
+    min_room: usize,
+    most: usize,
+) -> Vec<Packet> {
+    if most == 0 {
+        return Vec::new();
+    }
     let Some(tcp) = packet.tcp().copied() else { return vec![packet] };
     let len = packet.payload().len();
     if packet.info().is_fragment || len == 0 {
@@ -1121,7 +1168,10 @@ fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len:
     if end <= stream_len as i64 {
         at.extend(bounds.iter().map(|&b| b as i64).filter(|&b| b > off && b < end).map(|b| (b - off) as usize));
     }
-    let room = max_len.saturating_sub(packet.len() - len);
+    let room = match max_len.saturating_sub(packet.len() - len) {
+        0 => min_room,
+        room => room,
+    };
     if room > 0 {
         let mut sized = Vec::with_capacity(at.len());
         let mut from = 0;
@@ -1146,6 +1196,7 @@ fn cut(packet: Packet, start: u32, stream_len: usize, bounds: &[usize], max_len:
     edges.push(0);
     edges.extend(at);
     edges.push(len);
+    edges.truncate(most.saturating_add(1));
     let pieces: Result<Vec<Packet>, _> = edges.windows(2).map(|w| packet.tcp_segment(w[0], w[1])).collect();
     match pieces {
         Ok(mut pieces) => {
@@ -1192,7 +1243,7 @@ fn fit_fragments(
     whole.set_tcp_seq(tcp.seq);
 
     let stream_len = combined.payload().len();
-    let mut pieces = cut(whole, start, stream_len, bounds, max_len);
+    let mut pieces = cut(whole, start, stream_len, bounds, max_len, 0, usize::MAX);
     let split = off + at as i64;
     if let Some(i) = pieces.iter().position(|p| {
         let from = offset(p);

@@ -2264,6 +2264,84 @@ fn fit_cuts_the_ip_fragments_of_a_seqovl_segment_at_segment_edges() {
     assert_eq!(stream_of(&out, &whole), payload);
 }
 
+/// `strategy` planned on `whole` (a server 12 hops away).
+fn plan_on(strategy: &str, whole: &Packet) -> Vec<Packet> {
+    let strategy: fastdpi_desync::Strategy = strategy.parse().unwrap();
+    let l7 = fastdpi_proto::inspect(6, whole.dst().port(), whole.payload());
+    let ctx =
+        fastdpi_desync::DesyncContext { hops: Some(12), fallback_ttl: 5, seed: 1, position: None, nearby_hops: None };
+    match fastdpi_desync::apply(&strategy, whole, &l7, &ctx) {
+        fastdpi_desync::Verdict::Replace(plan) => plan,
+        other => panic!("{strategy}: {other:?}"),
+    }
+}
+
+/// Segment edges every `len` bytes of a `total`-byte flight.
+fn edges_every(len: usize, total: usize) -> Vec<usize> {
+    (1..=total.div_ceil(len)).map(|i| (i * len).min(total)).collect()
+}
+
+/// A large flight in small segments (an 8000-byte hello in 200-byte ones)
+/// planned with many fakes: cut at every segment edge and to the segment
+/// size, `fake(fooling=md5sig, repeat=20)` made 940 packets and
+/// `fake(ttl=3, repeat=20) split(sni)` 861, where a plan has at most
+/// `MAX_PLAN_PACKETS`. Only real data follows the client's segments:
+/// fakes are cut to `MIN_PATH_MTU`, and those past the cap left out.
+#[test]
+fn fit_keeps_a_flight_in_small_segments_within_the_packet_cap() {
+    use crate::reasm::MIN_PATH_MTU;
+    use fastdpi_desync::MAX_PLAN_PACKETS;
+    let whole = hello_of(8000);
+    let bounds = edges_every(200, 8000);
+    let max_len = 40 + 200;
+    for (strategy, real_count, before) in
+        [("fake(fooling=md5sig, repeat=20)", 40, 940), ("fake(ttl=3, repeat=20) split(sni)", 41, 861)]
+    {
+        let out = crate::reasm::fit(plan_on(strategy, &whole), &whole, &bounds, max_len);
+        assert_eq!(out.len(), MAX_PLAN_PACKETS, "{strategy}: {} packets (were {before})", out.len());
+        assert_eq!(stream_of(&out, &whole), whole.payload(), "{strategy}");
+        let real = real_pieces(&out, &whole);
+        assert_eq!(real.len(), real_count, "{strategy}");
+        for (offset, data) in real {
+            let end = offset + data.len();
+            assert!(!bounds.iter().any(|&b| offset < b && b < end), "{strategy}: real {offset}..{end}");
+        }
+        assert!(out.iter().filter(|p| is_real(p, &whole)).all(|p| p.len() <= max_len), "{strategy}");
+        let fakes: Vec<&Packet> = out.iter().filter(|p| !is_real(p, &whole)).collect();
+        assert_eq!(fakes.len(), MAX_PLAN_PACKETS - real_count, "{strategy}");
+        assert!(fakes.iter().all(|p| p.len() <= MIN_PATH_MTU), "{strategy}");
+        assert_eq!(fakes[0].len(), MIN_PATH_MTU, "{strategy}: fakes are not cut at the client's edges");
+        if strategy.contains("md5sig") {
+            assert!(fakes.iter().all(|p| p.tcp().unwrap().header_len == 40), "every piece keeps its signature");
+        }
+    }
+}
+
+/// Segments too small for a signed fake's header (at most 20 bytes of
+/// payload) left no room to cut it: it went out whole, larger than a path
+/// may carry. It is cut like any fake now; and when real data alone fills
+/// the packet cap, fakes are left out, never real data.
+#[test]
+fn fit_leaves_out_fakes_rather_than_real_data() {
+    use crate::reasm::MIN_PATH_MTU;
+    use fastdpi_desync::MAX_PLAN_PACKETS;
+    for (len, real_count) in [(1250, 63), (1300, 65)] {
+        let whole = hello_of(len);
+        let bounds = edges_every(20, len);
+        let plan = plan_on("fake(fooling=md5sig)", &whole);
+        assert!(plan[0].len() > MIN_PATH_MTU);
+        let out = crate::reasm::fit(plan, &whole, &bounds, 40 + 20);
+        assert!(
+            out.iter().all(|p| p.len() <= MIN_PATH_MTU),
+            "{len}: a {}-byte packet",
+            out.iter().map(Packet::len).max().unwrap()
+        );
+        assert_eq!(stream_of(&out, &whole), whole.payload(), "{len}");
+        assert_eq!(real_pieces(&out, &whole).len(), real_count, "{len}");
+        assert_eq!(out.len(), MAX_PLAN_PACKETS.max(real_count), "{len}");
+    }
+}
+
 // ----------------------------------------------------------------------
 // Runtime helpers and the rest.
 // ----------------------------------------------------------------------

@@ -491,7 +491,8 @@ impl Pipeline {
             Judgement::Pass => Planned::Pass,
             Judgement::Drop => Planned::Drop,
             Judgement::Desync(packets, desynced) => {
-                let packets = crate::reasm::fit(packets, &hello, &bounds, max_len);
+                let real = desynced.real.as_deref().unwrap_or(&hello);
+                let packets = crate::reasm::fit(packets, real, &bounds, max_len);
                 self.report_desync(&l7, &desynced, &packets, &hello);
                 let patch = desynced
                     .real
@@ -517,7 +518,7 @@ impl Pipeline {
             Judgement::Pass => Action::Reinject,
             Judgement::Drop => Action::Drop,
             Judgement::Desync(packets, desynced) => {
-                let packets = crate::reasm::fit_single(packets, packet);
+                let packets = crate::reasm::fit_single(packets, desynced.real.as_deref().unwrap_or(packet));
                 self.report_desync(l7, &desynced, &packets, packet);
                 Action::replace(packets, addr)
             }

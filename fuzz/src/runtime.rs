@@ -495,9 +495,9 @@ fn check_plan_flight(flight: &Flight, header: &FlightsHeader, port: u16) {
     let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
     let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, flight.position));
     if let Verdict::Replace(packets) = plan.verdict {
-        let out = fuzzing::fit(packets, &planned, &bounds, flight.max_len);
         let real = fastdpi_desync::real_packet(strategy, &planned, &l7);
-        check_cut_plan(strategy, &out, &real, &bounds, flight.max_len);
+        let out = fuzzing::fit(packets.clone(), &real, &bounds, flight.max_len);
+        check_cut_plan(strategy, &packets, &out, &real, &bounds, flight.max_len);
     }
 }
 
@@ -511,13 +511,13 @@ fn check_plan_single(packet: &Packet, header: &FlightsHeader) {
     let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, position));
     if let Verdict::Replace(packets) = plan.verdict {
         let max_len = packet.len().max(fuzzing::MIN_PATH_MTU);
-        let out = if planned.len() == packet.len() {
-            fuzzing::fit_single(packets, packet)
-        } else {
-            fuzzing::fit(packets, &planned, &bounds, max_len)
-        };
         let real = fastdpi_desync::real_packet(strategy, &planned, &l7);
-        check_cut_plan(strategy, &out, &real, &bounds, max_len);
+        let out = if planned.len() == packet.len() {
+            fuzzing::fit_single(packets.clone(), &real)
+        } else {
+            fuzzing::fit(packets.clone(), &real, &bounds, max_len)
+        };
+        check_cut_plan(strategy, &packets, &out, &real, &bounds, max_len);
     }
 }
 
@@ -532,11 +532,27 @@ fn crosses(bounds: &[usize], from: usize, to: usize) -> bool {
     bounds.iter().any(|&b| from < b && b < to)
 }
 
-/// What the engine sends for a planned flight: every packet well formed
-/// and within `max_len`; the real bytes (`real`'s payload: the flight, or
-/// it with the HTTP Host transforms applied) exactly once each; and no real
-/// segment across an original boundary.
-fn check_cut_plan(strategy: &Strategy, out: &[Packet], real: &Packet, bounds: &[usize], max_len: usize) {
+/// What the engine sends for a flight planned into `plan`: every packet
+/// well formed, real data within `max_len` and fakes within it or
+/// `MIN_PATH_MTU`; the real bytes (`real`'s payload: the flight, or it with
+/// the HTTP Host transforms applied) exactly once each; no real segment
+/// across an original boundary; and at most `MAX_PLAN_PACKETS` packets
+/// (or the real data alone), with every byte of the plan in them unless
+/// that cap is reached.
+fn check_cut_plan(
+    strategy: &Strategy,
+    plan: &[Packet],
+    out: &[Packet],
+    real: &Packet,
+    bounds: &[usize],
+    max_len: usize,
+) {
+    let fake_len = max_len.max(fuzzing::MIN_PATH_MTU);
+    let real_count = out.iter().filter(|p| fuzzing::is_real(p, real)).count();
+    let cap = fastdpi_desync::MAX_PLAN_PACKETS.max(real_count);
+    assert!(out.len() <= cap, "{strategy}: {} packets, {real_count} of them real", out.len());
+    let bytes = |packets: &[Packet]| packets.iter().map(|p| p.payload().len()).sum::<usize>();
+    assert!(out.len() == cap || bytes(out) == bytes(plan), "{strategy}: fakes left out of {} packets", out.len());
     let stream = real.payload();
     let start = real.tcp().expect("TCP").seq;
     let mut seen = vec![false; stream.len()];
@@ -544,16 +560,19 @@ fn check_cut_plan(strategy: &Strategy, out: &[Packet], real: &Packet, bounds: &[
     while i < out.len() {
         let p = &out[i];
         assert_eq!(fastdpi_packet::parse(p.as_bytes()).as_ref(), Ok(p.info()), "{strategy}: a malformed packet");
-        assert!(fits(p, max_len), "{strategy}: a {}-byte packet (at most {max_len})", p.len());
+        assert!(fits(p, fake_len), "{strategy}: a {}-byte packet (at most {fake_len})", p.len());
         let (offset, data): (i64, Vec<u8>) = if p.info().is_fragment {
             // A fragment pair carries one real segment.
             let second = out.get(i + 1).expect("fragments come in pairs");
             assert!(second.info().is_fragment && second.tcp().is_none(), "{strategy}: a lone fragment");
-            assert!(fits(second, max_len), "{strategy}: a {}-byte fragment (at most {max_len})", second.len());
+            for f in [p, second] {
+                assert!(fits(f, max_len), "{strategy}: a {}-byte fragment (at most {max_len})", f.len());
+            }
             i += 1;
             let seq = p.tcp().expect("the first fragment has the TCP header").seq;
             (i64::from(seq.wrapping_sub(start) as i32), [p.payload(), second.payload()].concat())
         } else if fuzzing::is_real(p, real) {
+            assert!(fits(p, max_len), "{strategy}: a {}-byte real segment (at most {max_len})", p.len());
             let seq = p.tcp().expect("TCP").seq;
             (i64::from(seq.wrapping_sub(start) as i32), p.payload().to_vec())
         } else {

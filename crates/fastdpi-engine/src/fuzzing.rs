@@ -136,12 +136,15 @@ pub fn split_lead(packet: &Packet, lead: usize) -> Option<(Packet, Packet)> {
     reasm::split_lead(packet, lead)
 }
 
-/// `reasm::fit`: a plan made on `combined` cut back to the original sizes.
+/// `reasm::fit`: a plan made on `combined` (as its real segments carry the
+/// flight, see `fastdpi_desync::real_packet`) cut back to the original
+/// sizes.
 pub fn fit(packets: Vec<Packet>, combined: &Packet, bounds: &[usize], max_len: usize) -> Vec<Packet> {
     reasm::fit(packets, combined, bounds, max_len)
 }
 
-/// `reasm::fit_single`: a plan for a flight that came in one packet.
+/// `reasm::fit_single`: a plan for a flight that came in one packet (as
+/// its real segments carry it).
 pub fn fit_single(packets: Vec<Packet>, original: &Packet) -> Vec<Packet> {
     reasm::fit_single(packets, original)
 }

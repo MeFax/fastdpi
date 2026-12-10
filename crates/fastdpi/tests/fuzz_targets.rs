@@ -148,6 +148,11 @@ mod seeds {
         SegmentOp { kind, at, len: 0, seq: 0 }
     }
 
+    /// A `total`-byte stream in order, in segments of `len` bytes.
+    fn small_segments(total: usize, len: usize) -> Vec<SegmentOp> {
+        (0..total).step_by(len).map(|at| segment(at, len)).collect()
+    }
+
     fn flights(strategy: u8, hops: u8, ipv6: bool, ops: &[SegmentOp], stream: &[u8]) -> Vec<u8> {
         let header = FlightsHeader { seq: 0x1000_0000, ops: ops.len() as u8, strategy, hops, ipv6 };
         let mut out = header.to_bytes();
@@ -219,6 +224,17 @@ mod seeds {
                     &[segment(0, 1460), op(SegmentOp::EXPIRE, 200), segment(1460, chrome), op(SegmentOp::AGAIN, 0)],
                     TLS_CHROME_DISCORD,
                 ),
+            ),
+            // A hello in 32 tiny segments, planned with fakes three times
+            // (badseq) or with a TCP option (md5sig): cut to the segments'
+            // size, they would make far more packets than a plan may have.
+            seed(
+                "chrome_in_tiny_segments_with_fakes",
+                flights(17, 12, false, &small_segments(chrome, 63), TLS_CHROME_DISCORD),
+            ),
+            seed(
+                "chrome_in_tiny_segments_with_signed_fakes",
+                flights(34, 12, true, &small_segments(chrome, 63), TLS_CHROME_DISCORD),
             ),
             // Two connections at once.
             seed(
