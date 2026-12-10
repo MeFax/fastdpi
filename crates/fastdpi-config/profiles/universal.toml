@@ -4,8 +4,8 @@
 # their sites start on the MD5-only fake, with a chain of their own.
 # Every other site gets the chain below without any list. It includes
 # modes known to work on DPIs elsewhere (GoodbyeDPI -5 and -9,
-# fakeddisorder, sequence overlap), but it was only measured on one
-# Turkish line (docs/field-tests.md). Auto mode moves each
+# fakeddisorder, sequence overlap), but it was only measured on two
+# Turkish lines behind the same backbone (docs/field-tests.md). Auto mode moves each
 # host up the chain on its own when it keeps failing, and remembers the
 # level that worked.
 #
