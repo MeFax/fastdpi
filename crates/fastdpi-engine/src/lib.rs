@@ -7,7 +7,10 @@
 //!   directions, keyed at random when the engine starts), so packets of one
 //!   flow are processed and sent in the order the kernel diverted them. It
 //!   never waits for a worker: a packet whose worker's queue is full is sent
-//!   on unchanged and counted (`Stats::queue_full`).
+//!   on unchanged and counted (`Stats::queue_full`), except a DNS query the
+//!   redirect would take or an answer from its upstream, which the receiver
+//!   processes itself (cheap; let through, a query could fetch a hijacked
+//!   answer the client then caches).
 //! * **workers** (`advanced.workers`, default 2) – classify with
 //!   `fastdpi_proto::inspect`, resolve the sending process (only when the
 //!   profile needs it), ask the policy, let plugins override, plan with

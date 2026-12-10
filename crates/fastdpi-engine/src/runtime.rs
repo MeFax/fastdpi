@@ -91,6 +91,10 @@ pub(crate) enum Dispatch<T> {
     /// unchanged (counted in `queue_full`), so that one worker that is
     /// behind does not hold up the receiver, and every other flow, too.
     Full(T),
+    /// Its worker's queue is full, but the packet must not pass
+    /// unprocessed (see [`Dispatcher::with_urgent`]): the caller processes
+    /// it itself. Not counted in `queue_full`.
+    Urgent(T),
     /// Its worker is gone: the caller processes the packet itself.
     Gone(T),
 }
@@ -100,17 +104,33 @@ pub(crate) enum Dispatch<T> {
 pub(crate) struct Dispatcher<T> {
     router: Arc<Router>,
     queues: Vec<Sender<T>>,
+    /// Packets that must not pass unprocessed (see [`Self::with_urgent`]).
+    urgent: Option<Urgent>,
     /// Packets passed because a queue was full since the last warning, and
     /// when that was.
     unlogged: u64,
     last_log: Option<Instant>,
 }
 
+/// Tells the packets ([`Dispatcher::with_urgent`]) that must not pass
+/// unprocessed: its bytes, whether it is outbound, now.
+type Urgent = Box<dyn Fn(&[u8], bool, Instant) -> bool + Send>;
+
 impl<T> Dispatcher<T> {
     /// One queue per worker of `router`.
     pub(crate) fn new(router: Arc<Router>, queues: Vec<Sender<T>>) -> Self {
         debug_assert_eq!(queues.len(), router.workers);
-        Self { router, queues, unlogged: 0, last_log: None }
+        Self { router, queues, urgent: None, unlogged: 0, last_log: None }
+    }
+
+    /// Packets of a full queue for which `urgent` (bytes, outbound, now)
+    /// holds come back as [`Dispatch::Urgent`] rather than
+    /// [`Dispatch::Full`]: a DNS query the redirect would take, passed on
+    /// unchanged, reaches the resolver that hijacks answers, and the
+    /// client keeps the hijacked answer until its cache expires.
+    pub(crate) fn with_urgent(mut self, urgent: impl Fn(&[u8], bool, Instant) -> bool + Send + 'static) -> Self {
+        self.urgent = Some(Box::new(urgent));
+        self
     }
 
     /// Queues `job`, the diverted packet `bytes`, for the worker of its
@@ -127,6 +147,9 @@ impl<T> Dispatcher<T> {
         let worker = self.router.worker(bytes, outbound);
         match self.queues[worker].try_send(job) {
             Ok(()) => Dispatch::Queued,
+            Err(TrySendError::Full(job)) if self.urgent.as_ref().is_some_and(|urgent| urgent(bytes, outbound, now)) => {
+                Dispatch::Urgent(job)
+            }
             Err(TrySendError::Full(job)) => {
                 counters.queue_full.fetch_add(1, Ordering::Relaxed);
                 self.unlogged += 1;
@@ -326,7 +349,9 @@ impl Inner {
         for (i, jobs) in jobs.into_iter().enumerate() {
             spawn(format!("fastdpi-worker-{i}"), Box::new(move |inner| inner.worker_loop(&jobs)));
         }
-        let dispatcher = Dispatcher::new(self.router.clone(), queues);
+        let pipeline = self.pipeline.clone();
+        let dispatcher = Dispatcher::new(self.router.clone(), queues)
+            .with_urgent(move |bytes, outbound, now| pipeline.dns_handles(bytes, outbound, now));
         spawn("fastdpi-receiver".into(), Box::new(move |inner| inner.receiver_loop(dispatcher)));
         spawn("fastdpi-holds".into(), Box::new(Inner::hold_loop));
         spawn("fastdpi-sniffer".into(), Box::new(Inner::sniffer_loop));
@@ -600,6 +625,9 @@ impl Inner {
     /// is full is sent on unchanged, as if the engine were off for it, and
     /// counted. A flood of one flow (or of flows that share a worker) then
     /// costs those flows their bypass, not every other flow its packets.
+    /// Only DNS packets the redirect takes are processed here instead
+    /// ([`Pipeline::dns_handles`]): cheap, and a query that escaped to the
+    /// system's resolver could cache a hijacked answer.
     fn receiver_loop(self: Arc<Self>, mut dispatcher: Dispatcher<Job>) {
         let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
         while let Some(handles) = self.wait_for_handles() {
@@ -612,9 +640,12 @@ impl Inner {
                         match dispatcher.dispatch(&buf[..n], addr.outbound(), job, counters, Instant::now()) {
                             Dispatch::Queued => {}
                             Dispatch::Full(job) => self.send(&job.handles.divert, &job.bytes, &job.addr),
-                            // Only if that worker died: do its work here
-                            // rather than lose the packet.
-                            Dispatch::Gone(job) => self.handle_packet(&job.handles.divert, &job.bytes, job.addr),
+                            // A DNS packet the redirect takes, while its
+                            // worker is behind; or that worker died: do
+                            // its work here rather than pass or lose it.
+                            Dispatch::Urgent(job) | Dispatch::Gone(job) => {
+                                self.handle_packet(&job.handles.divert, &job.bytes, job.addr)
+                            }
                         }
                     }
                     Err(fastdpi_windivert::Error::Shutdown) => break,

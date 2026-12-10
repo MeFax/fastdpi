@@ -484,6 +484,11 @@ system asked, and do not count as lost. The same goes for an IPv4
 link-local source (`169.254/16`); private IPv4 addresses are fine, since
 NAT gives them a public one on the way out.
 
+Under heavy traffic, when the engine's workers fall behind and other
+packets pass unprocessed, DNS queries the redirect takes and the
+upstream's answers are still handled, so no lookup slips through to a
+resolver that may hijack its answer.
+
 **An upstream that does not answer.** A network may let UDP out only to
 port 53, or only to its own resolver: a hotel or captive-portal Wi-Fi (the
 portal's own page could not load), a company firewall, an ISP that filters

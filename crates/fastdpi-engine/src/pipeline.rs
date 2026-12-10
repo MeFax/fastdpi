@@ -226,6 +226,16 @@ impl Pipeline {
         }
     }
 
+    /// Whether `bytes`, a packet sent (`outbound`) or received, is one the
+    /// DNS redirect would take ([`DnsRedirector::handles`]): a query that
+    /// must not reach the system's resolver unredirected, or an answer from
+    /// the upstream. Cheap and safe from any thread.
+    pub(crate) fn dns_handles(&self, bytes: &[u8], outbound: bool, now: Instant) -> bool {
+        let dns = self.dns.load();
+        let Some(dns) = dns.as_ref() else { return false };
+        fastdpi_packet::parse(bytes).is_ok_and(|info| dns.handles(&info, outbound, now))
+    }
+
     /// Inbound: SYN-ACKs (auto-TTL), replies from the DNS upstream, and
     /// what passive DPI forged.
     fn inbound(&self, bytes: &[u8], info: &PacketInfo, addr: Address, now: Instant) -> Action {

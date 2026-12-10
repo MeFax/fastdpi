@@ -59,7 +59,7 @@ pub mod scope;
 
 pub use scope::{Scope, Skip};
 
-use fastdpi_packet::{Packet, UdpPacketBuilder};
+use fastdpi_packet::{Packet, PacketInfo, UdpPacketBuilder};
 use fastdpi_proto::dns::DnsQuestion;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -335,10 +335,31 @@ impl DnsRedirector {
     /// family, while it is in use, when the query's source can reach it
     /// ([`reaches`]).
     fn upstream_for(&self, packet: &Packet, now: Instant) -> Option<SocketAddr> {
-        let family = family(&packet.dst());
-        self.upstream_of(family)
-            .filter(|upstream| reaches(packet.src().ip(), upstream.ip()))
-            .filter(|_| self.active(family, now))
+        self.upstream_between(packet.src().ip(), &packet.dst(), now)
+    }
+
+    /// [`Self::upstream_for`] a query from `source` to `server`.
+    fn upstream_between(&self, source: IpAddr, server: &SocketAddr, now: Instant) -> Option<SocketAddr> {
+        let family = family(server);
+        self.upstream_of(family).filter(|upstream| reaches(source, upstream.ip())).filter(|_| self.active(family, now))
+    }
+
+    /// Whether the redirect would take a packet with the headers `info`,
+    /// sent (`outbound`) or received at `now`: a UDP query to port 53 an
+    /// upstream would get, but for the scope and the message, or a reply
+    /// from an upstream. Looks at the headers only; the engine uses it to
+    /// process such a packet at once when its worker is behind, rather than
+    /// let it pass to a resolver that may hijack the answer.
+    pub fn handles(&self, info: &PacketInfo, outbound: bool, now: Instant) -> bool {
+        if !info.is_udp() {
+            return false;
+        }
+        if outbound {
+            info.dst_port == 53 && self.upstream_between(info.src, &info.dst_socket(), now).is_some()
+        } else {
+            let source = info.src_socket();
+            source == self.upstream || Some(source) == self.upstream_v6
+        }
     }
 
     /// The upstream of `family` answered at `now`: it is there.
@@ -729,6 +750,38 @@ mod tests {
             let server = if client.starts_with('[') { "[fd00::1]:53" } else { "192.168.1.1:53" };
             assert!(lan.redirect_query(&query(client, server, 1), now).is_none(), "{client}");
         }
+    }
+
+    /// What the engine processes at once when a worker is behind: what the
+    /// redirect would take, judged from the headers.
+    #[test]
+    fn what_the_redirect_takes() {
+        let dns = redirector();
+        let now = Instant::now();
+        let handles = |packet: &Packet, outbound: bool| dns.handles(packet.info(), outbound, now);
+        let v4 = query("10.0.0.2:5000", "192.168.1.1:53", 1);
+        let v6 = query("[2001:db8::2]:5000", "[fe80::1]:53", 1);
+        assert!(handles(&v4, true));
+        assert!(!handles(&v6, true), "no IPv6 route");
+        dns.set_v6_route(true);
+        assert!(handles(&v6, true));
+        assert!(!handles(&query("[fe80::2]:5000", "[fe80::1]:53", 1), true), "cannot reach the upstream");
+        assert!(!handles(&query("10.0.0.2:5000", "192.168.1.1:5353", 1), true), "not port 53");
+        assert!(!handles(&v4, false), "a query coming in");
+        let tcp =
+            fastdpi_packet::TcpPacketBuilder::new("10.0.0.2:5000".parse().unwrap(), "1.1.1.1:53".parse().unwrap())
+                .payload(vec![0; 20])
+                .build();
+        assert!(!handles(&tcp, true));
+        assert!(handles(&reply("77.88.8.8:1253", "10.0.0.2:5000", 1), false));
+        assert!(handles(&reply("[2a02:6b8::feed:ff]:1253", "[2001:db8::2]:5000", 1), false));
+        assert!(!handles(&reply("77.88.8.8:53", "10.0.0.2:5000", 1), false));
+        assert!(!handles(&reply("192.168.1.1:53", "10.0.0.2:5000", 1), false));
+        // A paused upstream takes no query, but its answers still count.
+        dns.probes_due(now);
+        dns.probed("77.88.8.8:1253".parse().unwrap(), false, now);
+        assert!(!handles(&v4, true));
+        assert!(handles(&reply("77.88.8.8:1253", "10.0.0.2:5000", 1), false));
     }
 
     #[test]

@@ -1824,6 +1824,55 @@ fn a_full_worker_queue_passes_its_packets_without_waiting() {
     assert_eq!(counters.snapshot().queue_full, 8);
 }
 
+/// Under overload a DNS query the redirect would take is not passed on
+/// unprocessed: it would reach the resolver that hijacks answers, and the
+/// client would keep the hijacked answer until its cache expires. Such a
+/// query, and an answer from the upstream, come back to be processed on the
+/// spot; everything else of a full queue still passes unchanged.
+#[test]
+fn a_full_worker_queue_still_redirects_dns() {
+    let pipeline = Arc::new(pipeline_with(profile(), None));
+    let router = Arc::new(Router::new(1));
+    let (queues, _jobs): (Vec<_>, Vec<_>) = (0..1).map(|_| crossbeam_channel::bounded::<u32>(1)).unzip();
+    let urgent = pipeline.clone();
+    let mut dispatcher = Dispatcher::new(router, queues)
+        .with_urgent(move |bytes: &[u8], outbound: bool, now: Instant| urgent.dns_handles(bytes, outbound, now));
+    let counters = Counters::default();
+    let now = Instant::now();
+    let flood = flow_packet(40000);
+    assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, 1, &counters, now), Dispatch::Queued);
+    assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, 2, &counters, now), Dispatch::Full(2));
+
+    // A query to port 53 and the upstream's answer: processed here.
+    let query = dns_query("discord.com", 0x1234);
+    assert_eq!(dispatcher.dispatch(query.as_bytes(), true, 3, &counters, now), Dispatch::Urgent(3));
+    let redirected = sent(pipeline.process(query.as_bytes(), outbound(), now));
+    assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    let mut answer = fastdpi_proto::dns::build_query(0x1234, "discord.com", 1);
+    answer[2] |= 0x80;
+    let reply = UdpPacketBuilder::new(addr("77.88.8.8:1253"), addr("10.0.0.2:53000")).payload(answer).build();
+    assert_eq!(dispatcher.dispatch(reply.as_bytes(), false, 4, &counters, now), Dispatch::Urgent(4));
+    assert_eq!(sent(pipeline.process(reply.as_bytes(), inbound(), now))[0].src(), addr("192.168.1.1:53"));
+
+    // What the redirect leaves alone passes as before: an answer from
+    // another server, a query from a source that cannot reach the
+    // upstream, UDP to another port, a query while the redirect is off.
+    let other = UdpPacketBuilder::new(addr("8.8.8.8:53"), addr("10.0.0.2:53000")).payload(vec![0; 12]).build();
+    let link_local = UdpPacketBuilder::new(addr("169.254.7.2:53000"), addr("192.168.1.1:53"))
+        .payload(fastdpi_proto::dns::build_query(1, "discord.com", 1))
+        .build();
+    let not_dns = UdpPacketBuilder::new(addr("10.0.0.2:53000"), addr("192.168.1.1:5353")).payload(vec![0; 12]).build();
+    for (job, (packet, outbound)) in
+        [(&other, false), (&link_local, true), (&not_dns, true), (&query, false)].into_iter().enumerate()
+    {
+        let job = 5 + job as u32;
+        assert_eq!(dispatcher.dispatch(packet.as_bytes(), outbound, job, &counters, now), Dispatch::Full(job));
+    }
+    pipeline.dns.store(None);
+    assert_eq!(dispatcher.dispatch(query.as_bytes(), true, 9, &counters, now), Dispatch::Full(9));
+    assert_eq!(counters.snapshot().queue_full, 6, "only what passed unprocessed");
+}
+
 /// A ServerHello record echoing `session` (RFC 8448's, with that
 /// legacy_session_id_echo put in).
 fn server_hello_echoing(session: &[u8]) -> Vec<u8> {

@@ -247,6 +247,8 @@ discord.com`; `--json`: `placements`), and warns about domains the base's
   and `unprocessed (workers behind)`: packets sent on unchanged, without
   a bypass, because the worker of their flow had a full queue (a flood of
   traffic; `queue_full` in `--json`). More `advanced.workers` can help.
+  DNS queries the redirect takes, and their answers, are still redirected
+  then, and not counted here.
 - `fakes`: fakes `sent`, and fakes that `reached the server` (a TLS 1.3
   server answered the fake instead of the real hello, see
   [strategies.md](strategies.md#session-ids)).
