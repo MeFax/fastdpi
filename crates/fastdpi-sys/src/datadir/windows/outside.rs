@@ -120,7 +120,7 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
         // Whatever the folders were when they were opened, this is where
         // the file really is.
         let actual = final_path(&file)?.to_lowercase();
-        let expected = format!(r"\\?\{}", absolute.display()).to_lowercase();
+        let expected = format!(r"\\?\{}", long_names(&absolute).display()).to_lowercase();
         if actual != expected {
             return Err(refuse(&format!("leads to {actual}; give the file's real full path")));
         }
@@ -130,6 +130,26 @@ fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
         return Ok(contents);
     }
     Err(refuse("is not a file"))
+}
+
+/// `absolute` with any 8.3 short names (`RUNNER~1`, `PROGRA~1`) spelled
+/// out, as the final path of the file spells them. Only names are looked
+/// up: a link on the way is not resolved here, so a path through one still
+/// differs from the file's final path and is refused.
+fn long_names(absolute: &Path) -> PathBuf {
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    if !absolute.as_os_str().to_string_lossy().contains('~') {
+        return absolute.to_path_buf();
+    }
+    let wide = crate::win::wide(absolute);
+    let mut buffer = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `buffer` holds `len` u16s.
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return absolute.to_path_buf();
+    }
+    use std::os::windows::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]))
 }
 
 /// True when the drive `letter` (`b'C'`) is a local one: not a network
@@ -206,6 +226,14 @@ mod tests {
         let mine = home.0.join("mine.toml");
         fs::write(&mine, b"extends = \"minimal\"").unwrap();
         assert_eq!(crate::datadir::read_local(&mine).unwrap(), b"extends = \"minimal\"");
+        // A path spelled with 8.3 short names (as %TEMP% is on CI runners)
+        // is the same file, where the volume keeps short names.
+        let long_folder = home.0.join("a folder with a long name");
+        fs::create_dir_all(&long_folder).unwrap();
+        fs::write(long_folder.join("x.toml"), b"short").unwrap();
+        if let Some(short) = short_name(&long_folder) {
+            assert_eq!(crate::datadir::read_local(&short.join("x.toml")).unwrap(), b"short", "{}", short.display());
+        }
         let err = crate::datadir::read_local(&home.0.join("missing.toml")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         let target = home.0.join("target");
@@ -215,5 +243,17 @@ mod tests {
         let err = crate::datadir::read_local(&home.0.join("link").join("x.toml")).unwrap_err();
         assert!(err.to_string().contains("junction"), "{err}");
         fs::remove_dir(home.0.join("link")).unwrap();
+    }
+
+    /// The 8.3 short spelling of `path`, when the volume keeps one.
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide = crate::win::wide(path);
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and `buffer` holds `len` u16s.
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        let short = PathBuf::from(std::ffi::OsString::from_wide(buffer.get(..len)?));
+        (len > 0 && short.to_string_lossy().contains('~')).then_some(short)
     }
 }
