@@ -474,6 +474,16 @@ nothing. Whenever IPv6 redirection is off, IPv6 queries pass untouched to
 the server the system asked, so a machine without IPv6 Internet access does
 not wait for lost answers.
 
+A query is redirected only when its source address can reach the
+upstream. Windows asks a link-local resolver (a router's `fe80::1`, learnt
+from router advertisements) from its own link-local address, and a
+unique-local one (`fd00::/8`) from its unique-local address; no router
+passes such a source on to a global upstream, and the answer must come
+back to the address that asked, so these queries go to the server the
+system asked, and do not count as lost. The same goes for an IPv4
+link-local source (`169.254/16`); private IPv4 addresses are fine, since
+NAT gives them a public one on the way out.
+
 **An upstream that does not answer.** A network may let UDP out only to
 port 53, or only to its own resolver: a hotel or captive-portal Wi-Fi (the
 portal's own page could not load), a company firewall, an ISP that filters

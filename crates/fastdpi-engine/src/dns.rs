@@ -35,7 +35,11 @@
 //! pause.
 //!
 //! Queries only a LAN, company or VPN resolver can answer are not
-//! redirected at all: see [`scope`].
+//! redirected at all: see [`scope`]. Nor are queries whose source cannot
+//! reach the upstream: Windows asks a link-local or unique-local IPv6
+//! resolver (a router's `fe80::1`) from its own link-local or unique-local
+//! address, which no router forwards to a global upstream (see
+//! [`reaches`]). Such a query is not counted for the upstream's health.
 //!
 //! **Answer size.** A redirected query that advertises a larger EDNS(0)
 //! UDP payload size asks for at most [`EDNS_UDP_SIZE`] bytes (the DNS Flag
@@ -110,8 +114,9 @@ pub enum Query {
     /// Left to the server it was sent to by the redirect's scope.
     Skipped(Skip),
     /// Not for the redirect: no usable upstream for its address family
-    /// (none, unreachable, or paused because it stopped answering), or not
-    /// a query.
+    /// (none, unreachable, or paused because it stopped answering), a
+    /// source that cannot reach the upstream (a link-local or unique-local
+    /// IPv6 address, see [`reaches`]), or not a query.
     Untouched,
 }
 
@@ -221,6 +226,35 @@ pub fn probe(upstream: SocketAddr, timeout: Duration) -> io::Result<u8> {
     }
 }
 
+/// How far a packet from `ip` can go: 0 this machine (loopback), 1 the
+/// link (link-local), 2 the site (IPv6 unique-local), 3 the Internet.
+/// IPv4 private and CGNAT addresses go everywhere: NAT gives their packets
+/// a public source on the way out. IPv6 has no NAT on the way (as a rule):
+/// a router does not forward a link-local source, and a unique-local one
+/// stops at the site's edge.
+fn reach(ip: IpAddr) -> u8 {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) if v4.is_loopback() => 0,
+        IpAddr::V4(v4) if v4.is_link_local() => 1,
+        IpAddr::V4(_) => 3,
+        IpAddr::V6(v6) if v6.is_loopback() => 0,
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => 1,
+        IpAddr::V6(v6) if v6.is_unique_local() => 2,
+        IpAddr::V6(_) => 3,
+    }
+}
+
+/// Whether a packet from `source` can reach `upstream`: the source reaches
+/// at least as far as the upstream is (see [`reach`]). Windows picks the
+/// source for the server it asks (RFC 6724, rule 2: the matching scope), so
+/// a query to a link-local router resolver (`fe80::1`, learnt by RDNSS)
+/// leaves from a link-local address; redirected to a global upstream it
+/// would be dropped on the way. The reply must come back to the address
+/// that asked, so its source cannot be changed either.
+fn reaches(source: IpAddr, upstream: IpAddr) -> bool {
+    !source.is_unspecified() && !source.is_multicast() && reach(source) >= reach(upstream)
+}
+
 /// "IPv4" or "IPv6", for a [`family`].
 fn ip_version(family: usize) -> &'static str {
     if family == 0 { "IPv4" } else { "IPv6" }
@@ -297,9 +331,14 @@ impl DnsRedirector {
         self.reachable(family).is_some() && !self.health[family].lock().paused(now)
     }
 
+    /// The upstream `packet`, a query, is redirected to: the one of its
+    /// family, while it is in use, when the query's source can reach it
+    /// ([`reaches`]).
     fn upstream_for(&self, packet: &Packet, now: Instant) -> Option<SocketAddr> {
         let family = family(&packet.dst());
-        self.upstream_of(family).filter(|_| self.active(family, now))
+        self.upstream_of(family)
+            .filter(|upstream| reaches(packet.src().ip(), upstream.ip()))
+            .filter(|_| self.active(family, now))
     }
 
     /// The upstream of `family` answered at `now`: it is there.
@@ -620,6 +659,92 @@ mod tests {
         }
         dns.expire(now + ttl);
         assert!(dns.v6_active(now + ttl));
+    }
+
+    /// Windows asks a link-local router resolver (`fe80::1`, learnt by
+    /// RDNSS) from its link-local address, and a unique-local one from its
+    /// unique-local address (RFC 6724, rule 2). Sent on to the global
+    /// upstream from there, the query could never arrive: it is left to the
+    /// server the system asked, and does not count against the upstream.
+    #[test]
+    fn queries_from_a_source_that_cannot_reach_the_upstream_are_left_alone() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(11);
+        let ask = |packet: &Packet, at: Instant| {
+            let question = fastdpi_proto::dns::parse_query(packet.payload()).unwrap();
+            dns.query(packet, &question, 2, at)
+        };
+        let unreachable = [
+            ("[fe80::2]:5000", "[fe80::1]:53"),
+            ("[fe80::2]:5001", "[2001:4860:4860::8888]:53"),
+            ("[fd00::2]:5000", "[fd00::1]:53"),
+            ("[fd12:3456::2]:5000", "[fe80::1]:53"),
+            // IPv4 link-local: no router forwards it (RFC 3927).
+            ("169.254.7.2:5000", "192.168.1.1:53"),
+        ];
+        for round in 0..2 {
+            let at = now + round * ttl;
+            for (i, (client, server)) in unreachable.iter().enumerate() {
+                let query = edns_query(client, server, i as u16, "discord.com", None);
+                assert!(dns.redirect_query(&query, at).is_none(), "{client} -> {server}");
+                assert!(matches!(ask(&query, at), Query::Untouched), "{client} -> {server}");
+            }
+            assert_eq!(dns.pending(), 0);
+            dns.expire(at + ttl);
+        }
+        assert!(dns.v4_active(now + 3 * ttl) && dns.v6_active(now + 3 * ttl), "nothing was lost");
+        assert_eq!(dns.pauses(), 0);
+        // A global IPv6 source, and any IPv4 one NAT gives a public source.
+        for (client, server, upstream) in [
+            ("[2001:db8::2]:5000", "[fe80::1]:53", "[2a02:6b8::feed:ff]:1253"),
+            ("[2a02:6b8:c00::2]:5000", "[fd00::1]:53", "[2a02:6b8::feed:ff]:1253"),
+            ("192.168.1.20:5000", "192.168.1.1:53", "77.88.8.8:1253"),
+            ("10.0.0.2:5000", "8.8.8.8:53", "77.88.8.8:1253"),
+            ("100.64.1.2:5000", "8.8.8.8:53", "77.88.8.8:1253"),
+        ] {
+            let redirected = dns.redirect_query(&query(client, server, 1), now).unwrap();
+            assert_eq!(redirected.dst(), upstream.parse().unwrap(), "{client}");
+        }
+        // An upstream of narrower reach than the client's is reachable:
+        // a resolver on the LAN.
+        let lan = DnsRedirector::new(
+            "192.168.1.53:5353".parse().unwrap(),
+            Some("[fd00::53]:5353".parse().unwrap()),
+            Duration::from_secs(10),
+        );
+        lan.set_v6_route(true);
+        for client in ["192.168.1.20:5000", "[fd00::2]:5000", "[2001:db8::2]:5000"] {
+            let server = if client.starts_with('[') { "[fd00::1]:53" } else { "192.168.1.1:53" };
+            assert!(lan.redirect_query(&query(client, server, 1), now).is_some(), "{client}");
+        }
+        for client in ["169.254.7.2:5000", "[fe80::2]:5000"] {
+            let server = if client.starts_with('[') { "[fd00::1]:53" } else { "192.168.1.1:53" };
+            assert!(lan.redirect_query(&query(client, server, 1), now).is_none(), "{client}");
+        }
+    }
+
+    #[test]
+    fn reach_of_sources() {
+        let reaches = |source: &str, upstream: &str| reaches(source.parse().unwrap(), upstream.parse().unwrap());
+        assert!(reaches("2001:db8::2", "2a02:6b8::feed:ff"));
+        assert!(!reaches("fe80::2", "2a02:6b8::feed:ff"));
+        assert!(!reaches("fd00::2", "2a02:6b8::feed:ff"));
+        assert!(reaches("fd00::2", "fd00::53"));
+        assert!(!reaches("fe80::2", "fd00::53"));
+        assert!(reaches("fe80::2", "fe80::53"));
+        assert!(!reaches("::", "2a02:6b8::feed:ff"));
+        assert!(!reaches("::1", "2a02:6b8::feed:ff"));
+        assert!(reaches("192.168.1.20", "77.88.8.8"));
+        assert!(reaches("172.16.0.2", "77.88.8.8"));
+        assert!(!reaches("169.254.7.2", "77.88.8.8"));
+        assert!(!reaches("127.0.0.1", "77.88.8.8"));
+        assert!(!reaches("0.0.0.0", "77.88.8.8"));
+        // A loopback upstream (a local proxy) takes queries from anywhere
+        // on this machine.
+        assert!(reaches("192.168.1.20", "127.0.0.1"));
+        assert!(reaches("127.0.0.1", "127.0.0.1"));
     }
 
     /// A network that lets UDP/53 out only to its own resolver (a hotel or

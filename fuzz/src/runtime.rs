@@ -825,7 +825,9 @@ pub struct DnsOp {
     /// another port than 53 (`arg`). Bit 4: a query with the QR bit as it
     /// is in the message, not cleared. Bit 5: `arg % 16` seconds pass first.
     pub kind: u8,
-    /// Which client (two IPv4, two IPv6 sockets).
+    /// Which client (two IPv4, two global IPv6 sockets; then a link-local
+    /// and a unique-local IPv6 one and an IPv4 link-local one, which cannot
+    /// reach the upstream).
     pub client: u8,
     /// Which server of the client's family.
     pub server: u8,
@@ -906,7 +908,7 @@ impl HealthModel {
     }
 }
 
-/// DNS queries and answers through the redirector: queries from four
+/// DNS queries and answers through the redirector: queries from seven
 /// clients to their servers, answers from the upstream and from others,
 /// IPv6 routes coming and going, time passing. Input: a [`DnsHeader`],
 /// `ops` [`DnsOp`]s, then a DNS message used as every query (with the op's
@@ -920,9 +922,10 @@ impl HealthModel {
 /// `arg & 4`) as answered (`arg & 1`) or not.
 ///
 /// Checked: a redirected query goes to the upstream of its family,
-/// unchanged otherwise, and only when it is a query to port 53 (and for
-/// IPv6, while the IPv6 upstream is in use); a query the pipeline would
-/// redirect (one that parses) is; an answer from the upstream is restored
+/// unchanged otherwise, and only when it is a query to port 53 from a
+/// source that can reach the upstream (not a link-local or unique-local
+/// one) (and for IPv6, while the IPv6 upstream is in use); a query the
+/// pipeline would redirect (one that parses) is; an answer from the upstream is restored
 /// to the address and port the client asked, unchanged otherwise, only for
 /// a query in flight and within the timeout, never twice; an answer in time
 /// for a query in flight is never lost; nothing else is touched. Each
@@ -954,8 +957,20 @@ pub fn engine_dns(data: &[u8]) {
     let mut health = [HealthModel::default(), HealthModel::default()];
     // The upstream of a family is configured and (IPv6) has a route.
     let reachable = |family: usize, route: bool| family == 0 || (header.v6_upstream && route);
-    let clients: [SocketAddr; 4] =
-        ["10.0.0.2:50000", "10.0.0.3:50000", "[2001:db8::2]:50000", "[2001:db8::2]:50001"].map(|a| a.parse().unwrap());
+    // The last three cannot reach the upstream: Windows asks a link-local
+    // or unique-local resolver from such an address (RFC 6724, rule 2), and
+    // no router forwards it to a global one; nor an IPv4 link-local one.
+    let clients: [SocketAddr; 7] = [
+        "10.0.0.2:50000",
+        "10.0.0.3:50000",
+        "[2001:db8::2]:50000",
+        "[2001:db8::2]:50001",
+        "[fe80::2]:50000",
+        "[fd00::2]:50000",
+        "169.254.7.2:50000",
+    ]
+    .map(|a| a.parse().unwrap());
+    let reaches_upstream = |client: SocketAddr| clients[..4].contains(&client);
     let servers: [[SocketAddr; 2]; 2] = [
         ["192.168.1.1:53".parse().unwrap(), "8.8.8.8:53".parse().unwrap()],
         ["[fe80::1]:53".parse().unwrap(), "[2001:4860:4860::8888]:53".parse().unwrap()],
@@ -966,7 +981,7 @@ pub fn engine_dns(data: &[u8]) {
             elapsed += Duration::from_secs(u64::from(op.arg % 16));
         }
         let now = start + elapsed;
-        let client = clients[usize::from(op.client) % 4];
+        let client = clients[usize::from(op.client) % clients.len()];
         let family = usize::from(client.is_ipv6());
         let server = servers[family][usize::from(op.server) % 2];
         let with_id = |response: bool| {
@@ -989,12 +1004,12 @@ pub fn engine_dns(data: &[u8]) {
                 let query =
                     UdpPacketBuilder::new(client, SocketAddr::new(server.ip(), port)).payload(with_id(false)).build();
                 let v6_active = dns_redirector.v6_active(now);
-                let usable = reachable(family, route) && !health[family].paused(elapsed);
+                let usable = reachable(family, route) && !health[family].paused(elapsed) && reaches_upstream(client);
                 let is_query = dns::parse_header(query.payload()).is_some_and(|(_, response, _)| !response);
                 match dns_redirector.redirect_query(&query, now) {
                     Some(redirected) => {
                         assert!(port == 53 && is_query, "redirected what is not a DNS query");
-                        assert!(usable, "a query redirected to a paused upstream");
+                        assert!(usable, "a query redirected to a paused or unreachable upstream");
                         let to = if client.is_ipv4() {
                             upstream
                         } else {

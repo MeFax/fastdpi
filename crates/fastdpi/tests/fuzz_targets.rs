@@ -480,6 +480,27 @@ mod seeds {
                     &a,
                 ),
             ),
+            // Link-local, unique-local and IPv4 link-local sources cannot
+            // reach the upstream: their queries are left alone and never
+            // count as lost.
+            seed(
+                "unreachable_sources",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 4, 0, 1, 0),
+                        dns_op(q, 5, 0, 2, 0),
+                        dns_op(q, 4, 1, 3, 0),
+                        dns_op(q, 6, 0, 4, 0),
+                        dns_op(r, 4, 0, 1, 0),
+                        dns_op(DnsOp::EXPIRE, 0, 0, 0, 10_500),
+                        dns_op(q, 2, 0, 5, 0),
+                        dns_op(q, 0, 0, 6, 0),
+                    ],
+                    &aaaa,
+                ),
+            ),
             seed(
                 "response_as_query",
                 dns_input(false, false, &[dns_op(q | 0x10, 0, 0, 1, 0)], &{
