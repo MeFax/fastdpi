@@ -5,7 +5,7 @@ use fastdpi_proto::ProtoError;
 use fastdpi_proto::tls::{
     ClientHelloInfo, FakeClientHelloOptions, SessionId, SniInfo, build_client_hello, client_hello_offset,
     client_hello_start, is_change_cipher_spec, is_client_hello, is_server_hello, parse_client_hello,
-    parse_client_hello_handshake, parse_server_hello, replace_sni, split_record,
+    parse_client_hello_handshake, parse_server_hello, replace_sni, second_client_hello_start, split_record,
 };
 
 struct Expected {
@@ -413,6 +413,37 @@ fn a_hello_may_start_in_a_tiny_segment() {
         assert_eq!(client_hello_start(payload), None, "{payload:02x?}");
     }
     assert_eq!(client_hello_start(&[CCS.repeat(5).as_slice(), &hello[..3]].concat()), None, "too many records");
+}
+
+/// Right after the first hello, only a TLS 1.3 client's second hello (the
+/// answer to a HelloRetryRequest) is taken for one: a TLS 1.2 client's
+/// encrypted Finished that starts like a hello is not.
+#[test]
+fn a_second_hello_has_the_header_of_a_tls_1_3_hello() {
+    for hello in [TLS_EDGE_YOUTUBE, TLS_CHROME_DISCORD] {
+        for records in 0..=1 {
+            let payload = [CCS.repeat(records).as_slice(), hello].concat();
+            let at = 6 * records;
+            for len in 1..=hello.len() {
+                assert_eq!(second_client_hello_start(&payload[..at + len]), Some(at), "{len} bytes");
+            }
+        }
+    }
+    // A Finished record (32 bytes of ChaCha20-Poly1305 or CBC ciphertext)
+    // whose first byte happens to be 1.
+    let mut finished = vec![0x16, 0x03, 0x03, 0x00, 0x20, 0x01];
+    finished.extend((1..32u8).map(|b| b.wrapping_mul(37)));
+    for payload in [finished.clone(), [CCS.as_slice(), &finished].concat()] {
+        assert!(client_hello_start(&payload).is_some());
+        assert_eq!(second_client_hello_start(&payload), None, "{payload:02x?}");
+    }
+    // A TLS 1.0 or 1.1 hello, a hello of 64 KiB or more.
+    for (at, value) in [(10, 1), (10, 2), (9, 2), (6, 1)] {
+        let mut other = TLS_EDGE_YOUTUBE.to_vec();
+        other[at] = value;
+        assert_eq!(second_client_hello_start(&other), None, "byte {at} = {value}");
+    }
+    assert_eq!(second_client_hello_start(&[0x17, 0x03, 0x03]), None);
 }
 
 #[test]

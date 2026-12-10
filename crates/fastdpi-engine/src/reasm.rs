@@ -35,9 +35,11 @@
 //! like a ClientHello (a TLS 1.2 Finished record does, one time in 256).
 //! Only a retransmission of the first segment, a second ClientHello right
 //! after the first (the answer to a TLS 1.3 HelloRetryRequest, possibly
-//! behind a 6-byte ChangeCipherSpec record), a new HTTP request on a
-//! keep-alive connection, or a hello far away in sequence space (the port
-//! was reused) start a new flight.
+//! behind a 6-byte ChangeCipherSpec record, and with the header of a TLS 1.3
+//! hello: a TLS 1.2 client resuming a session sends its encrypted Finished
+//! there, see [`fastdpi_proto::tls::second_client_hello_start`]), a new
+//! HTTP request on a keep-alive connection, or a hello far away in sequence
+//! space (the port was reused) start a new flight.
 //!
 //! **Records in front.** A ClientHello can follow whole ChangeCipherSpec
 //! records in the same segment (that answer to a HelloRetryRequest, sent in
@@ -373,7 +375,13 @@ impl Flights {
                 let behind = off > u32::MAX as usize / 2;
                 let next = match (done.kind, kind) {
                     (Kind::Http, Kind::Http) => off >= done.len,
-                    (Kind::Tls, Kind::Tls) => off == done.len || off == done.len + CHANGE_CIPHER_SPEC_LEN,
+                    // Only a TLS 1.3 client's answer to a HelloRetryRequest:
+                    // a TLS 1.2 client's encrypted Finished can look like a
+                    // hello there, but has no hello's header.
+                    (Kind::Tls, Kind::Tls) => {
+                        (off == done.len || off == done.len + CHANGE_CIPHER_SPEC_LEN)
+                            && fastdpi_proto::tls::second_client_hello_start(seg.payload).is_some()
+                    }
                     _ => false,
                 };
                 if !behind && !next && off <= done.len + NEAR {

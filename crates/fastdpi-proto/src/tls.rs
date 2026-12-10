@@ -242,6 +242,24 @@ pub fn client_hello_start(payload: &[u8]) -> Option<usize> {
     })
 }
 
+/// Like [`client_hello_start`], for a hello right after the client's first
+/// one: only the second ClientHello of a TLS 1.3 handshake (the answer to a
+/// HelloRetryRequest) comes there, and its header is checked as far as the
+/// bytes go: its `legacy_version` is 0x0303 (RFC 8446 §4.1.2) and its
+/// handshake length below 64 KiB.
+///
+/// A TLS 1.2 client resuming a session sends its ChangeCipherSpec and
+/// encrypted Finished at that place instead: a handshake record whose first
+/// encrypted byte is 1 about one time in 256 (ChaCha20, CBC). The header
+/// test takes such a record for a hello one time in 2^24 of those.
+pub fn second_client_hello_start(payload: &[u8]) -> Option<usize> {
+    let at = client_hello_start(payload)?;
+    let hello = payload.get(at..)?;
+    let expect = |i: usize, value: u8| hello.get(i).is_none_or(|&b| b == value);
+    // The handshake length's high byte, then legacy_version.
+    (expect(6, 0) && expect(9, 3) && expect(10, 3)).then_some(at)
+}
+
 /// Offset of the first record `hello` accepts, behind at most
 /// [`MAX_LEADING_RECORDS`] whole ChangeCipherSpec records.
 fn hello_behind_records(payload: &[u8], hello: impl Fn(&[u8]) -> bool) -> Option<usize> {

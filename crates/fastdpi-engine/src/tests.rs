@@ -1164,6 +1164,31 @@ fn a_second_hello_behind_its_change_cipher_spec_is_a_new_flight() {
     assert_eq!((stats.reassembled, stats.desynced), (2, 2));
 }
 
+/// A TLS 1.2 client resuming a session answers the server's Finished with
+/// its own ChangeCipherSpec and Finished, right after its hello. The
+/// Finished is a handshake record whose encrypted first byte is 1 about one
+/// time in 256 (ChaCha20, CBC): it looks like a second hello, but is no
+/// hello's header, and goes out at once instead of being held.
+#[test]
+fn an_encrypted_finished_after_a_change_cipher_spec_is_no_second_hello() {
+    let mut finished = vec![0x16, 0x03, 0x03, 0x00, 0x20, 0x01];
+    finished.extend((1..32u8).map(|b| b.wrapping_mul(37)));
+    for together in [true, false] {
+        let pipeline = pipeline_with(youtube("fake(fooling=badseq) split(sni)"), None);
+        let now = Instant::now();
+        let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+        let _ = run(&pipeline, &segs[0], now);
+        let _ = run(&pipeline, &segs[1], now);
+        let answer = [CCS.as_slice(), &finished].concat();
+        let cuts: &[usize] = if together { &[] } else { &[CCS.len()] };
+        for packet in segments(&answer, cuts, 1000 + 1829, SERVER) {
+            assert!(matches!(run(&pipeline, &packet, now), Action::Reinject), "together: {together}");
+        }
+        assert_eq!(pipeline.flights.held(), 0, "together: {together}");
+        assert_eq!(pipeline.counters.snapshot().tls, 1, "together: {together}");
+    }
+}
+
 /// A hello whose first segment is too short to show it is a hello (at most
 /// the 5-byte record header, or a ChangeCipherSpec and less than 6 bytes of
 /// the hello) is held and desynced like any other: tiny first segments do
