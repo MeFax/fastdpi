@@ -21,10 +21,21 @@
 //!
 //! Memory is bounded like the TCP reassembly's ([`crate::reasm`]): a group
 //! holds at most [`MAX_DATAGRAMS`] datagrams and [`MAX_GROUP_BYTES`] bytes,
-//! and all groups together (over all [`SHARDS`] of the table) at most
-//! [`MAX_HOLDS`] groups and [`MAX_HELD_BYTES`] bytes. A datagram that would pass a group's limit
-//! releases the group with it; a new group past the table's limits, or a
-//! datagram larger than a group may be, is decided alone.
+//! and all groups together at most [`MAX_HOLDS`] groups and
+//! [`MAX_HELD_BYTES`] bytes, an equal part in each of the [`SHARDS`] of
+//! the table. A datagram that would pass a group's limit releases the group
+//! with it; a datagram larger than a group may be is decided alone.
+//!
+//! **A full table makes room.** Any local program can send Initials, and
+//! one that replays a later piece of a hello from many ports used to keep
+//! every slot taken: other hosts' split hellos were then decided one
+//! datagram at a time, without their name. Now a shard that is full pushes
+//! out its oldest groups for the new one ([`InitialStep::Evict`]); they go
+//! out unchanged, as on a timeout. A group that grows past the shard's
+//! bytes does the same to the others. And one *source* (a local address
+//! sending to one remote address) holds at most [`SOURCE_HOLDS`] groups of
+//! a shard, a quarter of it: past that its own oldest group gives way, so
+//! a replay to one server cannot push out anybody else's.
 //!
 //! The decision is remembered per DCID for a while: later Initials of the
 //! group are dropped with it or let through, and a retransmitted first
@@ -38,8 +49,8 @@ use fastdpi_proto::quic::{self, QuicInitialInfo};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Most Initials in one group (a 16 KB hello fits in 14).
@@ -48,7 +59,7 @@ const MAX_DATAGRAMS: usize = 16;
 /// Initials of a 1500-byte path with room for their IP headers. A 16 KB
 /// hello needs about 22 KB of Initials.
 const MAX_GROUP_BYTES: usize = MAX_DATAGRAMS * 1600;
-/// Most groups held at once; a new one beyond that is decided alone.
+/// Most groups held at once; a new one beyond that pushes out the oldest.
 const MAX_HOLDS: usize = 256;
 /// Most bytes of original datagrams held at once, as much as one shard of
 /// the TCP reassembly table: room for hundreds of post-quantum hellos
@@ -59,6 +70,14 @@ const MAX_HELD_BYTES: usize = SHARD_HELD_BUDGET;
 const MAX_DONE: usize = 4096;
 /// Shards of the table (by flow and DCID), to keep worker contention low.
 const SHARDS: usize = 16;
+/// Most groups held per shard ([`MAX_HOLDS`] in all).
+const SHARD_HOLDS: usize = MAX_HOLDS / SHARDS;
+/// Most bytes held per shard ([`MAX_HELD_BYTES`] in all); one group of the
+/// largest size fits.
+const SHARD_HELD_BYTES: usize = MAX_HELD_BYTES / SHARDS;
+const _: () = assert!(MAX_GROUP_BYTES <= SHARD_HELD_BYTES);
+/// Most groups of one source (local address, remote address) per shard.
+const SOURCE_HOLDS: usize = SHARD_HOLDS / 4;
 /// Most decided groups remembered per shard ([`MAX_DONE`] in all).
 const SHARD_DONE: usize = MAX_DONE / SHARDS;
 /// A decided group is forgotten after this long without an Initial.
@@ -86,6 +105,10 @@ pub(crate) enum InitialStep {
     /// Held until the group completes (or an exact copy of a held
     /// datagram); nothing to send now.
     Held,
+    /// Held as with [`Self::Held`]; to make room, these older groups were
+    /// pushed out of the table: send each unchanged, in order, as on a
+    /// timeout.
+    Evict(Vec<Vec<Held>>),
     /// The group is complete: decide on `info` for all of `datagrams`.
     Complete { datagrams: Vec<Held>, info: Box<QuicInitialInfo> },
     /// The group cannot complete: send these unchanged, in order.
@@ -132,45 +155,63 @@ struct Decided {
 #[derive(Default)]
 struct Shard {
     groups: HashMap<Key, Group>,
+    /// Bytes of every group in `groups`.
+    bytes: usize,
     decided: HashMap<Key, Decided>,
 }
 
+/// Who sends a group, for [`SOURCE_HOLDS`]: the local and the remote
+/// address of its flow.
+type Source = (IpAddr, IpAddr);
+
+fn source(key: &Key) -> Source {
+    (key.0.local.ip(), key.0.remote.ip())
+}
+
+impl Shard {
+    /// Takes a group out of the shard.
+    fn take(&mut self, key: &Key) -> Option<Group> {
+        let group = self.groups.remove(key)?;
+        self.bytes -= group.bytes;
+        Some(group)
+    }
+
+    /// Takes out the oldest group other than `keep` (of `of` only, when
+    /// given) and returns its datagrams.
+    fn evict_oldest(&mut self, keep: &Key, of: Option<Source>) -> Option<Vec<Held>> {
+        let oldest = self
+            .groups
+            .iter()
+            .filter(|(k, _)| *k != keep && of.is_none_or(|s| source(k) == s))
+            .min_by_key(|(_, g)| g.deadline)
+            .map(|(k, _)| k.clone())?;
+        self.take(&oldest).map(|g| g.datagrams)
+    }
+
+    /// Pushes out the oldest groups other than `keep` until the shard is
+    /// within its limits again.
+    fn make_room(&mut self, keep: &Key, evicted: &mut Vec<Vec<Held>>) {
+        while self.groups.len() > SHARD_HOLDS || self.bytes > SHARD_HELD_BYTES {
+            let Some(group) = self.evict_oldest(keep, None) else { break };
+            evicted.push(group);
+        }
+    }
+}
+
 /// The group table, in shards by flow and DCID so that workers deciding on
-/// other connections do not wait for each other. The caps on held groups
-/// and bytes count over all shards together.
+/// other connections do not wait for each other. Each shard holds its part
+/// of the caps on groups and bytes and makes room in itself, so no worker
+/// ever locks two shards.
 pub(crate) struct Initials {
     shards: Box<[Mutex<Shard>]>,
     /// Keyed at random for each table, so that nobody can aim the groups
     /// of many connection IDs at one shard.
     hasher: RandomState,
-    /// Groups held in all shards.
-    groups: AtomicUsize,
-    /// Bytes of every held group.
-    held_bytes: AtomicUsize,
 }
 
 impl Default for Initials {
     fn default() -> Self {
-        Self {
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
-            hasher: RandomState::new(),
-            groups: AtomicUsize::new(0),
-            held_bytes: AtomicUsize::new(0),
-        }
-    }
-}
-
-/// Takes `n` more of `held` if that stays within `cap`.
-fn reserve(held: &AtomicUsize, n: usize, cap: usize) -> bool {
-    // `fetch_update`, spelled out: it is deprecated for `try_update`, which
-    // the minimum supported Rust does not have yet.
-    let mut current = held.load(Ordering::Relaxed);
-    loop {
-        let Some(total) = current.checked_add(n).filter(|&total| total <= cap) else { return false };
-        match held.compare_exchange_weak(current, total, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(now) => current = now,
-        }
+        Self { shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(), hasher: RandomState::new() }
     }
 }
 
@@ -189,7 +230,11 @@ impl Datagram<'_> {
 
 impl Initials {
     fn shard(&self, key: &Key) -> &Mutex<Shard> {
-        &self.shards[(self.hasher.hash_one(key) % SHARDS as u64) as usize]
+        &self.shards[self.shard_index(key)]
+    }
+
+    fn shard_index(&self, key: &Key) -> usize {
+        (self.hasher.hash_one(key) % SHARDS as u64) as usize
     }
 
     /// Classifies an outbound client Initial of `flow`; `info` is what the
@@ -232,8 +277,8 @@ impl Initials {
                 return Some(InitialStep::Held);
             }
             let crypto = crypto.take()?;
-            if group.bytes + size > MAX_GROUP_BYTES || !reserve(&self.held_bytes, size, MAX_HELD_BYTES) {
-                let mut group = self.take_group(shard, key).expect("present above");
+            if group.bytes + size > MAX_GROUP_BYTES {
+                let mut group = shard.take(key).expect("present above");
                 group.datagrams.push(held());
                 return Some(InitialStep::Release(group.datagrams));
             }
@@ -241,19 +286,24 @@ impl Initials {
             group.datagrams.push(held());
             group.crypto.push(crypto);
             group.bytes += size;
+            shard.bytes += size;
+            let group = &shard.groups[key];
             let parsed = group.parse();
             let full = group.datagrams.len() >= MAX_DATAGRAMS;
             let complete =
                 parsed.as_ref().is_some_and(|i| i.sni.is_some() || i.client_hello.as_ref().is_some_and(|h| h.complete));
             if let (true, Some(info)) = (complete, parsed) {
-                let group = self.take_group(shard, key).expect("present above");
+                let group = shard.take(key).expect("present above");
                 return Some(InitialStep::Complete { datagrams: group.datagrams, info: Box::new(info) });
             }
             if full {
-                let group = self.take_group(shard, key).expect("present above");
+                let group = shard.take(key).expect("present above");
                 return Some(InitialStep::Release(group.datagrams));
             }
-            return Some(InitialStep::Held);
+            // Still held: past the shard's bytes, older groups give way.
+            let mut evicted = Vec::new();
+            shard.make_room(key, &mut evicted);
+            return Some(held_step(evicted));
         }
         if let Some(decided) = shard.decided.get_mut(key) {
             decided.last_seen = now;
@@ -271,31 +321,23 @@ impl Initials {
                 // name, and the decision would stick for the DCID.
                 None => crypto.as_ref()?.as_ref().is_some_and(InitialCrypto::is_hello_continuation),
             };
-        let room = size <= MAX_GROUP_BYTES
-            && self.groups.load(Ordering::Relaxed) < MAX_HOLDS
-            && self.held_bytes.load(Ordering::Relaxed) + size <= MAX_HELD_BYTES;
-        if !incomplete || !room {
+        if !incomplete || size > MAX_GROUP_BYTES {
             return Some(InitialStep::Alone);
         }
         let crypto = crypto.take()?;
-        if !reserve(&self.groups, 1, MAX_HOLDS) {
-            return Some(InitialStep::Alone);
-        }
-        if !reserve(&self.held_bytes, size, MAX_HELD_BYTES) {
-            self.groups.fetch_sub(1, Ordering::Relaxed);
-            return Some(InitialStep::Alone);
+        let mut evicted = Vec::new();
+        // A source at its share makes room among its own groups first.
+        let from = source(key);
+        if shard.groups.keys().filter(|k| source(k) == from).count() >= SOURCE_HOLDS
+            && let Some(group) = shard.evict_oldest(key, Some(from))
+        {
+            evicted.push(group);
         }
         let group = Group { datagrams: vec![held()], crypto: vec![crypto], bytes: size, deadline: now + HOLD_TIMEOUT };
         shard.groups.insert(key.clone(), group);
-        Some(InitialStep::Held)
-    }
-
-    /// Takes a group out of `shard` and off the totals.
-    fn take_group(&self, shard: &mut Shard, key: &Key) -> Option<Group> {
-        let group = shard.groups.remove(key)?;
-        self.groups.fetch_sub(1, Ordering::Relaxed);
-        self.held_bytes.fetch_sub(group.bytes, Ordering::Relaxed);
-        Some(group)
+        shard.bytes += size;
+        shard.make_room(key, &mut evicted);
+        Some(held_step(evicted))
     }
 
     /// Remembers how the group of `flow`/`dcid` was decided.
@@ -338,7 +380,7 @@ impl Initials {
             let mut shard = shard.lock();
             let keys: Vec<Key> = shard.groups.iter().filter(|(_, g)| due(g)).map(|(k, _)| k.clone()).collect();
             for key in &keys {
-                if let Some(group) = self.take_group(&mut shard, key) {
+                if let Some(group) = shard.take(key) {
                     emit(group.datagrams);
                     released += 1;
                 }
@@ -356,18 +398,26 @@ impl Initials {
     /// Groups currently held (diagnostics and tests).
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        let held = self.shards.iter().map(|s| s.lock().groups.len()).sum();
-        debug_assert_eq!(held, self.groups.load(Ordering::Relaxed));
-        held
+        self.shards.iter().map(|s| s.lock().groups.len()).sum()
     }
 
     /// Bytes currently held (tests).
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
-        let held = self.shards.iter().map(|s| s.lock().groups.values().map(|g| g.bytes).sum::<usize>()).sum();
-        debug_assert_eq!(held, self.held_bytes.load(Ordering::Relaxed));
-        held
+        let shards = self.shards.iter().map(|s| s.lock());
+        shards
+            .map(|s| {
+                debug_assert_eq!(s.bytes, s.groups.values().map(|g| g.bytes).sum::<usize>());
+                s.bytes
+            })
+            .sum()
     }
+}
+
+/// [`InitialStep::Held`], or [`InitialStep::Evict`] when groups were
+/// pushed out to make room.
+fn held_step(evicted: Vec<Vec<Held>>) -> InitialStep {
+    if evicted.is_empty() { InitialStep::Held } else { InitialStep::Evict(evicted) }
 }
 
 #[cfg(test)]
@@ -482,25 +532,120 @@ mod tests {
         assert_eq!(initials.held(), 0);
     }
 
+    /// Flows from 10.0.0.2 port `port` to 203.0.113.`remote`:443.
+    fn flow_to(port: u16, remote: u8) -> FlowKey {
+        let remote = format!("203.0.113.{remote}:443").parse().unwrap();
+        FlowKey { protocol: 17, local: format!("10.0.0.2:{port}").parse().unwrap(), remote }
+    }
+
+    /// The first `n` of `flows` (each with an incomplete hello under
+    /// connection ID byte 1) whose groups land in one shard.
+    fn one_shard(initials: &Initials, n: usize, flows: impl Iterator<Item = FlowKey>) -> Vec<FlowKey> {
+        let shard = |flow: &FlowKey| initials.shard_index(&(*flow, incomplete(1).dcid));
+        let flows: Vec<FlowKey> = flows.collect();
+        let target = shard(&flows[0]);
+        let same: Vec<FlowKey> = flows.into_iter().filter(|f| shard(f) == target).take(n).collect();
+        assert_eq!(same.len(), n, "not enough flows for one shard");
+        same
+    }
+
+    fn step_on(initials: &Initials, flow: FlowKey, bytes: &[u8], now: Instant) -> InitialStep {
+        let dgram = Datagram { bytes, payload: 0..bytes.len(), addr: fastdpi_windivert::Address::default() };
+        initials.step(flow, &incomplete(1), dgram, now)
+    }
+
+    /// The datagrams of every group an [`InitialStep::Evict`] pushed out.
+    fn evicted(step: InitialStep) -> Vec<Vec<Vec<u8>>> {
+        match step {
+            InitialStep::Evict(groups) => {
+                groups.into_iter().map(|g| g.into_iter().map(|h| h.bytes).collect()).collect()
+            }
+            other => panic!("expected Evict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_shard_pushes_out_its_oldest_group() {
+        let initials = Initials::default();
+        let start = Instant::now();
+        let at = |i: usize| start + Duration::from_millis(i as u64);
+        // Every group from another source, so only the table's limit counts.
+        let flows = one_shard(&initials, SHARD_HOLDS + 2, (0..=255).map(|r| flow_to(50_000, r)));
+        for (i, &flow) in flows[..SHARD_HOLDS].iter().enumerate() {
+            assert!(matches!(step_on(&initials, flow, &datagram(i, 1200), at(i)), InitialStep::Held), "{i}");
+        }
+        // Full: the next group pushes out the oldest, unchanged.
+        let step = step_on(&initials, flows[SHARD_HOLDS], &datagram(100, 1200), at(SHARD_HOLDS));
+        assert_eq!(evicted(step), [[datagram(0, 1200)]]);
+        let step = step_on(&initials, flows[SHARD_HOLDS + 1], &datagram(101, 1200), at(SHARD_HOLDS + 1));
+        assert_eq!(evicted(step), [[datagram(1, 1200)]]);
+        assert_eq!(initials.held(), SHARD_HOLDS);
+        // A group pushed out is gone: its next Initial starts a new one.
+        let again = step_on(&initials, flows[0], &datagram(102, 1200), at(SHARD_HOLDS + 2));
+        assert_eq!(evicted(again), [[datagram(2, 1200)]]);
+        assert_eq!(initials.flush(&mut |_| {}), SHARD_HOLDS);
+    }
+
+    #[test]
+    fn one_source_holds_a_quarter_of_a_shard() {
+        let initials = Initials::default();
+        let start = Instant::now();
+        let at = |i: usize| start + Duration::from_millis(i as u64);
+        // Older groups of other sources, then one source's groups from many
+        // ports to one server.
+        let others = one_shard(&initials, 3, (1..=255).map(|r| flow_to(50_000, r)));
+        let target = initials.shard_index(&(others[0], incomplete(1).dcid));
+        let replays: Vec<FlowKey> = (20_000..u16::MAX)
+            .map(|port| flow_to(port, 0))
+            .filter(|f| initials.shard_index(&(*f, incomplete(1).dcid)) == target)
+            .take(SOURCE_HOLDS + 2)
+            .collect();
+        for (i, &flow) in others.iter().enumerate() {
+            assert!(matches!(step_on(&initials, flow, &datagram(i, 1200), at(i)), InitialStep::Held));
+        }
+        for (i, &flow) in replays[..SOURCE_HOLDS].iter().enumerate() {
+            assert!(matches!(step_on(&initials, flow, &datagram(10 + i, 1200), at(10 + i)), InitialStep::Held));
+        }
+        // At its share, the source's own oldest group gives way, though the
+        // shard has room and the other sources' groups are older.
+        for (i, &flow) in replays[SOURCE_HOLDS..].iter().enumerate() {
+            let step = step_on(&initials, flow, &datagram(20 + i, 1200), at(20 + i));
+            assert_eq!(evicted(step), [[datagram(10 + i, 1200)]]);
+        }
+        assert_eq!(initials.held(), others.len() + SOURCE_HOLDS);
+        // The other sources' groups are all still there.
+        let mut released = Vec::new();
+        initials.flush(&mut |held| released.extend(held.into_iter().map(|h| h.bytes)));
+        for i in 0..others.len() {
+            assert!(released.contains(&datagram(i, 1200)), "{i}");
+        }
+    }
+
     #[test]
     fn groups_share_a_byte_budget() {
         let initials = Initials::default();
-        let now = Instant::now();
-        let len = MAX_GROUP_BYTES;
-        let fit = MAX_HELD_BYTES / len;
-        assert!(fit < MAX_HOLDS, "the byte budget, not the count, ends the table");
-        for g in 0..fit {
-            let held = step(&initials, &incomplete(g as u8), &datagram(g, len), now);
-            assert!(matches!(held, InitialStep::Held), "{g}");
+        let start = Instant::now();
+        let at = |i: usize| start + Duration::from_millis(i as u64);
+        let len = 20_000;
+        let fit = SHARD_HELD_BYTES / len;
+        assert!(fit < SOURCE_HOLDS, "the byte budget, not the count, ends the shard");
+        let flows = one_shard(&initials, fit + 1, (0..=255).map(|r| flow_to(50_000, r)));
+        for (g, &flow) in flows[..fit].iter().enumerate() {
+            assert!(matches!(step_on(&initials, flow, &datagram(g, len), at(g)), InitialStep::Held), "{g}");
         }
-        let next = step(&initials, &incomplete(fit as u8), &datagram(fit, len), now);
-        assert!(matches!(next, InitialStep::Alone), "a new group beyond the budget is decided alone");
-        // A held group that would grow past the budget is released.
-        let more = step(&initials, &incomplete(0), &datagram(1000, len / 2), now);
-        assert!(matches!(more, InitialStep::Release(held) if held.len() == 2));
-        assert_eq!(initials.held_bytes(), (fit - 1) * len);
+        // A new group beyond the budget pushes out the oldest.
+        let next = step_on(&initials, flows[fit], &datagram(fit, len), at(fit));
+        assert_eq!(evicted(next), [[datagram(0, len)]]);
+        assert_eq!(initials.held_bytes(), fit * len);
+        // A group that grows past it does the same to the others, oldest
+        // first, each sent in order.
+        let more = step_on(&initials, flows[1], &datagram(100, 3000), at(fit + 1));
+        assert!(matches!(more, InitialStep::Held), "still within the budget");
+        let more = step_on(&initials, flows[fit], &datagram(101, 3000), at(fit + 2));
+        assert_eq!(evicted(more), [[datagram(1, len), datagram(100, 3000)]]);
+        assert_eq!(initials.held_bytes(), (fit - 1) * len + 3000);
         let mut released = 0;
         assert_eq!(initials.flush(&mut |held| released += held.len()), fit - 1);
-        assert_eq!((released, initials.held_bytes()), (fit - 1, 0));
+        assert_eq!((released, initials.held_bytes()), (fit, 0));
     }
 }

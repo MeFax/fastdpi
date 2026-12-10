@@ -566,6 +566,10 @@ impl Pipeline {
             }
             InitialStep::Follow(_) => Action::Reinject,
             InitialStep::Held => Action::Hold,
+            // Held, and older groups pushed out to make room go out
+            // unchanged. Their deadlines came before the new one's, so the
+            // hold timer already wakes in time for it.
+            InitialStep::Evict(groups) => Action::originals(groups.into_iter().flatten().collect()),
             InitialStep::Release(held) => Action::originals(held),
             InitialStep::Complete { datagrams, info: group } => self.quic_group(flow, datagrams, *group, now),
         }

@@ -1783,6 +1783,47 @@ fn a_held_later_piece_of_a_quic_hello_goes_out_on_timeout() {
     assert!(matches!(run(&pipeline, &quic(QUIC_CHROME_GOOGLE_2), later), Action::Drop));
 }
 
+/// One process replays a later piece of a hello from hundreds of ports,
+/// which used to keep every slot of the group table: a browser's split
+/// Initials were then decided one by one, without the name, and the QUIC
+/// block let them through. Full, the table pushes out its oldest groups
+/// (unchanged, as on a timeout), and one sender cannot take more than its
+/// share.
+#[test]
+fn replayed_initials_cannot_crowd_out_a_browsers_group() {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["google.com".into()];
+    p.quic.action = QuicAction::Block;
+    let continuation = quic(QUIC_CHROME_GOOGLE_2);
+    // To one server, or each port to another one.
+    for spread in [false, true] {
+        let pipeline = pipeline_with(p.clone(), None);
+        let mut now = Instant::now();
+        let mut pushed_out = 0;
+        for port in 0..1024u16 {
+            let server =
+                if spread { format!("198.51.{}.{}:443", port / 256, port % 256) } else { "198.51.100.7:443".into() };
+            let replay = UdpPacketBuilder::new(addr(&format!("10.0.0.2:{}", 20_000 + port)), addr(&server))
+                .payload(continuation.payload())
+                .build();
+            match run(&pipeline, &replay, now) {
+                Action::Hold => {}
+                Action::Emit { out, fallback } => {
+                    assert!(fallback.is_empty() && out.iter().all(|o| matches!(o, Out::Original(_))));
+                    pushed_out += out.len();
+                }
+                other => panic!("spread {spread}, port {port}: {other:?}"),
+            }
+            now += Duration::from_micros(10);
+        }
+        assert!(pipeline.initials.held() <= 256, "spread {spread}");
+        assert_eq!(pushed_out + pipeline.initials.held(), 1024, "every replay is held or pushed out, once");
+        let (first, second) = (quic(QUIC_CHROME_GOOGLE_1), quic(QUIC_CHROME_GOOGLE_2));
+        assert!(matches!(run(&pipeline, &first, now), Action::Hold | Action::Emit { .. }), "spread {spread}: held");
+        assert!(matches!(run(&pipeline, &second, now), Action::Drop), "spread {spread}: the group is dropped");
+    }
+}
+
 #[test]
 fn quic_pair_of_an_untargeted_host_goes_out_unchanged_in_order() {
     let pipeline = pipeline_with(Profile::default(), None);

@@ -179,10 +179,17 @@ impl Outcome {
 #[derive(Debug)]
 pub enum InitialStep {
     Alone,
-    Again { sni: Option<String> },
+    Again {
+        sni: Option<String>,
+    },
     Follow(Outcome),
     Held,
-    Complete { datagrams: Originals, info: Box<QuicInitialInfo> },
+    /// Held; these older groups were pushed out to make room.
+    Evict(Vec<Originals>),
+    Complete {
+        datagrams: Originals,
+        info: Box<QuicInitialInfo>,
+    },
     Release(Originals),
 }
 
@@ -209,6 +216,7 @@ impl Initials {
             initials::InitialStep::Again { sni } => InitialStep::Again { sni },
             initials::InitialStep::Follow(outcome) => InitialStep::Follow(Outcome::from_engine(outcome)),
             initials::InitialStep::Held => InitialStep::Held,
+            initials::InitialStep::Evict(groups) => InitialStep::Evict(groups.into_iter().map(bytes).collect()),
             initials::InitialStep::Complete { datagrams, info } => {
                 InitialStep::Complete { datagrams: bytes(datagrams), info }
             }

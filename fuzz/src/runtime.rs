@@ -631,7 +631,9 @@ type GroupKey = (u8, Vec<u8>);
 /// of one, ahead of its start) starts a group; a
 /// complete group's hello has a name or is whole and is what the group's
 /// datagrams make together; later Initials follow the group's decision;
-/// holds end on their deadline.
+/// holds end on their deadline; groups pushed out to make room for another
+/// (a full shard, or a source past its share) were held, and go out
+/// unchanged and in order.
 pub fn engine_initials(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = InitialsHeader::arbitrary(&mut u).unwrap_or_default();
@@ -702,7 +704,22 @@ pub fn engine_initials(data: &[u8]) {
                 Some(hello) => !hello.complete,
                 None => quic::is_hello_continuation(packet.payload()),
             };
+        // Groups pushed out to make room for this datagram's: other groups,
+        // which go out unchanged, as on a timeout.
+        let step = match step {
+            InitialStep::Evict(pushed_out) => {
+                assert!(!pushed_out.is_empty(), "nothing pushed out");
+                let had = groups.contains_key(&key);
+                for originals in &pushed_out {
+                    released_group(&mut groups, originals, &sent, &mut fates);
+                }
+                assert_eq!(groups.contains_key(&key), had, "pushed out the group that made room");
+                InitialStep::Held
+            }
+            step => step,
+        };
         match step {
+            InitialStep::Evict(_) => unreachable!("handled above"),
             InitialStep::Alone => {
                 assert!(!groups.contains_key(&key), "decided alone while its group is held");
                 assert!(!incomplete, "an incomplete hello is decided alone");
