@@ -7,7 +7,7 @@
 //! `divert` (NETWORK layer, normal mode) is the OR of the enabled parts:
 //!
 //! ```text
-//! !impostor and !loopback and [!(<doh servers>) and] (
+//! !impostor and !loopback and [<not doh servers> and] (
 //!   (outbound and tcp and <tls ports on tcp.DstPort> and tcp.PayloadLength > 5
 //!      and tcp.Payload[0] == 0x16 and tcp.Payload[1] == 0x03 and tcp.Payload[5] == 0x01)
 //!   or (outbound and tcp and <http ports> and tcp.PayloadLength > 4
@@ -43,8 +43,15 @@
 //! the URL's host leaves it without a server name, and the profile may
 //! target such connections) and sit in the path of its own answers. So TCP
 //! to and from each server's addresses and port is never diverted or
-//! sniffed (`<doh servers>`), other programs' connections to them included.
-//! The DoH servers are never looked up: their addresses are in the profile.
+//! sniffed, other programs' connections to them included. The DoH servers
+//! are never looked up: their addresses are in the profile. WinDivert
+//! cannot negate a parenthesized expression, so `<not doh servers>` is
+//! written out (`a.b.c.d` port `p`, and the like for IPv6):
+//!
+//! ```text
+//! (!tcp or ((!ip or ip.DstAddr != a.b.c.d or tcp.DstPort != p)
+//!           and (!ip or ip.SrcAddr != a.b.c.d or tcp.SrcPort != p) and ...))
+//! ```
 //!
 //! **Continuation segments.** A post-quantum ClientHello (Chrome, Edge,
 //! Firefox: 1.8–2 KB) spans two TCP segments and its server_name may be in
@@ -242,7 +249,7 @@ pub fn build(profile: &CompiledProfile) -> KernelFilters {
     if p.advanced.drop_passive_dpi {
         parts.extend(passive_dpi(tls, http));
     }
-    let own = doh_servers(p).map(|servers| format!("!{servers} and ")).unwrap_or_default();
+    let own = not_doh_servers(p).map(|clause| format!("{clause} and ")).unwrap_or_default();
     let divert = if parts.is_empty() {
         "false".to_string()
     } else {
@@ -271,19 +278,19 @@ fn either(a: Option<&PortSet>, b: Option<&PortSet>, field: &str) -> Option<Strin
     }
 }
 
-/// TCP to and from the DoH servers of a profile in doh mode (see the
-/// module docs), or None.
-fn doh_servers(p: &Profile) -> Option<String> {
+/// What holds for every packet but TCP to and from the DoH servers of a
+/// profile in doh mode (see the module docs), or None.
+fn not_doh_servers(p: &Profile) -> Option<String> {
     if p.dns.mode != DnsMode::Doh {
         return None;
     }
     let mut ends: Vec<String> = Vec::new();
     for server in p.dns.doh_servers() {
         for ip in &server.addrs {
-            let field = if ip.is_ipv4() { "ip" } else { "ipv6" };
+            let family = if ip.is_ipv4() { "ip" } else { "ipv6" };
             for end in [
-                format!("({field}.DstAddr == {ip} and tcp.DstPort == {})", server.port),
-                format!("({field}.SrcAddr == {ip} and tcp.SrcPort == {})", server.port),
+                format!("(!{family} or {family}.DstAddr != {ip} or tcp.DstPort != {})", server.port),
+                format!("(!{family} or {family}.SrcAddr != {ip} or tcp.SrcPort != {})", server.port),
             ] {
                 if !ends.contains(&end) {
                     ends.push(end);
@@ -291,7 +298,7 @@ fn doh_servers(p: &Profile) -> Option<String> {
             }
         }
     }
-    (!ends.is_empty()).then(|| format!("(tcp and ({}))", ends.join(" or ")))
+    (!ends.is_empty()).then(|| format!("(!tcp or ({}))", ends.join(" and ")))
 }
 
 /// Replies from the DNS upstream come back to the diverted query's socket
@@ -400,12 +407,12 @@ mod tests {
                 "https://1.1.1.1/other".into(),
             ];
         });
-        let own = "!(tcp and ((ip.DstAddr == 1.1.1.1 and tcp.DstPort == 443) \
-                   or (ip.SrcAddr == 1.1.1.1 and tcp.SrcPort == 443) \
-                   or (ip.DstAddr == 192.0.2.53 and tcp.DstPort == 8443) \
-                   or (ip.SrcAddr == 192.0.2.53 and tcp.SrcPort == 8443) \
-                   or (ipv6.DstAddr == 2001:db8::53 and tcp.DstPort == 8443) \
-                   or (ipv6.SrcAddr == 2001:db8::53 and tcp.SrcPort == 8443)))";
+        let own = "(!tcp or ((!ip or ip.DstAddr != 1.1.1.1 or tcp.DstPort != 443) \
+                   and (!ip or ip.SrcAddr != 1.1.1.1 or tcp.SrcPort != 443) \
+                   and (!ip or ip.DstAddr != 192.0.2.53 or tcp.DstPort != 8443) \
+                   and (!ip or ip.SrcAddr != 192.0.2.53 or tcp.SrcPort != 8443) \
+                   and (!ipv6 or ipv6.DstAddr != 2001:db8::53 or tcp.DstPort != 8443) \
+                   and (!ipv6 or ipv6.SrcAddr != 2001:db8::53 or tcp.SrcPort != 8443)))";
         assert!(f.divert.starts_with(&format!("!impostor and !loopback and {own} and (")), "{}", f.divert);
         assert!(f.divert.contains("(outbound and udp and udp.DstPort == 53)"));
         assert!(f.divert.contains("udp.SrcPort == 1253 and ip.SrcAddr == 77.88.8.8"), "the fallback's replies");
@@ -413,6 +420,8 @@ mod tests {
         let sniff = f.sniff.unwrap();
         assert!(sniff.starts_with(&format!("!loopback and {own} and tcp and (")), "{sniff}");
         assert!(balanced(&sniff));
+        // WinDivert 2.2 cannot parse a negated parenthesized expression.
+        assert!(!f.divert.contains("!(") && !sniff.contains("!("));
         // Other modes leave the servers alone, and redirect mode diverts
         // queries as before.
         for mode in [DnsMode::Off, DnsMode::Redirect] {
