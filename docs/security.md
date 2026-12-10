@@ -445,6 +445,14 @@ verified against the built-in roots, and a downloaded driver must still
 match the pinned hashes (an update, its signature), so it can block those
 requests but not change what they bring back.
 
+The engine's own DNS-over-HTTPS requests (`[dns] mode = "doh"`, see
+[profiles.md](profiles.md#dns-over-https)) read no proxy variable and
+follow no redirect: they go straight to the addresses the profile gives,
+never to one a lookup returned, and their certificates are checked
+against the built-in roots for the URL's host. Their answers are trusted
+as the redirect's upstream's are: like `upstream`, the `doh` servers are
+part of the profile, which only administrators can change.
+
 ## Who controls the engine
 
 Every user signed in to the PC can see `status`. Seeing which hosts the

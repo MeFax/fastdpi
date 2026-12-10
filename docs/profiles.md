@@ -16,7 +16,7 @@ starts the default profile, `universal` unless `config.toml` names another
 - [`[quic]`](#quic): HTTP/3
 - [`[[rules]]`](#rules): other strategies for some hosts
 - [`[voice]`](#voice): Discord voice and STUN
-- [`[dns]`](#dns): DNS redirect
+- [`[dns]`](#dns): DNS redirect and DNS over HTTPS
 - [`[auto]`](#auto): adaptive mode, learning and decay
 - [`[anticheat]`](#anticheat)
 - [`[plugins]`](#plugins)
@@ -373,11 +373,12 @@ Voice packets carry no host name, so `[targets]` and rules do not apply;
 
 Many ISPs answer DNS queries for blocked sites with a block page address,
 and intercept every query to port 53 whatever resolver it is sent to.
-Redirect sends plain DNS to a resolver on another port instead.
+Redirect sends plain DNS to a resolver on another port instead; doh mode
+answers it over HTTPS (see [DNS over HTTPS](#dns-over-https)).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `"off"` | `"redirect"` rewrites outgoing UDP/53 queries to `upstream` and the answers back |
+| `mode` | `"off"` | `"redirect"` rewrites outgoing UDP/53 queries to `upstream` and the answers back; `"doh"` answers them over DNS-over-HTTPS, redirecting while no DoH server answers |
 | `upstream` | `"77.88.8.8:1253"` | IPv4 resolver (address and port) |
 | `upstream-v6` | none | IPv6 resolver, e.g. `"[2a02:6b8::feed:ff]:1253"`; IPv6 queries pass untouched when unset or unreachable |
 | `only-targets` | `true` | only queries for targeted (or auto-listed) hosts |
@@ -385,9 +386,11 @@ Redirect sends plain DNS to a resolver on another port instead.
 | `exclude-servers` | `[]` | resolvers whose queries are never redirected: addresses, CIDR blocks or ranges as in `targets.ips`, e.g. `["10.8.0.1", "fd00::/8"]` |
 | `exclude-tunnels` | `true` | leave queries sent through a VPN or tunnel adapter alone |
 | `private-resolvers` | `"gateway"` | queries to a resolver at a private address: `"gateway"` redirects them only when it is the gateway of the network the query leaves through, `"all"` always, `"none"` never (see below) |
+| `doh` | `["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]` | DNS-over-HTTPS servers of `mode = "doh"`, tried in order (at most 8) |
 
 `upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
-one. Programs that use DNS-over-HTTPS (browsers can) are not affected.
+one. Programs that use DNS-over-HTTPS themselves (browsers can) are not
+affected.
 
 **What is not redirected.** The public upstream can only answer names of
 the public DNS, so these queries always go to the server the system
@@ -530,6 +533,80 @@ test query. Each pause is logged once as a warning, and `fastdpi status`
 shows it (`dns: upstream … not answering`; `dns_paused` and `dns_pauses`
 in `--json`). `fastdpi on` and `fastdpi doctor` send a test query of their
 own (no administrator rights needed) and warn when it goes unanswered.
+
+### DNS over HTTPS
+
+With `mode = "doh"` (or `fastdpi on --doh` / `fastdpi run --doh`, which
+run any profile that way until the engine stops, without changing it),
+the engine answers the queries the redirect would take itself: it posts
+each one to a DNS-over-HTTPS server (RFC 8484, `application/dns-message`)
+and hands the answer to the program that asked as a UDP packet from the
+server it asked, so the program sees an ordinary DNS answer. The ISP sees
+a TLS connection to the DoH server instead of the queries. `only-targets`
+and everything under **What is not redirected** apply as in redirect mode:
+local names, private reverse lookups, `exclude-*` and private resolvers
+other than the gateway still go to the server the system asked, as plain
+DNS. IPv6 queries are answered too, whether or not `upstream-v6` is set: the
+DoH server is reached at the addresses of its entry, whatever the family
+of the query.
+
+```toml
+[dns]
+mode = "doh"
+only-targets = false
+doh = ["https://1.1.1.1/dns-query", "https://dns.example/dns-query#192.0.2.53,2001:db8::53"]
+```
+
+An entry is an `https://` URL. Its host is an IP address (an IPv6 one in
+brackets), or a name followed by the addresses to reach the server at
+after `#`: the engine never looks a DoH server up, since that lookup would
+be one of the queries it answers. The certificate is checked against the
+URL's host, address or name. The defaults, Cloudflare `1.1.1.1` and Google
+`8.8.8.8`, serve DoH on their addresses with certificates that cover them.
+The server must accept HTTP/1.1: Quad9 (`9.9.9.9`) answers HTTP/1.1 with
+an error and requires HTTP/2, which fastdpi does not speak.
+
+The query goes out with ID 0 (RFC 8484) and otherwise as the program sent
+it; the answer gets the program's ID back and is used only when it is a
+DNS response that repeats the question asked. One larger than the program
+accepts over UDP (512 bytes, or the EDNS size its query advertises, at
+most 4096) is replaced by an empty truncated answer, and the program asks
+again over TCP, which the engine does not take: that question goes to the
+server the system asked. A program that asks again while its query is with
+a DoH server gets that answer. The connections are kept open for the next
+queries; four queries are posted at a time and up to 64 wait.
+
+**Servers and fallback.** A query goes to the first server in use. Each
+request may take three seconds, a query five in all: a server that fails
+(no connection, a TLS or HTTP error, a non-answer) hands the query to the
+next one. Three failures in a row pause a server for ten minutes; an HTTP
+4xx rejects one message, not the server. While every server is paused,
+each is tried again by one query a minute; an answer ends its pause, a
+failure renews it. DNS is never left unanswered: a query no server can take (all
+paused, too many waiting) or answer in time is redirected to `upstream`
+(`upstream-v6`) as in redirect mode, with its own pauses, or, while that
+does not answer either, sent on unchanged to the server the system asked.
+
+**The engine's own connections.** The engine's TLS connections to the DoH
+servers leave through the same TLS port it watches. TCP to and from every
+address and port of the `doh` entries is therefore never diverted, sniffed
+or desynced, whatever the targets say: other programs' connections to
+those addresses and ports included. Their hellos carry no server name when
+the URL's host is an address (TLS sends none for an address).
+
+`fastdpi status` shows the server in use and how many queries were
+answered, how many requests failed and how many queries went to the
+fallback (`doh: https://1.1.1.1/dns-query · answered 120 · failed 0 ·
+fallback 0`; `stats.doh` in `--json`). With a profile in doh mode
+`fastdpi run` logs each answer as a `dns-redirect` event naming the
+server.
+
+What it does not do: the sites you then connect to still see, and show
+the ISP, their names in the TLS handshake (SNI), and their addresses;
+that is what the rest of the profile is for. The ISP can see that you talk
+to a DoH server, and can block it: then the fallback's plain DNS is all
+there is, as without doh mode. Queries over TCP, and those left to the
+system's resolver above, stay plain DNS.
 
 ## `[auto]`
 

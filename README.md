@@ -132,6 +132,15 @@ resumes once a test query (one a minute) is answered. `fastdpi on` and
 `fastdpi doctor` warn when the resolver does not answer, and `fastdpi
 status` shows a paused redirect. See [`[dns]`](docs/profiles.md#dns).
 
+Opt-in, `fastdpi on --doh` (or `[dns] mode = "doh"` in a profile) answers
+those queries over DNS-over-HTTPS instead, through Cloudflare's `1.1.1.1`
+and Google's `8.8.8.8` by default: the ISP sees TLS to the DoH server
+rather than the queries, and programs still get ordinary DNS answers.
+While no DoH server answers, queries go to the redirect, then to the
+system's resolver. It hides the lookups only: the sites' names still show
+in their TLS handshakes. See
+[DNS over HTTPS](docs/profiles.md#dns-over-https).
+
 ### Turkey
 
 The built-in `turkey` profile was tuned on a Türk Telekom line, where DNS
@@ -161,7 +170,7 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 | Guide | Contents |
 |---|---|
 | [Strategies](docs/strategies.md) | the strategy language: every action and option, positions and markers (`sni`, `midsld`, ...), fooling methods and when a fake is safe to send, examples |
-| [Profiles](docs/profiles.md) | every profile key with its default, inheritance, `[[rules]]`, IP sets, DNS redirect, auto mode and decay |
+| [Profiles](docs/profiles.md) | every profile key with its default, inheritance, `[[rules]]`, IP sets, DNS redirect and DNS over HTTPS, auto mode and decay |
 | [Plugins](docs/plugins.md) | the Lua plugin API, the sandbox and its limits, the example plugins |
 | [Troubleshooting](docs/troubleshooting.md) | `check`, `doctor`, `auto`, logs, Windows Defender, anti-cheat, common errors |
 | [Turkey](docs/turkey.md) | how blocking works there, the `turkey` profile, what to try |
@@ -244,7 +253,8 @@ fastdpi's kernel filter diverts outbound TCP segments that carry data to the
 profile's TLS and HTTP ports (443 and 80 by default), the SYN-ACKs that
 answer them and outbound QUIC Initials (blocked by default), plus DNS
 queries, voice-chat probes or forged resets when the profile turns those
-features on. fastdpi parses only the first flight of each connection (its
+features on. In doh mode its own TLS connections to the DoH servers are
+left out of the filter, so the engine never desyncs or holds them. fastdpi parses only the first flight of each connection (its
 ClientHello or HTTP request head) and desyncs it for the hosts the profile
 targets; every other diverted segment goes back unchanged after one
 flow-table lookup. Inbound data, other ports, other UDP traffic and

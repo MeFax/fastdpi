@@ -297,6 +297,10 @@ site and names the control sites it was tried on (`--json`:
   redirected, and those the redirect left to the system's resolver
   (`dns skipped`: local names, reverse lookups of private addresses,
   `dns.exclude-*`; see [profiles.md](profiles.md#dns)).
+- `doh`, in doh mode: the DoH server queries go to (or `no server
+  answering`), queries `answered` over DoH, requests that `failed`, and
+  queries that went to the `fallback` (the redirect upstream or the
+  system's resolver); see [profiles.md](profiles.md#dns-over-https).
 - `reassembly`, once it happens: first flights put together from several
   packets, and those whose rest `timed out` and went out unchanged.
 - `auto`: successes, failures, `stalls` (desynced TLS connections stuck
@@ -321,7 +325,7 @@ traffic. Lines read `time kind protocol host [app] strategy (L<n>) — detail`.
 |---|---|
 | `desync` | A first flight was rewritten: `N packets, K fake` |
 | `drop` | A packet was dropped on purpose (QUIC block, a plugin) |
-| `dns-redirect` | `query sent to IP:PORT` (the upstream) |
+| `dns-redirect` | `query sent to IP:PORT` (the upstream), or in doh mode `answered by URL` |
 | `success` | The server answered: `handshake completed` (for a desynced TLS connection, once `auto.success-bytes` came back) |
 | `failure` | `connection reset by peer`, `retransmission`, `no answer (timeout)` (10 s), `no response head (timeout)` (a desynced plain-HTTP request, 10 s), an HTTP 451 or a block-page redirect, `fake reached the server (ttl N)`, `handshake alert from the server`, `stalled after N bytes`, `closed after N bytes without an answer`, `connection reset after N bytes` |
 | `escalated` | The host moved up its chain: `level 0 -> 1` |
@@ -908,6 +912,22 @@ disabled protocol).
 - Answers over 1232 bytes come back truncated and Windows asks again over
   TCP, which is not redirected: such answers come from the system's
   resolver. A, AAAA and HTTPS answers for web sites are far smaller.
+
+### DNS over HTTPS does not answer
+
+- `fastdpi status` shows `doh: no server answering` when every DoH server
+  is paused after failing three times in a row: queries then go to the
+  redirect upstream, or to the system's resolver. The log file names each
+  server as it pauses. A network that blocks `1.1.1.1` and `8.8.8.8` (or
+  HTTPS to them) has that effect; list servers it lets through in `[dns]
+  doh`, by address, or by name with their addresses after `#`.
+- A server that answers HTTP/1.1 with an error, as Quad9 does (it requires
+  HTTP/2), fails every request; fastdpi speaks HTTP/1.1 only.
+- `fastdpi on --doh` applies when the engine starts: against an engine
+  already running without it, it refuses and says so. `fastdpi stop`
+  first, or set `mode = "doh"` in your own profile.
+- The engine never desyncs its own connections to the DoH servers, nor
+  other programs' connections to the same addresses and ports.
 
 ### Local or VPN names stop resolving
 
