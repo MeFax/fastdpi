@@ -32,14 +32,23 @@
 //!
 //! **Per-flow cutoff.** Once a flight is done the flow is marked, and later
 //! segments are passed without being parsed, even if they happen to look
-//! like a ClientHello (a TLS 1.2 Finished record does, one time in 256).
-//! Only a retransmission of the first segment, a second ClientHello right
-//! after the first (the answer to a TLS 1.3 HelloRetryRequest, possibly
-//! behind a 6-byte ChangeCipherSpec record, and with the header of a TLS 1.3
-//! hello: a TLS 1.2 client resuming a session sends its encrypted Finished
-//! there, see [`fastdpi_proto::tls::second_client_hello_start`]), a new
-//! HTTP request on a keep-alive connection, or a hello far away in sequence
-//! space (the port was reused) start a new flight.
+//! like a ClientHello (a TLS 1.2 Finished record does, one time in 256) or
+//! a request (an upload of one). Only a retransmission of the first
+//! segment, a second ClientHello right after the first (the answer to a TLS
+//! 1.3 HelloRetryRequest, possibly behind a 6-byte ChangeCipherSpec record,
+//! and with the header of a TLS 1.3 hello: a TLS 1.2 client resuming a
+//! session sends its encrypted Finished there, see
+//! [`fastdpi_proto::tls::second_client_hello_start`]), a new HTTP request
+//! on a keep-alive connection exactly where the one before ends, or a hello
+//! before the connection's first flight or far past what it sent (the port
+//! was reused) start a new flight.
+//!
+//! **Requests.** Of an HTTP connection, the bytes from a flight on are read
+//! as the client sends them ([`RequestFraming`]): where each request head
+//! ends and how long its body is (`Content-Length`). A request body that
+//! happens to start like a request is no flight. Where that cannot be told
+//! (a chunked body, `Upgrade`, `CONNECT`, bytes missing because a packet
+//! was not seen), no later request on the connection starts a flight.
 //!
 //! **Records in front.** A ClientHello can follow whole ChangeCipherSpec
 //! records in the same segment (that answer to a HelloRetryRequest, sent in
@@ -60,6 +69,7 @@
 use crate::pipeline::Held;
 use fastdpi_desync::FlowPosition;
 use fastdpi_packet::{FlowKey, Packet};
+use fastdpi_proto::http::RequestFraming;
 use fastdpi_windivert::Address;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -97,12 +107,12 @@ const MAX_DONE: usize = 4096;
 /// Bytes of finished flights kept per shard for retransmissions.
 const MEMORY_BUDGET: usize = 256 * 1024;
 /// A finished flow is forgotten after this long without a packet.
-const DONE_IDLE: Duration = Duration::from_secs(120);
+pub(crate) const DONE_IDLE: Duration = Duration::from_secs(120);
 /// The bytes of a finished flight are dropped after this long. RTO
 /// retransmissions of a first flight happen within seconds.
 const MEMORY_TTL: Duration = Duration::from_secs(30);
-/// A hello this far past a finished flight belongs to a new connection on
-/// the same ports, not to the old one.
+/// A hello this far past the furthest byte a connection sent belongs to a
+/// new connection on the same ports, not to the old one.
 const NEAR: usize = 1 << 20;
 /// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
 /// mode sends before its second ClientHello.
@@ -260,15 +270,37 @@ struct Count {
     origin: u32,
     /// Data segments seen on the connection.
     packets: u32,
+    /// Bytes from `origin` to the end of the furthest segment seen.
+    reach: usize,
 }
 
 impl Count {
+    /// A connection whose first data segment starts at `seq`.
+    fn new(seq: u32) -> Self {
+        Count { origin: seq, packets: 0, reach: 0 }
+    }
+
     fn position(&self, seq: u32, packet: u32) -> FlowPosition {
         FlowPosition { data_packet: packet, rel_seq: seq.wrapping_sub(self.origin).wrapping_add(1) }
     }
 
     fn bump(&mut self) {
         self.packets = self.packets.saturating_add(1);
+    }
+
+    /// Whether a segment at `seq` belongs to this connection: not before
+    /// its first byte (which wraps around to far ahead) and not far past
+    /// the furthest one seen. Anything else is a new connection on the
+    /// same ports.
+    fn near(&self, seq: u32) -> bool {
+        seq.wrapping_sub(self.origin) as usize <= self.reach.saturating_add(NEAR)
+    }
+
+    /// Notes a segment of `len` bytes at `seq` of this connection.
+    fn reached(&mut self, seq: u32, len: usize) {
+        if self.near(seq) {
+            self.reach = self.reach.max(seq.wrapping_sub(self.origin) as usize + len);
+        }
     }
 }
 
@@ -294,6 +326,14 @@ impl Hold {
     }
 }
 
+/// The bytes of a finished flight, for [`Shard::mark_done`]: whether they
+/// start a request (or a hello) or turned out not to.
+#[derive(Clone, Copy)]
+enum Framed<'a> {
+    Request(&'a [u8]),
+    Not(&'a [u8]),
+}
+
 /// A finished flow: the cutoff mark, and the flight's bytes for a while.
 struct Done {
     kind: Kind,
@@ -302,6 +342,9 @@ struct Done {
     count: Count,
     last_seen: Instant,
     memory: Option<Memory>,
+    /// Where the requests of an HTTP connection end, read from the flight's
+    /// start on: the next flight starts only where one ends. None for TLS.
+    requests: Option<RequestFraming>,
 }
 
 struct Memory {
@@ -353,12 +396,13 @@ impl Flights {
             if let Some(done) = shard.done.get_mut(&key) {
                 done.last_seen = now;
                 done.count.bump();
+                done.follow(seg);
             }
             return Step::Pass;
         };
         // What the connection saw before this segment (`start` counts it): a
         // new connection starts from scratch.
-        let mut count = Count { origin: seg.seq, packets: 0 };
+        let mut count = Count::new(seg.seq);
         if let Some(done) = shard.done.get_mut(&key) {
             done.last_seen = now;
             let before = done.count;
@@ -371,10 +415,10 @@ impl Flights {
                 // The first segment again, with nothing to complete it from.
                 count = before;
             } else {
-                // `off` wrapped around: the segment lies before the flight.
-                let behind = off > u32::MAX as usize / 2;
                 let next = match (done.kind, kind) {
-                    (Kind::Http, Kind::Http) => off >= done.len,
+                    // Only where the request before has ended: a body that
+                    // happens to start like a request is no new one.
+                    (Kind::Http, Kind::Http) => done.request_starts_at(seg.seq),
                     // Only a TLS 1.3 client's answer to a HelloRetryRequest:
                     // a TLS 1.2 client's encrypted Finished can look like a
                     // hello there, but has no hello's header.
@@ -384,7 +428,9 @@ impl Flights {
                     }
                     _ => false,
                 };
-                if !behind && !next && off <= done.len + NEAR {
+                if !next && before.near(seg.seq) {
+                    // Data of the connection (a retransmission included).
+                    done.follow(seg);
                     return Step::Pass;
                 }
                 if next {
@@ -392,7 +438,9 @@ impl Flights {
                     count = before;
                 }
             }
-            shard.forget(&key);
+            // The finished flight is replaced once the new one is decided
+            // on or held: until then (a segment that turns out to start
+            // nothing) it still stands.
         }
         shard.start(key, kind, seg, count, now)
     }
@@ -421,8 +469,8 @@ impl Flights {
             let keys: Vec<FlowKey> = shard.holds.iter().filter(|(_, h)| due(h)).map(|(k, _)| *k).collect();
             for key in keys {
                 if let Some(hold) = shard.take_hold(&key) {
-                    let (len, count) = (hold.stream.len(), hold.count);
-                    shard.mark_done(key, hold.kind, hold.start_seq, len, count, None, hold.deadline);
+                    let (kind, start_seq, count) = (hold.kind, hold.start_seq, hold.count);
+                    shard.mark_done(key, kind, start_seq, Framed::Request(&hold.stream), count, None, hold.deadline);
                     released += 1;
                     emit(hold.release());
                 }
@@ -471,6 +519,35 @@ impl Flights {
 }
 
 impl Done {
+    /// Notes a segment of the connection that starts no flight: how far the
+    /// connection got, and where its requests end.
+    fn follow(&mut self, seg: Segment<'_>) {
+        if !self.count.near(seg.seq) {
+            return;
+        }
+        self.count.reached(seg.seq, seg.payload.len());
+        let Some(requests) = self.requests.as_mut().filter(|r| !r.is_lost()) else { return };
+        let fed = self.start_seq.wrapping_add(requests.fed() as u32);
+        // Where the segment starts relative to the bytes fed: behind them
+        // it repeats some, past them bytes are missing.
+        let at = i64::from(seg.seq.wrapping_sub(fed) as i32);
+        if at > 0 {
+            // Bytes that never came through here (a packet sent while its
+            // worker was behind): the requests cannot be followed.
+            requests.lose();
+        } else if let Some(new) = seg.payload.get(at.unsigned_abs() as usize..) {
+            requests.feed(new);
+        }
+    }
+
+    /// Whether an HTTP request starting at `seq` starts where the one
+    /// before ended.
+    fn request_starts_at(&self, seq: u32) -> bool {
+        self.requests
+            .as_ref()
+            .is_some_and(|r| r.at_request_start() && seq == self.start_seq.wrapping_add(r.fed() as u32))
+    }
+
     /// A retransmitted first segment, completed with the remembered rest of
     /// the flight. None when there is nothing (matching) to complete it with.
     fn complete_from_memory(&self, kind: Kind, seg: Segment<'_>) -> Option<Flight> {
@@ -501,22 +578,32 @@ impl Shard {
         let position = count.position(seg.seq, count.packets);
         match progress(kind, seg.payload) {
             Progress::Complete => {
-                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
                 Step::Whole(position)
             }
-            // Not what it looked like; nothing to hold or decide.
-            Progress::Invalid => Step::Pass,
+            // Not what it looked like; nothing to hold or decide. On a
+            // connection with a finished flight, what it is cannot be told:
+            // its requests are not followed any more.
+            Progress::Invalid => {
+                if let Some(done) = self.done.get_mut(&key) {
+                    done.follow(seg);
+                    if let Some(requests) = done.requests.as_mut() {
+                        requests.lose();
+                    }
+                }
+                Step::Pass
+            }
             // Larger than any flight held: it cannot complete within the
             // caps, so it goes out unchanged at once instead of after the
             // next segment.
             Progress::Incomplete if seg.bytes.len() > MAX_HELD_PER_FLIGHT || seg.payload.len() > MAX_FLIGHT => {
-                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
                 Step::Pass
             }
             Progress::Incomplete
                 if self.holds.len() >= MAX_HOLDS || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET =>
             {
-                self.mark_done(key, kind, seg.seq, seg.payload.len(), count, None, now);
+                self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
                 Step::Whole(position)
             }
             Progress::Incomplete => {
@@ -582,15 +669,15 @@ impl Shard {
             Progress::Incomplete => Step::Held,
             Progress::Invalid => {
                 let hold = self.take_hold(&key).expect("held above");
-                self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
+                self.mark_done(key, hold.kind, hold.start_seq, Framed::Not(&hold.stream), hold.count, None, now);
                 Step::Release(hold.release())
             }
             Progress::Complete => {
                 let hold = self.take_hold(&key).expect("held above");
                 let memory =
                     Memory { stream: hold.stream.clone(), bounds: hold.bounds.clone(), max_len: hold.max_len, at: now };
-                let len = hold.stream.len();
-                self.mark_done(key, hold.kind, hold.start_seq, len, hold.count, Some(memory), now);
+                let stream = Framed::Request(&hold.stream);
+                self.mark_done(key, hold.kind, hold.start_seq, stream, hold.count, Some(memory), now);
                 Step::Complete(Flight {
                     kind: hold.kind,
                     position: hold.count.position(hold.start_seq, hold.first_packet),
@@ -614,7 +701,7 @@ impl Shard {
 
     fn give_up(&mut self, key: FlowKey, seg: Segment<'_>, now: Instant) -> Step {
         let Some(hold) = self.take_hold(&key) else { return Step::Pass };
-        self.mark_done(key, hold.kind, hold.start_seq, hold.stream.len(), hold.count, None, now);
+        self.mark_done(key, hold.kind, hold.start_seq, Framed::Request(&hold.stream), hold.count, None, now);
         let mut originals = hold.release();
         originals.push(seg.held());
         Step::Release(originals)
@@ -626,15 +713,16 @@ impl Shard {
         }
     }
 
-    /// Marks `key` finished (the cutoff), keeping `memory` within budget.
+    /// Marks `key` finished (the cutoff) with its flight's `stream`, keeping
+    /// `memory` within budget.
     #[allow(clippy::too_many_arguments)]
     fn mark_done(
         &mut self,
         key: FlowKey,
         kind: Kind,
         start_seq: u32,
-        len: usize,
-        count: Count,
+        stream: Framed<'_>,
+        mut count: Count,
         memory: Option<Memory>,
         now: Instant,
     ) {
@@ -645,7 +733,18 @@ impl Shard {
         if let Some(memory) = &memory {
             self.memory_bytes += memory.stream.len();
         }
-        self.done.insert(key, Done { kind, start_seq, len, count, last_seen: now, memory });
+        let (Framed::Request(bytes) | Framed::Not(bytes)) = stream;
+        let len = bytes.len();
+        count.reached(start_seq, len);
+        let requests = (kind == Kind::Http).then(|| {
+            let mut requests = RequestFraming::new();
+            match stream {
+                Framed::Request(bytes) => requests.feed(bytes),
+                Framed::Not(_) => requests.lose(),
+            }
+            requests
+        });
+        self.done.insert(key, Done { kind, start_seq, len, count, last_seen: now, memory, requests });
         while self.memory_bytes > MEMORY_BUDGET {
             // Oldest remembered flight first.
             let oldest = self

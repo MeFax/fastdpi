@@ -18,7 +18,9 @@ use fastdpi::ipc::{self, Request, Response};
 use fastdpi_desync::{DesyncContext, Strategy, Verdict};
 use fastdpi_engine::EngineEvent;
 use fastdpi_engine::dns::{DnsRedirector, PAUSE, PROBE_EVERY, STRIKES};
-use fastdpi_engine::fuzzing::{self, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, Originals, Outcome, Step};
+use fastdpi_engine::fuzzing::{
+    self, DONE_IDLE, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, Originals, Outcome, Step,
+};
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::{L7, dns, http, quic, tls};
 use serde::Serialize;
@@ -1235,8 +1237,16 @@ struct Connection {
     sent: Vec<bool>,
     /// Bytes that went out in a packet the server takes.
     delivered: Vec<bool>,
-    /// Bytes a strategy may change: the Host header lines of a request.
+    /// Bytes a strategy may change: the Host header lines of the requests
+    /// the engine may take for flights (see [`mark_host_lines`]).
     loose: Vec<bool>,
+    /// Where the engine's first flight on the connection starts: where it
+    /// starts following its requests (HTTP only).
+    origin: Option<usize>,
+    /// When a packet of it was last sent, and whether the engine may have
+    /// forgotten the connection since.
+    last_seen: Duration,
+    forgotten: bool,
     /// A packet of it was dropped on purpose.
     dropped: bool,
     /// A raw packet of the operations claimed to be of this connection:
@@ -1254,21 +1264,41 @@ struct Datagrams {
     tainted: bool,
 }
 
-/// Bytes of the Host header lines in `stream` (from `host:` to the end of
-/// its line), which `hostcase`, `hostmixcase` and `hostspace` change.
-fn host_lines(stream: &[u8]) -> Vec<bool> {
-    let mut loose = vec![false; stream.len()];
-    let mut i = 0;
-    while i + 5 <= stream.len() {
-        if stream[i..i + 5].eq_ignore_ascii_case(b"host:") {
-            let end = stream[i..].iter().position(|&b| b == b'\n').map_or(stream.len(), |n| i + n);
-            loose[i..end].iter_mut().for_each(|b| *b = true);
-            i = end.max(i + 1);
-        } else {
-            i += 1;
+/// Marks in `loose` the Host header lines (from `Host:` to the end of the
+/// line), which `hostcase`, `hostmixcase` and `hostspace` change, of the
+/// requests in `stream` from one at `from` on that start where the one
+/// before ends (`http::RequestFraming`): the engine takes a request for a
+/// flight nowhere else, so a body that looks like a request keeps its bytes.
+fn mark_host_lines(stream: &[u8], from: usize, loose: &mut [bool]) {
+    let mut requests = http::RequestFraming::new();
+    for at in from..=stream.len() {
+        let rest = &stream[at..];
+        if requests.at_request_start()
+            && let Ok(info) = http::parse_request(rest)
+            && let Some(line) = info.host_line_offset.map(|line| at + line)
+        {
+            let end = stream[line..].iter().position(|&b| b == b'\n').map_or(stream.len(), |n| line + n);
+            loose[line..end].iter_mut().for_each(|b| *b = true);
+        }
+        requests.feed(&stream[at..stream.len().min(at + 1)]);
+        if requests.is_lost() {
+            break;
         }
     }
-    loose
+}
+
+/// Whether the engine takes an HTTP segment carrying `payload` for the
+/// start of a flight that it remembers once done: a request with its Host
+/// line or the end of its head, or one whose request line, when complete,
+/// names an HTTP version.
+fn starts_request(payload: &[u8]) -> bool {
+    let Ok(request) = http::parse_request(payload) else { return false };
+    let line = payload.split(|&b| b == b'\n').next().unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    request.host.is_some()
+        || request.headers_end.is_some()
+        || !payload.contains(&b'\n')
+        || line.rsplit(|&b| b == b' ').next().is_some_and(|v| v.starts_with(b"HTTP/"))
 }
 
 fn load_profiles() -> &'static [fastdpi_config::Profile] {
@@ -1304,8 +1334,9 @@ fn load_profiles() -> &'static [fastdpi_config::Profile] {
 /// goes out by its deadline and on a flush; no packet that the server would
 /// take (the client's TTL and TCP header, valid checksums, in sequence)
 /// carries other bytes than the client's at their place (but for the Host
-/// lines of HTTP, which strategies may tamper with), or bytes the client
-/// has not sent; a planned packet with real data has valid checksums; every
+/// lines of HTTP requests that start where the request before ends, which
+/// strategies may tamper with: never those of a request body), or bytes
+/// the client has not sent; a planned packet with real data has valid checksums; every
 /// byte the client sent on a connection, and every QUIC datagram, goes out
 /// in such a packet unless something of the connection was dropped on
 /// purpose; a redirected DNS query or a restored answer is the same message
@@ -1341,8 +1372,11 @@ pub fn engine_pipeline(data: &[u8]) {
                 server: ip("203.0.113.9", "2001:db8::9", port),
                 sent: vec![false; stream.len()],
                 delivered: vec![false; stream.len()],
-                loose: if http { host_lines(&stream) } else { vec![false; stream.len()] },
+                loose: vec![false; stream.len()],
                 stream,
+                origin: None,
+                last_seen: Duration::ZERO,
+                forgotten: false,
                 dropped: false,
                 tainted: false,
             }
@@ -1377,6 +1411,15 @@ pub fn engine_pipeline(data: &[u8]) {
             PacketOp::EXPIRE_DONE => {
                 elapsed += Duration::from_secs(u64::from(op.at) % 300);
                 pipeline.expire_done(start + elapsed);
+                // A connection the engine forgot starts afresh at its next
+                // flight. The engine may have seen it last up to a hold
+                // timeout before its last packet (a flight held, then
+                // released).
+                for c in connections.iter_mut() {
+                    if elapsed.saturating_sub(c.last_seen) + HOLD_TIMEOUT >= DONE_IDLE {
+                        c.forgotten = true;
+                    }
+                }
                 continue;
             }
             PacketOp::WAIT => {
@@ -1489,6 +1532,24 @@ pub fn engine_pipeline(data: &[u8]) {
         };
         if is_outbound {
             outbound.push(packet.clone());
+            let flow = (packet.src(), packet.dst());
+            if let (Some(tcp), Some(c)) = (packet.tcp(), connections.iter_mut().find(|c| (c.client, c.server) == flow))
+            {
+                // Where the engine starts following the requests: its first
+                // flight on the connection, or an earlier one (it takes that
+                // for a new connection on the same ports).
+                let from = tcp.seq.wrapping_sub(CLIENT_ISN) as usize;
+                if c.server.port() == 80
+                    && from < c.stream.len()
+                    && starts_request(packet.payload())
+                    && (c.forgotten || c.origin.is_none_or(|origin| from < origin))
+                {
+                    c.origin = Some(from);
+                    c.forgotten = false;
+                    mark_host_lines(&c.stream, from, &mut c.loose);
+                }
+                c.last_seen = elapsed;
+            }
         }
         let stats = pipeline.stats();
         let action = pipeline.process(packet.as_bytes(), is_outbound, now);

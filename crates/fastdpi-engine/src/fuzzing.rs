@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 /// How long an incomplete first flight (or group of Initials) is held.
 pub const HOLD_TIMEOUT: Duration = reasm::HOLD_TIMEOUT;
+/// How long a finished flow is remembered without a packet.
+pub const DONE_IDLE: Duration = reasm::DONE_IDLE;
 /// What [`fit_single`] lets a plan grow to (when the original is shorter).
 pub const MIN_PATH_MTU: usize = reasm::MIN_PATH_MTU;
 

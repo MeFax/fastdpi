@@ -1408,6 +1408,107 @@ fn http_request_head_split_before_the_host_is_reassembled() {
     assert_eq!(pipeline.counters.snapshot().http, 2);
 }
 
+/// A profile that desyncs HTTP requests for `blocked.test` with
+/// `strategy`.
+fn blocked_http(strategy: &str) -> Profile {
+    let mut p = Profile::default();
+    p.targets.domains = vec!["blocked.test".into()];
+    p.http.strategy = strategy.into();
+    p
+}
+
+const HTTP_SERVER: &str = "203.0.113.9:80";
+
+/// A request a body may contain: it must reach the server byte for byte.
+const LOOKALIKE: &[u8] = b"GET /inner HTTP/1.1\r\nHost: blocked.test\r\n\r\n";
+
+/// The bytes `action` sends for `packet`, put together in sequence order
+/// (fakes left out by their TTL: these strategies have none).
+fn http_bytes(action: Action, packet: &Packet) -> Vec<u8> {
+    let mut packets = sends(action, packet);
+    packets.sort_by_key(|p| p.tcp().unwrap().seq);
+    packets.iter().flat_map(|p| p.payload().to_vec()).collect()
+}
+
+/// The body of an upload that starts like a request is not taken for one:
+/// a request starts only where the one before ends (its head and
+/// Content-Length), and there the next one on the connection still is.
+#[test]
+fn a_request_body_that_looks_like_a_request_is_not_changed() {
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let body = [LOOKALIKE, b"and more data".as_slice()].concat();
+    let head = format!("POST /upload HTTP/1.1\r\nHost: blocked.test\r\nContent-Length: {}\r\n\r\n", body.len());
+    let mut seq = 7000;
+    let first = &segments(head.as_bytes(), &[], seq, HTTP_SERVER)[0];
+    let sent = http_bytes(run(&pipeline, first, now), first);
+    assert!(sent.starts_with(b"POST /upload HTTP/1.1\r\nhost: blocked.test"), "the request itself is desynced");
+    seq += head.len() as u32;
+    // The body, alone in its segments and cut anywhere.
+    for (from, to) in [(0, LOOKALIKE.len()), (LOOKALIKE.len(), body.len())] {
+        let packet = &segments(&body[from..to], &[], seq + from as u32, HTTP_SERVER)[0];
+        assert!(matches!(run(&pipeline, packet, now), Action::Reinject), "body bytes {from}..{to}");
+        // Sent again, it is still only data.
+        assert!(matches!(run(&pipeline, packet, now), Action::Reinject), "body bytes {from}..{to} again");
+    }
+    assert_eq!(pipeline.counters.snapshot().http, 1);
+    // Right after the body: the next request on the kept-alive connection.
+    seq += body.len() as u32;
+    let next = &segments(LOOKALIKE, &[], seq, HTTP_SERVER)[0];
+    let sent = http_bytes(run(&pipeline, next, now), next);
+    assert_eq!(sent, String::from_utf8_lossy(LOOKALIKE).replace("Host:", "host:").as_bytes());
+    assert_eq!(pipeline.counters.snapshot().http, 2);
+}
+
+/// Requests on a kept-alive connection, each where the one before ends:
+/// with a body or without, sent in one segment or several, and pipelined
+/// (the next sent before the server answered).
+#[test]
+fn requests_on_a_kept_alive_connection_are_desynced_where_each_starts() {
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let post = b"POST /a HTTP/1.1\r\nHost: blocked.test\r\nContent-Length: 5\r\n\r\nhello";
+    let get = b"GET /b HTTP/1.1\r\nHost: blocked.test\r\nAccept: */*\r\n\r\n";
+    // A blank line a client may send after a body (RFC 9112 §2.2).
+    let blank = b"\r\n";
+    let mut seq = 9000;
+    let requests = [(&post[..], &[20, 60][..]), (get, &[]), (post, &[]), (blank, &[]), (get, &[])];
+    for (i, (request, cuts)) in requests.into_iter().enumerate() {
+        let mut desynced = false;
+        for packet in &segments(request, cuts, seq, HTTP_SERVER) {
+            desynced |= matches!(run(&pipeline, packet, now), Action::Emit { .. });
+        }
+        assert_eq!(desynced, request != blank, "request {i}");
+        seq += request.len() as u32;
+    }
+    assert_eq!(pipeline.counters.snapshot().http, 4);
+}
+
+/// A chunked body, or any framing that cannot be followed, ends the
+/// requests looked at on the connection: whatever comes after is only data.
+#[test]
+fn after_a_chunked_body_nothing_on_the_connection_is_changed() {
+    for head in [
+        "POST /a HTTP/1.1\r\nHost: blocked.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost: blocked.test\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        "POST /a HTTP/1.1\r\nHost: blocked.test\r\nContent-Length: five\r\n\r\n",
+        "GET /a HTTP/1.1\r\nHost: blocked.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+    ] {
+        let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+        let now = Instant::now();
+        let first = &segments(head.as_bytes(), &[], 5000, HTTP_SERVER)[0];
+        assert!(matches!(run(&pipeline, first, now), Action::Emit { .. }), "{head}");
+        let mut seq = 5000 + head.len() as u32;
+        let chunk = [b"2b\r\n".as_slice(), LOOKALIKE, b"\r\n0\r\n\r\n"].concat();
+        for data in [LOOKALIKE, &chunk, LOOKALIKE] {
+            let packet = &segments(data, &[], seq, HTTP_SERVER)[0];
+            assert!(matches!(run(&pipeline, packet, now), Action::Reinject), "{head}");
+            seq += data.len() as u32;
+        }
+        assert_eq!(pipeline.counters.snapshot().http, 1, "{head}");
+    }
+}
+
 // ----------------------------------------------------------------------
 // QUIC Initials split across datagrams.
 // ----------------------------------------------------------------------

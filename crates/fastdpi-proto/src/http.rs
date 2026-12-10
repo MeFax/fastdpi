@@ -180,6 +180,193 @@ pub fn host_remove_space(payload: &mut [u8], info: &HttpRequestInfo) -> bool {
     true
 }
 
+/// Longest request head [`RequestFraming`] reads (servers refuse far
+/// shorter ones); past it the requests are not told apart any more.
+pub const MAX_REQUEST_HEAD: usize = 64 * 1024;
+/// Bytes of a header line [`RequestFraming`] keeps: more than enough for
+/// every line it reads (a `Content-Length` with its value).
+const FRAMING_LINE: usize = 64;
+
+/// Where the requests a client sends on an HTTP/1.x connection begin and
+/// end (RFC 9112 §6.3), read from the client's byte stream in order, from
+/// the start of a request on.
+///
+/// A request ends with its head when it has neither `Content-Length` nor
+/// `Transfer-Encoding`, or `Content-Length` bytes after it. Where that
+/// cannot be told (a chunked or other `Transfer-Encoding`, conflicting or
+/// malformed `Content-Length`, a folded header line, a head too long, bytes
+/// that are no request where one should start) or the connection becomes
+/// something else (`CONNECT`, `Upgrade`), the framing is lost for good and
+/// no later byte is taken for the start of a request.
+#[derive(Debug, Clone, Default)]
+pub struct RequestFraming {
+    /// Bytes fed so far.
+    fed: u64,
+    state: Framing,
+}
+
+#[derive(Debug, Clone)]
+enum Framing {
+    Head(Head),
+    /// In a body that ends where the stream reaches this many bytes.
+    Body(u64),
+    Lost,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Framing::Head(Head::default())
+    }
+}
+
+/// A request head being read.
+#[derive(Debug, Clone, Default)]
+struct Head {
+    /// The request line is complete.
+    started: bool,
+    /// The start of the current line, and its length.
+    line: Vec<u8>,
+    line_len: usize,
+    /// Bytes of the head so far.
+    len: usize,
+    content_length: Option<u64>,
+}
+
+/// What a complete line of a request head says.
+enum Line {
+    /// A blank line before the request line (RFC 9112 §2.2): skipped.
+    Skip,
+    /// The request line or a header line, read.
+    Read,
+    /// The blank line ending the head: the body is this long.
+    End(u64),
+    Lost,
+}
+
+impl Head {
+    fn line(&mut self) -> Line {
+        let whole = self.line_len <= FRAMING_LINE;
+        let line = if whole { self.line.strip_suffix(b"\r").unwrap_or(&self.line) } else { self.line.as_slice() };
+        let blank = whole && line.is_empty();
+        if !self.started {
+            if blank {
+                return Line::Skip;
+            }
+            // The request line: a request, and one that does not turn the
+            // connection into a tunnel.
+            self.started = true;
+            return match request_method(line) {
+                Some(method) if method != "CONNECT" => Line::Read,
+                _ => Line::Lost,
+            };
+        }
+        if blank {
+            return Line::End(self.content_length.unwrap_or(0));
+        }
+        if line.first().is_some_and(|&b| is_ows(b)) {
+            // A folded line could continue any header.
+            return Line::Lost;
+        }
+        if strip_prefix_ignore_case(line, b"transfer-encoding:").is_some()
+            || strip_prefix_ignore_case(line, b"upgrade:").is_some()
+        {
+            return Line::Lost;
+        }
+        let Some(value) = strip_prefix_ignore_case(line, b"content-length:") else { return Line::Read };
+        let value = value.trim_ascii();
+        // Plain digits only (no list of values), short enough not to
+        // overflow, and the same in every Content-Length line.
+        if !whole || value.is_empty() || value.len() > 18 || !value.iter().all(u8::is_ascii_digit) {
+            return Line::Lost;
+        }
+        let length = value.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'));
+        if self.content_length.is_some_and(|known| known != length) {
+            return Line::Lost;
+        }
+        self.content_length = Some(length);
+        Line::Read
+    }
+}
+
+impl RequestFraming {
+    /// Framing for a stream that starts with a request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes fed so far.
+    pub fn fed(&self) -> u64 {
+        self.fed
+    }
+
+    /// Whether a request may start right after the bytes fed so far: the
+    /// one before has ended there (or only blank lines followed it).
+    pub fn at_request_start(&self) -> bool {
+        matches!(&self.state, Framing::Head(head) if !head.started && head.line_len == 0)
+    }
+
+    /// Whether the requests can no longer be told apart.
+    pub fn is_lost(&self) -> bool {
+        matches!(self.state, Framing::Lost)
+    }
+
+    /// Gives up: bytes of the stream were not fed (a gap).
+    pub fn lose(&mut self) {
+        self.state = Framing::Lost;
+    }
+
+    /// Feeds the next bytes of the stream.
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            match &mut self.state {
+                Framing::Lost => {
+                    self.fed = self.fed.saturating_add(bytes.len() as u64);
+                    return;
+                }
+                Framing::Body(end) => {
+                    let n = usize::try_from(*end - self.fed).unwrap_or(usize::MAX).min(bytes.len());
+                    self.fed += n as u64;
+                    bytes = bytes.get(n..).unwrap_or_default();
+                    if self.fed == *end {
+                        self.state = Framing::default();
+                    }
+                }
+                Framing::Head(head) => {
+                    // Up to the end of the current line.
+                    let lf = bytes.iter().position(|&b| b == b'\n');
+                    let (chunk, rest) = bytes.split_at(lf.map_or(bytes.len(), |at| at + 1));
+                    bytes = rest;
+                    self.fed += chunk.len() as u64;
+                    head.len += chunk.len();
+                    if head.len > MAX_REQUEST_HEAD {
+                        self.state = Framing::Lost;
+                        continue;
+                    }
+                    let text = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+                    let room = FRAMING_LINE.saturating_sub(head.line.len());
+                    head.line.extend(text.iter().take(room));
+                    head.line_len += text.len();
+                    if lf.is_none() {
+                        continue;
+                    }
+                    let line = head.line();
+                    head.line.clear();
+                    head.line_len = 0;
+                    match line {
+                        Line::Skip => head.len = 0,
+                        Line::Read => {}
+                        Line::End(0) => self.state = Framing::default(),
+                        Line::End(length) => {
+                            self.state = self.fed.checked_add(length).map_or(Framing::Lost, Framing::Body);
+                        }
+                        Line::Lost => self.state = Framing::Lost,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Parsed status line of an HTTP/1.x response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponseInfo {
@@ -418,5 +605,77 @@ mod tests {
         assert_eq!(info.host.as_deref(), Some("a.comx-evil"));
         assert_eq!(info.headers_end, Some(hostile.len()));
         assert!(hostile.starts_with(b"GET /xy HTTP/1.1\r\n"));
+    }
+
+    /// Where a request may start in `stream`, fed in pieces of `step`
+    /// bytes, and whether the framing is lost at the end.
+    fn request_starts(stream: &[u8], step: usize) -> (Vec<u64>, bool) {
+        let mut framing = RequestFraming::new();
+        let mut starts = vec![0];
+        for piece in stream.chunks(step) {
+            framing.feed(piece);
+            if framing.at_request_start() && starts.last() != Some(&framing.fed()) {
+                starts.push(framing.fed());
+            }
+        }
+        assert_eq!(framing.fed(), stream.len() as u64);
+        (starts, framing.is_lost())
+    }
+
+    #[test]
+    fn requests_end_with_their_head_or_body() {
+        let get = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice();
+        let post = b"POST / HTTP/1.1\r\nHost: a\r\ncontent-length:  12 \r\n\r\nGET / HTTP/1".as_slice();
+        let bare = b"GET / HTTP/1.1\nHost: a\n\n".as_slice();
+        let same = b"PUT / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc".as_slice();
+        let stream = [get, post, bare, b"\r\n\r\n", get, same, get].concat();
+        let ends: Vec<u64> = [get, post, bare, b"\r\n", b"\r\n", get, same, get]
+            .iter()
+            .scan(0, |at, part| {
+                *at += part.len() as u64;
+                Some(*at)
+            })
+            .collect();
+        for step in [1, 2, 7, 100, stream.len()] {
+            let (starts, lost) = request_starts(&stream, step);
+            assert!(!lost, "step {step}");
+            // Fed in large pieces, a start inside a piece is not seen.
+            assert!(starts.iter().all(|s| *s == 0 || ends.contains(s)), "step {step}: {starts:?}");
+            if step == 1 {
+                assert_eq!(starts[1..], ends[..], "step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_framing_is_lost_for_good() {
+        for head in [
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\ntransfer-encoding: identity\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 3, 3\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length:\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-A: 1\r\n folded\r\n\r\n",
+            "GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n",
+            "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n",
+            "\u{16}\u{3}\u{1} no request\r\n\r\n",
+        ] {
+            let stream = [head.as_bytes(), b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"].concat();
+            let (starts, lost) = request_starts(&stream, 1);
+            assert_eq!((starts, lost), (vec![0], true), "{head:?}");
+        }
+        // A Content-Length line longer than the bytes kept of a line.
+        let padded = format!("POST / HTTP/1.1\r\nContent-Length: {:0>70}\r\n\r\n", 1);
+        assert_eq!(request_starts(padded.as_bytes(), 1), (vec![0], true));
+        // A head without end.
+        let endless = [b"GET / HTTP/1.1\r\nX: ".as_slice(), &vec![b'a'; MAX_REQUEST_HEAD]].concat();
+        assert_eq!(request_starts(&endless, 1000), (vec![0], true));
+        let mut framing = RequestFraming::new();
+        framing.lose();
+        framing.feed(b"GET / HTTP/1.1\r\n\r\n");
+        assert!(framing.is_lost() && !framing.at_request_start());
+        assert_eq!(framing.fed(), 18);
     }
 }

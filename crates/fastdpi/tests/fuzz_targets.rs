@@ -722,6 +722,23 @@ mod seeds {
                     &raw_ops,
                 ),
             ),
+            // An upload whose body starts like a request, sent again, then
+            // the next request on the kept-alive connection: only the Host
+            // lines of the two requests may change.
+            seed("aggressive_http_body_lookalike", {
+                let body = [HTTP_CURL_IANA, b"and the rest of the upload"].concat();
+                let head = format!("POST /up HTTP/1.1\r\nHost: www.iana.org\r\nContent-Length: {}\r\n\r\n", body.len());
+                let upload = [head.as_bytes(), &body, HTTP_CURL_IANA].concat();
+                let (head, body) = (head.len(), body.len());
+                let ops = [
+                    pop(http, 0, 0, head),
+                    pop(http, 0, head, body),
+                    pop(again, 0, 1, 0),
+                    pop(http, 0, head + body, 4000),
+                    pop(http, 0, head, HTTP_CURL_IANA.len()),
+                ];
+                pipeline_input("aggressive", false, &ops, &Material { http: &upload, ..chrome })
+            }),
         ]
     }
 
