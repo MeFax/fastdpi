@@ -29,7 +29,7 @@ mod targets;
 use arbitrary::{Arbitrary, Unstructured};
 use replay::Replay;
 use std::path::Path;
-use targets::{Cuts, QuicLayout, Shape, quic_seal};
+use targets::{Cuts, HopOp, QuicLayout, Shape, quic_seal};
 
 /// Mutations per seed, before `FASTDPI_FUZZ_SCALE`.
 macro_rules! replay_tests {
@@ -58,6 +58,7 @@ replay_tests! {
     profile: 1500,
     hostlist: 2000,
     learned_state: 200,
+    hop_cache: 300,
 }
 
 fn host() -> Replay {
@@ -108,6 +109,8 @@ fn seed_headers_decode_as_written() {
     assert_eq!(QuicLayout::arbitrary(&mut Unstructured::new(&layout.to_bytes())).unwrap(), layout);
     let cuts = Cuts { cuts: [1, 1460, 0xfffe], split_at: 300 };
     assert_eq!(Cuts::arbitrary(&mut Unstructured::new(&cuts.to_bytes())).unwrap(), cuts);
+    let op = HopOp { kind: 0x1a, seq: 0x0102_0304, ack: 0x0506_0708, ttl: 111, arg: 4000 };
+    assert_eq!(HopOp::arbitrary(&mut Unstructured::new(&op.to_bytes())).unwrap(), op);
 }
 
 /// `quic_crypto` builds its Initials with `quic_seal`, so it has to agree
@@ -194,7 +197,7 @@ mod fixtures {
 /// The seed corpus, built from the fixtures in each target's input format.
 mod seeds {
     use super::fixtures::*;
-    use super::targets::{Cuts, QuicLayout, Shape, quic_seal};
+    use super::targets::{Cuts, HopOp, QuicLayout, Shape, quic_seal};
     use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
     use fastdpi_proto::{dns, http, quic, tls};
     use std::net::SocketAddr;
@@ -215,6 +218,7 @@ mod seeds {
             "profile" => profile(),
             "hostlist" => hostlist(),
             "learned_state" => learned_state(),
+            "hop_cache" => hop_cache(),
             other => panic!("no seeds for {other}"),
         }
     }
@@ -681,6 +685,64 @@ upstream = "77.88.8.8:1253"
         ));
         out.push(seed("other_version", r#"{ "version": 2, "profiles": {} }"#));
         out
+    }
+
+    // hop_cache ---------------------------------------------------------
+
+    fn hop(kind: u8, which: u8, seq: u32, ack: u32, ttl: u8, arg: u16) -> HopOp {
+        HopOp { kind: kind | (which << 3), seq, ack, ttl, arg }
+    }
+
+    fn hops(ops: &[HopOp]) -> Vec<u8> {
+        let mut out = vec![ops.len() as u8];
+        ops.iter().for_each(|op| out.extend(op.to_bytes()));
+        out
+    }
+
+    fn hop_cache() -> Seeds {
+        // Client ISN 1000, server ISN 7000: the client's first data segment
+        // has seq 1001 and ack 7001.
+        let synack = |which| hop(HopOp::SYN_ACK, which, 7000, 1001, 111, 0);
+        let answer = |which, arg| hop(HopOp::ANSWER, which, 0, 0, 0, arg);
+        let flood = |n| hop(HopOp::FLOOD, 0, 0, 0, 0, n);
+        let wait = |ms: u16| hop(HopOp::WAIT, 0, 0, 0, 0, ms / 4);
+        vec![
+            seed("genuine_pair", hops(&[synack(0), hop(HopOp::CONFIRM, 0, 1001, 7001, 0, 0)])),
+            // A full table of forged SYN-ACKs, a genuine one, and more of
+            // them while the client answers: the genuine one is confirmed.
+            seed("flood", hops(&[flood(4000), synack(0), flood(3000), flood(500), answer(0, 0)])),
+            // Forged ones for the same connection, before and after the
+            // genuine one, and data answering none of them.
+            seed(
+                "forged_for_the_same_connection",
+                hops(&[
+                    hop(HopOp::SYN_ACK, 1, 123, 456, 63, 0),
+                    synack(1),
+                    hop(HopOp::SYN_ACK, 1, 9, 9, 50, 0),
+                    answer(1, 1),
+                    synack(2),
+                    hop(HopOp::SYN_ACK, 2, 123, 456, 63, 0),
+                    hop(HopOp::CONFIRM, 2, 5001, 9001, 0, 0),
+                ]),
+            ),
+            // A retransmitted SYN-ACK keeps the connection waiting; one the
+            // client answers too late is not taken, nor one with TTL 0.
+            seed(
+                "retransmitted_late_and_ttl_zero",
+                hops(&[
+                    synack(2),
+                    wait(9000),
+                    synack(2),
+                    wait(5000),
+                    answer(2, 0),
+                    synack(3),
+                    wait(10_000),
+                    answer(3, 0),
+                    hop(HopOp::SYN_ACK, 3, 7000, 1001, 0, 0),
+                    answer(3, 0),
+                ]),
+            ),
+        ]
     }
 }
 

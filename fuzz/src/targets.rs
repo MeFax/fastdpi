@@ -40,6 +40,7 @@ pub const ALL: &[(&str, Target)] = &[
     ("profile", profile),
     ("hostlist", hostlist),
     ("learned_state", learned_state),
+    ("hop_cache", hop_cache),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1136,182 @@ fn check_learned_caps(store: &fastdpi_policy::LearnedStore) {
     if let Some((site, n)) = sites.iter().find(|(_, n)| **n > MAX_PER_SITE) {
         panic!("{n} entries of site {site:?}");
     }
+}
+
+/// One operation of [`hop_cache`].
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HopOp {
+    /// Low three bits: what to do (see [`hop_cache`]). Bits 3-4: which of
+    /// four connections.
+    pub kind: u8,
+    pub seq: u32,
+    pub ack: u32,
+    pub ttl: u8,
+    pub arg: u16,
+}
+
+impl HopOp {
+    pub const SYN_ACK: u8 = 0;
+    pub const CONFIRM: u8 = 1;
+    pub const ANSWER: u8 = 2;
+    pub const FLOOD: u8 = 3;
+    pub const WAIT: u8 = 4;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = vec![self.kind];
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.ack.to_le_bytes());
+        out.push(self.ttl);
+        out.extend_from_slice(&self.arg.to_le_bytes());
+        out
+    }
+}
+
+/// The hop cache behind `ttl=auto` (`Policy::record_synack`,
+/// `Policy::confirm_synack`, `Policy::hops`): SYN-ACKs of four
+/// connections, the client's first data segments, floods of forged
+/// SYN-ACKs for other connections, time passing. Input: the number of
+/// operations (modulo 65), then [`HopOp`]s.
+///
+/// Operations (low three bits of `kind`): 0 a SYN-ACK of a connection with
+/// `seq`, `ack` and `ttl`; 1 the client's first data segment with `seq` and
+/// `ack`; 2 the same, answering the connection's SYN-ACK number `arg`
+/// (modulo those seen since its last data segment); 3 `arg` (modulo 4096)
+/// forged SYN-ACKs, each for a connection of its own, at most
+/// [`HOP_FLOOD`] in all; else `4 * arg` ms pass.
+///
+/// Checked: a data segment confirms only a SYN-ACK it answers (its `seq` is
+/// the SYN-ACK's `ack`, its `ack` the SYN-ACK's `seq + 1`) that came at
+/// most 10 s before (the last copy of it), and the estimate is then that
+/// SYN-ACK's distance; it does confirm one it answers that came first or
+/// among the first four with other numbers, in time, unless 3584 SYN-ACKs
+/// came since the connection's first (a flood takes the connections that
+/// waited longest, an eighth of a full table of 4096 at a time); and an
+/// estimate changes only on a confirmation.
+pub fn hop_cache(data: &[u8]) {
+    use fastdpi_packet::FlowKey;
+    use std::time::{Duration, Instant};
+    // The cache's own bounds (`hops::PENDING_TTL`, `PER_FLOW`, and what of
+    // `PENDING_CAPACITY` a full table keeps).
+    const PENDING_TTL: Duration = Duration::from_secs(10);
+    const PER_FLOW: usize = 4;
+    const KEPT: u64 = 4096 - 4096 / 8;
+
+    /// The SYN-ACKs of a connection since its last data segment, and the
+    /// arrival number of the first of them.
+    struct Waiting {
+        synacks: Vec<(u32, u32, u8, Duration)>,
+        first: u64,
+    }
+
+    let mut u = Unstructured::new(data);
+    let count = usize::from(u8::arbitrary(&mut u).unwrap_or(0)) % 65;
+    let ops: Vec<HopOp> = (0..count).map(|_| HopOp::arbitrary(&mut u).unwrap_or_default()).collect();
+    let policy = hop_policy();
+    let start = Instant::now();
+    let mut elapsed = Duration::ZERO;
+    let flows: [FlowKey; 4] = std::array::from_fn(|i| FlowKey {
+        protocol: 6,
+        local: SocketAddr::from(([10, 0, 0, 2], 50_000 + i as u16)),
+        remote: SocketAddr::from(([203, 0, 113, 10 + i as u8], 443)),
+    });
+    let mut waiting: [Option<Waiting>; 4] = Default::default();
+    let mut estimates: [Option<u8>; 4] = [None; 4];
+    let mut arrivals = 0u64;
+    let mut flooded = 0usize;
+
+    for op in &ops {
+        let i = usize::from(op.kind >> 3) & 3;
+        let flow = flows[i];
+        let remote = flow.remote.ip();
+        let now = start + elapsed;
+        match op.kind & 7 {
+            HopOp::SYN_ACK => {
+                policy.record_synack(&flow, op.seq, op.ack, op.ttl, now);
+                // A SYN-ACK with TTL 0 says nothing and is not taken.
+                if op.ttl != 0 {
+                    arrivals += 1;
+                    let w = waiting[i].get_or_insert_with(|| Waiting { synacks: Vec::new(), first: arrivals });
+                    w.synacks.push((op.seq, op.ack, op.ttl, elapsed));
+                }
+            }
+            HopOp::CONFIRM | HopOp::ANSWER => {
+                let w = waiting[i].take();
+                let synacks = w.as_ref().map_or(&[][..], |w| &w.synacks[..]);
+                let (seq, ack) = match synacks.get(usize::from(op.arg) % synacks.len().max(1)) {
+                    Some(&(seq, ack, _, _)) if op.kind & 7 == HopOp::ANSWER => (ack, seq.wrapping_add(1)),
+                    _ => (op.seq, op.ack),
+                };
+                let before = policy.hops(remote);
+                let confirmed = policy.confirm_synack(&flow, seq, ack, now);
+                let answered: Vec<_> = synacks.iter().filter(|s| s.1 == seq && s.0.wrapping_add(1) == ack).collect();
+                if confirmed {
+                    assert!(
+                        answered.iter().any(|s| elapsed - s.3 < PENDING_TTL),
+                        "a SYN-ACK confirmed by a segment that answers none in time"
+                    );
+                    let after = policy.hops(remote);
+                    assert!(
+                        answered.iter().any(|s| hop_distance(s.2) == after),
+                        "the estimate {after:?} is no answered SYN-ACK's"
+                    );
+                    estimates[i] = after;
+                } else {
+                    assert_eq!(policy.hops(remote), before, "an estimate changed without a confirmation");
+                    let Some(w) = &w else { continue };
+                    // The first copy of the SYN-ACK answered, still in time,
+                    // among the first ones with other numbers, and its
+                    // connection not among the oldest of a full table.
+                    let mut pairs: Vec<(u32, u32)> = Vec::new();
+                    for s in &w.synacks {
+                        if !pairs.contains(&(s.0, s.1)) {
+                            pairs.push((s.0, s.1));
+                        }
+                    }
+                    let sure = answered.first().is_some_and(|m| {
+                        elapsed - m.3 < PENDING_TTL
+                            && pairs.iter().position(|&p| p == (m.0, m.1)).is_some_and(|at| at < PER_FLOW)
+                            && arrivals - w.first < KEPT
+                    });
+                    assert!(!sure, "a genuine SYN-ACK went unconfirmed");
+                }
+            }
+            HopOp::FLOOD => {
+                let n = (usize::from(op.arg) % 4096).min(HOP_FLOOD - flooded);
+                for j in flooded..flooded + n {
+                    let [_, _, a, b] = (j as u32).to_be_bytes();
+                    let forged = FlowKey { remote: SocketAddr::from(([198, 18, a, b], 443)), ..flow };
+                    policy.record_synack(&forged, j as u32, j as u32, 64, now);
+                }
+                flooded += n;
+                arrivals += n as u64;
+            }
+            _ => elapsed += Duration::from_millis(4 * u64::from(op.arg)),
+        }
+        for (flow, estimate) in flows.iter().zip(estimates) {
+            assert_eq!(policy.hops(flow.remote.ip()), estimate, "an estimate changed without a confirmation");
+        }
+    }
+}
+
+/// Most forged SYN-ACKs of one [`hop_cache`] input: enough to fill the
+/// table of waiting ones (4096) and to push the oldest out.
+pub const HOP_FLOOD: usize = 8192;
+
+/// A policy for [`hop_cache`]: the default profile, no lists.
+fn hop_policy() -> fastdpi_policy::Policy {
+    use fastdpi_policy::{CompiledProfile, LearnedStore, Policy, PolicyOptions};
+    let profile = fastdpi_config::Profile::default();
+    let paths = fastdpi_config::Paths::with_root(std::env::temp_dir().join("fastdpi-fuzz-unused"));
+    let compiled = CompiledProfile::compile(&profile, &paths).expect("the default profile compiles");
+    Policy::new(compiled, LearnedStore::in_memory(&profile.name), PolicyOptions::default())
+}
+
+/// The distance an observed SYN-ACK TTL gives (`fastdpi_policy` reads it
+/// the same way): from 64 or 128, at most 29 hops.
+fn hop_distance(ttl: u8) -> Option<u8> {
+    let initial = [64u8, 128].into_iter().find(|&i| i >= ttl)?;
+    Some(initial - ttl).filter(|&hops| hops <= 29)
 }
 
 // ---------------------------------------------------------------------------

@@ -153,3 +153,10 @@ path = "fuzz_targets/learned_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hop_cache"
+path = "fuzz_targets/hop_cache.rs"
+test = false
+doc = false
+bench = false

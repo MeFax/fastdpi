@@ -34,6 +34,7 @@ the planner, and for the engine's state machines on the packet path:
 | `strategy` | the strategy language, then the planner on a TLS, HTTP or QUIC packet |
 | `profile` | profile TOML: parsing, validation, serialization, `extends` |
 | `hostlist` | host list files, matching, host normalization |
+| `hop_cache` | the `ttl=auto` hop estimates: SYN-ACKs confirmed only by the client's answer, forged ones and floods of them, retransmissions, timeouts |
 | `engine_flights` | TCP first-flight reassembly: segments in any order, with any sequence numbers and lengths, repeats, timeouts; then `fit` on a plan for the flight |
 | `engine_initials` | grouping of QUIC Initials whose hello spans datagrams, and the decisions that follow |
 | `engine_dns` | the DNS redirect: queries rewritten to the upstream, answers restored to the server the client asked |
