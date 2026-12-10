@@ -64,15 +64,17 @@ verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 works the way GoodbyeDPI is usually run: every site, no lists to keep up to
 date. Its chain includes modes known to work against DPIs elsewhere
 (GoodbyeDPI `-5` and `-9`, `fakeddisorder`, sequence overlap), but it has
-only been measured on one Turkish line (see
+only been measured on two Turkish lines, both behind Türk Telekom's
+backbone (see
 [docs/field-tests.md](docs/field-tests.md)). Its `known` rule starts the
 sites of two built-in lists, `tr-blocked` (Turkey) and `common`, on the
 MD5-only fake. Every other new connection gets a fake hello with a low
 TTL and a TCP MD5 signature option, meant to expire before the server or
 be dropped by it so that sites that are not blocked keep working. In the
-field (one line, two requests per site) it mostly did, but not always:
-it cost `www.osym.gov.tr` and `www.trendyol.com` one request of two, and
-the next level (GoodbyeDPI `-5`) broke `www.isbank.com.tr`; the SYN-ACK
+field (two requests per site) it mostly did, but not always:
+it cost `www.osym.gov.tr` one request of two on one line and both on the
+other, and `www.trendyol.com` one on the first line; the next level
+(GoodbyeDPI `-5`) broke `www.isbank.com.tr` on both lines; the SYN-ACK
 TTL check that keeps MD5-only fakes away from Windows servers was not
 tested there. When a
 site keeps failing, auto mode moves it up a chain of other kinds of fakes

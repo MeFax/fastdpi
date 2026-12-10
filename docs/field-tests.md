@@ -1,7 +1,8 @@
 # Field tests
 
 The built-in `turkey` and `universal` profiles are tuned from these
-measurements. They come from one home line on Türk Telekom (Turkey) in
+measurements. They come from a home line on Türk Telekom (Turkey) and an
+office line of TPSIS, whose traffic crosses Türk Telekom's backbone, in
 December 2026, so they show what worked there, not everywhere; other
 Turkish ISPs (Superonline, Vodafone, TurkNet) and other countries were not
 measured. Reports from other lines are welcome (see
@@ -165,3 +166,99 @@ each), with auto mode on and the learned levels kept between rounds.
 - The remaining failures are `libgen.is` and `sci-hub.se` (address
   blocks) and `nordvpn.com`, which the ISP slows down: its TLS handshake
   took 7 to 9 s, beyond the 8 s limit of the test.
+
+## A second line: TPSIS (December 10)
+
+An office line of TPSIS Teknoloji (AS214021). Its traffic leaves through
+Türk Telekom's backbone (the first public hops are `212.156.x.x`), so it
+may well pass the same DPI as the home line above; it is a second line,
+not a second kind of DPI. The method was the same, with three differences:
+the engine ran the build from the night of December 9 to 10, the test
+profiles extended `default` (no list rules), and the site list was cut to
+the blocked sites and the ones the first matrix showed to be fragile.
+
+The line does not hijack DNS: the system's resolver answered every name
+with its real address. The block is on the TLS server name: a blocked name was
+reset about one round trip after the hello, while `www.wattpad.com`'s
+address answered a hello for another name with the server's own alert.
+
+Working requests of 2 per site, 20 sites:
+
+| Site | `f0` | `f21` | `f1` | `f2` | `f6` | `f8` | `f22` | `f23` |
+|---|---|---|---|---|---|---|---|---|
+| www.wattpad.com | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| cdn.foundation.roblox.com | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| www.roblox.com | 0 | 0 | 2 | 2 | 2 | 2 | 2 | 2 |
+| pastebin.com | 0 | 0 | 2 | 2 | 2 | 1 | 2 | 2 |
+| wikileaks.org | 0 | 0 | 2 | 2 | 2 | 2 | 2 | 2 |
+| www.grindr.com | 0 | 0 | 0 | 2 | 1 | 2 | 0 | 1 |
+| protonvpn.com | 0 | 0 | 2 | 2 | 2 | 2 | 2 | 2 |
+| nordvpn.com | 0 | 0 | 0 | 2 | 1 | 2 | 0 | 0 |
+| discord.com | 0 | 0 | 0 | 2 | 0 | 2 | 1 | 1 |
+| gateway.discord.gg | 0 | 0 | 1 | 2 | 0 | 2 | 0 | 1 |
+| cdn.discordapp.com | 0 | 0 | 1 | 2 | 1 | 2 | 0 | 0 |
+| www.isbank.com.tr | 2 | 2 | 0 | 2 | 2 | 0 | 0 | 2 |
+| www.osym.gov.tr | 2 | 2 | 2 | 2 | 0 | 2 | 2 | 0 |
+| www.turkiye.gov.tr | 1 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| www.trendyol.com | 1 | 1 | 1 | 2 | 2 | 2 | 2 | 2 |
+| www.netflix.com | 2 | 2 | 2 | 0 | 2 | 2 | 2 | 2 |
+| www.office.com | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| www.garantibbva.com.tr | 2 | 2 | 2 | 0 | 2 | 1 | 2 | 2 |
+| www.google.com | 2 | 2 | 2 | 2 | 2 | 1 | 2 | 2 |
+| www.youtube.com | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+| **total (of 40)** | **16** | **17** | **25** | **32** | **27** | **31** | **25** | **27** |
+
+- `f0`: no TLS desync; `f21`: the same with `drop-passive-dpi = true`
+- `f1`: `fake(ttl=auto) disorder(2)` (GoodbyeDPI `-5`)
+- `f2`: `fake(fooling=md5sig) split(1)`
+- `f6`: `fake(ttl=auto, fooling=md5sig) split(1)` (`universal`'s first level)
+- `f8`: `fake(ttl=auto:-1:3:20) disorder(2)`
+- `f22`, `f23`: `f1` and `f6` with `drop-passive-dpi = true`
+
+Sixteen other strategies were run on the same sites. Each one either had
+the result of `f0` (16 or 17 of 40) or that of the MD5-only fake (31 or 32
+of 40, with Netflix and Garanti BBVA broken):
+
+- like `f0`: `fake(fooling=badseq|badsum) disorder(2)`, `split(1)`,
+  `disorder(1, midsld)`, `split(1, sld, midsld, endsld)`,
+  `fakeddisorder(sni+1, fooling=badseq)`,
+  `fake(fooling=badseq, tlsmod=rnd|dupsid|padencap) split(1) seqovl(681)`,
+  `fake(fooling=datanoack) split(1)`, `fake(ttl=2) split(1)`
+- like `f2`: `fakedsplit(midsld, fooling=md5sig)`,
+  `fake(fooling=md5sig) disorder(1, midsld)`,
+  `fake(fooling=md5sig, tlsmod=rnd|dupsid) split(1)`,
+  `fake(fooling=md5sig, payload=zero) split(1)`,
+  `fakeddisorder(midsld, fooling=md5sig)`,
+  `fake(fooling=md5sig, repeat=6) fakedsplit(1, midsld, fooling=md5sig)`
+- in between: `fake(ttl=auto, fooling=md5sig, repeat=6) split(1)` (28),
+  `fake(ttl=auto, fooling=md5sig, tlsrec=sni) disorder(1, midsld)` (26)
+
+What it shows:
+
+- The pattern of the home line holds here. Fakes the DPI should drop for
+  a bad sequence number, checksum or missing ACK, and splits or disorders
+  without fakes, open nothing. The MD5-only fake opens every blocked site
+  any strategy opened, and breaks Netflix and Garanti BBVA, which work
+  without it. GoodbyeDPI `-5` (`f1`) again broke `www.isbank.com.tr`
+  (0 of 2), as on the home line, and so did `f8`, whose fakes live one
+  hop longer.
+- The DPI is inline, not passive: dropping the resets a passive box would
+  inject (`f21`, `f22`, `f23`) changed nothing.
+- `universal`'s first level (`f6`) opened most blocked sites but not
+  Discord, and failed `www.osym.gov.tr` (0 of 2). Auto mode covers both:
+  Discord's hosts are in the `common` list, so the `known` rule starts
+  them on the MD5-only fake, and a host that fails the first level moves
+  on (see the rounds below).
+- No strategy opened `www.wattpad.com` or `cdn.foundation.roblox.com`, both
+  served by CloudFront; on the home line the MD5-only fake opened both.
+  Wattpad's address answered a hello for another name, so it is not
+  blocked by address. Why this line's DPI still catches them was not
+  found.
+
+With `universal` itself (auto mode on, the learned levels of the home
+line kept), two rounds over the 63 hosts of the rounds above, 126 requests
+each, had 116 and 118 working requests. Every failure was a site no
+strategy opened on this line: `www.wattpad.com`,
+`cdn.foundation.roblox.com`, `libgen.is` and `sci-hub.se`, plus
+`www.trendyol.com` in the first round only. Without fastdpi the same list
+had 100.
