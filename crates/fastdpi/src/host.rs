@@ -7,7 +7,7 @@ use crate::error::Failure;
 use crate::server::{AccessPolicy, Backend, ControlServer, ServerOptions, StopReason};
 use anyhow::Context as _;
 use crossbeam_channel::{Receiver, Sender};
-use fastdpi_config::{Profile, ProfileStore};
+use fastdpi_config::{DnsMode, Profile, ProfileStore};
 use fastdpi_engine::{Engine, EngineEvent, EngineOptions, EngineStatus};
 use fastdpi_policy::LearnedEntry;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,15 @@ impl ProfileOrigin {
     }
 }
 
+/// `profile` as it runs with `--doh` (`doh`): its DNS queries answered
+/// over DNS-over-HTTPS by its `doh` servers, whatever its `[dns] mode`.
+pub fn with_doh(mut profile: Profile, doh: bool) -> Profile {
+    if doh {
+        profile.dns.mode = DnsMode::Doh;
+    }
+    profile
+}
+
 /// The real engine behind the control protocol.
 pub struct EngineBackend {
     engine: Engine,
@@ -51,20 +60,27 @@ pub struct EngineBackend {
     origin: Mutex<ProfileOrigin>,
     /// Record the profile switched to ([`HostOptions::remember_profile`]).
     remember: bool,
+    /// Every profile runs in doh mode ([`HostOptions::doh`]).
+    doh: bool,
 }
 
 impl EngineBackend {
-    pub fn new(engine: Engine, files: EngineFiles, origin: ProfileOrigin, remember: bool) -> Self {
-        Self { engine, files, origin: Mutex::new(origin), remember }
+    pub fn new(engine: Engine, files: EngineFiles, origin: ProfileOrigin, remember: bool, doh: bool) -> Self {
+        Self { engine, files, origin: Mutex::new(origin), remember, doh }
     }
 
     fn origin(&self) -> ProfileOrigin {
         self.origin.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Loads a profile from checked files, and checks what it will load.
+    /// Loads a profile from checked files, and checks what it will load
+    /// (and, with `--doh`, that it can run in doh mode).
     fn checked_profile(&self, origin: &ProfileOrigin) -> anyhow::Result<Profile> {
-        origin.load_checked(&self.files)
+        let profile = with_doh(origin.load_checked(&self.files)?, self.doh);
+        if self.doh {
+            profile.validate()?;
+        }
+        Ok(profile)
     }
 }
 
@@ -202,6 +218,10 @@ pub struct HostOptions {
     /// ([`remember_profile`]). For the background engine (daemon and
     /// service), not for a foreground `run`.
     pub remember_profile: bool,
+    /// `--doh`: `profile` is in doh mode already ([`with_doh`]), and so is
+    /// every profile switched to or reloaded. Not remembered for the next
+    /// start.
+    pub doh: bool,
 }
 
 pub struct EngineHost {
@@ -262,7 +282,13 @@ impl EngineHost {
         if opts.remember_profile {
             remember_profile(&opts.files, &opts.origin);
         }
-        late.set(Arc::new(EngineBackend::new(engine.clone(), opts.files, opts.origin, opts.remember_profile)));
+        late.set(Arc::new(EngineBackend::new(
+            engine.clone(),
+            opts.files,
+            opts.origin,
+            opts.remember_profile,
+            opts.doh,
+        )));
 
         let mut hotkey_guard = None;
         let mut hotkey_text = None;

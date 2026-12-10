@@ -149,6 +149,10 @@ pub struct OnArgs {
     /// restarts an engine that was off this way)
     #[arg(long, hide = true)]
     pub disabled: bool,
+    /// Answer DNS queries over DNS-over-HTTPS (the profile's [dns] doh
+    /// servers) for this run, whatever its [dns] mode says
+    #[arg(long)]
+    pub doh: bool,
 }
 
 #[derive(Debug, Args)]
@@ -184,6 +188,10 @@ pub struct RunArgs {
     /// Do not load plugins
     #[arg(long)]
     pub no_plugins: bool,
+    /// Answer DNS queries over DNS-over-HTTPS (the profile's [dns] doh
+    /// servers), whatever its [dns] mode says
+    #[arg(long)]
+    pub doh: bool,
     /// Do not print success events
     #[arg(long)]
     pub compact: bool,
@@ -414,4 +422,7 @@ pub struct DaemonArgs {
     /// Start with bypass off
     #[arg(long)]
     pub disabled: bool,
+    /// DNS over HTTPS whatever the profile's [dns] mode says (`on --doh`)
+    #[arg(long)]
+    pub doh: bool,
 }

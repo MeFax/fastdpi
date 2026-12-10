@@ -159,6 +159,11 @@ pub fn rows(p: Painter, profile: &Profile, strategy_override: Option<&str>) -> V
         let which = if dns.only_targets { "targeted names" } else { "every query" };
         rows.push(("dns", format!("redirect {which} → {upstreams}")));
         rows.push(("", p.dim(dns_exclusions(dns))));
+    } else if dns.mode == DnsMode::Doh {
+        let servers: Vec<String> = dns.doh_servers().into_iter().map(|s| s.url).collect();
+        let which = if dns.only_targets { "targeted names" } else { "every query" };
+        rows.push(("dns", format!("DNS over HTTPS for {which} → {}", servers.join(", "))));
+        rows.push(("", p.dim(format!("{}; fallback {}", dns_exclusions(dns), fallback(dns)))));
     }
     let auto = &profile.auto;
     let auto_text = if auto.enabled {
@@ -203,6 +208,10 @@ pub fn system_wide(profile: &Profile, strategy_override: bool) -> Option<String>
         }
         parts.push(format!("DNS goes to {to}"));
     }
+    if dns.mode == DnsMode::Doh && !dns.only_targets {
+        let first = dns.doh_servers().into_iter().next().map(|s| s.host).unwrap_or_default();
+        parts.push(format!("DNS goes over HTTPS to {first}"));
+    }
     if parts.is_empty() {
         return None;
     }
@@ -214,6 +223,14 @@ pub fn system_wide(profile: &Profile, strategy_override: bool) -> Option<String>
         }
     }
     Some(format!("{}: {}", profile.name, parts.join(", ")))
+}
+
+/// Where doh mode sends the queries no DoH server answers.
+fn fallback(dns: &fastdpi_config::DnsConfig) -> String {
+    match dns.upstream_v6 {
+        Some(v6) => format!("{} and {v6}, then the system's resolver", dns.upstream),
+        None => format!("{}, then the system's resolver", dns.upstream),
+    }
 }
 
 /// What the redirect leaves to the system's resolver.
@@ -364,6 +381,10 @@ mod tests {
         );
         profile.dns.only_targets = true;
         assert_eq!(system_wide(&profile, false), None);
+        profile.dns.mode = DnsMode::Doh;
+        assert_eq!(system_wide(&profile, false), None);
+        profile.dns.only_targets = false;
+        assert_eq!(system_wide(&profile, false).unwrap(), "mine: DNS goes over HTTPS to 1.1.1.1");
     }
 
     #[test]
@@ -399,5 +420,21 @@ mod tests {
         profile.dns.private_resolvers = PrivateResolvers::Never;
         let out = text(&rows(plain(), &profile, None));
         assert!(out.contains("|except local names, 2 suffixes, 1 server, private resolvers\n"), "{out}");
+
+        profile.dns.mode = DnsMode::Doh;
+        let out = text(&rows(plain(), &profile, None));
+        assert!(
+            out.contains(
+                "dns     |DNS over HTTPS for every query → https://1.1.1.1/dns-query, https://8.8.8.8/dns-query\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "|except local names, 2 suffixes, 1 server, private resolvers; fallback 77.88.8.8:1253 and \
+                 [2a02:6b8::feed:ff]:1253, then the system's resolver\n"
+            ),
+            "{out}"
+        );
     }
 }

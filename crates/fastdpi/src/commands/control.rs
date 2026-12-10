@@ -27,10 +27,18 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         require_profile(&ctx.store(), name)?;
     }
     if let Some(mut client) = Client::connect(&ctx.pipe)? {
+        // `--doh` is a setting of the engine's run: one started without it
+        // cannot take it on.
+        if args.doh && client.status()?.stats.doh.is_none() {
+            return Err(doh_needs_a_start().into());
+        }
         if let Some(name) = &args.profile {
             client.expect_status(&Request::Use { profile: name.clone() })?;
         }
         let status = if args.disabled { client.status()? } else { client.expect_status(&Request::Enable)? };
+        if args.doh && status.stats.doh.is_none() {
+            return Err(doh_needs_a_start().into());
+        }
         return report_state(ctx, &status).inspect(|_| {
             note_system_wide(ctx, &status);
             warn_silent_upstream(ctx, &status);
@@ -74,7 +82,7 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
 
     let next = ctx.starting_profile(args.profile.as_deref())?;
     let name = next.name;
-    let profile = ctx.store().load(&name)?;
+    let profile = crate::host::with_doh(ctx.store().load(&name)?, args.doh);
     show_warnings(&profile.validate()?);
     // The daemon runs this same executable with administrator rights, and
     // takes its data directory from `--home` only.
@@ -93,6 +101,9 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     daemon_args.push(name.clone().into());
     if args.disabled {
         daemon_args.push("--disabled".into());
+    }
+    if args.doh {
+        daemon_args.push("--doh".into());
     }
     // Whoever turns the engine on may turn it off without elevation, even
     // when the elevation prompt switched to another (administrator) account.
@@ -137,6 +148,12 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// `on --doh` while the engine runs without DNS over HTTPS.
+fn doh_needs_a_start() -> Failure {
+    Failure::new("the running engine does not answer DNS over HTTPS, and --doh only applies when it starts")
+        .hint("run `fastdpi stop`, then `fastdpi on --doh`; or set mode = \"doh\" in the profile's [dns] section")
 }
 
 /// After `on` started the engine: when the elevation prompt ran it as
@@ -424,8 +441,14 @@ mod tests {
         assert_eq!(reload(&ctx).unwrap(), 0);
         // `on` with a running daemon: switch profile, then enable.
         off(&ctx, OffArgs { unload: true }).unwrap();
-        assert_eq!(on(&ctx, OnArgs { profile: Some("minimal".into()), disabled: false }).unwrap(), 0);
+        assert_eq!(on(&ctx, OnArgs { profile: Some("minimal".into()), disabled: false, doh: false }).unwrap(), 0);
         assert_eq!(fake_state(&fake), ("minimal".into(), true));
+        // `--doh` does not apply to an engine started without it, and
+        // nothing changes.
+        off(&ctx, OffArgs { unload: false }).unwrap();
+        let err = on(&ctx, OnArgs { profile: Some("turkey".into()), disabled: false, doh: true }).unwrap_err();
+        assert!(crate::error::report(&err).hint.unwrap().contains("fastdpi on --doh"));
+        assert_eq!(fake_state(&fake), ("minimal".into(), false));
 
         // `stop` asks for a shutdown and waits until the pipe is gone.
         let closer = std::thread::spawn(move || {

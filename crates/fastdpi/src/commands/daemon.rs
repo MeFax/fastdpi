@@ -73,7 +73,7 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, role: Background) -> anyho
     let config = files.config()?;
     let store = files.store()?;
     let name = startup_profile(&files, &store, &config, args.profile.as_deref());
-    let profile = store.load(&name)?;
+    let profile = crate::host::with_doh(store.load(&name)?, args.doh);
     files.check_profile(&profile)?;
     for warning in profile.validate()? {
         tracing::warn!("profile {name}: {warning}");
@@ -91,6 +91,7 @@ pub fn start_background(ctx: &Ctx, args: &DaemonArgs, role: Background) -> anyho
             controller: args.controller.clone(),
             files,
             remember_profile: true,
+            doh: args.doh,
         },
     )?;
     // This version works: the one before it can go.

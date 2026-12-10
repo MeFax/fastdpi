@@ -63,10 +63,13 @@ fn help_and_version() {
 
 #[test]
 fn control_commands() {
-    assert!(matches!(command(&["on"]), Command::On(OnArgs { profile: None, disabled: false })));
-    assert!(
-        matches!(command(&["on", "-p", "turkey"]), Command::On(OnArgs { profile: Some(p), disabled: false }) if p == "turkey")
-    );
+    assert!(matches!(command(&["on"]), Command::On(OnArgs { profile: None, disabled: false, doh: false })));
+    assert!(matches!(
+        command(&["on", "-p", "turkey"]),
+        Command::On(OnArgs { profile: Some(p), disabled: false, doh: false }) if p == "turkey"
+    ));
+    assert!(matches!(command(&["on", "--doh"]), Command::On(OnArgs { profile: None, doh: true, .. })));
+    assert!(matches!(command(&["run", "--doh"]), Command::Run(RunArgs { doh: true, .. })));
     assert!(matches!(command(&["off"]), Command::Off(OffArgs { unload: false })));
     assert!(matches!(command(&["off", "--unload"]), Command::Off(OffArgs { unload: true })));
     assert!(matches!(command(&["toggle"]), Command::Toggle));
@@ -264,8 +267,9 @@ fn misc_commands() {
     assert_eq!(parse_err(&["completions", "tcsh"]), ErrorKind::InvalidValue);
     assert!(matches!(
         command(&["daemon", "-p", "x"]),
-        Command::Daemon(DaemonArgs { profile: Some(_), controller: None, disabled: false })
+        Command::Daemon(DaemonArgs { profile: Some(_), controller: None, disabled: false, doh: false })
     ));
+    assert!(matches!(command(&["daemon", "--doh"]), Command::Daemon(DaemonArgs { doh: true, .. })));
     assert!(matches!(command(&["service-run"]), Command::ServiceRun(DaemonArgs { profile: None, .. })));
     assert!(matches!(
         command(&["service-run", "--profile", "x"]),

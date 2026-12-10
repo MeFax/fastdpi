@@ -327,8 +327,14 @@ mod imp {
         };
         set_status(&handle, ServiceState::StartPending, 0);
 
-        let args =
-            DaemonArgs { profile: config.profile.clone(), controller: config.controller.clone(), disabled: false };
+        // The service runs the profile as it says: `--doh` is for `on` and
+        // `run`.
+        let args = DaemonArgs {
+            profile: config.profile.clone(),
+            controller: config.controller.clone(),
+            disabled: false,
+            doh: false,
+        };
         let started = crate::commands::daemon::start_background(&ctx, &args, Background::Service);
         let host = match started {
             Ok(Some(host)) => host,

@@ -265,6 +265,17 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
         };
         rows.push(("dns", [state, warn("paused", s.dns_pauses)].join(&dot)));
     }
+    if let Some(doh) = &s.doh {
+        // DNS over HTTPS: the server queries go to, and how many went to
+        // the fallback (the redirect upstream or the system's resolver).
+        let server = match &doh.server {
+            Some(url) => url.clone(),
+            None => p.tone(Tone::Warn, "no server answering: queries go to the fallback"),
+        };
+        let counts =
+            [format!("answered {}", c(doh.answered)), warn("failed", doh.failed), warn("fallback", doh.fallback)];
+        rows.push(("doh", [server].into_iter().chain(counts).collect::<Vec<_>>().join(&dot)));
+    }
     if s.reassembled > 0 || s.hold_timeouts > 0 {
         // First flights split over several packets, and those whose rest
         // never came (sent on unchanged).
@@ -389,6 +400,29 @@ mod tests {
         status.stats.dns_paused.clear();
         let back = text(&status);
         assert!(back.contains("dns: upstream answering · paused 1"), "{back}");
+        assert!(!back.contains("doh"), "{back}");
+
+        // DNS over HTTPS, its server in use or none.
+        let doh = fastdpi_engine::dns::doh::DohStats {
+            server: Some("https://1.1.1.1/dns-query".into()),
+            answered: 12,
+            failed: 1,
+            fallback: 2,
+        };
+        status.stats.doh = Some(doh.clone());
+        let over_https = text(&status);
+        assert!(
+            over_https.contains("doh: https://1.1.1.1/dns-query · answered 12 · failed 1 · fallback 2"),
+            "{over_https}"
+        );
+        status.stats.doh = Some(fastdpi_engine::dns::doh::DohStats { server: None, ..doh });
+        let down = text(&status);
+        assert!(down.contains("doh: no server answering: queries go to the fallback · answered 12"), "{down}");
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["stats"]["doh"]["fallback"], 2, "{json}");
+        assert_eq!(json["stats"]["doh"]["server"], serde_json::Value::Null, "{json}");
+        status.stats.doh = None;
+        assert!(serde_json::to_value(&status).unwrap()["stats"].get("doh").is_none(), "left out in the other modes");
 
         // `status --json` prints the status as it is: every counter, by name.
         status.stats.dns_skipped = 10;
