@@ -302,6 +302,11 @@ fn judge_confirming(confirm: &mut Confirm, signal: &Signal, auto: &AutoConfig, n
             }
         }
         Signal::Alert => Verdict::failure(ALERT_FAILURE, Evidence::Strong),
+        // Many servers end a complete exchange with an abortive reset
+        // rather than a FIN (an API call answered): judged like the FIN
+        // above. A reset in the middle of a write, or while the client
+        // waits for an answer, is what a DPI cutting the transfer sends.
+        Signal::Reset if confirm.settled() => Verdict::Void,
         Signal::Reset if auto.reset_is_failure => {
             Verdict::failure(format!("connection reset after {} bytes", confirm.progress), Evidence::Stall)
         }

@@ -572,8 +572,11 @@ and freezes the connection after about 16 KB. Failures are:
   estimate that every site on the address shares;
 - with `success-bytes`: a connection that is stuck below it for 15 seconds
   while still open (`stalled after N bytes`), or that is reset after the
-  answer (`connection reset after N bytes`, with `reset-is-failure`). It
-  is stuck when the server's data stopped in the middle of a write (the
+  answer (`connection reset after N bytes`, with `reset-is-failure`) in
+  the middle of a server write or while the client waits for a reply. A
+  reset once the server answered the client's first data and ended its
+  write counts neither way, like a close there: many servers end an
+  exchange that way. It is stuck when the server's data stopped in the middle of a write (the
   rest is held up, as by a DPI that freezes the connection), or when the
   client's first data after the answer (the end of its handshake, its
   first request) got nothing back. A server that closes the connection

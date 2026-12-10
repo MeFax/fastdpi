@@ -1269,7 +1269,10 @@ fn closed_reset_and_slow_connections() {
     // The client let go (an unused preconnect): no verdict.
     let f = answered(2);
     assert!(policy.on_signal(&f, Signal::ClientClosed, now).is_empty());
-    // A reset after the answer: a (stall) failure, like a reset before it.
+    // A reset in the middle of a server write (the answer had no PSH): a
+    // (stall) failure, like a reset before the answer. A reset after a
+    // complete exchange is not (see
+    // `a_reset_after_a_complete_exchange_is_no_failure`).
     let f = answered(3);
     let out = policy.on_signal(&f, Signal::Reset, now);
     assert_eq!(failure_reason(&out), "connection reset after 3000 bytes");
@@ -1287,6 +1290,47 @@ fn closed_reset_and_slow_connections() {
     assert!(policy.on_signal(&f, data(seq + 50_000, 500), t).is_empty(), "already let go");
     assert_eq!(policy.stats().stalls, 0);
     assert_eq!(policy.stats().successes, 0);
+}
+
+#[test]
+fn a_reset_after_a_complete_exchange_is_no_failure() {
+    // Many servers close with an abortive reset once they answered (an API
+    // call): judged like a FIN at the same point, it says nothing either
+    // way. Under `universal` every site is watched, so counting it would
+    // escalate working hosts.
+    let policy = confirming_policy(32_768);
+    let now = Instant::now();
+    let answered = |port: u16| {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        policy.on_signal(&f, HELLO, now);
+        policy.on_signal(&f, write_end(0, 3000), now);
+        f
+    };
+    // The client asked, the server answered with a complete write, then
+    // reset: no verdict, and no timeout later.
+    let f = answered(1);
+    policy.on_signal(&f, Signal::ClientData, now);
+    policy.on_signal(&f, write_end(3000, 500), now);
+    assert!(policy.on_signal(&f, Signal::Reset, now).is_empty());
+    assert!(policy.tick(now + 60 * SECOND).is_empty(), "resolved by the reset");
+    assert_eq!((policy.stats().successes, policy.stats().failures), (0, 0));
+
+    // A reset in the middle of a write still counts: a DPI that cuts a
+    // transfer does just that.
+    let f = answered(2);
+    policy.on_signal(&f, Signal::ClientData, now);
+    policy.on_signal(&f, write_end(3000, 500), now);
+    policy.on_signal(&f, data(3500, 1000), now);
+    assert_eq!(failure_reason(&policy.on_signal(&f, Signal::Reset, now)), "connection reset after 4500 bytes");
+    // So does one while the client waits for an answer to its first data.
+    let f = answered(3);
+    policy.on_signal(&f, Signal::ClientData, now);
+    assert_eq!(failure_reason(&policy.on_signal(&f, Signal::Reset, now)), "connection reset after 3000 bytes");
+    // And one before the client finished its side of the handshake: it
+    // still owes the server its Finished.
+    let f = answered(4);
+    assert_eq!(failure_reason(&policy.on_signal(&f, Signal::Reset, now)), "connection reset after 3000 bytes");
 }
 
 fn fin(seq: u32) -> Signal {

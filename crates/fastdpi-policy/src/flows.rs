@@ -146,6 +146,13 @@ impl Confirm {
         self.asked.is_some_and(|(_, progress)| self.progress == progress)
     }
 
+    /// The exchange is complete for now: the client sent its first data
+    /// after the answer, the server answered it, and its last write ended.
+    /// Neither side owes the other anything.
+    pub(crate) fn settled(&self) -> bool {
+        self.write_end && self.asked.is_some() && !self.waiting()
+    }
+
     /// Since when the connection has been stuck, None while it is merely
     /// idle. It is stuck when the server's stream stopped in the middle of
     /// a write (the last segment seen did not end one: the rest is held
