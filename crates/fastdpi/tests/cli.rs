@@ -475,6 +475,10 @@ fn host_lists() {
     let run = home.run(&["list", "cat", "discord"]).ok();
     assert!(run.stdout.lines().any(|l| l == "discord.com"), "{run:#?}");
     home.run(&["list", "cat", "no-such-list"]).code(1);
+    // Elevated, `list match` secures the data directory (it reads learned
+    // state); files put in it before that would be quarantined as planted.
+    // Secure it first, as a user's first elevated command would.
+    home.run(&["list", "match", "example.org", "-p", "default"]).ok();
 
     std::fs::create_dir_all(home.path("lists")).unwrap();
     std::fs::write(home.path("lists/mine.txt"), "# my list\nexample.org\n*.sub.example.net\n=exact.test\n").unwrap();
