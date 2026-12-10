@@ -52,6 +52,14 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
     imp::spawn_detached(args)
 }
 
+/// Starts `program` with `args` as a detached background process, like
+/// [`spawn_detached`] does the running image: for a program the caller
+/// vouches for, such as a new fastdpi.exe it has just put in a folder only
+/// administrators can change. Returns its PID.
+pub fn spawn_detached_program(program: &std::path::Path, args: &[OsString]) -> io::Result<u32> {
+    imp::spawn_program(program, args)
+}
+
 #[cfg(windows)]
 mod imp {
     use super::ElevatedWindow;
@@ -154,6 +162,12 @@ mod imp {
             Some(image) => image.path().to_path_buf(),
             None => std::env::current_exe()?,
         };
+        let pid = spawn_program(&program, args)?;
+        drop(image);
+        Ok(pid)
+    }
+
+    pub(super) fn spawn_program(program: &std::path::Path, args: &[OsString]) -> io::Result<u32> {
         let child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -161,7 +175,6 @@ mod imp {
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()?;
-        drop(image);
         // Dropping `Child` only closes our handles; the process keeps running.
         Ok(child.id())
     }
@@ -190,6 +203,10 @@ mod imp {
     }
 
     pub(super) fn spawn_detached(_: &[OsString]) -> io::Result<u32> {
+        Err(crate::unsupported())
+    }
+
+    pub(super) fn spawn_program(_: &std::path::Path, _: &[OsString]) -> io::Result<u32> {
         Err(crate::unsupported())
     }
 }
