@@ -231,20 +231,23 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         Err(e) => finding("engine", Level::Warn, format!("cannot reach it: {e:#}"), None),
     });
 
-    let conflicts: Vec<String> = fastdpi_sys::process::list()
-        .into_iter()
-        .filter(|p| is_conflicting_tool(&p.name))
-        .map(|p| format!("{} (pid {})", p.name, p.pid))
-        .collect();
-    findings.push(if conflicts.is_empty() {
-        finding("conflicts", Level::Ok, "no other DPI bypass tools running", None)
-    } else {
-        finding(
+    let conflicts: Result<Vec<String>, _> = fastdpi_sys::process::list().map(|list| {
+        list.into_iter()
+            .filter(|p| is_conflicting_tool(&p.name))
+            .map(|p| format!("{} (pid {})", p.name, p.pid))
+            .collect()
+    });
+    findings.push(match conflicts {
+        Err(e) => finding("conflicts", Level::Warn, format!("cannot list running processes: {e}"), None),
+        Ok(conflicts) if conflicts.is_empty() => {
+            finding("conflicts", Level::Ok, "no other DPI bypass tools running", None)
+        }
+        Ok(conflicts) => finding(
             "conflicts",
             Level::Warn,
             format!("also running: {}", conflicts.join(", ")),
             Some("two tools rewriting the same packets break each other; stop the other one"),
-        )
+        ),
     });
 
     findings

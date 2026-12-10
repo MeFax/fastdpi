@@ -812,7 +812,13 @@ impl Inner {
             match socket.recv(&mut buf) {
                 Ok((_, addr)) => {
                     if let Some(data) = addr.socket() {
-                        self.pipeline.on_socket(addr.event(), &data, Instant::now());
+                        let pipeline = &self.pipeline;
+                        let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            pipeline.on_socket(addr.event(), &data, Instant::now())
+                        }));
+                        if r.is_err() {
+                            pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
                 Err(fastdpi_windivert::Error::Shutdown) => {}
@@ -863,34 +869,40 @@ impl Inner {
     fn guard_loop(self: Arc<Self>) {
         let mut guard: Option<(Vec<String>, u64, Guard)> = None;
         while !self.stop.load(Ordering::Acquire) {
-            let profile = self.profile.load_full();
-            let config = &profile.anticheat;
-            if config.mode != fastdpi_config::AntiCheatMode::Pause {
-                if guard.take().is_some_and(|(_, _, g)| g.is_paused()) {
-                    self.resume_after_guard();
-                }
-                self.wait(GUARD_EVERY);
-                continue;
-            }
-            // Rebuild the matcher when a reload changed the settings.
-            let stale = guard.as_ref().is_none_or(|(p, d, _)| *p != config.processes || *d != config.resume_delay);
-            if stale {
-                let was_paused = guard.as_ref().is_some_and(|(_, _, g)| g.is_paused());
-                let fresh = Guard::new(&config.processes, Duration::from_secs(config.resume_delay));
-                guard = Some((config.processes.clone(), config.resume_delay, fresh));
-                if was_paused {
-                    self.resume_after_guard();
-                }
-            }
-            let (_, _, g) = guard.as_mut().expect("guard initialised above");
-            let processes = fastdpi_sys::process::list();
-            let found = g.find(processes.iter().map(|p| (p.pid, p.name.as_str())), &SystemProcesses);
-            match g.update(found, Instant::now()) {
-                Some(GuardAction::Pause { process }) => self.pause_for(&process, config.unload_driver),
-                Some(GuardAction::Resume) => self.resume_after_guard(),
-                None => {}
+            // A panic costs this pass, not the guard: the next one starts
+            // from the state the guard had (a pause holds).
+            if std::panic::catch_unwind(AssertUnwindSafe(|| self.guard_pass(&mut guard))).is_err() {
+                self.pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+                tracing::error!("anti-cheat guard: a check panicked; retrying in {}s", GUARD_EVERY.as_secs());
             }
             self.wait(GUARD_EVERY);
+        }
+    }
+
+    fn guard_pass(&self, guard: &mut Option<(Vec<String>, u64, Guard)>) {
+        let profile = self.profile.load_full();
+        let config = &profile.anticheat;
+        if config.mode != fastdpi_config::AntiCheatMode::Pause {
+            if guard.take().is_some_and(|(_, _, g)| g.is_paused()) {
+                self.resume_after_guard();
+            }
+            return;
+        }
+        // Rebuild the matcher when a reload changed the settings.
+        let stale = guard.as_ref().is_none_or(|(p, d, _)| *p != config.processes || *d != config.resume_delay);
+        if stale {
+            let was_paused = guard.as_ref().is_some_and(|(_, _, g)| g.is_paused());
+            let fresh = Guard::new(&config.processes, Duration::from_secs(config.resume_delay));
+            *guard = Some((config.processes.clone(), config.resume_delay, fresh));
+            if was_paused {
+                self.resume_after_guard();
+            }
+        }
+        let (_, _, g) = guard.as_mut().expect("guard initialised above");
+        match g.poll(&SystemProcesses, Instant::now()) {
+            Some(GuardAction::Pause { process }) => self.pause_for(&process, config.unload_driver),
+            Some(GuardAction::Resume) => self.resume_after_guard(),
+            None => {}
         }
     }
 

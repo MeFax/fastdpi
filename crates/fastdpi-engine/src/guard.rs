@@ -44,9 +44,17 @@
 //! names that are not built-in, matches by name alone as well: profiles are
 //! files only administrators can change, so whoever added such an entry
 //! chose to let any program by that name pause the engine.
+//!
+//! # When the process list cannot be read
+//!
+//! A failed snapshot says nothing about what runs, so it changes nothing: a
+//! pause holds (and its resume delay starts again once the list can be read),
+//! and an engine that is not paused stays so. The first failure of a streak
+//! is logged.
 
 use fastdpi_config::builtin::AntiCheatKind;
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -57,9 +65,13 @@ pub(crate) enum GuardAction {
     Resume,
 }
 
-/// What the guard needs to know about a running process whose name matched
-/// a built-in anti-cheat service entry. Injectable so the trust rule is unit-tested.
+/// What the guard needs to know about running processes: the list, and the
+/// facts about a process whose name matched a built-in anti-cheat service
+/// entry. Injectable so the guard's decisions are unit-tested.
 pub(crate) trait ProcessSource {
+    /// The running processes as `(pid, executable name)`; `Err` when they
+    /// cannot be listed, which is not the same as none running.
+    fn running(&self) -> io::Result<Vec<(u32, String)>>;
     /// `(user SID, elevated)` of the process token, `None` when it cannot
     /// be queried.
     fn identity(&self, pid: u32) -> Option<(String, bool)>;
@@ -75,6 +87,10 @@ pub(crate) trait ProcessSource {
 pub(crate) struct SystemProcesses;
 
 impl ProcessSource for SystemProcesses {
+    fn running(&self) -> io::Result<Vec<(u32, String)>> {
+        Ok(fastdpi_sys::process::list()?.into_iter().map(|p| (p.pid, p.name)).collect())
+    }
+
     fn identity(&self, pid: u32) -> Option<(String, bool)> {
         fastdpi_sys::process::identity(pid).ok()
     }
@@ -133,6 +149,8 @@ pub(crate) struct Guard {
     /// PIDs of untrusted processes with a built-in service name already reported,
     /// so the log says so once per process.
     ignored: HashSet<u32>,
+    /// The last snapshot failed (a failure streak is logged once).
+    blind: bool,
 }
 
 impl Guard {
@@ -146,7 +164,33 @@ impl Guard {
                 Pattern { text: p.to_ascii_lowercase(), kind: if strict { Match::Trusted } else { Match::Name } }
             })
             .collect();
-        Self { patterns, resume_delay, paused_by: None, last_seen: None, ignored: HashSet::new() }
+        Self { patterns, resume_delay, paused_by: None, last_seen: None, ignored: HashSet::new(), blind: false }
+    }
+
+    /// One pass: lists the running processes with `source` and feeds the
+    /// result to [`Guard::update`]. A failed listing changes nothing (see the
+    /// module docs).
+    pub(crate) fn poll(&mut self, source: &dyn ProcessSource, now: Instant) -> Option<GuardAction> {
+        let running = match source.running() {
+            Ok(running) => running,
+            Err(e) => {
+                if !std::mem::replace(&mut self.blind, true) {
+                    let then = if self.is_paused() { "staying paused" } else { "not pausing" };
+                    tracing::warn!("anti-cheat guard: cannot list running processes ({e}); {then} until it can");
+                }
+                if self.is_paused() {
+                    // Unknown is not gone: the resume delay counts from the
+                    // first snapshot that can tell.
+                    self.last_seen = Some(now);
+                }
+                return None;
+            }
+        };
+        if std::mem::take(&mut self.blind) {
+            tracing::info!("anti-cheat guard: running processes can be listed again");
+        }
+        let found = self.find(running.iter().map(|(pid, name)| (*pid, name.as_str())), source);
+        self.update(found, now)
     }
 
     /// First running process `(pid, name)` that matches a pattern and, for
@@ -244,6 +288,8 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        /// The process list; `None` = listing fails.
+        running: Option<Vec<(u32, String)>>,
         identities: HashMap<u32, (String, bool)>,
         images: HashMap<u32, PathBuf>,
         /// Folders (lower-case prefixes) only administrators can change.
@@ -263,6 +309,9 @@ mod tests {
     }
 
     impl ProcessSource for Fake {
+        fn running(&self) -> io::Result<Vec<(u32, String)>> {
+            self.running.clone().ok_or_else(|| io::Error::other("snapshot failed"))
+        }
         fn identity(&self, pid: u32) -> Option<(String, bool)> {
             self.identities.get(&pid).cloned()
         }
@@ -379,8 +428,48 @@ mod tests {
         let me = std::process::id();
         let elevated = fastdpi_sys::admin::is_elevated();
         assert_eq!(source.identity(me).map(|(_, e)| e), Some(elevated));
+        let running = source.running().expect("process list");
+        assert!(running.iter().any(|&(pid, _)| pid == me), "own process listed");
         let image = source.image(me).expect("own image");
         assert_eq!(trusted(&source, me).is_ok(), elevated || source.admin_only(&image).is_ok());
+    }
+
+    fn listing(running: &[(u32, &str)]) -> Fake {
+        Fake { running: Some(running.iter().map(|&(pid, name)| (pid, name.to_string())).collect()), ..fake() }
+    }
+
+    /// A snapshot that fails says nothing about what runs: reading it as an
+    /// empty list would resume (and reload the driver) while the game runs.
+    #[test]
+    fn a_failed_listing_keeps_the_pause() {
+        let mut guard = Guard::new(&["mygame.exe".into()], Duration::from_secs(10));
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let game = listing(&[(1, "explorer.exe"), (2, "mygame.exe")]);
+        assert_eq!(guard.poll(&game, t0), Some(GuardAction::Pause { process: "mygame.exe".into() }));
+        let failing = fake();
+        for s in [5, 20, 60] {
+            assert_eq!(guard.poll(&failing, at(s)), None, "no resume while blind ({s}s)");
+            assert!(guard.is_paused());
+        }
+        assert!(guard.blind);
+        // The delay counts from the last snapshot that could not tell.
+        let gone = listing(&[(1, "explorer.exe")]);
+        assert_eq!(guard.poll(&gone, at(61)), None);
+        assert!(!guard.blind, "the streak ended");
+        assert_eq!(guard.poll(&gone, at(69)), None);
+        assert_eq!(guard.poll(&gone, at(70)), Some(GuardAction::Resume));
+    }
+
+    #[test]
+    fn a_failed_listing_neither_pauses_nor_resumes() {
+        let mut guard = Guard::new(&["mygame.exe".into()], Duration::from_secs(10));
+        let t0 = Instant::now();
+        assert_eq!(guard.poll(&fake(), t0), None);
+        assert!(!guard.is_paused() && guard.blind);
+        let game = listing(&[(2, "MyGame.exe")]);
+        assert_eq!(guard.poll(&game, t0), Some(GuardAction::Pause { process: "MyGame.exe".into() }));
+        assert!(!guard.blind);
     }
 
     #[test]

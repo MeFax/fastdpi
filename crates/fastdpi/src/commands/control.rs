@@ -74,7 +74,8 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
             return Err(Failure::new(format!("the engine failed to start: {error}")).hint(log_hint).into());
         }
         if let Some(pid) = pid
-            && !fastdpi_sys::process::list().iter().any(|p| p.pid == pid)
+            // A failed snapshot proves nothing: keep waiting.
+            && fastdpi_sys::process::list().is_ok_and(|list| !list.iter().any(|p| p.pid == pid))
         {
             return Err(Failure::new("the engine exited while starting").hint(log_hint).into());
         }

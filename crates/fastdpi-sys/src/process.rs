@@ -15,8 +15,10 @@ pub struct ProcessEntry {
     pub name: String,
 }
 
-/// All running processes (CreateToolhelp32Snapshot). Empty on failure.
-pub fn list() -> Vec<ProcessEntry> {
+/// All running processes (CreateToolhelp32Snapshot). Fails when the
+/// snapshot cannot be taken or read to the end, so a caller can tell "no such
+/// process" from "cannot tell"; `Unsupported` off Windows.
+pub fn list() -> io::Result<Vec<ProcessEntry>> {
     imp::list()
 }
 
@@ -137,7 +139,7 @@ mod imp {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, FALSE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
@@ -155,11 +157,9 @@ mod imp {
         unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0 }
     }
 
-    pub(super) fn list() -> Vec<ProcessEntry> {
+    pub(super) fn list() -> std::io::Result<Vec<ProcessEntry>> {
         // SAFETY: plain call; the returned handle is taken over right away.
-        let Ok(snapshot) = (unsafe { owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) }) else {
-            return Vec::new();
-        };
+        let snapshot = unsafe { owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) }?;
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut processes = Vec::new();
         // SAFETY: valid snapshot handle and an entry with dwSize set.
@@ -174,7 +174,12 @@ mod imp {
             // SAFETY: as above.
             ok = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
         }
-        processes
+        // The walk ends with ERROR_NO_MORE_FILES; anything else means part
+        // of the list is missing.
+        match last_error() {
+            ERROR_NO_MORE_FILES => Ok(processes),
+            code => Err(crate::win::os_error(code)),
+        }
     }
 
     pub(super) fn identity(pid: u32) -> std::io::Result<(String, bool)> {
@@ -212,8 +217,8 @@ mod imp {
         false
     }
 
-    pub(super) fn list() -> Vec<ProcessEntry> {
-        Vec::new()
+    pub(super) fn list() -> std::io::Result<Vec<ProcessEntry>> {
+        Err(crate::unsupported())
     }
 
     pub(super) fn exe_path(_: u32) -> Option<PathBuf> {
@@ -240,7 +245,7 @@ mod tests {
     #[test]
     fn snapshot_contains_this_process() {
         let me = std::process::id();
-        let entry = list().into_iter().find(|p| p.pid == me).expect("own process in snapshot");
+        let entry = list().expect("snapshot").into_iter().find(|p| p.pid == me).expect("own process in snapshot");
         let exe = std::env::current_exe().unwrap();
         assert!(entry.name.eq_ignore_ascii_case(&exe.file_name().unwrap().to_string_lossy()));
         assert_ne!(entry.parent_pid, 0);
@@ -268,6 +273,14 @@ mod tests {
     #[test]
     fn identity_is_unsupported_off_windows() {
         assert_eq!(identity(std::process::id()).unwrap_err().kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// Off Windows there is no list, and saying so beats an empty one: the
+    /// anti-cheat guard reads an empty list as "no game running".
+    #[cfg(not(windows))]
+    #[test]
+    fn list_is_unsupported_off_windows() {
+        assert_eq!(list().unwrap_err().kind(), io::ErrorKind::Unsupported);
     }
 
     #[test]

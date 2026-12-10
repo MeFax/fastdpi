@@ -77,7 +77,7 @@ pub fn spawn_daemon(args: Vec<OsString>) -> anyhow::Result<Option<u32>> {
 /// command ends, so the user should get a chance to read the output).
 pub fn relaunched_by_self() -> bool {
     let me = std::process::id();
-    let processes = fastdpi_sys::process::list();
+    let Ok(processes) = fastdpi_sys::process::list() else { return false };
     let Some(parent) = processes.iter().find(|p| p.pid == me).map(|p| p.parent_pid) else { return false };
     let Some(parent_name) = processes.iter().find(|p| p.pid == parent).map(|p| p.name.clone()) else { return false };
     let own_name = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));

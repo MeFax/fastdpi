@@ -515,7 +515,10 @@ unelevated from folders users can change; see
 untouched, stops the WinDivert driver when `unload-driver` is true (the
 default), and reports `paused` (`anti-cheat: X is running`). It resumes
 `resume-delay` seconds (default 10) after the last match exits; reopening
-the handles loads the driver again.
+the handles loads the driver again. If the running processes cannot be
+listed, nothing changes: a pause holds until a list shows the game gone for
+`resume-delay` seconds, and the log says `anti-cheat guard: cannot list
+running processes` once per failure streak.
 
 The default `processes`: `EasyAntiCheat.exe`, `EasyAntiCheat_EOS.exe`,
 `BEService.exe`, `BEService_x64.exe`, `EAAntiCheat.GameService.exe`,
