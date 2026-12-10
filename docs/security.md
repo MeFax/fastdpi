@@ -82,6 +82,18 @@ it and says so on the console and, at error level, in the log;
 it. Review what is in it and copy back (from an elevated terminal) only
 what you recognize.
 
+A quarantine folder is never a data directory either. Your account can
+list its name, so a program of yours could otherwise point the engine at
+it, and every check would pass: administrators own it and only they can
+change it. fastdpi refuses a data directory that is a quarantine folder or
+lies in one, for every command, elevated or not (`fastdpi doctor` reports
+it as a failure): `refusing to use X as the data directory: Y is a
+quarantine folder ...`. That covers the
+`quarantine-<date>-<time>` folders of a rebuild and the
+`<name>.quarantine-<date>-<time>` names of what was moved aside from where
+the data directory belongs, in any case, and the path as Windows resolves
+it as well as the one given (a short `QUARAN~1` name hides the long one).
+
 ### Writes and deletes
 
 Every file written to the data directory (profiles, plugins,
@@ -97,8 +109,25 @@ anything there to write through.
 
 ### Another data directory
 
-`--home DIR` and `FASTDPI_HOME` replace the data directory with a folder
-you choose. Elevated commands treat it like the default one: they lock it
+`--home DIR` replaces the data directory with a folder you choose, and so
+does `FASTDPI_HOME`, but only without administrator rights. Any program
+running as you can set `FASTDPI_HOME` in your user environment, which
+reaches the programs you elevate, and an unelevated program must not
+decide what the elevated engine loads. So elevated commands, the daemon
+and the service ignore the variable, say so (`ignoring FASTDPI_HOME=X:
+with administrator rights fastdpi only takes the data directory from
+--home on its command line ...`) and use `%ProgramData%\fastdpi`. Only
+`--home` passes a folder to them. An elevated window that `run` or `auto`
+opens gets the command line you typed, `--home` included, and the daemon
+`on` starts gets your `--home`. With the folder only in `FASTDPI_HOME`,
+those commands stop before they ask for rights (`` `fastdpi on` runs with
+administrator rights, which do not take the data directory from
+FASTDPI_HOME ``): name the folder with `--home` if you chose it, or
+remove the variable. `service install` records a `--home` in the service
+only when you gave one on its command line.
+
+Elevated commands treat a folder chosen with `--home` like the default
+one: they lock it
 down (or rebuild it) before they use it, so afterwards even your own
 account needs an elevated terminal to change it. They refuse it, without
 changing anything, when it holds anything besides fastdpi's own files,
@@ -106,8 +135,9 @@ when a folder above it lets other accounts delete or rename what is in it
 (any folder in your user profile does), since they could then put another
 folder in its place, or when the folder it would be in does not exist
 yet: folders created for it would take whatever permissions the folder
-above passes on (create it from an elevated terminal first). `FASTDPI_HOME` in your user environment also reaches
-the programs you elevate.
+above passes on (create it from an elevated terminal first). Every command
+refuses a quarantine folder, or a folder in one (see
+[Quarantine](#quarantine)).
 
 ## The driver
 

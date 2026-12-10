@@ -134,7 +134,7 @@ pub fn test_ctx(home: &std::path::Path, pipe: &str) -> crate::ctx::Ctx {
             json: false,
         },
         paths: fastdpi_config::Paths::with_root(home),
-        home_explicit: true,
+        home: crate::ctx::HomeSource::Flag,
         pipe: pipe.to_string(),
         service: false,
         elevated: false,

@@ -55,6 +55,8 @@ impl std::fmt::Debug for Paths {
 
 impl Paths {
     /// `$FASTDPI_HOME` if set, else the platform default described above.
+    /// (The `fastdpi` binary does not use this: with administrator rights
+    /// it ignores the variable and takes only `--home`.)
     pub fn detect() -> Self {
         let env = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         if let Some(home) = env("FASTDPI_HOME") {

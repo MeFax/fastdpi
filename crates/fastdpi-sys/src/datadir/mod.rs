@@ -155,6 +155,36 @@ pub fn is_quarantine(name: &OsStr) -> bool {
         && name.get(..QUARANTINE_PREFIX.len()).is_some_and(|start| start.eq_ignore_ascii_case(QUARANTINE_PREFIX))
 }
 
+/// Where `path` meets a quarantine folder, if it does: `path` up to the
+/// first of its components that is named like the quarantine folder of a
+/// rebuild ([`is_quarantine`]) or like what was moved aside from where a
+/// root belonged (`<name>.quarantine-<date>-<time>`,
+/// [`Secured::moved_aside`]), in any case. Such a folder holds what another
+/// account could have planted, so neither it nor anything below it may be
+/// a data directory: users may list a quarantine folder's name, and an
+/// unelevated program could otherwise point the elevated engine at it.
+/// Decided from the path alone (which a short 8.3 name hides: check the
+/// path the system resolves too).
+pub fn quarantine_on_path(path: &Path) -> Option<PathBuf> {
+    let mut at = PathBuf::new();
+    for component in path.components() {
+        at.push(component);
+        if let std::path::Component::Normal(name) = component
+            && (is_quarantine(name) || is_moved_aside(name))
+        {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// True for a name like `<name>.quarantine-<date>-<time>`.
+fn is_moved_aside(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    let marker = format!(".{QUARANTINE_PREFIX}");
+    name.find(&marker).is_some_and(|at| name.len() > at + marker.len())
+}
+
 /// `quarantine-YYYYMMDD-HHMMSS` for the moment `secs` (seconds since the
 /// Unix epoch, already shifted to local time when known).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -319,4 +349,31 @@ pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
 /// nothing is opened. Completes "`path` ...". `None` off Windows.
 pub fn why_not_local(path: &Path) -> Option<&'static str> {
     imp::why_not_local(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_folders_are_found_on_a_path() {
+        let base = Path::new("data").join("fastdpi");
+        assert_eq!(quarantine_on_path(&base), None);
+        assert_eq!(quarantine_on_path(&base.join("profiles")), None);
+        // A rebuild's quarantine folder, as the root or above it, in any case.
+        let folder = base.join("quarantine-20261210-120000");
+        assert_eq!(quarantine_on_path(&folder), Some(folder.clone()));
+        assert_eq!(quarantine_on_path(&folder.join("profiles")), Some(folder.clone()));
+        let upper = base.join("QUARANTINE-20261210-120000-2");
+        assert_eq!(quarantine_on_path(&upper.join("x").join("y")), Some(upper));
+        // What was moved aside from where a root belonged.
+        let aside = Path::new("data").join("fastdpi.quarantine-20261210-120000");
+        assert_eq!(quarantine_on_path(&aside.join("profiles")), Some(aside.clone()));
+        let aside = Path::new("data").join("x.Quarantine-20261210-120000-3");
+        assert_eq!(quarantine_on_path(&aside), Some(aside.clone()));
+        // Names that only look alike.
+        for name in ["quarantine-", "fastdpi.quarantine-", "fastdpi-it-quarantine-1", "my-quarantine", "quarantine"] {
+            assert_eq!(quarantine_on_path(&base.join(name)), None, "{name}");
+        }
+    }
 }

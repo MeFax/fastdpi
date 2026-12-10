@@ -582,10 +582,32 @@ If a game still complains:
   for everyone.
 - The data directory is read-only for standard users on purpose: edit
   profiles and plugins elevated. In the default data directory `state` and
-  `logs` are not even readable without elevation. `--home` /
-  `FASTDPI_HOME` is passed to the elevated window explicitly, and that
-  folder gets the same treatment there (see
-  [Links in the data directory](#links-in-the-data-directory)).
+  `logs` are not even readable without elevation. A `--home` you typed is
+  passed to the elevated window, and that folder gets the same treatment
+  there (see [Links in the data directory](#links-in-the-data-directory)).
+  `FASTDPI_HOME` is not: with administrator rights only `--home` chooses
+  the data directory (see below).
+- `ignoring FASTDPI_HOME=X: with administrator rights fastdpi only takes
+  the data directory from --home on its command line ...`: an elevated
+  command, the daemon or the service found `FASTDPI_HOME` and used
+  `%ProgramData%\fastdpi`. Any program running as you can set that
+  variable, so it does not decide what the elevated engine loads. Pass
+  `--home X` if you chose X yourself, or remove the variable (`reg delete
+  HKCU\Environment /v FASTDPI_HOME`, or in System Properties > Environment
+  Variables).
+- `` `fastdpi on` runs with administrator rights, which do not take the
+  data directory from FASTDPI_HOME (X) ``: the same, caught before the
+  elevation prompt. `on`, `run` and `auto` without elevation stop there
+  rather than start an engine on another folder than the one they
+  checked. Pass `--home X`, or remove the variable.
+- `refusing to use X as the data directory: Y is a quarantine folder ...`:
+  X is a `quarantine-<date>-<time>` folder that a rebuild of the data
+  directory filled with files another account could have planted (or a
+  `<name>.quarantine-<date>-<time>` that was moved aside from where the
+  data directory belongs), or lies in one. fastdpi never loads anything
+  from those, whichever way X was named. Point `--home` at a data directory
+  of its own, or leave it out; review the quarantine folder from an
+  elevated terminal and copy back (do not move) only files you recognize.
 - `fastdpi runs with administrator rights from a folder other accounts can
   change`: move `fastdpi.exe` to `%ProgramFiles%\fastdpi` (see the README).
 - `service install` fails with `cannot copy fastdpi to ...: ... is no longer
@@ -727,7 +749,8 @@ reparse point inside it.
   or run. Switching profiles, `reload` and the base profile of `auto` go
   through the same checks. A linked `logs` folder only costs the log file:
   the engine starts without one.
-- **A `--home` directory** (or `FASTDPI_HOME`) is locked down, or rebuilt,
+- **A `--home` directory** (`FASTDPI_HOME` only counts without
+  administrator rights) is locked down, or rebuilt,
   like the default one. Before anything changes, elevated commands refuse
   it when a folder above it lets other accounts delete or rename what is
   in it, which no permissions on the directory itself can stop: `refusing
@@ -742,8 +765,9 @@ reparse point inside it.
   folder does not exist yet, rather than create folders that take what
   their parent passes on: `refusing to use X as the data directory with
   administrator rights: the folder it would be in, Y, does not exist ...`
-  (create Y from an elevated terminal first). `FASTDPI_HOME`
-  set in your user environment reaches the programs you elevate as well.
+  (create Y from an elevated terminal first). A quarantine folder, or a
+  folder in one, is refused by every command (`refusing to use X as the
+  data directory: Y is a quarantine folder ...`).
   Without elevation, `on`, `run` and `auto` warn about such a folder before
   they ask for rights (`the data directory X can be changed by other
   accounts ...`).

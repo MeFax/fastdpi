@@ -13,11 +13,26 @@ use std::path::{Path, PathBuf};
 /// [`fastdpi_sys::pipe::PROTECTED_PREFIX`] ([`control_pipe`]).
 pub const PIPE_ENV: &str = "FASTDPI_PIPE";
 
+/// Chooses the data directory without administrator rights; ignored with
+/// them, where only `--home` counts ([`chosen_home`]).
+pub const HOME_ENV: &str = "FASTDPI_HOME";
+
+/// Where the data directory comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeSource {
+    /// The default, `%ProgramData%\fastdpi`.
+    Default,
+    /// `--home` on the command line.
+    Flag,
+    /// [`HOME_ENV`], in a process without administrator rights.
+    Env,
+}
+
 pub struct Ctx {
     pub global: GlobalArgs,
     pub paths: Paths,
-    /// The data directory came from `--home` / `FASTDPI_HOME`.
-    pub home_explicit: bool,
+    /// Where the data directory came from.
+    pub home: HomeSource,
     /// Control pipe name.
     pub pipe: String,
     /// This process is the Windows service.
@@ -39,19 +54,64 @@ impl Ctx {
     }
 
     fn with(global: GlobalArgs, service: bool) -> Ctx {
-        let home = global.home.clone().filter(|h| !h.as_os_str().is_empty());
-        let home_explicit = home.is_some();
-        let paths = match home {
-            Some(home) => Paths::with_root(std::path::absolute(&home).unwrap_or(home)),
-            None => Paths::detect(),
-        };
         let elevated = fastdpi_sys::admin::is_elevated();
-        let (pipe, ignored) = control_pipe(std::env::var(PIPE_ENV).ok(), elevated || service);
-        if let Some(warning) = ignored {
+        let (ctx, warnings) =
+            Ctx::build(global, service, elevated, std::env::var_os(HOME_ENV), std::env::var(PIPE_ENV).ok());
+        for warning in warnings {
             crate::ui::warning(&warning);
             tracing::warn!("{warning}");
         }
-        Ctx { global, paths, home_explicit, pipe, service, elevated }
+        ctx
+    }
+
+    /// The context from the command line and the environment
+    /// (`home_env`, `pipe_env`), and warnings about variables ignored.
+    fn build(
+        global: GlobalArgs,
+        service: bool,
+        elevated: bool,
+        home_env: Option<OsString>,
+        pipe_env: Option<String>,
+    ) -> (Ctx, Vec<String>) {
+        let privileged = elevated || service;
+        let (home, root, ignored_home) = chosen_home(global.home.clone(), home_env, privileged);
+        let paths = match root {
+            Some(root) => Paths::with_root(std::path::absolute(&root).unwrap_or(root)),
+            // Not `Paths::detect`, which reads the variable itself.
+            None => Paths::with_root(Paths::default_root()),
+        };
+        let (pipe, ignored_pipe) = control_pipe(pipe_env, privileged);
+        let warnings = ignored_home.into_iter().chain(ignored_pipe).collect();
+        (Ctx { global, paths, home, pipe, service, elevated }, warnings)
+    }
+
+    /// The data directory was chosen, with `--home` or (without
+    /// administrator rights) [`HOME_ENV`], rather than the default.
+    pub fn home_explicit(&self) -> bool {
+        self.home != HomeSource::Default
+    }
+
+    /// Before this command starts a process with administrator rights (a
+    /// UAC relaunch, the daemon) that should use this data directory: fails
+    /// when it came from [`HOME_ENV`], which that process ignores. It is
+    /// not passed on as `--home` either: any program of the user can set
+    /// the variable, and only the command line the user typed decides what
+    /// an elevated engine loads. `what` names the command, e.g.
+    /// "`fastdpi on`".
+    pub fn check_home_for_elevated(&self, what: &str) -> anyhow::Result<()> {
+        if self.home != HomeSource::Env {
+            return Ok(());
+        }
+        let root = self.paths.root.display();
+        Err(Failure::new(format!(
+            "{what} runs with administrator rights, which do not take the data directory from {HOME_ENV} \
+             ({root}): any program of yours can set that variable"
+        ))
+        .hint(format!(
+            "to use {root} with administrator rights, name it on the command line with --home (only if you chose \
+             it yourself); otherwise remove {HOME_ENV} to use %ProgramData%\\fastdpi"
+        ))
+        .into())
     }
 
     pub fn json(&self) -> bool {
@@ -115,7 +175,7 @@ impl Ctx {
     /// [`prepare_data_dir`](Self::prepare_data_dir) locks down, `--home`
     /// included) and any directory the service runs from.
     pub fn protected_data(&self) -> bool {
-        !self.home_explicit || self.service || self.elevated
+        !self.home_explicit() || self.service || self.elevated
     }
 
     /// Creates the data directory layout. When elevated, also locks it down
@@ -124,7 +184,10 @@ impl Ctx {
     /// learned state and the logs. Failing that, nothing elevated may use
     /// it.
     ///
-    /// A directory chosen with `--home` or `FASTDPI_HOME` gets the same,
+    /// A quarantine folder, or anything below one, is refused first, with
+    /// or without elevation ([`crate::datadir::refuse_quarantine`]).
+    ///
+    /// A directory chosen with `--home` gets the same,
     /// since an administrator's engine loads its profiles and plugins and
     /// rewrites its learned state: it is refused instead, before anything
     /// changes, when a folder above it lets another account move it away
@@ -133,10 +196,11 @@ impl Ctx {
     /// down a folder with other contents).
     pub fn prepare_data_dir(&self) -> anyhow::Result<()> {
         let root = &self.paths.root;
+        crate::datadir::refuse_quarantine(root)?;
         if !self.elevated {
             return self.paths.ensure().with_context(|| format!("cannot create the data directory {}", root.display()));
         }
-        if self.home_explicit {
+        if self.home_explicit() {
             check_chosen_home(root)?;
         }
         // `secure` creates a missing root itself, with its final permissions
@@ -192,7 +256,7 @@ impl Ctx {
         if secured.changed {
             tracing::info!("secured the data directory {} ({} files rewritten)", root.display(), secured.refreshed);
         }
-        if self.home_explicit {
+        if self.home_explicit() {
             // Folders `secure` created above it inherit what their parent
             // passes on: the whole path is judged once more.
             match fastdpi_sys::fsacl::writable_by_non_admins(root) {
@@ -212,8 +276,10 @@ impl Ctx {
     /// for the engine. Until then another account could still change its
     /// folders, and an administrator's write or delete there must not be
     /// redirected by a link swapped in at the right moment. The writes
-    /// themselves never follow links either ([`Self::writable_root`]).
+    /// themselves never follow links either ([`Self::writable_root`]). A
+    /// quarantine folder is refused, with or without elevation.
     pub fn prepare_for_changes(&self) -> anyhow::Result<()> {
+        crate::datadir::refuse_quarantine(&self.paths.root)?;
         if self.elevated { self.prepare_data_dir() } else { Ok(()) }
     }
 
@@ -222,6 +288,7 @@ impl Ctx {
     /// ([`fastdpi_sys::datadir::DataRoot::write`]).
     pub fn writable_root(&self) -> anyhow::Result<fastdpi_sys::datadir::DataRoot> {
         let root = &self.paths.root;
+        crate::datadir::refuse_quarantine(root)?;
         if !root.exists() {
             std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
         }
@@ -233,11 +300,13 @@ impl Ctx {
     }
 
     /// Arguments that make a child process use the same data directory and
-    /// verbosity (`--home DIR -v`). Elevated children do not inherit the
-    /// environment, so `FASTDPI_HOME` is passed explicitly too.
+    /// verbosity (`--home DIR -v`). Only a `--home` from the command line
+    /// is passed on: the child runs with administrator rights, and a
+    /// directory from [`HOME_ENV`] must not become its `--home`
+    /// ([`check_home_for_elevated`](Self::check_home_for_elevated)).
     pub fn passthrough_args(&self) -> Vec<OsString> {
         let mut args = Vec::new();
-        if self.home_explicit {
+        if self.home == HomeSource::Flag {
             args.push("--home".into());
             args.push(self.paths.root.clone().into_os_string());
         }
@@ -273,6 +342,36 @@ fn control_pipe(value: Option<String>, privileged: bool) -> (String, Option<Stri
     (PIPE_NAME.to_string(), Some(warning))
 }
 
+/// The data directory from `--home` (`flag`) and [`HOME_ENV`] (`env`):
+/// where it comes from, the folder unless it is the default, and a warning
+/// when the variable was ignored. An empty value counts as none, and an
+/// empty `--home` asks for the default. A process with administrator
+/// rights (`privileged`: elevated, or the service) only takes `--home`: the
+/// variable may come from a user's environment (an elevated program gets
+/// it from HKCU), which any program of the user can change, and the
+/// elevated engine loads profiles and plugins from the data directory.
+fn chosen_home(
+    flag: Option<PathBuf>,
+    env: Option<OsString>,
+    privileged: bool,
+) -> (HomeSource, Option<PathBuf>, Option<String>) {
+    match flag {
+        Some(flag) if flag.as_os_str().is_empty() => return (HomeSource::Default, None, None),
+        Some(flag) => return (HomeSource::Flag, Some(flag), None),
+        None => {}
+    }
+    let Some(env) = env.filter(|v| !v.is_empty()) else { return (HomeSource::Default, None, None) };
+    if !privileged {
+        return (HomeSource::Env, Some(PathBuf::from(env)), None);
+    }
+    let warning = format!(
+        "ignoring {HOME_ENV}={}: with administrator rights fastdpi only takes the data directory from --home on \
+         its command line, since any program of yours can set the variable; using the default data directory",
+        env.display()
+    );
+    (HomeSource::Default, None, Some(warning))
+}
+
 /// Says what a rebuild of the data directory quarantined
 /// ([`fastdpi_sys::datadir::Secured::quarantined`]): on the console and, at
 /// error level, in the log, which is all a daemon or the service leaves
@@ -306,9 +405,10 @@ fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined])
 /// move it away and put its own in its place (no permissions on the
 /// directory itself can prevent that), one in a folder that does not exist
 /// yet (it would be created with what its parent passes on, judged only
-/// afterwards), or one that holds anything but a data directory's files.
-/// Changes nothing.
+/// afterwards), one that holds anything but a data directory's files, or
+/// a quarantine folder or anything below one. Changes nothing.
 pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
+    crate::datadir::refuse_quarantine(root)?;
     match fastdpi_sys::fsacl::ancestors_writable_by_non_admins(root) {
         Ok(None) => {}
         Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
@@ -329,7 +429,7 @@ pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
         ))
         .hint(format!(
             "create {} from an elevated terminal first (fastdpi then checks who can change it), or choose a \
-             --home (or FASTDPI_HOME) in a folder that exists",
+             --home in a folder that exists",
             parent.display()
         ))
         .into());
@@ -352,7 +452,7 @@ pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
             root.display()
         ))
         .hint(
-            "point --home (or FASTDPI_HOME) at a folder of its own, empty or missing, or leave it out to use \
+            "point --home at a folder of its own, empty or missing, or leave it out to use \
              %ProgramData%\\fastdpi",
         )
         .into());
@@ -369,7 +469,7 @@ fn exposed_home(root: &Path, exposure: &fastdpi_sys::fsacl::Exposure) -> anyhow:
         root.display()
     ))
     .hint(
-        "choose a --home (or FASTDPI_HOME) in a folder only administrators can change, such as one created from \
+        "choose a --home in a folder only administrators can change, such as one created from \
          an elevated terminal under %ProgramData%, or leave it out to use %ProgramData%\\fastdpi",
     )
     .into()
@@ -386,7 +486,7 @@ mod tests {
     #[test]
     fn explicit_home_is_absolute_and_passed_through() {
         let ctx = Ctx::new(global(Some("some-dir")));
-        assert!(ctx.home_explicit);
+        assert!(ctx.home_explicit());
         assert!(ctx.paths.root.is_absolute());
         let args = ctx.passthrough_args();
         assert_eq!(args[0], "--home");
@@ -464,9 +564,98 @@ mod tests {
     }
 
     #[test]
+    fn only_unprivileged_processes_take_the_home_from_the_environment() {
+        let flag = || Some(PathBuf::from("from-flag"));
+        let env = || Some(OsString::from("from-env"));
+        // Without administrator rights the variable still chooses it; the
+        // command line wins over it.
+        assert_eq!(chosen_home(None, env(), false), (HomeSource::Env, Some(PathBuf::from("from-env")), None));
+        assert_eq!(chosen_home(flag(), env(), false), (HomeSource::Flag, flag(), None));
+        assert_eq!(chosen_home(None, None, false), (HomeSource::Default, None, None));
+        assert_eq!(chosen_home(None, Some(OsString::new()), true), (HomeSource::Default, None, None));
+        // An empty --home is the default, whatever the environment says.
+        assert_eq!(chosen_home(Some(PathBuf::new()), env(), false), (HomeSource::Default, None, None));
+        // With them (elevated, or the service) only --home counts: the
+        // variable may come from a user's environment (HKCU), which any
+        // program of theirs can set. It is ignored, and said to be.
+        assert_eq!(chosen_home(flag(), env(), true), (HomeSource::Flag, flag(), None));
+        let (source, home, warning) = chosen_home(None, env(), true);
+        assert_eq!((source, home), (HomeSource::Default, None));
+        let warning = warning.unwrap_or_default();
+        assert!(warning.contains(HOME_ENV) && warning.contains("from-env") && warning.contains("--home"), "{warning}");
+    }
+
+    #[test]
+    fn only_a_home_from_the_command_line_reaches_elevated_processes() {
+        let env = Some(OsString::from("from-env"));
+        // Elevated: the variable is ignored, the default directory used.
+        let (ctx, warnings) = Ctx::build(global(None), false, true, env.clone(), None);
+        assert_eq!(ctx.home, HomeSource::Default);
+        assert!(!ctx.home_explicit() && ctx.protected_data());
+        assert_eq!(ctx.paths.root, Paths::default_root());
+        assert!(warnings.iter().any(|w| w.contains(HOME_ENV)), "{warnings:?}");
+        assert_eq!(ctx.passthrough_args(), vec![OsString::from("-v")]);
+        assert_eq!(crate::commands::service::service_args(&ctx, None, None), ["service-run"]);
+        ctx.check_home_for_elevated("`fastdpi on`").unwrap();
+        // The service too.
+        let (ctx, warnings) = Ctx::build(global(None), true, false, env.clone(), None);
+        assert_eq!(ctx.home, HomeSource::Default);
+        assert!(!warnings.is_empty());
+        // Unelevated, the variable chooses the directory, but is neither
+        // handed to an elevated child as `--home` nor relied on there: such
+        // a start is refused, with how to choose it explicitly.
+        let (ctx, warnings) = Ctx::build(global(None), false, false, env.clone(), None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(ctx.home, HomeSource::Env);
+        assert!(ctx.home_explicit() && ctx.paths.root.is_absolute() && ctx.paths.root.ends_with("from-env"));
+        assert_eq!(ctx.passthrough_args(), vec![OsString::from("-v")]);
+        assert_eq!(crate::commands::service::service_args(&ctx, None, None), ["service-run"]);
+        let err = ctx.check_home_for_elevated("`fastdpi on`").unwrap_err();
+        let report = crate::error::report(&err);
+        assert!(report.message.contains(HOME_ENV) && report.message.contains("`fastdpi on`"), "{}", report.message);
+        assert!(report.hint.unwrap().contains("--home"));
+        // A --home on the command line is passed on, elevated or not.
+        for elevated in [false, true] {
+            let (ctx, _) = Ctx::build(global(Some("from-flag")), false, elevated, env.clone(), None);
+            assert_eq!(ctx.home, HomeSource::Flag);
+            assert!(ctx.paths.root.ends_with("from-flag"));
+            assert_eq!(ctx.passthrough_args()[0], "--home");
+            ctx.check_home_for_elevated("`fastdpi on`").unwrap();
+        }
+    }
+
+    #[test]
+    fn quarantine_folders_are_never_data_directories() {
+        let home = crate::server::tests::temp_home("quarantine-root");
+        for root in [
+            home.join("quarantine-20261210-120000"),
+            home.join("quarantine-20261210-120000").join("profiles"),
+            home.join("fastdpi.quarantine-20261210-120000"),
+        ] {
+            std::fs::create_dir_all(root.join("profiles")).unwrap();
+            std::fs::write(root.join("profiles").join("default.toml"), "planted").unwrap();
+            let refused = |err: anyhow::Error| {
+                let report = crate::error::report(&err);
+                assert!(report.message.starts_with("refusing to use"), "{}", report.message);
+                assert!(report.message.contains("quarantine folder"), "{}", report.message);
+                assert!(report.hint.unwrap().contains("--home"));
+            };
+            // Whoever runs it, before anything else is judged or changed.
+            refused(check_chosen_home(&root).unwrap_err());
+            let ctx = crate::server::tests::test_ctx(&root, "unused");
+            refused(ctx.prepare_data_dir().unwrap_err());
+            refused(ctx.prepare_for_changes().unwrap_err());
+            refused(ctx.writable_root().unwrap_err());
+            refused(crate::datadir::EngineFiles::open_at(&ctx.paths, false).unwrap_err());
+            assert_eq!(std::fs::read(root.join("profiles").join("default.toml")).unwrap(), b"planted");
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn empty_home_means_default() {
         let ctx = Ctx::new(global(Some("")));
-        assert!(!ctx.home_explicit);
+        assert!(!ctx.home_explicit());
         assert_eq!(ctx.passthrough_args(), vec![OsString::from("-v")]);
     }
 }

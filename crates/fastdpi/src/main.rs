@@ -92,8 +92,8 @@ enum Parse {
 
 /// Parses the command line. A bare group (`fastdpi profile`) prints the
 /// group's help: `arg_required_else_help` alone does not do it when a
-/// global flag has a value from the environment (`FASTDPI_HOME`,
-/// `NO_COLOR`), because clap counts those as given arguments.
+/// global flag has a value from the environment (`NO_COLOR`) or is given
+/// (`--home`), because clap counts those as given arguments.
 fn parse_cli(args: Vec<std::ffi::OsString>) -> Result<cli::Cli, Parse> {
     match cli::Cli::try_parse_from(&args) {
         Ok(cli) => Ok(cli),

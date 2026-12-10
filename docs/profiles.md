@@ -28,7 +28,7 @@ starts the default profile, `universal` unless `config.toml` names another
 
 | Path | Content |
 |---|---|
-| `%ProgramData%\fastdpi\` | the data directory (`--home DIR` or `FASTDPI_HOME` change it) |
+| `%ProgramData%\fastdpi\` | the data directory (`--home DIR` changes it; `FASTDPI_HOME` too, without administrator rights) |
 | `profiles\<name>.toml` | user profiles |
 | `lists\<name>.txt` | user host lists and IP lists |
 | `plugins\<name>.lua` | plugins |

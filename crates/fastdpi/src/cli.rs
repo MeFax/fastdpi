@@ -40,8 +40,11 @@ pub struct Cli {
 
 #[derive(Debug, Args, Clone)]
 pub struct GlobalArgs {
-    /// Data directory (default: %ProgramData%\fastdpi)
-    #[arg(long, global = true, env = "FASTDPI_HOME", value_name = "DIR")]
+    /// Data directory (default: %ProgramData%\fastdpi; without administrator
+    /// rights, FASTDPI_HOME also sets it)
+    // Not `env = "FASTDPI_HOME"`: with administrator rights only the command
+    // line counts (`ctx::chosen_home`), and only it is passed on.
+    #[arg(long, global = true, value_name = "DIR")]
     pub home: Option<PathBuf>,
 
     /// Increase log verbosity (-v debug, -vv trace)

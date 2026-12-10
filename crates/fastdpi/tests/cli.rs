@@ -1,7 +1,7 @@
 //! End-to-end tests of the `fastdpi` binary in a throw-away data directory.
 //!
 //! Nothing here needs administrator rights or the network: every command
-//! runs with `FASTDPI_HOME` pointing at a temporary directory and
+//! runs with `--home` naming a temporary directory and
 //! `FASTDPI_PIPE` at a pipe name no daemon uses (in the protected prefix
 //! when elevated, where the binary takes no other).
 //!
@@ -34,11 +34,20 @@ impl Home {
         Home { dir, pipe: format!("{prefix}fastdpi-it-{}-{n}", std::process::id()) }
     }
 
+    /// The binary with `--home` naming this directory: an elevated process
+    /// takes its data directory from the command line only.
     fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.command_without_home(&[]);
+        command.arg("--home").arg(&self.dir).args(args);
+        command
+    }
+
+    /// The binary without `--home` (and without `FASTDPI_HOME`).
+    fn command_without_home(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fastdpi"));
         command
             .args(args)
-            .env("FASTDPI_HOME", &self.dir)
+            .env_remove("FASTDPI_HOME")
             .env("FASTDPI_PIPE", &self.pipe)
             .env("NO_COLOR", "1")
             .env_remove("EDITOR")
@@ -126,7 +135,7 @@ fn bare_invocations_print_help() {
     let home = Home::new("help");
     let run = home.run(&[]).code(2);
     assert!(run.all().contains("Usage:"), "{run:#?}");
-    // FASTDPI_HOME and NO_COLOR are set, which used to hide the group help.
+    // --home is given and NO_COLOR set, which used to hide the group help.
     for group in ["profile", "plugin", "list", "driver", "service"] {
         let run = home.run(&[group]).code(2);
         assert!(run.all().contains("Commands:"), "{group}: {run:#?}");
@@ -653,6 +662,60 @@ fn doctor_runs() {
     assert_eq!(quarantine["level"], "warn", "{quarantine}");
     assert!(quarantine["detail"].as_str().unwrap().contains("quarantine-20261209-120000"), "{quarantine}");
     assert!(quarantine["hint"].as_str().unwrap().contains("copy back"), "{quarantine}");
+}
+
+/// `FASTDPI_HOME` chooses the data directory without administrator
+/// rights; with them it is ignored (and said to be), since any program of
+/// the user can set it, and only `--home` counts.
+#[test]
+fn home_from_the_environment_only_without_administrator_rights() {
+    let home = Home::new("env-home");
+    if fastdpi_sys::admin::is_elevated() {
+        // A command that touches no data directory.
+        let output = home.command_without_home(&["completions", "bash"]).env("FASTDPI_HOME", &home.dir).output();
+        let run = Run::from(output.unwrap()).ok();
+        assert!(run.stderr.contains("ignoring FASTDPI_HOME"), "{run:#?}");
+        assert!(run.stderr.contains("--home"), "{run:#?}");
+        return;
+    }
+    let output = home
+        .command_without_home(&["profile", "new", "mine"])
+        .env("FASTDPI_HOME", &home.dir)
+        .stdin(Stdio::null())
+        .output();
+    let run = Run::from(output.unwrap()).ok();
+    assert!(!run.stderr.contains("ignoring"), "{run:#?}");
+    assert!(home.path("profiles/mine.toml").is_file(), "{run:#?}");
+}
+
+/// A quarantine folder (what a rebuild of the data directory left out
+/// because another account could have planted it) is never used as a data
+/// directory, nor anything below one.
+#[test]
+fn quarantine_folders_are_refused_as_data_directories() {
+    let home = Home::new("quarantine-home");
+    for root in [home.path("quarantine-20261210-120000"), home.path("quarantine-20261210-120000/profiles")] {
+        std::fs::create_dir_all(&root).unwrap();
+        let output = home
+            .command_without_home(&["profile", "new", "mine"])
+            .arg("--home")
+            .arg(&root)
+            .stdin(Stdio::null())
+            .output();
+        let run = Run::from(output.unwrap()).code(1);
+        assert!(run.stderr.contains("quarantine folder"), "{run:#?}");
+        assert!(!root.join("profiles").exists(), "{run:#?}");
+        // Commands that only read it too.
+        let output = home.command_without_home(&["profile", "list"]).arg("--home").arg(&root).output();
+        let run = Run::from(output.unwrap()).code(1);
+        assert!(run.stderr.contains("quarantine folder"), "{run:#?}");
+        // `doctor` says so too.
+        let output = home.command_without_home(&["doctor", "--json"]).arg("--home").arg(&root).output();
+        let findings = Run::from(output.unwrap()).code(1).json();
+        let data = findings.as_array().unwrap().iter().find(|f| f["check"] == "data directory").unwrap();
+        assert_eq!(data["level"], "fail", "{data}");
+        assert!(data["detail"].as_str().unwrap().contains("quarantine folder"), "{data}");
+    }
 }
 
 #[test]

@@ -175,7 +175,7 @@ pub fn elevated_location_warnings(ctx: &Ctx) -> Vec<String> {
              move it to %ProgramFiles%\\fastdpi (see Installing in the README) or use `fastdpi service install`"
         ));
     }
-    if ctx.home_explicit
+    if ctx.home_explicit()
         && ctx.paths.root.is_dir()
         && let Ok(Some(exposure)) = fsacl::writable_by_non_admins(&ctx.paths.root)
     {

@@ -102,7 +102,10 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     findings.push(service_registration());
 
     let root = &ctx.paths.root;
-    findings.push(if !root.is_dir() {
+    let quarantine = crate::datadir::refuse_quarantine(root).err().map(|e| crate::error::report(&e));
+    findings.push(if let Some(refusal) = quarantine {
+        finding("data directory", Level::Fail, refusal.message, refusal.hint.as_deref())
+    } else if !root.is_dir() {
         finding(
             "data directory",
             Level::Warn,
@@ -124,7 +127,7 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
 
     // What the next elevated start would have to repair (or refuse).
     // A `--home` directory may be refused outright (see `prepare_data_dir`).
-    let refused = (elevated && ctx.home_explicit && root.is_dir())
+    let refused = (elevated && ctx.home_explicit() && root.is_dir())
         .then(|| crate::ctx::check_chosen_home(root).err())
         .flatten()
         .map(|e| crate::error::report(&e));

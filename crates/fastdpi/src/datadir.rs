@@ -5,10 +5,12 @@
 //! ([`fastdpi_sys::datadir::secure`]): links planted in it are removed,
 //! other accounts may only read its public part, and `state` and `logs`
 //! (which name the hosts users connect to) are readable by SYSTEM and
-//! administrators only. That includes a directory chosen with `--home` or
-//! `FASTDPI_HOME`, which is refused instead when a folder above it lets
-//! other accounts replace it, or when it holds anything but a data
-//! directory's files ([`foreign_entries`]).
+//! administrators only. That includes a directory chosen with `--home`
+//! (or, without administrator rights, `FASTDPI_HOME`), which is refused
+//! instead when a folder above it lets other accounts replace it, or when
+//! it holds anything but a data directory's files ([`foreign_entries`]). A
+//! quarantine folder, or anything below one, is never a data directory
+//! ([`refuse_quarantine`]).
 //!
 //! [`EngineFiles`] then checks every file before the engine gets it: the
 //! configuration, every user profile, a profile file given with
@@ -50,6 +52,32 @@ pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
     known.into_iter().any(|known| text.eq_ignore_ascii_case(known))
         || fastdpi_sys::datadir::is_quarantine(name)
         || (text.starts_with('.') && text.to_ascii_lowercase().ends_with(".tmp"))
+}
+
+/// Refuses `root` as the data directory when it is a quarantine folder or
+/// lies in one ([`fastdpi_sys::datadir::quarantine_on_path`]), named so
+/// either as given or as the system resolves it (a short 8.3 name or a link
+/// on the way may hide the name): fastdpi never loads what a rebuild left
+/// out because another account could have planted it.
+pub fn refuse_quarantine(root: &Path) -> anyhow::Result<()> {
+    use fastdpi_sys::datadir::quarantine_on_path;
+    let resolved = root.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
+    let Some(folder) = quarantine_on_path(root).or_else(|| resolved.as_deref().and_then(quarantine_on_path)) else {
+        return Ok(());
+    };
+    Err(Failure::new(format!(
+        "refusing to use {} as the data directory: {} is a quarantine folder, which holds files fastdpi left out \
+         of a data directory because another account could have planted them, and fastdpi never loads anything \
+         from one",
+        root.display(),
+        folder.display()
+    ))
+    .hint(
+        "point --home at a data directory of its own, or leave it out to use %ProgramData%\\fastdpi; review what \
+         the quarantine folder holds from an elevated terminal, copy back (do not move) only files you recognize, \
+         then delete it",
+    )
+    .into())
 }
 
 /// What to do about a quarantine folder (see [`quarantine_folders`]).
@@ -143,6 +171,7 @@ impl EngineFiles {
     }
 
     pub fn open_at(paths: &Paths, protected: bool) -> anyhow::Result<EngineFiles> {
+        refuse_quarantine(&paths.root)?;
         let data = DataRoot::open(&paths.root, LAYOUT.private, protected).map_err(|e| unusable(&paths.root, &e))?;
         Ok(EngineFiles { data: Arc::new(data), paths: paths.clone() })
     }

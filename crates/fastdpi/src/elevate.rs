@@ -10,20 +10,13 @@ pub fn require_admin(what: &str) -> anyhow::Result<()> {
     if admin::is_elevated() { Ok(()) } else { Err(Failure::needs_admin(what).into()) }
 }
 
-/// The current command line (without the program), plus `--home` when the
-/// data directory came from the environment, which an elevated child does
-/// not inherit.
-pub fn own_args(ctx: &Ctx) -> Vec<OsString> {
-    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let has_home = args.iter().any(|a| {
-        let a = a.to_string_lossy();
-        a == "--home" || a.starts_with("--home=")
-    });
-    if ctx.home_explicit && !has_home {
-        args.push("--home".into());
-        args.push(ctx.paths.root.clone().into_os_string());
-    }
-    args
+/// The current command line (without the program), as it was typed: a
+/// `--home` on it is passed on as it is (the elevated child starts in the
+/// same folder, so a relative one names the same directory), and nothing
+/// is added for a data directory from `FASTDPI_HOME`, which the elevated
+/// child must not take ([`Ctx::check_home_for_elevated`]).
+pub fn own_args() -> Vec<OsString> {
+    std::env::args_os().skip(1).collect()
 }
 
 /// Runs this same command again in a new elevated console window, waits for
@@ -32,8 +25,9 @@ pub fn relaunch_and_wait(ctx: &Ctx, what: &str) -> anyhow::Result<u8> {
     if !cfg!(windows) {
         return Err(Failure::needs_admin(what).into());
     }
+    ctx.check_home_for_elevated(what)?;
     crate::ui::note(format!("{what} needs administrator rights; continuing in a new elevated window…"));
-    match admin::relaunch_elevated(&own_args(ctx), ElevatedWindow::Visible, true) {
+    match admin::relaunch_elevated(&own_args(), ElevatedWindow::Visible, true) {
         Ok(Some(code)) => {
             let code = u8::try_from(code).unwrap_or(EXIT_ERROR);
             if code != 0 {

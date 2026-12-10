@@ -62,8 +62,8 @@ and `test` only read the directory.
 ## Files and profiles
 
 A plugin is the file `<data dir>\plugins\<name>.lua`. The data directory is
-`%ProgramData%\fastdpi`, or the directory given with `--home DIR` or
-`FASTDPI_HOME`.
+`%ProgramData%\fastdpi`, or the directory given with `--home DIR` (or, for
+commands without administrator rights, `FASTDPI_HOME`).
 
 - `<name>` is 1 to 64 ASCII letters, digits, `-` and `_`. It is both the file stem
   and the name that profiles use. Names Windows reserves for devices (`CON`,
@@ -616,13 +616,15 @@ discord.com failed with fake(ttl=auto) disorder(2) (connection reset by peer) fr
   change it. A plugin that fails the
   check keeps the profile from loading (see
   [troubleshooting](troubleshooting.md#links-in-the-data-directory)).
-- **`--home` and `FASTDPI_HOME`.** A data directory chosen this way is locked
-  down like the default one before an elevated command loads its plugins.
-  Elevated commands refuse it instead when other accounts could put another
-  folder in its place (a folder above it lets them delete or rename what is
-  in it, as every folder in a user profile does), or when it holds anything
-  besides fastdpi's own files. `FASTDPI_HOME` in your user environment
-  reaches the programs you elevate.
+- **`--home` and `FASTDPI_HOME`.** A data directory chosen with `--home` is
+  locked down like the default one before an elevated command loads its
+  plugins. Elevated commands refuse it instead when other accounts could put
+  another folder in its place (a folder above it lets them delete or rename
+  what is in it, as every folder in a user profile does), or when it holds
+  anything besides fastdpi's own files. `FASTDPI_HOME` only counts without
+  administrator rights: elevated commands, the daemon and the service ignore
+  it, since any program of yours can set it. A quarantine folder is never a
+  data directory, so plugins quarantined by a rebuild never load from it.
 - **Logs name hosts.** Plugin log lines go to the engine log file under
   `<data dir>\logs`, which only administrators can read. Log no more than you
   need. For problems with the engine itself, see

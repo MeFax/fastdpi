@@ -24,6 +24,11 @@ pub mod service;
 pub mod summary;
 
 pub fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<u8> {
+    // A quarantine folder is never a data directory, for any command;
+    // `doctor` reports it as a finding.
+    if !matches!(command, Command::Doctor | Command::Completions { .. }) {
+        crate::datadir::refuse_quarantine(&ctx.paths.root)?;
+    }
     match command {
         Command::On(args) => control::on(ctx, args),
         Command::Off(args) => control::off(ctx, args),
@@ -95,7 +100,7 @@ pub fn ensure_driver(ctx: &Ctx) -> anyhow::Result<PathBuf> {
     // The default data directory is secured by the engine before it loads
     // anything (and the files are checked again then), so genuine files
     // there need no new download.
-    if !ctx.home_explicit && driver::check_dir(&driver_dir, Trust::Verified).is_ok() {
+    if !ctx.home_explicit() && driver::check_dir(&driver_dir, Trust::Verified).is_ok() {
         return Ok(driver_dir);
     }
     ui::note(format!(

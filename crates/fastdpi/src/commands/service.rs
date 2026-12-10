@@ -34,10 +34,12 @@ pub fn dispatch(ctx: &Ctx, command: ServiceCommand) -> anyhow::Result<u8> {
 
 /// Arguments the service is registered with. `controller` is the SID of
 /// the user installing it, who may then change the engine without
-/// elevation, like the user who ran `fastdpi on` for the daemon.
+/// elevation, like the user who ran `fastdpi on` for the daemon. A data
+/// directory is recorded only when `--home` named it on the command line,
+/// never from `FASTDPI_HOME`: the service runs as SYSTEM.
 pub fn service_args(ctx: &Ctx, profile: Option<&str>, controller: Option<&str>) -> Vec<String> {
     let mut args = vec!["service-run".to_string()];
-    if ctx.home_explicit {
+    if ctx.home == crate::ctx::HomeSource::Flag {
         args.push("--home".into());
         args.push(ctx.paths.root.display().to_string());
     }
@@ -360,7 +362,7 @@ mod tests {
     fn registered_arguments() {
         let global = GlobalArgs { home: None, verbose: 0, quiet: false, no_color: false, json: false };
         let ctx = Ctx::new(global);
-        if !ctx.home_explicit {
+        if !ctx.home_explicit() {
             assert_eq!(service_args(&ctx, None, None), ["service-run"]);
         }
         let global =

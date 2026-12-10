@@ -41,7 +41,9 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     let name = next.name;
     let profile = store.load(&name)?;
     show_warnings(&profile.validate()?);
-    // The daemon runs this same executable with administrator rights.
+    // The daemon runs this same executable with administrator rights, and
+    // takes its data directory from `--home` only.
+    ctx.check_home_for_elevated("`fastdpi on`")?;
     crate::install::warn_if_unsafe_location(ctx);
     // Downloading the driver writes into the data directory: elevated, only
     // once it is secured (the daemon secures it again before it starts).

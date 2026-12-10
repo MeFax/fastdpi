@@ -140,8 +140,9 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 | `doctor` | checks elevation, driver, data directory, config, default and last used profile, DNS resolvers the redirect leaves alone, engine and conflicting tools |
 | `completions SHELL` | shell completion script |
 
-Global flags: `--home DIR` (or `FASTDPI_HOME`) for the data directory
-(default `%ProgramData%\fastdpi`), `-v`/`-vv`, `-q`, `--no-color` (or
+Global flags: `--home DIR` for the data directory (default
+`%ProgramData%\fastdpi`; `FASTDPI_HOME` also sets it, but only without
+administrator rights), `-v`/`-vv`, `-q`, `--no-color` (or
 `NO_COLOR`) and `--json` for machine-readable output.
 
 Exit codes: `0` success, `1` error, `2` usage error, `3` the engine is not
