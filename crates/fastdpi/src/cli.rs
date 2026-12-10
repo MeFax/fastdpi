@@ -188,10 +188,6 @@ pub struct RunArgs {
     /// Do not load plugins
     #[arg(long)]
     pub no_plugins: bool,
-    /// Answer DNS queries over DNS-over-HTTPS (the profile's [dns] doh
-    /// servers), whatever its [dns] mode says
-    #[arg(long)]
-    pub doh: bool,
     /// Do not print success events
     #[arg(long)]
     pub compact: bool,

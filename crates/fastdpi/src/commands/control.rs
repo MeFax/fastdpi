@@ -27,18 +27,23 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         require_profile(&ctx.store(), name)?;
     }
     if let Some(mut client) = Client::connect(&ctx.pipe)? {
-        // `--doh` is a setting of the engine's run: one started without it
-        // cannot take it on.
-        if args.doh && client.status()?.stats.doh.is_none() {
-            return Err(doh_needs_a_start().into());
+        if args.doh {
+            // `--doh` is a setting of the engine's run, checked before
+            // anything changes: the engine answers over DoH afterwards when
+            // the profile it runs then is in doh mode, or it was started
+            // with `--doh` (it answers over DoH while its profile is not).
+            let status = client.status()?;
+            let store = ctx.store();
+            let in_doh_mode = |name: &str| store.load(name).is_ok_and(|p| p.dns.mode == DnsMode::Doh);
+            let started_with_doh = status.stats.doh.is_some() && !in_doh_mode(&status.profile);
+            if !started_with_doh && !in_doh_mode(args.profile.as_deref().unwrap_or(&status.profile)) {
+                return Err(doh_needs_a_start().into());
+            }
         }
         if let Some(name) = &args.profile {
             client.expect_status(&Request::Use { profile: name.clone() })?;
         }
         let status = if args.disabled { client.status()? } else { client.expect_status(&Request::Enable)? };
-        if args.doh && status.stats.doh.is_none() {
-            return Err(doh_needs_a_start().into());
-        }
         return report_state(ctx, &status).inspect(|_| {
             note_system_wide(ctx, &status);
             warn_silent_upstream(ctx, &status);
@@ -150,10 +155,19 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
     }
 }
 
+/// The profile the engine runs as it runs it: in doh mode when the engine
+/// answers over DoH (`--doh` may have put it there).
+fn running_profile(ctx: &Ctx, status: &EngineStatus) -> Option<fastdpi_config::Profile> {
+    let profile = ctx.store().load(&status.profile).ok()?;
+    Some(crate::host::with_doh(profile, status.stats.doh.is_some()))
+}
+
 /// `on --doh` while the engine runs without DNS over HTTPS.
 fn doh_needs_a_start() -> Failure {
-    Failure::new("the running engine does not answer DNS over HTTPS, and --doh only applies when it starts")
-        .hint("run `fastdpi stop`, then `fastdpi on --doh`; or set mode = \"doh\" in the profile's [dns] section")
+    Failure::new(
+        "the running engine would not answer DNS over HTTPS with that profile, and --doh only applies when it starts",
+    )
+    .hint("run `fastdpi stop`, then `fastdpi on --doh`; or set mode = \"doh\" in the profile's [dns] section")
 }
 
 /// After `on` started the engine: when the elevation prompt ran it as
@@ -232,7 +246,7 @@ fn note_system_wide(ctx: &Ctx, status: &EngineStatus) {
     if ctx.json() || ui::quiet() || status.state != EngineState::Running {
         return;
     }
-    let Ok(profile) = ctx.store().load(&status.profile) else { return };
+    let Some(profile) = running_profile(ctx, status) else { return };
     if let Some(note) = super::summary::system_wide(&profile, false) {
         ui::note(note);
     }
@@ -246,7 +260,7 @@ fn warn_silent_upstream(ctx: &Ctx, status: &EngineStatus) {
     if ctx.json() || status.state != EngineState::Running {
         return;
     }
-    let Ok(profile) = ctx.store().load(&status.profile) else { return };
+    let Some(profile) = running_profile(ctx, status) else { return };
     if profile.dns.mode != DnsMode::Redirect {
         return;
     }
@@ -449,6 +463,11 @@ mod tests {
         let err = on(&ctx, OnArgs { profile: Some("turkey".into()), disabled: false, doh: true }).unwrap_err();
         assert!(crate::error::report(&err).hint.unwrap().contains("fastdpi on --doh"));
         assert_eq!(fake_state(&fake), ("minimal".into(), false));
+        // A profile in doh mode itself is fine.
+        std::fs::create_dir_all(ctx.paths.profiles_dir()).unwrap();
+        std::fs::write(ctx.paths.profile_file("own-doh"), "[dns]\nmode = \"doh\"\n").unwrap();
+        assert_eq!(on(&ctx, OnArgs { profile: Some("own-doh".into()), disabled: false, doh: true }).unwrap(), 0);
+        assert_eq!(fake_state(&fake), ("own-doh".into(), true));
 
         // `stop` asks for a shutdown and waits until the pipe is gone.
         let closer = std::thread::spawn(move || {

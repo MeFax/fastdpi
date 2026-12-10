@@ -69,7 +69,6 @@ fn control_commands() {
         Command::On(OnArgs { profile: Some(p), disabled: false, doh: false }) if p == "turkey"
     ));
     assert!(matches!(command(&["on", "--doh"]), Command::On(OnArgs { profile: None, doh: true, .. })));
-    assert!(matches!(command(&["run", "--doh"]), Command::Run(RunArgs { doh: true, .. })));
     assert!(matches!(command(&["off"]), Command::Off(OffArgs { unload: false })));
     assert!(matches!(command(&["off", "--unload"]), Command::Off(OffArgs { unload: true })));
     assert!(matches!(command(&["toggle"]), Command::Toggle));

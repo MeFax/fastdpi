@@ -81,7 +81,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     };
     let files = EngineFiles::open(ctx)?;
     crate::logging::attach_file(&files);
-    let profile = crate::host::with_doh(origin.load_checked(&files)?, args.doh);
+    let profile = origin.load_checked(&files)?;
     show_warnings(&profile.validate()?);
     ensure_driver(ctx)?;
     let config = files.config()?;
@@ -101,7 +101,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             // A foreground run is a session of its own: the background
             // engine's next start does not change.
             remember_profile: false,
-            doh: args.doh,
+            doh: false,
         },
     )?;
     let events = host.engine.subscribe();
