@@ -559,9 +559,10 @@ counted from its ServerHello, because some DPI lets the handshake through
 and freezes the connection after about 16 KB. Failures are:
 
 - no answer within 10 seconds of the last hello. Not 5: a slow server
-  is not a blocked one (in the field a VPN provider's site took 7 to 9
-  seconds and was not blocked), and two connections blamed on it would
-  escalate a site nobody blocks; one slower than 10 seconds still is. A
+  answers, late, and two connections blamed on it move it up its chain
+  for nothing (in the field `nordvpn.com`, which the ISP slows down,
+  took 7 to 9 seconds at every level, see
+  [field-tests.md](field-tests.md)); one slower than 10 seconds still is. A
   DPI that blackholes a connection never answers at all, and resets and
   hellos sent a third time count as they come, so the price is that a
   block that only goes silent escalates about 5 seconds later. A

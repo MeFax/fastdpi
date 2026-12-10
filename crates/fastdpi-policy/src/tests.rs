@@ -1319,9 +1319,9 @@ fn a_connection_stuck_mid_write_or_unanswered_stalls() {
     assert_eq!(policy.stats().stalls, 2);
 }
 
-/// A slow server is not a blocked one: in the field a VPN provider's site
-/// took 7 to 9 seconds to answer its ClientHello and was not blocked.
-/// Two such connections must not escalate it. A server that never answers
+/// A slow server is not a silent one: in the field a site the ISP slows
+/// down took 7 to 9 seconds to answer at every level, so escalating it
+/// gained nothing. Two such connections must not escalate it. A server that never answers
 /// still fails, after `handshake_timeout`, while a handshake flight cut off
 /// mid-write is still judged after the shorter `flight_timeout`.
 #[test]

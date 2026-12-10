@@ -191,9 +191,9 @@ pub struct PolicyStats {
 pub struct PolicyOptions {
     /// No ServerHello/RST within this time after the last ClientHello →
     /// failure. Longer than [`Self::flight_timeout`]: a blackholing DPI
-    /// never answers at all, while a slow server does, late (a VPN
-    /// provider's site took 7 to 9 s in the field), and blaming it would
-    /// escalate a site nobody blocks. Resets and hellos sent a third time
+    /// never answers at all, while a slow server does, late (in the field a
+    /// site the ISP slows down took 7 to 9 s at every level), and blaming
+    /// it moves it up its chain for nothing. Resets and hellos sent a third time
     /// count as they come, whatever this is.
     pub handshake_timeout: Duration,
     /// A server stopped in the middle of its handshake flight before the
