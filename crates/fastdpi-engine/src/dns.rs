@@ -496,14 +496,16 @@ impl DnsRedirector {
     ///
     /// A reply matches a query when it comes from the upstream the query
     /// went to, to the client's address and port, is a response with the
-    /// query's id and echoes its question. Only then is the query taken off
-    /// the table: a packet that fails any of these, spoofed or stray, is
-    /// passed on and the query still waits for its answer.
+    /// query's id and echoes its question, or is an error (FORMERR, NOTIMP,
+    /// REFUSED, ...) with no question at all, which RFC 1035 allows. Only
+    /// then is the query taken off the table: a packet that fails any of
+    /// these, spoofed or stray, is passed on and the query still waits for
+    /// its answer.
     pub fn restore_reply(&self, packet: &Packet, now: Instant) -> Option<Packet> {
         if !self.is_upstream_reply(packet) {
             return None;
         }
-        let (id, is_response, _) = fastdpi_proto::dns::parse_header(packet.payload())?;
+        let (id, is_response, rcode) = fastdpi_proto::dns::parse_header(packet.payload())?;
         if is_response {
             // Whatever it says and whatever it answers: the upstream is there.
             self.alive(family(&packet.src()), now);
@@ -516,9 +518,13 @@ impl DnsRedirector {
                 pending.remove(&key);
                 return None;
             }
+            // The header parsed: it is all there.
+            let no_question = packet.payload()[4..6] == [0, 0];
             let answers = is_response
                 && packet.src() == sent.upstream
-                && (sent.question.is_none() || question_of(packet.payload()) == sent.question);
+                && (sent.question.is_none()
+                    || (rcode != 0 && no_question)
+                    || question_of(packet.payload()) == sent.question);
             if !answers {
                 return None;
             }
@@ -1047,6 +1053,64 @@ mod tests {
         let back = dns.restore_reply(&from_upstream(answer("A.Example", 1)), now).unwrap();
         assert_eq!(back.src(), "192.168.1.1:53".parse().unwrap());
         assert_eq!(dns.pending(), 0);
+    }
+
+    /// An error answer may come without the question (RFC 1035 lets a
+    /// FORMERR, NOTIMP or REFUSED answer leave it out): it is given back, or
+    /// the client, which drops an answer from the upstream's address, waits
+    /// for its timeout. Only an error: an answer that says "no error" must
+    /// echo the question, and one with another question is not the answer.
+    #[test]
+    fn an_error_answer_without_the_question_is_given_back() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        // A header alone: QR, RD, RA and `rcode`, no records.
+        let bare = |from: &str, client: &str, id: u16, rcode: u8| {
+            let mut answer = vec![0u8; 12];
+            answer[..2].copy_from_slice(&id.to_be_bytes());
+            answer[2] = 0x81;
+            answer[3] = 0x80 | rcode;
+            UdpPacketBuilder::new(from.parse().unwrap(), client.parse().unwrap()).payload(answer).build()
+        };
+        let cases = [
+            ("10.0.0.2:5000", "192.168.1.1:53", "77.88.8.8:1253", 1),
+            ("10.0.0.2:5001", "8.8.8.8:53", "77.88.8.8:1253", 4),
+            ("[2001:db8::2]:5000", "[fe80::1]:53", "[2a02:6b8::feed:ff]:1253", 5),
+        ];
+        for (i, (client, server, upstream, rcode)) in cases.into_iter().enumerate() {
+            let id = 0x40 + i as u16;
+            dns.redirect_query(&query(client, server, id), now).unwrap();
+            // Not the answer: "no error" without the question, another id,
+            // another client, another port of the upstream, another server.
+            let other_port = upstream.replace(":1253", ":53");
+            let other_client = if client.starts_with('[') { "[2001:db8::3]:5000" } else { "10.0.0.9:5000" };
+            for stray in [
+                bare(upstream, client, id, 0),
+                bare(upstream, client, id + 1, rcode),
+                bare(upstream, other_client, id, rcode),
+                bare(&other_port, client, id, rcode),
+                bare(if client.starts_with('[') { "[2001:4860::1]:1253" } else { "9.9.9.9:1253" }, client, id, rcode),
+            ] {
+                assert!(dns.restore_reply(&stray, now).is_none(), "{stray:?}");
+                assert_eq!(dns.pending(), 1);
+            }
+            let error = bare(upstream, client, id, rcode);
+            let back = dns.restore_reply(&error, now).unwrap();
+            assert_eq!((back.src(), back.dst()), (server.parse().unwrap(), client.parse().unwrap()));
+            assert_eq!(back.payload(), error.payload());
+            assert!(back.verify_checksums());
+            assert_eq!(dns.pending(), 0);
+        }
+        // An error answer with another question is not the answer either.
+        dns.redirect_query(&query("10.0.0.2:5002", "192.168.1.1:53", 9), now).unwrap();
+        let mut refused = fastdpi_proto::dns::build_query(9, "b.example", 1);
+        refused[2] |= 0x80;
+        refused[3] |= 5;
+        let refused =
+            UdpPacketBuilder::new("77.88.8.8:1253".parse().unwrap(), "10.0.0.2:5002".parse().unwrap()).payload(refused);
+        assert!(dns.restore_reply(&refused.build(), now).is_none());
+        assert_eq!(dns.pending(), 1);
     }
 
     #[test]

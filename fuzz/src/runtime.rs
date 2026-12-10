@@ -824,6 +824,8 @@ pub struct DnsOp {
     /// Low three bits: what to do (see [`engine_dns`]). Bit 3: a query to
     /// another port than 53 (`arg`). Bit 4: a query with the QR bit as it
     /// is in the message, not cleared. Bit 5: `arg % 16` seconds pass first.
+    /// Bit 6: an answer of the message's header alone, its record counts
+    /// zeroed (an error answer without the question, with an rcode).
     pub kind: u8,
     /// Which client (two IPv4, two global IPv6 sockets; then a link-local
     /// and a unique-local IPv6 one and an IPv4 link-local one, which cannot
@@ -927,7 +929,8 @@ impl HealthModel {
 /// one) (and for IPv6, while the IPv6 upstream is in use); a query the
 /// pipeline would redirect (one that parses) is; an answer from the upstream is restored
 /// to the address and port the client asked, unchanged otherwise, only for
-/// a query in flight and within the timeout, never twice; an answer in time
+/// a query in flight and within the timeout, only when it echoes the
+/// query's question or is an error without one, never twice; an answer in time
 /// for a query in flight is never lost; nothing else is touched. Each
 /// upstream's redirect pauses (its queries are left alone) after
 /// [`STRIKES`] queries in a row expire with nothing heard from it since
@@ -1039,17 +1042,25 @@ pub fn engine_dns(data: &[u8]) {
             3..=5 => {
                 let spoofed = op.kind & 7 == DnsOp::SPOOFED;
                 let from = if spoofed { server } else { [upstream, upstream_v6][family] };
-                let answer = UdpPacketBuilder::new(from, client).payload(with_id(true)).build();
+                let mut payload = with_id(true);
+                if op.kind & 0x40 != 0 && payload.len() >= 12 {
+                    payload.truncate(12);
+                    payload[4..].fill(0);
+                }
+                let answer = UdpPacketBuilder::new(from, client).payload(payload).build();
                 let from_upstream = from == upstream || (header.v6_upstream && from == upstream_v6);
                 // An answer takes its query off the table only when it is a
                 // response that echoes the query's question (when the query
-                // had one that parses); anything else leaves it pending.
+                // had one that parses), or an error with no question (RFC
+                // 1035 allows one); anything else leaves it pending.
                 let key = (client, op.id);
+                let bare_error = dns::parse_header(answer.payload()).is_some_and(|(_, _, rcode)| rcode != 0)
+                    && answer.payload()[4..6] == [0, 0];
                 let answers = from_upstream
                     && dns::parse_header(answer.payload()).is_some_and(|(_, response, _)| response)
-                    && pending
-                        .get(&key)
-                        .is_some_and(|(_, _, asked)| asked.is_none() || *asked == question_of(answer.payload()));
+                    && pending.get(&key).is_some_and(|(_, _, asked)| {
+                        asked.is_none() || bare_error || *asked == question_of(answer.payload())
+                    });
                 // A reply for a query that is too old takes it off the
                 // table whatever it says.
                 let late = from_upstream

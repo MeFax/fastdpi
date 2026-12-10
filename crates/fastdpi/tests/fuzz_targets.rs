@@ -501,6 +501,38 @@ mod seeds {
                     &aaaa,
                 ),
             ),
+            // REFUSED without the question (bit 6: the header alone) is the
+            // answer; "no error" without it is not, the full answer is.
+            seed(
+                "error_without_question",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 0, 0, 1, 0),
+                        dns_op(r | 0x40, 0, 0, 1, 0),
+                        dns_op(r | 0x40, 0, 0, 1, 0),
+                        dns_op(q, 2, 0, 2, 0),
+                        dns_op(r | 0x40, 2, 0, 2, 0),
+                        dns_op(q, 1, 1, 3, 0),
+                        dns_op(r, 1, 1, 3, 0),
+                    ],
+                    &{
+                        let mut m = a.clone();
+                        m[3] |= 5;
+                        m
+                    },
+                ),
+            ),
+            seed(
+                "bare_answer_without_error",
+                dns_input(
+                    false,
+                    false,
+                    &[dns_op(q, 0, 0, 1, 0), dns_op(r | 0x40, 0, 0, 1, 0), dns_op(r, 0, 0, 1, 0)],
+                    &a,
+                ),
+            ),
             seed(
                 "response_as_query",
                 dns_input(false, false, &[dns_op(q | 0x10, 0, 0, 1, 0)], &{
