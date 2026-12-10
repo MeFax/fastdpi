@@ -56,6 +56,7 @@ Structural rules, checked when a profile is loaded:
 | At most one `seqovl`, only together with `split` | `seqovl needs a split action (...)` |
 | At most one `cutoff`, with exactly one limit of at least 2 | `only one cutoff is allowed`, `cutoff d1 never applies: ...` |
 | A fake needs a fooling method; `repeat` is 1..=20 | `fake needs at least one fooling method` |
+| At most 32 fake packets and 64 packets in all per planned packet: every `fake`'s `repeat`, a faked split's `repeat` once per segment (positions + 1), the real segments and an `ipfrag`'s extra fragment, as if every position fell inside the payload | `the strategy sends up to 33 fake packets per packet; at most 32 are allowed` |
 
 Errors point at a column (`invalid strategy at column 6: ...`) and, inside a
 profile, at the field (`rules[1].tls.fallback[0]: ...`). An empty strategy

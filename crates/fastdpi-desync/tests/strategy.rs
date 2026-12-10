@@ -1,5 +1,8 @@
 use fastdpi_desync::presets;
-use fastdpi_desync::{Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, Strategy, TtlSpec};
+use fastdpi_desync::{
+    Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, MAX_PLAN_FAKES, MAX_PLAN_PACKETS, Marker, Pos,
+    Strategy, TtlSpec,
+};
 
 fn parse(s: &str) -> Strategy {
     s.parse().unwrap_or_else(|e| panic!("'{s}': {e}"))
@@ -193,6 +196,34 @@ fn structural_rules() {
     assert!(error("split()").1.contains("at least one position"));
     assert!(error("ipfrag").1.contains("exactly one"));
     assert!(error("ipfrag(1, 2)").1.contains("exactly one"));
+}
+
+#[test]
+fn a_strategy_cannot_plan_more_than_the_packet_caps() {
+    assert_eq!((MAX_PLAN_FAKES, MAX_PLAN_PACKETS), (32, 64));
+    // Fakes add up across actions; the error points at the one that
+    // goes over.
+    parse("fake(repeat=20) fake(repeat=12)");
+    let (column, msg) = error("fake(repeat=20) fake(repeat=13)");
+    assert_eq!(column, 16);
+    assert!(msg.contains("fake packets"), "{msg}");
+    // What a plugin could return within its 4096-byte limit.
+    let flood = vec!["fake(repeat=20)"; 256].join(" ");
+    assert!(error(&flood).1.contains("fake packets"));
+    // A faked split sends `repeat` fakes in front of every segment.
+    parse("fakedsplit(1, repeat=16)");
+    assert!(error("fakedsplit(1, 2, repeat=11)").1.contains("fake packets"));
+    assert!(error("fake(repeat=6) fakeddisorder(1, repeat=14)").1.contains("fake packets"));
+    // Segments (and the extra fragment) count toward the total.
+    let positions = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    parse(&format!("split({})", positions(63)));
+    assert!(error(&format!("split({})", positions(64))).1.contains("packets"));
+    assert!(error(&format!("split({}) ipfrag(8)", positions(63))).1.contains("packets"));
+    assert!(error(&format!("fake(repeat=20) disorder({})", positions(44))).1.contains("packets"));
+    // Hand-built strategies are held to the same caps.
+    let fake = Action::Fake(FakeOpts { repeat: 20, ..FakeOpts::default() });
+    let built = Strategy { actions: vec![fake; 3] };
+    assert_eq!(built.validate().unwrap_err().column, 1);
 }
 
 #[test]

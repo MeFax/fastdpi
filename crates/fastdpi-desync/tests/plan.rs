@@ -1,6 +1,7 @@
 use fastdpi_desync::{
-    DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, FlowPosition, Marker, Pos, Strategy, TtlSpec, Verdict,
-    apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, guessed_ttl, plan_packet, presets, resolve_pos,
+    DesyncContext, FakeHello, FakeOpts, FakePayload, FakeTtl, FlowPosition, MAX_PLAN_PACKETS, Marker, Pos, Strategy,
+    TtlSpec, Verdict, apply, auto_ttl, effective_ttl, fake_payload, fake_ttl, guessed_ttl, plan_packet, presets,
+    resolve_pos,
 };
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::tls::{self, FakeClientHelloOptions};
@@ -284,6 +285,22 @@ fn ipfrag_fragments_the_first_real_packet() {
     // A position that does not fit leaves the packet whole.
     let ctx = DesyncContext::default();
     assert_eq!(apply(&"ipfrag(-1)".parse().unwrap(), &packet, &l7, &ctx), Verdict::Pass);
+}
+
+#[test]
+fn the_largest_allowed_plans_stay_within_the_packet_cap() {
+    let (packet, l7) = tls_case();
+    let positions = |n: usize| (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+    for strategy in [
+        "fake(repeat=20) fake(repeat=12)".to_owned(),
+        "fakedsplit(1, repeat=16)".to_owned(),
+        "fake(repeat=10) fakeddisorder(1, repeat=11)".to_owned(),
+        format!("split({})", positions(63)),
+        format!("fake(repeat=20) disorder({}) ipfrag(8)", positions(42)),
+    ] {
+        let packets = plan(&strategy, &packet, &l7);
+        assert!(packets.len() <= MAX_PLAN_PACKETS, "{strategy}: {} packets", packets.len());
+    }
 }
 
 #[test]

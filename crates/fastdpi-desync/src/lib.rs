@@ -96,6 +96,6 @@ pub use plan::{
     guessed_ttl, plan_packet, real_packet, resolve_pos,
 };
 pub use strategy::{
-    Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, Marker, Pos, SEQOVL_RANGE, Strategy, StrategyError,
-    TlsMod, TtlSpec,
+    Action, Cutoff, FakeOpts, FakePayload, FlowPosition, Fooling, MAX_PLAN_FAKES, MAX_PLAN_PACKETS, Marker, Pos,
+    SEQOVL_RANGE, Strategy, StrategyError, TlsMod, TtlSpec,
 };

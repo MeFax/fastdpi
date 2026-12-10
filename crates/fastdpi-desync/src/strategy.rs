@@ -559,6 +559,15 @@ impl FakeOptsBuilder {
     }
 }
 
+/// Most fake packets one plan may send: every `fake` action's `repeat`,
+/// plus a faked split's `repeat` for each of its segments, counted as if
+/// every position fell inside the payload.
+pub const MAX_PLAN_FAKES: usize = 32;
+
+/// Most packets one plan may send in all: the fakes, the real segments and
+/// the extra fragment of an `ipfrag`.
+pub const MAX_PLAN_PACKETS: usize = 64;
+
 /// Allowed `seqovl(N)` values.
 pub const SEQOVL_RANGE: std::ops::RangeInclusive<u16> = 1..=1000;
 
@@ -686,12 +695,14 @@ impl Strategy {
         matches!(self.actions.as_slice(), [Action::Drop])
     }
     /// Structural rules (single segmentation action, drop/pass alone,
-    /// repeat range, ttl range). `from_str` already enforces these.
+    /// repeat range, ttl range) and the packet caps ([`MAX_PLAN_FAKES`],
+    /// [`MAX_PLAN_PACKETS`]). `from_str` already enforces these.
     ///
     /// The error column is the index of the offending action, since a
     /// strategy built in code has no source text.
     pub fn validate(&self) -> Result<(), StrategyError> {
-        self.actions.iter().enumerate().try_for_each(|(i, action)| check_action(&self.actions, i, action))
+        self.actions.iter().enumerate().try_for_each(|(i, action)| check_action(&self.actions, i, action))?;
+        check_packet_caps(&self.actions)
     }
 
     /// The segmentation action, if any (`split`, `disorder`, `fakedsplit`,
@@ -801,6 +812,44 @@ fn check_action(all: &[Action], index: usize, action: &Action) -> Result<(), Str
         }
         _ => Ok(()),
     }
+}
+
+/// Worst-case packet counts of a plan, so that no strategy (a profile, a
+/// plugin's answer, `--strategy`) can turn one packet into a flood. Each
+/// position is assumed to fall inside the payload. The error points at the
+/// action that goes over.
+fn check_packet_caps(all: &[Action]) -> Result<(), StrategyError> {
+    let (mut fakes, mut packets) = (0usize, 1usize);
+    for (index, action) in all.iter().enumerate() {
+        match action {
+            Action::Fake(opts) => fakes += usize::from(opts.repeat),
+            Action::Split(at) | Action::Disorder(at) => packets += at.len(),
+            Action::FakedSplit { at, fake } | Action::FakedDisorder { at, fake } => {
+                packets += at.len();
+                fakes = fakes.saturating_add((at.len() + 1).saturating_mul(usize::from(fake.repeat)));
+            }
+            Action::IpFrag(_) => packets += 1,
+            _ => continue,
+        }
+        if fakes > MAX_PLAN_FAKES {
+            return Err(StrategyError::new(
+                index,
+                format!(
+                    "the strategy sends up to {fakes} fake packets per packet; at most {MAX_PLAN_FAKES} are allowed"
+                ),
+            ));
+        }
+        if fakes + packets > MAX_PLAN_PACKETS {
+            return Err(StrategyError::new(
+                index,
+                format!(
+                    "the strategy sends up to {} packets per packet; at most {MAX_PLAN_PACKETS} are allowed",
+                    fakes + packets
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl FromStr for Strategy {

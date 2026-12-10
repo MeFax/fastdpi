@@ -555,6 +555,25 @@ fn plugins_can_override_decisions() {
     assert!(kinds.contains(&EventKind::PluginError), "{kinds:?}");
 }
 
+/// A plugin cannot turn one hello into a flood: a strategy over the
+/// packet caps is an invalid answer, reported, and the policy decides.
+#[test]
+fn a_plugin_strategy_over_the_packet_caps_is_rejected() {
+    let plugin = r#"
+        return {
+          name = "flood",
+          on_connection = function() return { strategy = string.rep("fake(repeat=20) ", 256) } end,
+        }
+    "#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let events = pipeline.events.subscribe(16);
+    let packets = sent(run(&pipeline, &hello("discord.com"), Instant::now()));
+    // The profile's `fake(fooling=badseq) split(1)`.
+    assert_eq!(packets.len(), 3);
+    let errors = events_of(&events, EventKind::PluginError);
+    assert!(errors.iter().any(|e| e.detail.contains("fake packets")), "{errors:?}");
+}
+
 /// [`hello`] from another source port: a connection of its own.
 fn hello_from(host: &str, port: u16) -> Packet {
     let hello = hello(host);

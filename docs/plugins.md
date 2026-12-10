@@ -279,7 +279,9 @@ The plugin answers with its return value. Only the first return value counts:
 `"pass"` and `"drop"` are case-sensitive. The host checks only the shape of a
 returned strategy: it must be a string, non-empty after leading and trailing
 whitespace is trimmed, and at most 4096 bytes. The engine then parses it like a
-profile strategy. If parsing fails, the engine emits a `plugin-error` event
+profile strategy, with the same rules, including the cap of 32 fake packets and
+64 packets in all per planned packet (see [strategies](strategies.md)). If
+parsing fails, the engine emits a `plugin-error` event
 (`plugin returned an invalid strategy '<text>': <error>`) and keeps its own
 decision. That does not count as a failed call. A valid strategy is applied to the
 packet the call was about, with the level of the policy's decision. Check
