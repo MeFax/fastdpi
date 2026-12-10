@@ -891,6 +891,7 @@ UTF-16 with BOM.
 | `hotkey` | none | global toggle hotkey such as `"ctrl+alt+f12"` (interactive engine only) |
 | `log-level` | `"info"` | log filter, e.g. `"info"` or `"fastdpi_engine=debug"` |
 | `log-to-file` | `true` | write rotating log files to `logs\` |
+| `auto-update` | `true` | the background engine looks for a newer signed release once a day and installs it at the next start (see [Updates](security.md#updates)) |
 
 Which profile starts when none is named (`fastdpi on`, `fastdpi run`, a
 service installed without `-p`):

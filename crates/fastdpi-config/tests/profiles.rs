@@ -549,9 +549,12 @@ fn general_config_round_trip() {
         hotkey: Some("ctrl+alt+f12".into()),
         log_level: "debug".into(),
         log_to_file: false,
+        auto_update: false,
     };
     config.save(&path).unwrap();
     assert_eq!(GeneralConfig::load(&path).unwrap(), config);
+    std::fs::write(&path, "auto-update = false").unwrap();
+    assert!(!GeneralConfig::load(&path).unwrap().auto_update);
     std::fs::write(&path, "log-level = 3").unwrap();
     assert!(matches!(GeneralConfig::load(&path), Err(ConfigError::Parse { .. })));
     std::fs::write(&path, "default-profile = \"minimal\"").unwrap();

@@ -40,6 +40,9 @@ pub struct GeneralConfig {
     pub log_level: String,
     /// Write a rotating log file under `<root>/logs`.
     pub log_to_file: bool,
+    /// The background engine looks for a newer signed release once a day,
+    /// downloads it and installs it at the next start.
+    pub auto_update: bool,
 }
 
 impl Default for GeneralConfig {
@@ -50,6 +53,7 @@ impl Default for GeneralConfig {
             hotkey: None,
             log_level: "info".into(),
             log_to_file: true,
+            auto_update: true,
         }
     }
 }
