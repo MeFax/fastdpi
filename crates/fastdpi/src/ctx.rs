@@ -33,6 +33,7 @@ impl Ctx {
     }
 
     /// The context of the Windows service (SYSTEM).
+    #[cfg(windows)]
     pub fn for_service(global: GlobalArgs) -> Ctx {
         Ctx::with(global, true)
     }
