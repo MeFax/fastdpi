@@ -11,7 +11,7 @@
 //! computer, which would get the credentials of whoever looks.
 
 use super::SHARE_ALL;
-use super::handle::{final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow};
+use super::handle::{final_path, handle_info, is_dir, is_link, is_reparse, open_child, open_no_follow};
 use crate::datadir::{DirEntry, Refusal, Refused};
 use std::ffi::OsString;
 use std::fs::File;
@@ -39,6 +39,13 @@ pub(crate) struct Step {
     /// A reparse point that is no link (a cloud placeholder, a compressed
     /// system file): looked at, never followed.
     pub(crate) reparse: bool,
+}
+
+impl Step {
+    /// Where it really is (every short name spelled out), from its handle.
+    pub(crate) fn real(&self) -> io::Result<PathBuf> {
+        Ok(crate::fsacl::simplify(Path::new(&final_path(&self.file)?)))
+    }
 }
 
 /// How a walk ended.
@@ -71,7 +78,16 @@ impl Walk {
     /// Refuses a link on the way, or at the path, as the checked opens do.
     pub(crate) fn refuse_link(&self) -> io::Result<()> {
         match &self.end {
-            End::Link { at, .. } => Err(Refusal::error(Refused::Link(at.clone()), link_error(at))),
+            End::Link { at, .. } => {
+                let error = io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{} is a junction, symbolic link or mount point, which fastdpi does not follow",
+                        at.display()
+                    ),
+                );
+                Err(Refusal::error(Refused::Link(at.clone()), error))
+            }
             _ => Ok(()),
         }
     }
@@ -136,13 +152,48 @@ pub(crate) fn walk(path: &Path, access: u32, last_access: u32) -> io::Result<Wal
     Ok(Walk { steps, end: End::Complete, rest: Vec::new() })
 }
 
+/// Opens `path` itself with `access` and `share`, without following it
+/// (a link there is opened itself, for the caller to refuse), every folder
+/// above it opened as [`walk`] opens them: from the volume root down, each
+/// by its name inside the one before it, never through a path, a link
+/// among them refused. `NotFound` when it, or a folder above, does not
+/// exist; refused like [`walk`] refuses a path off a local drive.
+pub(crate) fn open(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    let absolute = std::path::absolute(path)?;
+    let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name()) else {
+        // A volume root: checked like any path, then opened again.
+        let walk = walk(&absolute, LOOK, LOOK)?;
+        return super::handle::reopen(&walk.steps[0].file, access, share);
+    };
+    let walk = walk(parent, LOOK, LOOK)?;
+    walk.refuse_link()?;
+    let Some(folder) = walk.target() else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())));
+    };
+    open_child(&folder.file, name, access, share)
+}
+
+/// Opens the folder `path` (see [`open`]) and holds it without sharing
+/// deletion: until the handle is closed nobody can rename or delete it, or
+/// any folder above it, and so put something else, a link say, where its
+/// path leads. Refused when it is a reparse point or no folder.
+pub(crate) fn hold_dir(path: &Path) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let dir = open(path, FILE_LIST_DIRECTORY | LOOK, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    let info = handle_info(&dir)?;
+    if is_reparse(&info) || !is_dir(&info) {
+        let what = if is_reparse(&info) { "is a reparse point" } else { "is not a directory" };
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} {what}", path.display())));
+    }
+    Ok(dir)
+}
+
 /// `path` as the system names it, every short 8.3 name spelled out, from
 /// the handles of a [`walk`] (see [`crate::datadir::real_path`]).
 pub(crate) fn real_path(path: &Path) -> io::Result<PathBuf> {
     let walk = walk(path, LOOK, LOOK)?;
     walk.refuse_link()?;
-    let deepest = walk.steps.last().expect("the volume root is open");
-    let mut real = crate::fsacl::simplify(Path::new(&final_path(&deepest.file)?));
+    let mut real = walk.steps.last().expect("the volume root is open").real()?;
     real.extend(&walk.rest);
     Ok(real)
 }
@@ -293,6 +344,62 @@ mod tests {
         let err = real_path(&dir.join("planted")).unwrap_err();
         assert!(crate::datadir::refused_link(&err).is_some(), "the junction now in place is refused: {err}");
         fs::remove_dir(&dir).unwrap();
+    }
+
+    /// Who may change a path is judged from handles, folder by folder from
+    /// the volume root down: a link on the way, or at the path, is refused
+    /// rather than followed to judge what it leads to, a folder swapped for
+    /// one after it was opened is not followed either, and nothing off a
+    /// local drive is opened.
+    #[test]
+    fn permission_checks_follow_no_link() {
+        use crate::fsacl::{ancestors_writable_by_non_admins, is_reparse_point, link_above, writable_by_non_admins};
+        let home = TempDir::new("acl-links");
+        let target = home.0.join("target");
+        fs::create_dir_all(target.join("inner")).unwrap();
+        fs::write(target.join("inner").join("file.txt"), b"x").unwrap();
+        let link = home.0.join("link");
+        junction(&link, &target);
+        for path in [link.clone(), link.join("inner"), link.join("inner").join("file.txt")] {
+            let err = writable_by_non_admins(&path).unwrap_err();
+            assert_eq!(crate::datadir::refused_link(&err), Some(link.as_path()), "{}: {err}", path.display());
+        }
+        for path in [link.join("x"), link.join("inner").join("missing").join("x")] {
+            let err = ancestors_writable_by_non_admins(&path).unwrap_err();
+            assert_eq!(crate::datadir::refused_link(&err), Some(link.as_path()), "{}: {err}", path.display());
+        }
+        assert!(ancestors_writable_by_non_admins(&link).is_ok(), "the path itself is not looked at");
+        assert!(is_reparse_point(&link).unwrap());
+        let err = is_reparse_point(&link.join("inner")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(link_above(&link.join("inner").join("file.txt")).unwrap(), Some(link.clone()));
+        assert_eq!(writable_by_non_admins(&home.0.join("missing")).unwrap_err().kind(), io::ErrorKind::NotFound);
+
+        // Swapped for a junction once opened: still judged in the folder held.
+        let dir = home.0.join("dir");
+        let moved = home.0.join("moved");
+        fs::create_dir_all(dir.join("inner")).unwrap();
+        fs::write(dir.join("inner").join("file.txt"), b"x").unwrap();
+        let _swap = when_opened(&dir, {
+            let (dir, target, moved) = (dir.clone(), target.clone(), moved.clone());
+            move || {
+                fs::rename(&dir, &moved).unwrap();
+                junction(&dir, &target);
+            }
+        });
+        let exposure = writable_by_non_admins(&dir.join("inner").join("file.txt")).unwrap().expect("ours");
+        let moved_real = crate::fsacl::canonical(&moved).unwrap();
+        assert!(exposure.path.starts_with(&moved_real), "{exposure}");
+        fs::remove_dir(&dir).unwrap();
+
+        for path in [r"\\attacker.invalid\share\x", r"\\?\UNC\attacker.invalid\share\x", r"\\.\pipe\x"] {
+            let path = Path::new(path);
+            assert_eq!(writable_by_non_admins(path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(ancestors_writable_by_non_admins(path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(is_reparse_point(path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(link_above(path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        fs::remove_dir(&link).unwrap();
     }
 
     #[test]

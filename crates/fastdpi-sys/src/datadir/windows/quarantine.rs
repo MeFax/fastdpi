@@ -1,6 +1,6 @@
 //! Files a rebuild does not carry over, kept for review in a folder only administrators may open.
 
-use super::handle::with_path;
+use super::handle::{entries, with_path};
 use super::lockdown::create_dir_with;
 use super::rebuild::copy_file;
 use super::{Node, Principals};
@@ -34,12 +34,16 @@ pub(super) struct Quarantine {
 }
 
 impl Quarantine {
-    pub(super) fn new(root: &Path, fresh: &Path) -> Quarantine {
+    /// The quarantine of a rebuild of `root`, open as `root_file`, into
+    /// `fresh`.
+    pub(super) fn new(root: &Path, root_file: &File, fresh: &Path) -> Quarantine {
         let base = quarantine_name_now();
-        // A name the old tree does not use (it is copied next to it).
+        // A name the old tree does not use (it is copied next to it), as
+        // its handle lists it: the root's path is not looked through.
+        let taken: Vec<_> = entries(root_file, root).unwrap_or_default().into_iter().map(|(_, name)| name).collect();
         let name = (1..)
             .map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") })
-            .find(|name| fs::symlink_metadata(root.join(name)).is_err())
+            .find(|name| !taken.iter().any(|taken| taken.eq_ignore_ascii_case(name)))
             .unwrap_or(base);
         Quarantine { root: root.to_path_buf(), dir: fresh.join(&name), name, created: false, items: Vec::new() }
     }

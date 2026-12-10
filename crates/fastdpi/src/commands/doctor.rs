@@ -108,6 +108,12 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     // (it could lead to another computer, which would get this account's
     // credentials).
     let linked_root = ctx.privileged() && !crate::datadir::plain_root(root);
+    // Whether it is a folder: with administrator rights from a handle
+    // opened from the volume root down without following anything, never
+    // by its path (a link swapped in since the look above is not
+    // followed either).
+    let root_is_dir =
+        if ctx.privileged() { matches!(fastdpi_sys::datadir::list_dir(root), Ok(Some(_))) } else { root.is_dir() };
     findings.push(if let Some(refusal) = quarantine {
         finding("data directory", Level::Fail, refusal.message, refusal.hint.as_deref())
     } else if linked_root {
@@ -115,12 +121,12 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
             "data directory",
             Level::Fail,
             format!(
-                "{} is a junction, symbolic link or other reparse point, or is reached through one; fastdpi does                  not follow it",
+                "{} is a junction, symbolic link or other reparse point, or is reached through one; fastdpi does not follow it",
                 root.display()
             ),
             Some("the next elevated start moves a link that another account made aside, or refuses to start"),
         )
-    } else if !root.is_dir() {
+    } else if !root_is_dir {
         finding(
             "data directory",
             Level::Warn,
@@ -142,13 +148,13 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
 
     // What the next elevated start would have to repair (or refuse).
     // A `--home` directory may be refused outright (see `prepare_data_dir`).
-    let refused = (elevated && ctx.home_explicit() && !linked_root && root.is_dir())
+    let refused = (elevated && ctx.home_explicit() && !linked_root && root_is_dir)
         .then(|| crate::ctx::check_chosen_home(root).err())
         .flatten()
         .map(|e| crate::error::report(&e));
     if let Some(refusal) = refused {
         findings.push(finding("data security", Level::Fail, refusal.message, refusal.hint.as_deref()));
-    } else if elevated && !linked_root && root.is_dir() {
+    } else if elevated && !linked_root && root_is_dir {
         findings.push(match fastdpi_sys::datadir::audit(root, &crate::datadir::LAYOUT) {
             Ok(problems) if problems.is_empty() => finding(
                 "data security",

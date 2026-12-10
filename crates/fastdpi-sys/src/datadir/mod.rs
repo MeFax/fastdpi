@@ -80,7 +80,11 @@
 //!   only through a handle shown to be at its place in the tree, and the
 //!   folders being walked stay open (the root without sharing deletion), so
 //!   nothing swapped in meanwhile leads the privileged walk outside the
-//!   tree.
+//!   tree. Each folder is listed from its own handle, and what is in it
+//!   opened by name inside that handle, never through a path: a folder
+//!   swapped for a junction while the survey or a copy is in it is not
+//!   gone through (one through `\RPC Control` could lead to another
+//!   computer, which would get the credentials of the account walking).
 //!
 //! * [`DataRoot`] checks each file before it is used: inside the root by
 //!   its path, no link or other reparse point on the way (each folder and
@@ -123,6 +127,8 @@ mod portable;
 #[cfg(not(windows))]
 use self::portable as imp;
 
+#[cfg(windows)]
+pub(crate) use self::windows::walk;
 pub use root::DataRoot;
 pub(crate) use root::temp_name;
 

@@ -67,9 +67,14 @@ pub fn place_running_binary(dir: &Path) -> io::Result<PathBuf> {
     place_binary(image.path(), read, dir)
 }
 
-/// True when both paths exist and lead to the same file.
+/// True when both paths name the same file, as the system resolves them
+/// without following any link ([`fastdpi_sys::datadir::real_path`]): this
+/// runs elevated, and the running binary may lie in a folder another
+/// account controls. A path through a link is not the same file (the
+/// removal then finds out by trying).
 fn same_file(a: &Path, b: &Path) -> bool {
-    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    use fastdpi_sys::datadir::real_path;
+    matches!((real_path(a), real_path(b)), (Ok(a), Ok(b)) if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
 }
 
 /// What [`remove_binary`] did.
@@ -175,8 +180,10 @@ pub fn elevated_location_warnings(ctx: &Ctx) -> Vec<String> {
              move it to %ProgramFiles%\\fastdpi (see Installing in the README) or use `fastdpi service install`"
         ));
     }
+    // Before the data directory is locked down: judged without following
+    // anything (a missing root, or one reached through a link, is an
+    // error here, and refused by the lockdown).
     if ctx.home_explicit()
-        && ctx.paths.root.is_dir()
         && let Ok(Some(exposure)) = fsacl::writable_by_non_admins(&ctx.paths.root)
     {
         let next = if matches!(fsacl::ancestors_writable_by_non_admins(&ctx.paths.root), Ok(None)) {

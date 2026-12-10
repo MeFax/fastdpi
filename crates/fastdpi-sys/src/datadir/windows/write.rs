@@ -1,7 +1,8 @@
 //! Checked writes inside the root ([`DataRoot::write`](crate::datadir::DataRoot::write) and the rest).
 
 use super::handle::{
-    check_place, delete, handle_info, is_dir, is_link, is_reparse, link_error, open_no_follow, reparse_error, with_path,
+    check_place, delete, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow,
+    reparse_error, with_path,
 };
 use super::{IN_USE_DELAY, IN_USE_RETRIES, SHARE_ALL};
 use crate::datadir::DataRoot;
@@ -42,7 +43,7 @@ impl Folders {
     fn open(data: &DataRoot, names: &[&OsStr], create: bool) -> io::Result<Option<Folders>> {
         let mut open = Vec::with_capacity(names.len() + 1);
         let mut path = data.root.clone();
-        let Some(root) = open_folder(&path, &data.final_root, false)? else {
+        let Some(root) = open_folder(None, &path, &data.final_root, false)? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("the data directory {} no longer exists", path.display()),
@@ -53,7 +54,8 @@ impl Folders {
         for name in names {
             path.push(name);
             place = format!("{place}\\{}", name.to_string_lossy().to_lowercase());
-            match open_folder(&path, &place, create)? {
+            let parent = open.last().expect("the root is open");
+            match open_folder(Some((parent, name)), &path, &place, create)? {
                 Some(folder) => open.push(folder),
                 None => return Ok(None),
             }
@@ -72,24 +74,34 @@ impl Folders {
     }
 }
 
-/// Opens the folder `path` for [`Folders`], which must be at `place`;
-/// `None` when it does not exist and `create` is false.
-fn open_folder(path: &Path, place: &str, create: bool) -> io::Result<Option<File>> {
+/// Opens the folder `path` for [`Folders`], which must be at `place`:
+/// the entry `name` of the folder `parent` holds, opened by that name
+/// inside it, or (the root, without a parent) from the volume root down
+/// the same way ([`super::walk::open`]); never through a path. `None`
+/// when it does not exist and `create` is false.
+fn open_folder(parent: Option<(&File, &OsStr)>, path: &Path, place: &str, create: bool) -> io::Result<Option<File>> {
     // Listing access: Windows only enforces sharing between handles
     // with some data (or delete) access, so nobody can open the folder
     // for deletion, or rename it, while this handle is open. Writing
     // stays shared: renaming a file into the folder needs that.
     let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-    let folder = match retry_sharing(|| open_no_follow(path, access, share)) {
+    let open = || match parent {
+        Some((parent, name)) => open_child(parent, name, access, share),
+        None => super::walk::open(path, access, share),
+    };
+    let folder = match retry_sharing(open) {
         Ok(folder) => folder,
         Err(e) if e.kind() == io::ErrorKind::NotFound && create => {
+            // By its path, which leads through the folders held (none
+            // of them can be renamed meanwhile); a link that appears
+            // there instead is opened itself below, and refused.
             match fs::create_dir(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(with_path(path, "cannot create", e)),
             }
-            retry_sharing(|| open_no_follow(path, access, share)).map_err(|e| with_path(path, "cannot open", e))?
+            retry_sharing(open).map_err(|e| with_path(path, "cannot open", e))?
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(with_path(path, "cannot open", e)),
@@ -550,7 +562,7 @@ mod tests {
         let err = create_new(&path, r"\\?\c:\elsewhere\mine.toml").unwrap_err();
         assert!(err.to_string().contains("outside the data directory"), "{err}");
         assert!(!path.exists());
-        let err = open_folder(&root.join("profiles"), r"\\?\c:\elsewhere", false).unwrap_err();
+        let err = open_folder(None, &root.join("profiles"), r"\\?\c:\elsewhere", false).unwrap_err();
         assert!(err.to_string().contains("outside the data directory"), "{err}");
         drop(folders);
         fs::rename(root.join("profiles"), root.join("other")).unwrap();

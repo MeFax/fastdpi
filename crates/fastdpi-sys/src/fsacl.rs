@@ -35,8 +35,15 @@ pub fn secure_dir(dir: &Path) -> io::Result<()> {
 /// `doctor` runs this elevated, possibly on a folder others can change: the
 /// probe never follows a link (a name that is taken fails `CREATE_NEW`,
 /// and the name itself is not followed), never truncates anything, and is
-/// deleted through its own handle, not by path.
+/// deleted through its own handle, not by path. On Windows `dir` is first
+/// opened from the volume root down without following anything and held
+/// without sharing deletion ([`crate::datadir::walk::hold_dir`]): neither it
+/// nor a folder above can be swapped for a link before the probe is made
+/// in it by its path; a `dir` that is a link, or is reached through one,
+/// is not written to (false).
 pub fn can_write(dir: &Path) -> bool {
+    #[cfg(windows)]
+    let Ok(_held) = crate::datadir::walk::hold_dir(dir) else { return false };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(windows)]
@@ -101,12 +108,20 @@ impl fmt::Display for Exposure {
 /// * every owner must be a trusted account (owners can always rewrite the
 ///   DACL).
 ///
-/// Symbolic links and junctions are resolved first and the real location is
-/// checked. Deny entries are ignored (conservative: an allowed right counts
-/// even where a deny entry might revoke it); inherit-only entries are
-/// skipped because they do not apply to the object itself. Only security
-/// descriptors are read, which needs no elevation for the usual locations.
-/// `Unsupported` off Windows.
+/// Nothing is followed to find out: every folder from the volume root down,
+/// and `path` itself, is opened by its name inside the folder opened before
+/// it and judged by its handle ([`crate::datadir::real_path`] says how), so
+/// a junction, symbolic link or mount point on the way or at `path` is an
+/// error (`PermissionDenied`, [`crate::datadir::refused_link`] names it),
+/// as is a path that is not on a local drive, which is not opened at all:
+/// elevated code calls this on paths others may control, and a link (one
+/// through `\RPC Control`, say) could lead it to another computer, which
+/// would get its credentials. `NotFound` when `path` does not exist. Deny
+/// entries are ignored (conservative: an allowed right counts even where
+/// a deny entry might revoke it); inherit-only entries are skipped because
+/// they do not apply to the object itself. Only security descriptors are
+/// read, which needs no elevation for the usual locations. `Unsupported`
+/// off Windows.
 pub fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
     imp::writable_by_non_admins(path)
 }
@@ -116,7 +131,9 @@ pub fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
 /// checked): the first account other than SYSTEM, Administrators and
 /// TrustedInstaller that could delete, rename or re-permission one of them,
 /// and so put a folder of its choice where `path` is. Nothing is said about
-/// `path` itself. `Unsupported` off Windows.
+/// `path` itself, which is not opened. Like [`writable_by_non_admins`] it
+/// follows nothing: a link among those folders is an error, and so is a
+/// path that is not on a local drive. `Unsupported` off Windows.
 pub fn ancestors_writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
     imp::ancestors_writable_by_non_admins(path)
 }
@@ -125,16 +142,18 @@ pub fn ancestors_writable_by_non_admins(path: &Path) -> io::Result<Option<Exposu
 /// a junction, symbolic link or mount point, or another kind such as a cloud
 /// placeholder whose contents a program supplies on access. Off Windows: a
 /// symbolic link. `NotFound` when nothing is there.
+///
+/// On Windows `path` is reached from the volume root down without
+/// following anything ([`crate::datadir::real_path`] says how): a link
+/// above it is not passed (`PermissionDenied`, naming it), and a path that
+/// is not on a local drive is not opened at all.
 pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
-    let meta = std::fs::symlink_metadata(path)?;
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        imp::is_reparse_point(path)
     }
     #[cfg(not(windows))]
-    Ok(meta.file_type().is_symlink())
+    Ok(std::fs::symlink_metadata(path)?.file_type().is_symlink())
 }
 
 /// The first directory above `path` (absolute), from the volume root down,
@@ -142,8 +161,22 @@ pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
 /// controls it decides where `path` really is. Each folder is looked at
 /// only once every folder above it has shown to be none, so no link is
 /// followed to look at what lies below it (one may lead to another
-/// computer, which would get the credentials of whoever looks).
+/// computer, which would get the credentials of whoever looks). On
+/// Windows each folder is opened by its name inside the one opened before
+/// it, never through a path, so one swapped for a link meanwhile is not
+/// followed either; a path that is not on a local drive is refused
+/// (`PermissionDenied`) without being opened.
 pub fn link_above(path: &Path) -> io::Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        imp::link_above(path)
+    }
+    #[cfg(not(windows))]
+    link_above_by_path(path)
+}
+
+#[cfg(not(windows))]
+fn link_above_by_path(path: &Path) -> io::Result<Option<PathBuf>> {
     let above: Vec<&Path> = path.ancestors().skip(1).filter(|a| a.parent().is_some()).collect();
     // From the volume root (or `/`, neither looked at) down.
     for ancestor in above.into_iter().rev() {
@@ -207,7 +240,7 @@ pub(crate) use imp::{Role, Rules, Security, evaluate_with, untrusted_owner};
 
 #[cfg(windows)]
 mod imp {
-    use super::{Exposure, SDDL, simplify};
+    use super::{Exposure, SDDL};
     use crate::win::{SecurityDescriptor, account_name, os_error, sid_string, wide};
     use std::ffi::c_void;
     use std::io;
@@ -215,8 +248,7 @@ mod imp {
     use std::ptr;
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
-        GetNamedSecurityInfoW, GetSecurityInfo, ProgressInvokeNever, SE_FILE_OBJECT, TREE_SEC_INFO_RESET,
-        TreeSetNamedSecurityInfoW,
+        GetSecurityInfo, ProgressInvokeNever, SE_FILE_OBJECT, TREE_SEC_INFO_RESET, TreeSetNamedSecurityInfoW,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce,
@@ -502,71 +534,70 @@ mod imp {
             }
             Ok(Self { descriptor, owner, dacl })
         }
-
-        fn read(path: &Path) -> io::Result<Self> {
-            let name = wide(path);
-            let mut owner: PSID = ptr::null_mut();
-            let mut dacl: *mut ACL = ptr::null_mut();
-            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-            // SAFETY: `name` is NUL-terminated and every out-pointer is
-            // valid; on success `descriptor` is a LocalAlloc'd buffer that
-            // `owner` and `dacl` point into.
-            let status = unsafe {
-                GetNamedSecurityInfoW(
-                    name.as_ptr(),
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                    &mut owner,
-                    ptr::null_mut(),
-                    &mut dacl,
-                    ptr::null_mut(),
-                    &mut descriptor,
-                )
-            };
-            if status != ERROR_SUCCESS {
-                let err = os_error(status);
-                return Err(io::Error::new(
-                    err.kind(),
-                    format!("cannot read the permissions of {}: {err}", simplify(path).display()),
-                ));
-            }
-            Ok(Self { descriptor, owner, dacl })
-        }
     }
 
     impl Drop for Security {
         fn drop(&mut self) {
-            // SAFETY: allocated by GetNamedSecurityInfoW, freed exactly once;
+            // SAFETY: allocated by GetSecurityInfo, freed exactly once;
             // `owner` and `dacl` are not used afterwards.
             unsafe { LocalFree(self.descriptor) };
         }
     }
 
+    use crate::datadir::walk::{End, LOOK, Step, walk};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
     pub(super) fn ancestors_writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
         let absolute = std::path::absolute(path)?;
-        let Some(nearest) = absolute.ancestors().skip(1).find(|folder| folder.exists()) else { return Ok(None) };
-        walk_up(&std::fs::canonicalize(nearest)?, Role::Ancestor)
+        let Some(parent) = absolute.parent() else { return Ok(None) };
+        let walk = walk(parent, LOOK | READ_CONTROL, LOOK | READ_CONTROL)?;
+        walk.refuse_link()?;
+        judge_up(&walk.steps, Role::Ancestor)
     }
 
     pub(super) fn writable_by_non_admins(path: &Path) -> io::Result<Option<Exposure>> {
-        let canonical = std::fs::canonicalize(path)?;
-        let role = if std::fs::metadata(&canonical)?.is_dir() { Role::Dir } else { Role::File };
-        walk_up(&canonical, role)
+        let walk = walk(path, LOOK | READ_CONTROL, LOOK | READ_CONTROL)?;
+        walk.refuse_link()?;
+        let Some(target) = walk.target() else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display())));
+        };
+        judge_up(&walk.steps, if target.dir { Role::Dir } else { Role::File })
     }
 
-    /// Judges `canonical` in `role`, and every folder above it as an
-    /// ancestor (the volume root as such).
-    fn walk_up(canonical: &Path, mut role: Role) -> io::Result<Option<Exposure>> {
-        let mut current = Some(canonical);
-        while let Some(object) = current {
-            let parent = object.parent();
-            let effective = if role == Role::Ancestor && parent.is_none() { Role::Root } else { role };
-            let security = Security::read(object)?;
+    pub(super) fn is_reparse_point(path: &Path) -> io::Result<bool> {
+        let walk = walk(path, LOOK, LOOK)?;
+        match &walk.end {
+            End::Link { last: true, .. } => Ok(true),
+            End::Link { at, .. } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is reached through the junction or symbolic link {}", path.display(), at.display()),
+            )),
+            End::Missing => Err(io::Error::new(io::ErrorKind::NotFound, format!("{} does not exist", path.display()))),
+            End::Complete => Ok(walk.target().is_some_and(|step| step.reparse)),
+        }
+    }
+
+    pub(super) fn link_above(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
+        let absolute = std::path::absolute(path)?;
+        let Some(parent) = absolute.parent() else { return Ok(None) };
+        match walk(parent, LOOK, LOOK)?.end {
+            End::Link { at, .. } => Ok(Some(at)),
+            End::Complete | End::Missing => Ok(None),
+        }
+    }
+
+    /// Judges the last of `steps` (held open from the volume root down) in
+    /// `role`, and every folder above it as an ancestor (the volume root
+    /// as such), from their handles.
+    fn judge_up(steps: &[Step], mut role: Role) -> io::Result<Option<Exposure>> {
+        for (index, step) in steps.iter().enumerate().rev() {
+            let effective = if role == Role::Ancestor && index == 0 { Role::Root } else { role };
+            let security = Security::of_handle(step.file.as_raw_handle())?;
             if let Some((sid, account, what)) = evaluate(security.owner, security.dacl, effective)? {
-                return Ok(Some(Exposure { path: simplify(object), sid, account, what }));
+                return Ok(Some(Exposure { path: step.real()?, sid, account, what }));
             }
             role = if role == Role::File { Role::Dir } else { Role::Ancestor };
-            current = parent;
         }
         Ok(None)
     }

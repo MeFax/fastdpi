@@ -46,20 +46,23 @@ pub(super) fn rebuild(
             format!("cannot rebuild {}: it has no parent folder", root.display()),
         ));
     };
+    // Held while the tree is copied, which is walked from this handle,
+    // never through the root's path.
+    let root_file = open_no_follow(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+        .map_err(|e| with_path(root, "cannot open", e))?;
     let (root_final, owner, taint) = {
-        let file = open_no_follow(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
-            .map_err(|e| with_path(root, "cannot open", e))?;
-        let info = handle_info(&file)?;
+        let file = &root_file;
+        let info = handle_info(file)?;
         if is_reparse(&info) {
-            return Err(if is_link(&file)? { link_error(root) } else { reparse_error(root) });
+            return Err(if is_link(file)? { link_error(root) } else { reparse_error(root) });
         }
         if !is_dir(&info) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a directory", root.display())));
         }
         (
-            final_path(&file)?.to_lowercase(),
-            untrusted_owner_of(&file, who),
-            folder_taint(&file, &info, root, who, surveyed),
+            final_path(file)?.to_lowercase(),
+            untrusted_owner_of(file, who),
+            folder_taint(file, &info, root, who, surveyed),
         )
     };
     tracing::info!(
@@ -72,20 +75,30 @@ pub(super) fn rebuild(
     let fresh = new_sibling(parent, name, "new", |path| create_dir_with(path, Node::Root.staged(), who))
         .map_err(|e| with_path(root, "cannot make a new folder next to", e))?;
     let mut copy = Secured::default();
-    let mut quarantine = Quarantine::new(root, &fresh);
+    let mut quarantine = Quarantine::new(root, &root_file, &fresh);
     let walk = Walk { layout, who, surveyed };
-    let copied =
-        copy_entries(root, &root_final, &fresh, Node::Root, taint.as_deref(), &walk, &mut copy, &mut quarantine)
-            .and_then(|()| {
-                for dir in layout.dirs {
-                    let path = fresh.join(dir);
-                    if fs::symlink_metadata(&path).is_err() {
-                        let node = Node::Root.child(OsStr::new(dir), true, layout);
-                        create_dir_with(&path, node.staged(), who).map_err(|e| with_path(&path, "cannot create", e))?;
-                    }
-                }
-                Ok(())
-            });
+    let copied = copy_entries(
+        &root_file,
+        root,
+        &root_final,
+        &fresh,
+        Node::Root,
+        taint.as_deref(),
+        &walk,
+        &mut copy,
+        &mut quarantine,
+    )
+    .and_then(|()| {
+        for dir in layout.dirs {
+            let path = fresh.join(dir);
+            if fs::symlink_metadata(&path).is_err() {
+                let node = Node::Root.child(OsStr::new(dir), true, layout);
+                create_dir_with(&path, node.staged(), who).map_err(|e| with_path(&path, "cannot create", e))?;
+            }
+        }
+        Ok(())
+    });
+    drop(root_file);
     if let Err(e) = copied {
         let _ = fs::remove_dir_all(&fresh);
         return Err(e);
@@ -309,6 +322,7 @@ fn in_use(root: &Path, owner: Option<&str>, err: io::Error) -> io::Error {
 /// renamed.
 #[allow(clippy::too_many_arguments)]
 fn copy_entries(
+    src_file: &File,
     src: &Path,
     src_final: &str,
     dst: &Path,
@@ -320,9 +334,9 @@ fn copy_entries(
 ) -> io::Result<()> {
     let (layout, who) = (walk.layout, walk.who);
     let relative = src.strip_prefix(&quarantine.root).unwrap_or(Path::new("")).to_path_buf();
-    for (path, name) in entries(src)? {
+    for (path, name) in entries(src_file, src)? {
         let access = GENERIC_READ | READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let Some((file, expected)) = open_entry(&path, &name, src_final, access, FILE_SHARE_READ)? else {
+        let Some((file, expected)) = open_entry(src_file, &path, &name, src_final, access, FILE_SHARE_READ)? else {
             continue;
         };
         let info = handle_info(&file)?;
@@ -340,11 +354,12 @@ fn copy_entries(
         let target = dst.join(&name);
         if is_dir {
             create_dir_with(&target, child.staged(), who).map_err(|e| with_path(&target, "cannot create", e))?;
+            super::after_folder(&path);
             let below = match taint {
                 Some(reason) => Some(reason.to_string()),
                 None => folder_taint(&file, &info, &path, who, walk.surveyed),
             };
-            copy_entries(&path, &expected, &target, child, below.as_deref(), walk, report, quarantine)?;
+            copy_entries(&file, &path, &expected, &target, child, below.as_deref(), walk, report, quarantine)?;
         } else if info.nNumberOfLinks > 1 {
             tracing::warn!("left the hard link {} out of the rebuilt data directory", path.display());
             report.removed_hard_links.push(path);
@@ -412,7 +427,8 @@ mod tests {
     use super::*;
     use crate::datadir::MAX_COPY_BYTES;
     use crate::datadir::windows::testutil::{
-        LAYOUT, TempDir, audit_as_me, compromised, expose, give_to, id_at, id_of, junction, secure_as_me, set_dacl_of,
+        LAYOUT, TempDir, audit_as_me, compromised, expose, give_to, id_at, id_of, junction, lock_exclusively,
+        secure_as_me, set_dacl_of, swap_for_junction,
     };
     use crate::datadir::windows::testutil::{private_dacl, set_dacl};
     use crate::fsacl::{Role, Security, evaluate_with};
@@ -652,6 +668,41 @@ mod tests {
         assert_eq!(audit_as_me(&root), []);
     }
 
+    /// A folder swapped for a junction while it is copied is not
+    /// followed: what is in it is listed from the folder held, and opened
+    /// by name inside it, never through the path. (The folders below it
+    /// are held without sharing deletion while they are copied, which
+    /// keeps them in place; the root's handle shares it.)
+    #[test]
+    fn copies_never_pass_through_a_folder_swapped_for_a_link() {
+        let home = TempDir::new("copy-swap");
+        let src = home.0.join("src");
+        let dst = home.0.join("dst");
+        fs::create_dir_all(src.join("profiles")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("profiles").join("mine.toml"), b"mine").unwrap();
+        let elsewhere = home.0.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("profiles")).unwrap();
+        fs::write(elsewhere.join("planted.toml"), b"planted").unwrap();
+        // A copy that reaches it fails as "in use".
+        let _locked = lock_exclusively(&elsewhere.join("planted.toml"));
+        let me = Principals::current_user();
+        let mut report = Secured::default();
+        let held = open_no_follow(&src, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap();
+        let mut quarantine = Quarantine::new(&src, &held, &dst);
+        let surveyed = HashMap::new();
+        let walk = Walk { layout: &LAYOUT, who: &me, surveyed: &surveyed };
+        let src_final = final_path(&held).unwrap().to_lowercase();
+        swap_for_junction(&src, &elsewhere);
+        // The folder held has moved: its entries are not where the walk
+        // expects them, and are refused, never read through the junction.
+        let err = copy_entries(&held, &src, &src_final, &dst, Node::Root, None, &walk, &mut report, &mut quarantine)
+            .unwrap_err();
+        assert!(err.to_string().contains("outside the data directory"), "went through the junction: {err}");
+        assert!(!dst.join("planted.toml").exists());
+        fs::remove_dir(&src).unwrap();
+    }
+
     #[test]
     fn copies_refuse_entries_found_elsewhere_than_expected() {
         // What a folder swapped for a link mid-copy looks like: the
@@ -664,18 +715,20 @@ mod tests {
         fs::write(src.join("secret.txt"), b"x").unwrap();
         let me = Principals::current_user();
         let mut report = Secured::default();
-        let mut quarantine = Quarantine::new(&src, &dst);
+        let held = open_no_follow(&src, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap();
+        let mut quarantine = Quarantine::new(&src, &held, &dst);
         let surveyed = HashMap::new();
         let walk = Walk { layout: &LAYOUT, who: &me, surveyed: &surveyed };
-        let err = copy_entries(&src, r"\\?\c:\elsewhere", &dst, Node::Root, None, &walk, &mut report, &mut quarantine)
+        let elsewhere = r"\\?\c:\elsewhere";
+        let err = copy_entries(&held, &src, elsewhere, &dst, Node::Root, None, &walk, &mut report, &mut quarantine)
             .unwrap_err();
         assert!(err.to_string().contains("outside the data directory"), "{err}");
         assert!(!dst.join("secret.txt").exists());
         // Where it is expected, it is copied.
         let src_final = final_path(&open_no_follow(&src, FILE_READ_ATTRIBUTES, SHARE_ALL).unwrap()).unwrap();
         fs::create_dir(src.join("profiles")).unwrap();
-        copy_entries(&src, &src_final.to_lowercase(), &dst, Node::Root, None, &walk, &mut report, &mut quarantine)
-            .unwrap();
+        let src_final = src_final.to_lowercase();
+        copy_entries(&held, &src, &src_final, &dst, Node::Root, None, &walk, &mut report, &mut quarantine).unwrap();
         assert!(quarantine.items.is_empty());
         assert_eq!(fs::read(dst.join("secret.txt")).unwrap(), b"x");
         assert_eq!(report.refreshed, 1);

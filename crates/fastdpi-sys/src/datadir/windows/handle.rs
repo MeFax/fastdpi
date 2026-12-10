@@ -1,10 +1,10 @@
 //! Handles opened without following links, and what is learned from them.
 
-use super::{IN_USE_DELAY, IN_USE_RETRIES, NO_FOLLOW, Node, Principals};
+use super::{IN_USE_DELAY, IN_USE_RETRIES, NO_FOLLOW, Node, Principals, SHARE_ALL};
 use crate::fsacl::link_above;
 use crate::win::SecurityDescriptor;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -16,8 +16,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_NAME_NORMALIZED, FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
-    SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FileDispositionInfo, GetFileInformationByHandle,
+    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 
 pub(super) fn open_no_follow(path: &Path, access: u32, share: u32) -> io::Result<File> {
@@ -34,6 +34,26 @@ pub(super) fn open_no_follow(path: &Path, access: u32, share: u32) -> io::Result
 /// (`NotFound` when there is no such entry).
 pub(super) fn open_child(parent: &File, name: &OsStr, access: u32, share: u32) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt;
+    let units: Vec<u16> = name.encode_wide().collect();
+    let separator = |unit: &u16| matches!(*unit, 0 | 0x2f | 0x3a | 0x5c); // NUL / : \
+    if units.is_empty() || name == OsStr::new(".") || name == OsStr::new("..") || units.iter().any(separator) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a plain file or folder name", name.to_string_lossy()),
+        ));
+    }
+    open_relative(parent, &units, access, share)
+}
+
+/// Opens the object `file` is open on once more, with `access` and
+/// `share`: relative to the handle, by no name at all, so nothing is
+/// looked up and nothing followed, wherever its path leads by now.
+pub(super) fn reopen(file: &File, access: u32, share: u32) -> io::Result<File> {
+    open_relative(file, &[], access, share)
+}
+
+/// [`open_child`] for the name `units` (empty: `parent` itself).
+fn open_relative(parent: &File, units: &[u16], access: u32, share: u32) -> io::Result<File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
@@ -44,14 +64,6 @@ pub(super) fn open_child(parent: &File, name: &OsStr, access: u32, share: u32) -
     };
     use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-    let units: Vec<u16> = name.encode_wide().collect();
-    let separator = |unit: &u16| matches!(*unit, 0 | 0x2f | 0x3a | 0x5c); // NUL / : \
-    if units.is_empty() || name == OsStr::new(".") || name == OsStr::new("..") || units.iter().any(separator) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a plain file or folder name", name.to_string_lossy()),
-        ));
-    }
     let bytes = u16::try_from(units.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let object_name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: units.as_ptr().cast_mut() };
     let attributes = OBJECT_ATTRIBUTES {
@@ -65,8 +77,8 @@ pub(super) fn open_child(parent: &File, name: &OsStr, access: u32, share: u32) -
     };
     let mut handle = std::ptr::null_mut();
     let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: `attributes` points at the open folder `parent` and at a name
-    // that outlives the call; the out-pointers are valid. The options are
+    // SAFETY: `attributes` points at the open handle `parent` and at a name
+    // that outlives the call (or none); the out-pointers are valid. The options are
     // what `CreateFileW` passes for `NO_FOLLOW`, with synchronous I/O.
     let status = unsafe {
         NtCreateFile(
@@ -238,11 +250,16 @@ pub(super) fn check_root_path(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The entries of `dir`, listed before any of them is changed.
-pub(super) fn entries(dir: &Path) -> io::Result<Vec<(PathBuf, std::ffi::OsString)>> {
-    let list =
-        || -> io::Result<Vec<_>> { fs::read_dir(dir)?.map(|entry| entry.map(|e| (e.path(), e.file_name()))).collect() };
-    list().map_err(|e| with_path(dir, "cannot list", e))
+/// The entries of the folder open as `dir` (opened as `path`), listed
+/// before any of them is changed: from that handle
+/// ([`super::walk::list_handle`]), never through the path, so a folder
+/// swapped for a link meanwhile is not followed.
+pub(super) fn entries(dir: &File, path: &Path) -> io::Result<Vec<(PathBuf, std::ffi::OsString)>> {
+    let list = || -> io::Result<Vec<_>> {
+        let listing = reopen(dir, FILE_LIST_DIRECTORY | SYNCHRONIZE, SHARE_ALL)?;
+        Ok(super::walk::list_handle(&listing)?.into_iter().map(|entry| (path.join(&entry.name), entry.name)).collect())
+    };
+    list().map_err(|e| with_path(path, "cannot list", e))
 }
 
 /// Runs `op` again, for about a second, while it fails because
@@ -264,18 +281,20 @@ pub(super) fn is_in_use(e: &io::Error) -> bool {
     code == Some(ERROR_ACCESS_DENIED as i32) || code == Some(ERROR_SHARING_VIOLATION as i32)
 }
 
-/// Opens `path`, the entry `name` of a folder whose final path
-/// (lower-cased) is `dir_final`, without following it, and checks that
-/// the handle is at `dir_final\name`. Returns it with that path; `None`
-/// when the entry is gone.
+/// Opens `path`, the entry `name` of the folder open as `dir` whose final
+/// path (lower-cased) is `dir_final`, by its name inside that folder
+/// ([`open_child`]) without following it, and checks that the handle is
+/// at `dir_final\name`. Returns it with that path; `None` when the entry
+/// is gone.
 pub(super) fn open_entry(
+    dir: &File,
     path: &Path,
     name: &OsStr,
     dir_final: &str,
     access: u32,
     share: u32,
 ) -> io::Result<Option<(File, String)>> {
-    let file = match open_no_follow(path, access, share) {
+    let file = match open_child(dir, name, access, share) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(with_path(path, "cannot open", e)),
@@ -310,6 +329,7 @@ mod tests {
     use super::*;
     use crate::datadir::windows::SHARE_ALL;
     use crate::datadir::windows::testutil::{TempDir, junction};
+    use std::fs;
     use std::io::Read;
     use windows_sys::Win32::Foundation::GENERIC_READ;
     use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_READ};

@@ -2,8 +2,8 @@
 
 use super::SHARE_ALL;
 use super::handle::{
-    check_root_path, final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, open_no_follow,
-    reparse_error, with_path,
+    check_root_path, final_path, handle_info, is_dir, is_link, is_reparse, link_error, open_child, reparse_error,
+    with_path,
 };
 use crate::datadir::DataRoot;
 use crate::datadir::root::{Want, outside};
@@ -19,7 +19,9 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_SHARE_R
 /// The root's final path, lower-cased, after checking it.
 pub(in crate::datadir) fn open_root(root: &Path, protected: bool) -> io::Result<String> {
     check_root_path(root)?;
-    let file = open_no_follow(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
+    // From the volume root down, never through a path: a folder above
+    // swapped for a link since the check is not followed either.
+    let file = super::walk::open(root, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL)
         .map_err(|e| with_path(root, "cannot open the data directory", e))?;
     let info = handle_info(&file)?;
     if is_reparse(&info) {
@@ -52,10 +54,11 @@ pub(in crate::datadir) fn check(data: &DataRoot, path: &Path, want: Want) -> io:
 /// way as described in the module docs; `None` when something on the
 /// way does not exist.
 ///
-/// Only the root is opened by its path (as [`DataRoot::open`] checked
-/// it). Every entry below is opened by name inside the folder handle
-/// opened before it ([`open_child`]), never through a path, and none is
-/// followed: a folder on the way that is renamed, or swapped for a
+/// The root is opened as [`DataRoot::open`] opened it: every folder from
+/// the volume root down by name inside the one before it
+/// ([`super::walk::open`]). Every entry below is opened by name inside
+/// the folder handle opened before it ([`open_child`]), never through a
+/// path, and none is followed: a folder on the way that is renamed, or swapped for a
 /// junction, after it was opened cannot send the walk anywhere else, to
 /// another computer least of all.
 fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<File>> {
@@ -63,7 +66,7 @@ fn open_checked(data: &DataRoot, path: &Path, want: Want) -> io::Result<Option<F
     let private = data.is_private(&relative);
     let names: Vec<&OsStr> = relative.iter().collect();
     let mut current = data.root.clone();
-    let mut parent = match open_no_follow(&current, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) {
+    let mut parent = match super::walk::open(&current, READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL) {
         Ok(root) => root,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(with_path(&current, "cannot open the data directory", e)),

@@ -56,9 +56,9 @@ pub(super) fn repair(
             Err(e) => return Err(with_path(&path, "cannot create", e)),
         }
     }
-    lock_entries(root, &root_final, Node::Root, layout, who, report)?;
+    lock_entries(&pinned, root, &root_final, Node::Root, layout, who, report)?;
     if rewrite {
-        refresh(root, &root_final, Node::Root, layout, who, report)?;
+        refresh(&pinned, root, &root_final, Node::Root, layout, who, report)?;
     }
     drop(pinned);
     Ok(())
@@ -80,6 +80,7 @@ fn remove_name(file: &File, path: &Path, here: &str) -> io::Result<()> {
 }
 
 fn lock_entries(
+    dir_file: &File,
     dir: &Path,
     dir_final: &str,
     node: Node,
@@ -87,11 +88,11 @@ fn lock_entries(
     who: &Principals,
     report: &mut Secured,
 ) -> io::Result<()> {
-    for (path, name) in entries(dir)? {
+    for (path, name) in entries(dir_file, dir)? {
         // No data or delete access: nothing that shares the entry can
         // conflict with this handle.
         let access = READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let Some((file, here)) = open_entry(&path, &name, dir_final, access, SHARE_ALL)? else { continue };
+        let Some((file, here)) = open_entry(dir_file, &path, &name, dir_final, access, SHARE_ALL)? else { continue };
         let info = handle_info(&file)?;
         if is_reparse(&info) {
             if !is_link(&file)? {
@@ -116,7 +117,7 @@ fn lock_entries(
         set_security(&file, child, who).map_err(|e| with_path(&path, "cannot set the permissions of", e))?;
         if is_dir {
             // `file` stays open meanwhile (see `repair`).
-            lock_entries(&path, &here, child, layout, who, report)?;
+            lock_entries(&file, &path, &here, child, layout, who, report)?;
         }
     }
     Ok(())
@@ -124,6 +125,7 @@ fn lock_entries(
 
 /// Rewrites every file as a new one (see the module docs).
 fn refresh(
+    dir_file: &File,
     dir: &Path,
     dir_final: &str,
     node: Node,
@@ -131,9 +133,9 @@ fn refresh(
     who: &Principals,
     report: &mut Secured,
 ) -> io::Result<()> {
-    for (path, name) in entries(dir)? {
+    for (path, name) in entries(dir_file, dir)? {
         let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-        let Some((file, here)) = open_entry(&path, &name, dir_final, access, SHARE_ALL)? else { continue };
+        let Some((file, here)) = open_entry(dir_file, &path, &name, dir_final, access, SHARE_ALL)? else { continue };
         let info = handle_info(&file)?;
         if is_reparse(&info) {
             continue; // Appeared since the lock; the audit reports it.
@@ -141,7 +143,7 @@ fn refresh(
         let child = node.child(&name, is_dir(&info), layout);
         if is_dir(&info) {
             // `file` stays open meanwhile (see `repair`).
-            refresh(&path, &here, child, layout, who, report)?;
+            refresh(&file, &path, &here, child, layout, who, report)?;
         } else {
             drop(file);
             refresh_file(&path, &here, child, who)?;
@@ -330,9 +332,10 @@ mod tests {
         let me = Principals::current_user();
         let mut report = Secured::default();
         let elsewhere = r"\\?\c:\elsewhere";
+        let held = open_no_follow(&tree, FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL).unwrap();
         for result in [
-            lock_entries(&tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
-            refresh(&tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
+            lock_entries(&held, &tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
+            refresh(&held, &tree, elsewhere, Node::Root, &LAYOUT, &me, &mut report),
         ] {
             let err = result.unwrap_err();
             assert!(err.to_string().contains("outside the data directory"), "{err}");

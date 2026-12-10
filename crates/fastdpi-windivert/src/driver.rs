@@ -81,11 +81,22 @@ pub enum DriverError {
     WinDivert(#[from] Error),
 }
 
-/// True when both driver files exist in `dir`; false, without looking,
-/// for a folder that is not on a local drive
-/// ([`fastdpi_sys::datadir::why_not_local`]).
+/// True when both driver files exist in `dir` as plain files; false,
+/// without looking, for a folder that is not on a local drive
+/// ([`fastdpi_sys::datadir::why_not_local`]). The folder is listed from a
+/// handle opened from the volume root down without following anything
+/// ([`fastdpi_sys::datadir::list_dir`]): `doctor` and `status` may ask
+/// with administrator rights before the data directory is locked down,
+/// and a link there could lead to another computer, which would get their
+/// credentials. A folder that is, or lies behind, a link holds nothing.
 pub fn files_present(dir: &Path) -> bool {
-    fastdpi_sys::datadir::why_not_local(dir).is_none() && dir.join(DLL_NAME).is_file() && dir.join(SYS_NAME).is_file()
+    if fastdpi_sys::datadir::why_not_local(dir).is_some() {
+        return false;
+    }
+    let Ok(Some(entries)) = fastdpi_sys::datadir::list_dir(dir) else { return false };
+    [DLL_NAME, SYS_NAME]
+        .iter()
+        .all(|name| entries.iter().any(|e| e.name.eq_ignore_ascii_case(name) && !e.dir && !e.reparse))
 }
 
 /// How far a directory must be trusted before WinDivert is loaded from it.

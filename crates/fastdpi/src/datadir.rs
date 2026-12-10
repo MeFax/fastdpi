@@ -67,11 +67,13 @@ pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
 
 /// True when neither `root` nor any folder above it is a junction, symbolic
 /// link or other reparse point, looked at from the top down without
-/// following any ([`fastdpi_sys::fsacl::link_above`]); a missing root is
-/// plain. Only then does a process with administrator rights open or list
-/// `root` by its path: a link a standard user planted there could lead it
-/// to another computer, which would get its credentials. (The checked
-/// reads and the lockdown refuse such a root anyway.)
+/// following any, each folder opened by its name inside the one before it
+/// ([`fastdpi_sys::fsacl::link_above`]); a missing root is plain, one off a
+/// local drive is not. A link a standard user planted there could lead a
+/// process with administrator rights to another computer, which would get
+/// its credentials; what such a process then does with `root` goes through
+/// handles too ([`quarantine_folders`], the checked reads, the lockdown),
+/// which refuse a link that appears meanwhile.
 pub fn plain_root(root: &Path) -> bool {
     matches!(fastdpi_sys::fsacl::link_above(root), Ok(None))
         && !matches!(fastdpi_sys::fsacl::is_reparse_point(root), Ok(true))
@@ -124,16 +126,15 @@ pub const QUARANTINE_ADVICE: &str = "Review what is in it from an elevated termi
 /// it ([`fastdpi_sys::datadir::Secured::quarantined`]). Listing the root
 /// needs no elevation; what is inside is for administrators only.
 pub fn quarantine_folders(root: &Path) -> Vec<PathBuf> {
-    // Not through a link: a root that is one holds no quarantine of
-    // fastdpi's.
-    if !plain_root(root) {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    // Listed from a handle of the root, opened from the volume root down
+    // without following anything ([`fastdpi_sys::datadir::list_dir`]): a
+    // root that is, or lies behind, a link holds no quarantine of
+    // fastdpi's, and one swapped in meanwhile is not followed.
+    let Ok(Some(entries)) = fastdpi_sys::datadir::list_dir(root) else { return Vec::new() };
     let mut folders: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| fastdpi_sys::datadir::is_quarantine(&e.file_name()) && e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
+        .into_iter()
+        .filter(|e| fastdpi_sys::datadir::is_quarantine(&e.name) && e.dir && !e.reparse)
+        .map(|e| root.join(e.name))
         .collect();
     folders.sort();
     folders
@@ -179,19 +180,16 @@ pub fn report_moved_root(moved: &fastdpi_sys::datadir::Quarantined) {
 
 /// The entries at the top of `root` that are not part of a data directory
 /// ([`is_data_dir_entry`]), sorted; none when `root` does not exist.
+/// Listed from a handle of the root opened from the volume root down
+/// without following anything ([`fastdpi_sys::datadir::list_dir`]): a root
+/// that is, or lies behind, a link is an error, never listed.
 pub fn foreign_entries(root: &Path) -> std::io::Result<Vec<String>> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut foreign = Vec::new();
-    for entry in entries {
-        let name = entry?.file_name();
-        if !is_data_dir_entry(&name) {
-            foreign.push(name.to_string_lossy().into_owned());
-        }
-    }
+    let Some(entries) = fastdpi_sys::datadir::list_dir(root)? else { return Ok(Vec::new()) };
+    let mut foreign: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| !is_data_dir_entry(&entry.name))
+        .map(|entry| entry.name.to_string_lossy().into_owned())
+        .collect();
     foreign.sort();
     Ok(foreign)
 }

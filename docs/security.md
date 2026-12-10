@@ -52,24 +52,48 @@ has locked it down:
   administrators alone can change it.
 * Every other elevated command (`status`, `profile`, `plugin`, `list`,
   `doctor`, ...) reads `config.toml`, profiles, plugins and lists through
-  handles opened without following links, folder by folder from the data
-  directory down. Only the data directory itself is opened by its path;
-  every folder and file below it is opened by its name inside the folder
-  handle opened just before it, never through a path, and is refused if
-  it is a link. So a folder that another account renames, or swaps for a
-  junction, while fastdpi is between it and the next one cannot send the
-  read anywhere else: the next open looks only inside the folder already
-  in hand, and never reaches `\RPC Control` or another computer. Before
-  it reads, fastdpi also checks that the file really is where its path
-  says, and refuses it when a folder on the way was moved meanwhile.
-  It lists the profiles, plugins and lists folders while holding every
-  folder on the way, so none can be swapped for a link meanwhile, and
-  never asks whether a file exists by opening it through a link. A file
-  you name outside the data directory is read the same way, from the root
-  of its drive down, and only from a local drive. A data directory that
-  is, or is reached through, a link
-  is refused (`fastdpi doctor` reports it without looking inside). Before
-  that check, no folder above it is looked at through a link either.
+  handles opened without following links, folder by folder from the root
+  of the drive down: the data directory is opened by its name inside the
+  folder opened just before it, and so is every folder and file below it,
+  never through a path, and each is refused if it is a link. So a folder
+  that another account renames, or swaps for a junction, while fastdpi is
+  between it and the next one cannot send the read anywhere else: the
+  next open looks only inside the folder already in hand, and never
+  reaches `\RPC Control` or another computer. Before it reads, fastdpi
+  also checks that the file really is where its path says, and refuses it
+  when a folder on the way was moved meanwhile. It lists the profiles,
+  plugins and lists folders while holding every folder on the way, so
+  none can be swapped for a link meanwhile, and never asks whether a file
+  exists by opening it through a link. A file you name outside the data
+  directory is read the same way, from the root of its drive down, and
+  only from a local drive. A data directory that is, or is reached
+  through, a link is refused (`fastdpi doctor` reports it without looking
+  inside). That check, too, looks at each folder from the root of the
+  drive down, by name inside the one before it, and follows none.
+* What else looks at the data directory with administrator rights before
+  the lockdown does it the same way: the check for a quarantine folder
+  (see [Quarantine](#quarantine)), the checks of a `--home` folder (see
+  [Another data directory](#another-data-directory)), the listings that
+  `status` and `doctor` make of the data directory, its quarantine
+  folders and the driver folder, and the check of who can change a file
+  or folder (`doctor`, the warnings before an elevated start, the engine
+  judging another program's executable): each folder is opened by its
+  name inside the one before it, from the root of the drive down, a link
+  on the way is reported or refused rather than followed, and a path that
+  is not on a local drive is not opened at all. `doctor`'s test of
+  whether it can write the data directory holds the folder open, so it
+  cannot be renamed or replaced, before it creates its probe file there.
+* The lockdown itself (`secure`, which the commands that start an engine
+  run first) opens the data directory by its path without following it,
+  once the folders above it are known to be administrators' own
+  (`%ProgramData%`, or a `--home` folder checked as described below).
+  Below it, it lists every folder from that folder's own handle and opens
+  what is in it by name inside that folder, never through a path, both
+  when it surveys the tree and when it copies it into a rebuilt one; a
+  folder swapped for a junction while it walks is not followed. Repairs
+  in place, which still replace and delete some files by their paths,
+  only happen to a tree in which no other account owns anything or may
+  change any folder, so nobody else can swap anything in it.
 * On Windows 11 22H2 and later, elevated fastdpi also turns on Windows'
   redirection guard for itself: it does not follow a junction that a
   non-administrator created, whatever opens the path.
@@ -192,12 +216,18 @@ Elevated commands treat a folder chosen with `--home` like the default
 one: they lock it
 down (or rebuild it) before they use it, so afterwards even your own
 account needs an elevated terminal to change it. They refuse it, without
-changing anything, when it holds anything besides fastdpi's own files,
+changing anything, when it is reached through a junction or symbolic
+link, when it holds anything besides fastdpi's own files,
 when a folder above it lets other accounts delete or rename what is in it
 (any folder in your user profile does), since they could then put another
 folder in its place, or when the folder it would be in does not exist
 yet: folders created for it would take whatever permissions the folder
-above passes on (create it from an elevated terminal first). Every command
+above passes on (create it from an elevated terminal first). These checks
+follow nothing: links are looked for first, from the root of the drive
+down, and every check opens each folder by its name inside the one
+opened before it, so a link that another account put on the way, or
+swaps in while fastdpi looks, is refused before anything behind it is
+looked at. Every command
 refuses a quarantine folder, or a folder in one (see
 [Quarantine](#quarantine)).
 

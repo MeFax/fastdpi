@@ -457,24 +457,47 @@ fn report_quarantine(folder: &Path, items: &[fastdpi_sys::datadir::Quarantined])
 }
 
 /// Refuses a data directory chosen with `--home` that an elevated process
-/// must not lock down and use: one in a folder that lets another account
-/// move it away and put its own in its place (no permissions on the
-/// directory itself can prevent that), one in a folder that does not exist
-/// yet (it would be created with what its parent passes on, judged only
-/// afterwards), one that holds anything but a data directory's files, or
-/// a quarantine folder or anything below one. Changes nothing.
+/// must not lock down and use: one reached through a link, one in a folder
+/// that lets another account move it away and put its own in its place (no
+/// permissions on the directory itself can prevent that), one in a folder
+/// that does not exist yet (it would be created with what its parent
+/// passes on, judged only afterwards), one that holds anything but a data
+/// directory's files, or a quarantine folder or anything below one.
+/// Changes nothing.
+///
+/// This runs with administrator rights before the directory is locked
+/// down, on a path another account may control, so nothing on it is
+/// followed: links are looked for first, from the volume root down, and
+/// every check opens each folder by its name inside the one opened before
+/// it, never through a path ([`fastdpi_sys::fsacl::link_above`],
+/// [`fastdpi_sys::fsacl::ancestors_writable_by_non_admins`],
+/// [`crate::datadir::foreign_entries`]). A link on the way could lead to
+/// another computer, which would get the administrator's credentials.
 pub fn check_chosen_home(root: &Path) -> anyhow::Result<()> {
     crate::datadir::refuse_quarantine(root)?;
+    let cannot_check = |e: std::io::Error| -> anyhow::Error {
+        Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()
+    };
+    if let Some(link) = fastdpi_sys::fsacl::link_above(root).map_err(cannot_check)? {
+        return Err(Failure::new(format!(
+            "refusing to use {} as the data directory: it is reached through {}, a junction or symbolic link, \
+             which fastdpi does not follow",
+            root.display(),
+            link.display()
+        ))
+        .hint("point --home at the folder's real location, in a folder only administrators can change")
+        .into());
+    }
     match fastdpi_sys::fsacl::ancestors_writable_by_non_admins(root) {
         Ok(None) => {}
         Ok(Some(exposure)) => return Err(exposed_home(root, &exposure)),
-        Err(e) => return Err(Failure::new(format!("cannot check who can change {}: {e}", root.display())).into()),
+        Err(e) => return Err(cannot_check(e)),
     }
     // Folders made above it would take whatever the nearest existing one
     // passes on (`C:\` lets every user change its subfolders' contents),
     // and could only be judged once made.
     if let Some(parent) = root.parent()
-        && matches!(std::fs::symlink_metadata(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && matches!(fastdpi_sys::fsacl::is_reparse_point(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(Failure::new(format!(
             "refusing to use {} as the data directory with administrator rights: the folder it would be in, {}, \
@@ -627,6 +650,41 @@ mod tests {
         // A missing data directory in a folder that exists is fine: it is
         // what `secure` creates, with its final permissions.
         check_chosen_home(&windows.join(format!("fastdpi-missing-{}", std::process::id()))).unwrap();
+    }
+
+    /// A `--home` reached through a link is refused before anything below
+    /// the link is looked at: following it (to judge the folders it leads
+    /// to, or to list the directory) could lead to another computer. Here
+    /// it leads to the Windows folder, which only administrators can
+    /// change, so judging what it leads to would pass.
+    #[cfg(windows)]
+    #[test]
+    fn chosen_homes_reached_through_a_link_are_refused_without_following_it() {
+        let home = crate::server::tests::temp_home("chosen-link");
+        let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+        let link = home.join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&windows)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let root = link.join(format!("fastdpi-missing-{}", std::process::id()));
+        let report = crate::error::report(&check_chosen_home(&root).unwrap_err());
+        assert!(report.message.contains("reached through"), "{}", report.message);
+        assert!(report.message.contains(&link.display().to_string()), "{}", report.message);
+        assert!(report.hint.unwrap().contains("real location"));
+        // The link itself as the data directory is the lockdown's to refuse
+        // (it moves aside a link another account made); nothing is listed
+        // through it here.
+        check_chosen_home(&link).unwrap_or_else(|e| {
+            let message = crate::error::report(&e).message;
+            assert!(!message.contains("holds"), "listed through the link: {message}");
+        });
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
