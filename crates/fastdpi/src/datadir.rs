@@ -81,13 +81,22 @@ pub fn plain_root(root: &Path) -> bool {
 /// lies in one ([`fastdpi_sys::datadir::quarantine_on_path`]), named so
 /// either as given or as the system resolves it (a short 8.3 name on the
 /// way may hide the name): fastdpi never loads what a rebuild left out
-/// because another account could have planted it. The path is resolved
-/// only when no link is on it ([`plain_root`]): resolving would follow one,
-/// and a root that is or lies behind a link is refused by everything that
-/// reads or locks down the data directory anyway.
+/// because another account could have planted it.
+///
+/// This runs first in every command, elevated ones and the service
+/// included, before the data directory is locked down, so the path is
+/// resolved without following anything
+/// ([`fastdpi_sys::datadir::real_path`]): folder by folder from the volume
+/// root, each opened by name inside the one before it, never through a
+/// path, and the long names taken from those handles. A link swapped in
+/// meanwhile is not followed (one through `\RPC Control` could lead to
+/// another computer, which would get the credentials of whoever
+/// resolves it). A root that is or lies behind a link, or is not on a
+/// local drive, is not resolved at all: everything that reads or locks
+/// down the data directory refuses it anyway.
 pub fn refuse_quarantine(root: &Path) -> anyhow::Result<()> {
     use fastdpi_sys::datadir::quarantine_on_path;
-    let resolved = if plain_root(root) { root.ancestors().find_map(|p| std::fs::canonicalize(p).ok()) } else { None };
+    let resolved = fastdpi_sys::datadir::real_path(root).ok();
     let Some(folder) = quarantine_on_path(root).or_else(|| resolved.as_deref().and_then(quarantine_on_path)) else {
         return Ok(());
     };
@@ -573,6 +582,43 @@ mod tests {
         let warning = quarantine_warning(&home).unwrap();
         assert!(warning.contains("(and 1 more)"), "{warning}");
         assert!(warning.contains("quarantined"), "{warning}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `path` with its short 8.3 names, as `cmd` spells it (the same path
+    /// when the volume makes none).
+    #[cfg(windows)]
+    fn short_name(path: &Path) -> PathBuf {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd")
+            .raw_arg(format!("/C for %I in (\"{}\") do @echo %~sI", path.display()))
+            .output()
+            .unwrap();
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+    }
+
+    /// A short 8.3 name hides a quarantine folder's long name: the path is
+    /// resolved (from handles, following nothing) and refused all the same.
+    #[cfg(windows)]
+    #[test]
+    fn quarantine_folders_are_refused_by_their_short_names_too() {
+        let home = temp_home("quarantine-short");
+        let folder = home.join("quarantine-20261210-120000");
+        std::fs::create_dir_all(folder.join("profiles")).unwrap();
+        // A link on the way is not resolved to find out: it is not
+        // followed, and refused by what reads the directory.
+        let link = home.join("link");
+        junction(&link, &folder);
+        refuse_quarantine(&link.join("profiles")).unwrap();
+        std::fs::remove_dir(&link).unwrap();
+        let short = short_name(&folder);
+        if fastdpi_sys::datadir::quarantine_on_path(&short).is_some() {
+            eprintln!("skipped: the volume makes no short names");
+        } else {
+            let err = refuse_quarantine(&short.join("profiles")).unwrap_err();
+            let report = crate::error::report(&err);
+            assert!(report.message.contains("is a quarantine folder"), "{}", report.message);
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

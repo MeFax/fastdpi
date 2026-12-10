@@ -20,12 +20,14 @@ mod repair;
 mod survey;
 #[cfg(test)]
 mod testutil;
+pub(crate) mod walk;
 mod write;
 
 pub(super) use lockdown::secure;
 pub(super) use outside::{open_local, open_outside, read_local, read_outside, why_not_local};
 pub(super) use read::{check, open_root, read};
 pub(super) use survey::audit;
+pub(super) use walk::{list_dir, real_path};
 pub(super) use write::{create, list, remove, rename, write, write_restricted};
 
 /// Open the object a path names, never what it may point to; directories

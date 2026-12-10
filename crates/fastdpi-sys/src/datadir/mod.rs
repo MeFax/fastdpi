@@ -451,6 +451,42 @@ pub fn why_not_local(path: &Path) -> Option<&'static str> {
     imp::why_not_local(path)
 }
 
+/// `path` as the system resolves it, without following any link: every
+/// folder from the volume root down is opened by its name inside the one
+/// opened before it (Windows), never through a path, and the path is
+/// taken from the handle of the deepest one that exists, so every short
+/// 8.3 name on it is spelled out. What does not exist is kept as given.
+/// Refused, before anything is opened, unless `path` is a full path on a
+/// local drive; refused when a junction, symbolic link or mount point is
+/// on the way or at `path` ([`refused_link`] names it), which is never
+/// followed: one may lead through `\RPC Control` to another computer,
+/// which would get the credentials of whoever looks. Off Windows
+/// [`std::fs::canonicalize`] of what exists.
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    imp::real_path(path)
+}
+
+/// An entry of a folder, as [`list_dir`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: std::ffi::OsString,
+    /// A folder (or a link to one: see `reparse`).
+    pub dir: bool,
+    /// A junction, symbolic link or other reparse point, never followed.
+    pub reparse: bool,
+}
+
+/// The entries of the folder `dir`, unsorted; `None` when it does not
+/// exist. Listed (Windows) from a handle of the folder that was opened as
+/// [`real_path`] opens folders, from the volume root down and never
+/// through a link, so no link on the way or at `dir` is followed, and one
+/// swapped in meanwhile changes nothing; nothing in the folder is opened.
+/// Refused like [`real_path`] refuses a path, and when `dir` is a file or
+/// a reparse point. Off Windows a plain listing.
+pub fn list_dir(dir: &Path) -> io::Result<Option<Vec<DirEntry>>> {
+    imp::list_dir(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

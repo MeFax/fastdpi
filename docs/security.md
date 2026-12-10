@@ -136,6 +136,12 @@ quarantine folder ...`. That covers the
 `<name>.quarantine-<date>-<time>` names of what was moved aside from where
 the data directory belongs, in any case, and the path as Windows resolves
 it as well as the one given (a short `QUARAN~1` name hides the long one).
+This check runs first, before the lockdown, so it resolves the path
+without following anything: folder by folder from the root of the drive,
+each opened by its name inside the one opened before it, and the long
+names taken from those handles. A path that is, or goes through, a link,
+or that is not on a local drive, is not resolved at all (and is refused
+by everything that reads or locks down the data directory).
 
 ### Writes and deletes
 

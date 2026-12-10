@@ -50,6 +50,40 @@ pub(super) fn why_not_local(_: &Path) -> Option<&'static str> {
     None
 }
 
+pub(super) fn real_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut rest = Vec::new();
+    let mut existing = absolute.as_path();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut real) => {
+                real.extend(rest.iter().rev());
+                return Ok(real);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return Ok(absolute) };
+        rest.push(name);
+        existing = parent;
+    }
+}
+
+pub(super) fn list_dir(dir: &Path) -> io::Result<Option<Vec<super::DirEntry>>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut listed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        listed.push(super::DirEntry { name: entry.file_name(), dir: kind.is_dir(), reparse: kind.is_symlink() });
+    }
+    Ok(Some(listed))
+}
+
 pub(super) fn read(data: &DataRoot, path: &Path) -> io::Result<Option<Vec<u8>>> {
     data.relative(path).ok_or_else(|| outside(&data.root, path))?;
     match std::fs::read(path) {

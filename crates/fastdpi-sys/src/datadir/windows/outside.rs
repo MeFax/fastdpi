@@ -176,7 +176,7 @@ fn long_names(absolute: &Path) -> PathBuf {
 /// True when the drive `letter` (`b'C'`) is a local one: not a network
 /// share, and there at all. Asked of the system without opening
 /// anything on the drive.
-fn is_local_drive(letter: u8) -> bool {
+pub(super) fn is_local_drive(letter: u8) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
