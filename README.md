@@ -15,8 +15,14 @@ features on. fastdpi parses only the first flight of each connection (its
 ClientHello or HTTP request head) and desyncs it for the hosts the profile
 targets; every other diverted segment goes back unchanged after one
 flow-table lookup. Inbound data, other ports, other UDP traffic and
-loopback stay in the kernel fast path. Auto mode reads copies of a few
-server packets, such as resets and ServerHellos, without holding them.
+loopback stay in the kernel fast path. Auto mode reads copies of some
+packets without holding them, for every connection on the machine to the
+TLS and HTTP ports: the server's resets, ServerHellos, TLS alerts and HTTP
+response heads; on the TLS ports also every segment that ends a server
+write (PSH), about 1 in 16 of the others, and the client's write ends and
+closes. That is how it tells a connection a DPI froze after the handshake
+from one that works. The cost is small: about one copy per server write,
+plus one per 16 packets of a download.
 
 - **Diagnose first:** `fastdpi check` tells DNS poisoning, TLS resets,
   silent drops, IP blocks and (with `--http`) HTTP block pages apart,
@@ -70,16 +76,18 @@ verifies it against pinned SHA-256 hashes (`fastdpi driver install`).
 `universal` is the default profile: plain `fastdpi on` starts it (or
 `fastdpi on -p universal`, to come back to it from another profile). It
 works the way GoodbyeDPI is usually run: every site, no lists to keep up to
-date, and nothing tied to Turkish lists. Its chain includes modes known to
-work against DPIs elsewhere (GoodbyeDPI `-5` and `-9`, `fakeddisorder`,
-sequence overlap), but it has only been measured on one Turkish line (see
-[docs/field-tests.md](docs/field-tests.md)). Each new connection gets
-a fake hello with a low TTL and a TCP MD5 signature option, which expires
-before the server or is dropped by it, so sites that are not blocked are
-left working. When a site keeps failing, auto mode moves it up a chain of
-other kinds of fakes and cuts and remembers what worked. DNS goes to
-OpenDNS on port 5353, around ISPs that hijack DNS. A blocked site may need a
-reload or two the first time.
+date. Its chain includes modes known to work against DPIs elsewhere
+(GoodbyeDPI `-5` and `-9`, `fakeddisorder`, sequence overlap), but it has
+only been measured on one Turkish line (see
+[docs/field-tests.md](docs/field-tests.md)). Its `known` rule starts the
+sites of two built-in lists, `tr-blocked` (Turkey) and `common`, on the
+MD5-only fake. Every other new connection gets a fake hello with a low
+TTL and a TCP MD5 signature option, which expires before the server or is
+dropped by it, so sites that are not blocked are left working. When a
+site keeps failing, auto mode moves it up a chain of other kinds of fakes
+and cuts and remembers what worked. DNS goes to OpenDNS on port 5353,
+around ISPs that hijack DNS. A blocked site may need a reload or two the
+first time.
 
 Every DNS query goes to that one resolver, so a network that lets UDP out
 only to its own resolver (a hotel or captive-portal Wi-Fi, a company
