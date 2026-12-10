@@ -62,6 +62,23 @@ struct Pending {
     at: Instant,
 }
 
+impl Pending {
+    fn live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < PENDING_TTL
+    }
+}
+
+/// The SYN-ACKs of one connection waiting for its confirmation: the first
+/// one seen and up to [`PER_FLOW`] - 1 others with other numbers, since
+/// any of them may be the forged one.
+#[derive(Debug, Clone)]
+struct Waiting {
+    /// When the connection's latest SYN-ACK was taken, in arrivals: the
+    /// order in which a full table drops connections.
+    order: u64,
+    synacks: Vec<Pending>,
+}
+
 /// Bounded map remote address → last confirmed SYN-ACK TTL and learned
 /// bound, the same per neighbourhood (see [`neighbourhood`]), and the
 /// SYN-ACKs still waiting for confirmation.
@@ -70,7 +87,9 @@ pub(crate) struct HopCache {
     entries: HashMap<IpAddr, Entry>,
     /// Neighbourhood → hop count of its latest confirmed address.
     nearby: HashMap<IpAddr, u8>,
-    pending: HashMap<FlowKey, Pending>,
+    pending: HashMap<FlowKey, Waiting>,
+    /// SYN-ACKs taken so far, for [`Waiting::order`].
+    arrivals: u64,
 }
 
 /// Plenty for the servers one machine talks to; on overflow the map is
@@ -78,10 +97,16 @@ pub(crate) struct HopCache {
 /// bounds learned so far, which are learned again the same way).
 const CAPACITY: usize = 16_384;
 /// Connections being opened at once. On overflow the expired entries go,
-/// then all of them: a flood of forged SYN-ACKs can only make some genuine
-/// ones go unconfirmed, which costs `fallback-ttl` fakes, never a wrong
-/// estimate.
+/// then the oldest eighth of the rest, so a flood of forged SYN-ACKs costs
+/// the connections that have waited longest, not every one in flight, and
+/// the table is scanned once per eighth of it. Even then it can only make
+/// some genuine SYN-ACKs go unconfirmed, which costs `fallback-ttl` fakes,
+/// never a wrong estimate.
 const PENDING_CAPACITY: usize = 4096;
+/// Most SYN-ACKs with different numbers waiting for one connection. A
+/// forged one does not replace the genuine one (whichever came first), and
+/// more than this many are not taken until the waiting ones expire.
+const PER_FLOW: usize = 4;
 /// How long a SYN-ACK waits for the client's data. Clients send their
 /// hello right after the handshake; one that does not is not worth a
 /// sample.
@@ -96,30 +121,62 @@ impl HopCache {
     /// A SYN-ACK for `flow` (`local` is the client) with sequence number
     /// `seq`, acknowledging `ack`, seen with `ttl`. Remembered until
     /// [`HopCache::confirm`].
+    ///
+    /// Anyone can send one for a connection that is waiting already, so it
+    /// is kept next to the waiting ones, never in place of them (at most
+    /// [`PER_FLOW`]); one with the numbers of a waiting one is its
+    /// retransmission and only refreshes it.
     pub(crate) fn synack(&mut self, flow: FlowKey, seq: u32, ack: u32, ttl: u8, now: Instant) {
         if ttl == 0 {
             return;
         }
-        if self.pending.len() >= PENDING_CAPACITY && !self.pending.contains_key(&flow) {
-            self.pending.retain(|_, p| now.saturating_duration_since(p.at) < PENDING_TTL);
-            if self.pending.len() >= PENDING_CAPACITY {
-                self.pending.clear();
+        self.arrivals += 1;
+        let synack = Pending { seq, ack, ttl, at: now };
+        if let Some(waiting) = self.pending.get_mut(&flow) {
+            waiting.synacks.retain(|p| p.live(now));
+            if let Some(same) = waiting.synacks.iter_mut().find(|p| (p.seq, p.ack) == (seq, ack)) {
+                same.at = now;
+            } else if waiting.synacks.len() < PER_FLOW {
+                waiting.synacks.push(synack);
+            } else {
+                return;
             }
+            waiting.order = self.arrivals;
+            return;
         }
-        self.pending.insert(flow, Pending { seq, ack, ttl, at: now });
+        if self.pending.len() >= PENDING_CAPACITY {
+            self.make_room_pending(now);
+        }
+        self.pending.insert(flow, Waiting { order: self.arrivals, synacks: vec![synack] });
     }
 
     /// The client's first data segment of `flow`, with its `seq` and `ack`:
-    /// if it answers the remembered SYN-ACK, that SYN-ACK's TTL becomes the
-    /// estimate for the server. True when it did.
+    /// if it answers a remembered SYN-ACK, that SYN-ACK's TTL becomes the
+    /// estimate for the server. True when it did. Either way the
+    /// connection's SYN-ACKs are forgotten.
     pub(crate) fn confirm(&mut self, flow: &FlowKey, seq: u32, ack: u32, now: Instant) -> bool {
-        let Some(pending) = self.pending.remove(flow) else { return false };
-        let answers = seq == pending.ack && ack == pending.seq.wrapping_add(1);
-        if !answers || now.saturating_duration_since(pending.at) >= PENDING_TTL {
-            return false;
-        }
+        let Some(waiting) = self.pending.remove(flow) else { return false };
+        let answered =
+            waiting.synacks.iter().find(|p| p.live(now) && seq == p.ack && ack == p.seq.wrapping_add(1)).copied();
+        let Some(pending) = answered else { return false };
         self.record_at(flow.remote.ip(), pending.ttl, now);
         true
+    }
+
+    /// Drops the expired SYN-ACKs, then, if the table is still full, the
+    /// connections that have waited longest (an eighth of the table).
+    fn make_room_pending(&mut self, now: Instant) {
+        self.pending.retain(|_, waiting| {
+            waiting.synacks.retain(|p| p.live(now));
+            !waiting.synacks.is_empty()
+        });
+        if self.pending.len() < PENDING_CAPACITY {
+            return;
+        }
+        let mut orders: Vec<u64> = self.pending.values().map(|w| w.order).collect();
+        let cut = (orders.len() / 8).max(1);
+        let (_, &mut threshold, _) = orders.select_nth_unstable(cut - 1);
+        self.pending.retain(|_, w| w.order > threshold);
     }
 
     /// Takes `ttl` as a genuine SYN-ACK TTL from `remote`, now.
@@ -297,6 +354,104 @@ mod tests {
             assert!(cache.pending.len() <= PENDING_CAPACITY);
         }
         assert!(cache.entries.is_empty(), "nothing confirmed, nothing learned");
+    }
+
+    fn forged(i: u32) -> FlowKey {
+        FlowKey { remote: SocketAddr::from((i.to_be_bytes(), 443)), ..flow("1.2.3.4:443") }
+    }
+
+    /// A flood of forged SYN-ACKs for other connections costs the oldest
+    /// pending ones, a batch at a time, not every one in flight: a genuine
+    /// SYN-ACK the client answers soon after is still confirmed.
+    #[test]
+    fn a_flood_does_not_wipe_genuine_synacks() {
+        let mut cache = HopCache::default();
+        let now = Instant::now();
+        for i in 0..PENDING_CAPACITY as u32 - 1 {
+            cache.synack(forged(i), i, i, 64, now);
+        }
+        let real = flow("203.0.113.9:443");
+        let later = now + Duration::from_millis(1);
+        cache.synack(real, 7000, 1001, 111, later);
+        assert_eq!(cache.pending.len(), PENDING_CAPACITY);
+        // The flood goes on while the client answers.
+        let flood = PENDING_CAPACITY as u32 / 2;
+        for i in 0..flood {
+            cache.synack(forged(1_000_000 + i), i, i, 64, later);
+            assert!(cache.pending.len() <= PENDING_CAPACITY);
+        }
+        assert!(cache.confirm(&real, 1001, 7001, later));
+        assert_eq!(cache.hops(real.remote.ip()), Some(17));
+    }
+
+    /// Making room drops a batch (the oldest eighth), so a flood does not
+    /// scan the whole table on every SYN-ACK.
+    #[test]
+    fn making_room_is_amortized() {
+        let mut cache = HopCache::default();
+        let now = Instant::now();
+        let mut scans = 0;
+        for i in 0..PENDING_CAPACITY as u32 * 4 {
+            let before = cache.pending.len();
+            cache.synack(forged(i), i, i, 64, now + Duration::from_micros(u64::from(i)));
+            if cache.pending.len() <= before {
+                scans += 1;
+                assert!(cache.pending.len() <= PENDING_CAPACITY - PENDING_CAPACITY / 8 + 1, "a batch went");
+                // The newest ones stay.
+                assert!(cache.pending.contains_key(&forged(i)) && cache.pending.contains_key(&forged(i - 1)));
+            }
+            assert!(cache.pending.len() <= PENDING_CAPACITY);
+        }
+        // 3 * 4096 more SYN-ACKs than fit, a batch of 512 at a time.
+        assert!(scans <= 3 * 8 + 1, "{scans} scans");
+    }
+
+    /// Another SYN-ACK for a connection waiting for its confirmation does
+    /// not replace the one waiting: a forged one cannot push the genuine
+    /// one out, and the client's answer confirms whichever it answers. A
+    /// retransmission of the waiting one only refreshes it.
+    #[test]
+    fn a_second_synack_does_not_replace_the_waiting_one() {
+        let mut cache = HopCache::default();
+        let now = Instant::now();
+        let real = flow("203.0.113.9:443");
+        let ip = real.remote.ip();
+        cache.synack(real, 7000, 1001, 111, now);
+        cache.synack(real, 123, 456, 63, now);
+        assert!(cache.confirm(&real, 1001, 7001, now));
+        assert_eq!(cache.hops(ip), Some(17));
+        // Forged first, genuine second.
+        let real = flow("203.0.113.10:443");
+        cache.synack(real, 123, 456, 63, now);
+        cache.synack(real, 7000, 1001, 111, now);
+        assert!(cache.confirm(&real, 1001, 7001, now));
+        assert_eq!(cache.hops(real.remote.ip()), Some(17));
+        // Many forged ones for the same connection: the genuine one stays.
+        let real = flow("203.0.113.11:443");
+        cache.synack(real, 7000, 1001, 111, now);
+        for i in 0..100 {
+            cache.synack(real, i, i, 63, now);
+        }
+        assert!(cache.confirm(&real, 1001, 7001, now));
+        assert_eq!(cache.hops(real.remote.ip()), Some(17));
+        // A retransmitted SYN-ACK keeps the connection waiting past the
+        // first one's lifetime.
+        let real = flow("203.0.113.12:443");
+        cache.synack(real, 7000, 1001, 111, now);
+        let resent = now + PENDING_TTL - Duration::from_secs(1);
+        cache.synack(real, 7000, 1001, 111, resent);
+        assert!(cache.confirm(&real, 1001, 7001, now + PENDING_TTL));
+        assert_eq!(cache.hops(real.remote.ip()), Some(17));
+        // A stale one does not hold a reused 4-tuple back.
+        let real = flow("203.0.113.13:443");
+        cache.synack(real, 1, 2, 63, now);
+        for i in 0..10 {
+            cache.synack(real, 100 + i, i, 63, now);
+        }
+        let reused = now + PENDING_TTL;
+        cache.synack(real, 7000, 1001, 111, reused);
+        assert!(cache.confirm(&real, 1001, 7001, reused));
+        assert_eq!(cache.hops(real.remote.ip()), Some(17));
     }
 
     #[test]
