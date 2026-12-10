@@ -992,8 +992,9 @@ impl HealthModel {
 /// What doh mode gives a client back for its query `message` (with id
 /// 0x5EED) when the DoH server answers with `message` as a response (id 0,
 /// QR set): a response with the client's id that echoes the question asked
-/// and fits what the client takes over UDP (512 bytes, or the EDNS size it
-/// advertises, at most `MAX_UDP_ANSWER`), or nothing.
+/// (or is an error without a question) and fits what the client takes over
+/// UDP (512 bytes, or the EDNS size it advertises, at most
+/// `MAX_UDP_ANSWER`), or nothing.
 fn check_doh_answer(message: &[u8]) {
     use fastdpi_engine::dns::doh::{MAX_UDP_ANSWER, answer};
     if message.len() < 3 {
@@ -1008,7 +1009,10 @@ fn check_doh_answer(message: &[u8]) {
     let Ok(given) = answer(&query, &response) else { return };
     assert!(matches!(dns::parse_header(&given), Some((0x5EED, true, _))), "{given:?}");
     let question = |m: &[u8]| dns::parse_question(m).map(|q| (q.qname, q.qtype, q.qclass)).ok();
-    assert_eq!(question(&given), question(&query), "the answer echoes another question");
+    let bare_error = dns::parse_header(&given).is_some_and(|(_, _, rcode)| rcode != 0) && given[4..6] == [0, 0];
+    if !bare_error {
+        assert_eq!(question(&given), question(&query), "the answer echoes another question");
+    }
     let size = dns::extensions(&query).ok().and_then(|e| e.udp_size).map(|(size, _)| size.clamp(512, MAX_UDP_ANSWER));
     assert!(given.len() <= usize::from(size.unwrap_or(512)), "{} bytes for a client taking {size:?}", given.len());
 }

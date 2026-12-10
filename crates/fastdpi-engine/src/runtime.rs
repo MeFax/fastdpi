@@ -563,10 +563,16 @@ impl Inner {
             self.pipeline.plugins.store(load_plugins(&profile, &self.paths)?);
         }
         if old.dns != profile.dns {
-            // Queries waiting for the old DoH servers are lost: their
-            // clients ask again.
             self.pipeline.dns.store(dns_redirector(&profile));
-            self.pipeline.doh.store(doh_client(&profile));
+            // Queries still waiting for the old DoH servers go to the new
+            // settings' fallback.
+            if let Some(old) = self.pipeline.doh.swap(doh_client(&profile)) {
+                while let Some(job) = old.next(Duration::ZERO) {
+                    let action = self.pipeline.doh_answered(&job, None);
+                    old.done(&job);
+                    self.send_doh(&job, action);
+                }
+            }
             self.spawn_doh_threads();
         }
         let name = profile.name.clone();
@@ -782,15 +788,23 @@ impl Inner {
             };
             let Some(job) = doh.next(Duration::from_millis(500)) else { continue };
             let pipeline = &self.pipeline;
-            let answered = || pipeline.doh_answered(&job, doh.resolve(&job));
+            let go_on = || !self.stop.load(Ordering::Acquire);
+            let answered = || pipeline.doh_answered(&job, doh.resolve(&job, go_on));
             let action = std::panic::catch_unwind(AssertUnwindSafe(answered)).unwrap_or_else(|_| {
                 pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
                 Action::Reinject
             });
             doh.done(&job);
-            if let Some(handles) = self.handles.load_full() {
-                self.perform(&handles.divert, job.packet.as_bytes(), job.addr, action);
-            }
+            self.send_doh(&job, action);
+        }
+    }
+
+    /// Sends what `action` says for `job`, a query DNS over HTTPS took.
+    /// Without handles (interception off) the query is lost: there is no
+    /// way to send, and the client asks again, natively.
+    fn send_doh(&self, job: &crate::dns::doh::Job, action: Action) {
+        if let Some(handles) = self.handles.load_full() {
+            self.perform(&handles.divert, job.packet.as_bytes(), job.addr, action);
         }
     }
 

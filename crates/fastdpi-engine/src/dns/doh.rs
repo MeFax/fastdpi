@@ -11,31 +11,36 @@
 //! asked, as in redirect mode.
 //!
 //! **What is sent.** The client's message as it is, but for its id, which
-//! is 0 (RFC 8484 §4.1). An answer is given back only when it parses as a
-//! DNS response with id 0 and echoes the question asked (name, type and
-//! class); it then gets the client's id. An answer larger than the client
-//! takes over UDP (512 bytes, or the EDNS size it advertises, at most
-//! [`MAX_UDP_ANSWER`]) is replaced by an empty one with the TC bit set: the
-//! client asks again over TCP, which the engine does not divert, so that
-//! query goes to the server the system asked.
+//! is 0 (RFC 8484 §4.1). An answer is given back, with the client's id,
+//! only when it parses as a DNS response with id 0 that echoes the
+//! question asked (name, type and class), or is an error (FORMERR,
+//! NOTIMP, REFUSED, ...) without a question, which RFC 1035 allows, as the
+//! redirect accepts it. An answer larger than the client takes over UDP
+//! (512 bytes, or the EDNS size it advertises, at most [`MAX_UDP_ANSWER`],
+//! which fits one packet on any path) is replaced by an empty one with the
+//! TC bit set: the client asks again over TCP, which the engine does not
+//! divert, so that query goes to the server the system asked.
 //!
 //! **Servers.** The servers are tried in the order of the profile; a query
 //! goes to the first one in use and, should it fail, to the next one, as
 //! long as [`BUDGET`] allows (each request waits at most [`TIMEOUT`]).
 //! Connections are kept open for the next query. A server is paused for
 //! [`PAUSE`] after [`STRIKES`] requests in a row failed (no connection, a
-//! TLS or HTTP error, a status other than 200 and 4xx, or an answer that is
-//! not one); a 4xx status rejects one message, not the server. While every
-//! server is paused, one query a [`PROBE_EVERY`] tries one again; its first
-//! failure pauses it again, an answer ends the pause.
+//! TLS or HTTP error, a status other than 200 and 4xx, an answer that is
+//! not a DNS response with id 0, or no answer within the whole
+//! [`TIMEOUT`]). An HTTP 4xx, an answer to another question, or no answer
+//! within the shorter time left of a query's budget count against the
+//! message, not the server. While every server is paused, one query a
+//! [`PROBE_EVERY`] tries each again; its first failure pauses it again, an
+//! answer ends the pause.
 //!
-//! **Fallback.** DNS is never black-holed: a query no DoH server can take
-//! (all paused, or [`QUEUE`] queries already waiting) or answer within
-//! [`BUDGET`] is redirected to the profile's `upstream` (`upstream-v6`), as
-//! in redirect mode, or, while that cannot take it either, sent on
-//! unchanged to the server the system asked. A client that asks again
-//! while its query is with a DoH server (same address, port, server and
-//! id) is answered once, by that answer.
+//! **Fallback.** A query no DoH server can take (all paused, or [`QUEUE`]
+//! queries already waiting) or answer within [`BUDGET`] goes to the
+//! redirect: to the profile's `upstream` (`upstream-v6`), or, while that
+//! cannot take it, unchanged to the server the system asked.
+//! A client that asks again while its query is with a DoH server (same
+//! address, port, server, id and question) is answered once, by that
+//! answer.
 
 use super::{PAUSE, PROBE_EVERY, STRIKES};
 use crossbeam_channel::{Receiver, Sender};
@@ -62,8 +67,9 @@ pub const QUEUE: usize = 64;
 /// The longest query posted; a longer one goes to the fallback.
 pub const MAX_QUERY: usize = 4096;
 /// The largest answer given back over UDP, whatever size the client
-/// advertises: larger ones come back truncated.
-pub const MAX_UDP_ANSWER: u16 = 4096;
+/// advertises: larger ones come back truncated. The injected packet then
+/// fits any path's MTU (DNS Flag Day 2020).
+pub const MAX_UDP_ANSWER: u16 = super::EDNS_UDP_SIZE;
 /// The longest answer read from a DoH server (a DNS message's limit).
 const MAX_RESPONSE: u64 = 65_535;
 /// A request is not started with less time left than this.
@@ -78,20 +84,22 @@ pub struct Job {
     pub addr: Address,
     /// When it was taken.
     pub at: Instant,
+    key: Key,
 }
 
 impl Job {
-    fn key(&self) -> Key {
-        (self.packet.src(), self.packet.dst(), id_of(self.packet.payload()))
+    fn new(packet: Packet, addr: Address, at: Instant) -> Self {
+        let message = packet.payload();
+        let id = message.get(..2).map_or(0, |id| u16::from_be_bytes([id[0], id[1]]));
+        let question = dns::parse_question(message).ok().map(|q| (q.qtype, q.qclass, q.qname.into_boxed_str()));
+        let key = (packet.src(), packet.dst(), id, question);
+        Job { packet, addr, at, key }
     }
 }
 
-/// A query in flight: client, server it asked, id.
-type Key = (SocketAddr, SocketAddr, u16);
-
-fn id_of(message: &[u8]) -> u16 {
-    message.get(..2).map_or(0, |id| u16::from_be_bytes([id[0], id[1]]))
-}
+/// A query in flight: client, server it asked, id, question (type, class,
+/// lowercase name).
+type Key = (SocketAddr, SocketAddr, u16, Option<(u16, u16, Box<str>)>);
 
 /// What [`Doh::submit`] did with a query.
 #[derive(Debug, PartialEq, Eq)]
@@ -105,20 +113,24 @@ pub enum Submit {
     Fallback,
 }
 
-/// Why a request to a DoH server got no answer.
+/// Why a request to a DoH server got no answer to give back.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The server is unreachable or misbehaves: counts towards its pause.
     Down(String),
-    /// It rejected this message (HTTP 4xx): it is up.
-    Refused(u16),
+    /// No answer in the time the request had: counts towards the server's
+    /// pause only when that was the whole [`TIMEOUT`].
+    Timeout,
+    /// It rejected or misanswered this message (an HTTP 4xx, an answer to
+    /// another question): it is up.
+    Message(String),
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failure::Down(why) => f.write_str(why),
-            Failure::Refused(status) => write!(f, "HTTP {status}"),
+            Failure::Down(why) | Failure::Message(why) => f.write_str(why),
+            Failure::Timeout => f.write_str("timed out"),
         }
     }
 }
@@ -206,8 +218,8 @@ impl Doh {
             self.fallback.fetch_add(1, Ordering::Relaxed);
             return Submit::Fallback;
         }
-        let job = Job { packet: packet.clone(), addr, at: now };
-        let key = job.key();
+        let job = Job::new(packet.clone(), addr, now);
+        let key = job.key.clone();
         let mut in_flight = self.in_flight.lock();
         // An entry older than any query can be (a thread that died) is
         // stale.
@@ -234,21 +246,23 @@ impl Doh {
     /// `job` is answered or gone to the fallback: the client's next query
     /// with its id is a new one.
     pub fn done(&self, job: &Job) {
-        self.in_flight.lock().remove(&job.key());
+        self.in_flight.lock().remove(&job.key);
     }
 
     /// Posts `job`'s query to the servers in use, one after the other
-    /// (blocking), and returns the answer packet to inject inbound with the
-    /// URL of the server that gave it; None when no server answered in
-    /// time: the query is the fallback's (counted).
-    pub fn resolve(&self, job: &Job) -> Option<(Packet, &str)> {
-        self.resolve_with(job, |server, message, timeout| post(&self.agent, server, message, timeout))
+    /// (blocking), as long as `go_on` says so before each request (the
+    /// engine is not stopping), and returns the answer packet to inject
+    /// inbound with the URL of the server that gave it; None when no server
+    /// answered in time: the query is the fallback's (counted).
+    pub fn resolve(&self, job: &Job, go_on: impl Fn() -> bool) -> Option<(Packet, &str)> {
+        self.resolve_with(job, go_on, |server, message, timeout| post(&self.agent, server, message, timeout))
     }
 
     /// [`Self::resolve`] with `exchange` posting a message to a server.
     fn resolve_with(
         &self,
         job: &Job,
+        go_on: impl Fn() -> bool,
         mut exchange: impl FnMut(&DohServer, &[u8], Duration) -> Result<Vec<u8>, Failure>,
     ) -> Option<(Packet, &str)> {
         let query = job.packet.payload();
@@ -257,12 +271,12 @@ impl Doh {
         let deadline = job.at + BUDGET;
         for i in self.order(Instant::now()) {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left < MIN_ATTEMPT {
+            if left < MIN_ATTEMPT || !go_on() {
                 break;
             }
             let server = &self.servers[i];
-            let outcome = exchange(&server.config, &message, left.min(TIMEOUT))
-                .and_then(|response| answer(query, &response).map_err(|why| Failure::Down(why.into())));
+            let outcome =
+                exchange(&server.config, &message, left.min(TIMEOUT)).and_then(|response| answer(query, &response));
             match outcome {
                 Ok(answer) => {
                     self.succeeded(i, Instant::now());
@@ -273,7 +287,14 @@ impl Doh {
                 Err(failure) => {
                     tracing::debug!(url = %server.config.url, "DoH request failed: {failure}");
                     self.failed.fetch_add(1, Ordering::Relaxed);
-                    if let Failure::Down(_) = failure {
+                    // A request cut short by the query's budget says little
+                    // about the server.
+                    let strike = match failure {
+                        Failure::Down(_) => true,
+                        Failure::Timeout => left >= TIMEOUT,
+                        Failure::Message(_) => false,
+                    };
+                    if strike {
                         self.down(i, Instant::now());
                     }
                 }
@@ -339,23 +360,31 @@ impl Doh {
 
 /// What the client gets for its `query` from the DoH server's `response`:
 /// the response with the client's id, or an empty truncated one when it is
-/// larger than the client takes over UDP. An error when the response is
-/// not a DNS response with id 0 that echoes the question of the query.
-pub fn answer(query: &[u8], response: &[u8]) -> Result<Vec<u8>, &'static str> {
-    let (id, is_response, _) = dns::parse_header(response).ok_or("not a DNS message")?;
+/// larger than the client takes over UDP. The response must be a DNS
+/// response with id 0 ([`Failure::Down`] otherwise) that echoes the
+/// question of the query, or an error without a question
+/// ([`Failure::Message`] otherwise).
+pub fn answer(query: &[u8], response: &[u8]) -> Result<Vec<u8>, Failure> {
+    let down = |why: &str| Failure::Down(why.into());
+    let other = |why: &str| Failure::Message(why.into());
+    let (id, is_response, rcode) = dns::parse_header(response).ok_or_else(|| down("not a DNS message"))?;
     if !is_response || id != 0 {
-        return Err("not the response to the query");
+        return Err(down("not the response to the query"));
     }
-    let asked = dns::parse_question(query).map_err(|_| "the query has no question")?;
-    let echoed = dns::parse_question(response).map_err(|_| "the response has no question")?;
-    if (asked.qname, asked.qtype, asked.qclass) != (echoed.qname, echoed.qtype, echoed.qclass) {
-        return Err("the response answers another question");
+    // The header parsed: it is all there.
+    let bare_error = rcode != 0 && response[4..6] == [0, 0];
+    if !bare_error {
+        let asked = dns::parse_question(query).map_err(|_| other("the query has no question"))?;
+        let echoed = dns::parse_question(response).map_err(|_| down("the response has no question"))?;
+        if (asked.qname, asked.qtype, asked.qclass) != (echoed.qname, echoed.qtype, echoed.qclass) {
+            return Err(other("the response answers another question"));
+        }
     }
     let mut answer = response.to_vec();
-    answer[..2].copy_from_slice(&query[..2]);
+    answer[..2].copy_from_slice(query.get(..2).ok_or_else(|| other("the query has no id"))?);
     let edns = dns::extensions(query).ok().and_then(|e| e.udp_size).map(|(size, _)| size.clamp(512, MAX_UDP_ANSWER));
     if answer.len() > usize::from(edns.unwrap_or(512)) {
-        return dns::truncated_response(&answer, edns).map_err(|_| "the response cannot be truncated");
+        return dns::truncated_response(&answer, edns).map_err(|_| other("the response cannot be truncated"));
     }
     Ok(answer)
 }
@@ -375,8 +404,9 @@ impl ureq::unversioned::resolver::Resolver for Addresses {
         let host = uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
         let port = uri.port_u16().unwrap_or(443);
         let found = self.0.get(&(host, port)).filter(|addrs| !addrs.is_empty()).ok_or(ureq::Error::HostNotFound)?;
+        // At most four (`MAX_DOH_ADDRS_PER_SERVER`): within what ureq takes.
         let mut addrs = self.empty();
-        for addr in found.iter().take(16) {
+        for addr in found {
             addrs.push(*addr);
         }
         Ok(addrs)
@@ -405,7 +435,10 @@ fn agent(servers: &[DohServer]) -> ureq::Agent {
 /// Posts `message` to `server` (RFC 8484, `application/dns-message`) and
 /// returns the response body.
 fn post(agent: &ureq::Agent, server: &DohServer, message: &[u8], timeout: Duration) -> Result<Vec<u8>, Failure> {
-    let down = |e: ureq::Error| Failure::Down(e.to_string());
+    let down = |e: ureq::Error| match e {
+        ureq::Error::Timeout(_) => Failure::Timeout,
+        e => Failure::Down(e.to_string()),
+    };
     let mut response = agent
         .post(&server.url)
         .config()
@@ -417,7 +450,7 @@ fn post(agent: &ureq::Agent, server: &DohServer, message: &[u8], timeout: Durati
         .map_err(down)?;
     match response.status().as_u16() {
         200 => response.body_mut().with_config().limit(MAX_RESPONSE).read_to_vec().map_err(down),
-        status @ 400..=499 => Err(Failure::Refused(status)),
+        status @ 400..=499 => Err(Failure::Message(format!("HTTP {status}"))),
         status => Err(Failure::Down(format!("HTTP {status}"))),
     }
 }

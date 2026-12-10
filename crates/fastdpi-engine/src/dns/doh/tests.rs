@@ -45,7 +45,7 @@ fn packet(client: &str, server: &str, payload: Vec<u8>) -> Packet {
 fn job(client: &str, server: &str, payload: Vec<u8>, at: Instant) -> Job {
     let mut addr = Address::default();
     addr.set_outbound(true);
-    Job { packet: packet(client, server, payload), addr, at }
+    Job::new(packet(client, server, payload), addr, at)
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn an_answer_gets_the_client_id_and_must_echo_the_question() {
 }
 
 /// The client takes 512 bytes without EDNS, else what it advertises
-/// (512 at least, [`MAX_UDP_ANSWER`] at most); a larger answer comes back
+/// (512 at least, [`MAX_UDP_ANSWER`], 1232, at most); a larger answer comes back
 /// empty and truncated, with the client's id and question.
 #[test]
 fn answers_are_cut_to_what_the_client_takes_over_udp() {
@@ -105,9 +105,35 @@ fn answers_are_cut_to_what_the_client_takes_over_udp() {
     check_truncated(&edns, &answer(&edns, &response(&edns, 100)).unwrap(), Some(1232));
     let small = query(3, "a.example", TYPE_A, Some(100));
     check_truncated(&small, &answer(&small, &response(&small, 50)).unwrap(), Some(512));
-    let huge = query(4, "a.example", TYPE_A, Some(65000));
-    assert!(answer(&huge, &response(&huge, 250)).unwrap().len() <= usize::from(MAX_UDP_ANSWER));
-    check_truncated(&huge, &answer(&huge, &response(&huge, 300)).unwrap(), Some(MAX_UDP_ANSWER));
+    // However much more a client advertises, the injected packet fits a
+    // 1280-byte MTU: 75 records make 1227 bytes, 76 1243.
+    assert_eq!(MAX_UDP_ANSWER, 1232);
+    let huge = query(4, "a.example", TYPE_A, Some(4096));
+    assert_eq!(answer(&huge, &response(&huge, 75)).unwrap().len(), 1227);
+    check_truncated(&huge, &answer(&huge, &response(&huge, 76)).unwrap(), Some(MAX_UDP_ANSWER));
+}
+
+/// An error answer without a question (RFC 1035 allows it) is given back
+/// as the redirect gives it back; any other answer must repeat the
+/// question. An answer to another question rejects the message, not the
+/// server; one that is not a response with id 0 counts against the server.
+#[test]
+fn error_answers_without_a_question_are_given_back() {
+    let asked = query(0x1234, "a.example", TYPE_A, None);
+    let mut refused = response(&asked, 0)[..12].to_vec();
+    refused[3] |= 5; // REFUSED
+    refused[4..6].copy_from_slice(&[0, 0]);
+    let got = answer(&asked, &refused).unwrap();
+    assert_eq!(&got[..2], &[0x12, 0x34]);
+    assert_eq!(&got[2..], &refused[2..]);
+    let mut no_error = refused.clone();
+    no_error[3] &= 0xF0;
+    assert!(matches!(answer(&asked, &no_error), Err(Failure::Down(_))), "no question, no error");
+    let other = response(&query(0, "b.example", TYPE_A, None), 1);
+    assert!(matches!(answer(&asked, &other), Err(Failure::Message(_))));
+    let mut with_id = refused;
+    with_id[1] = 1;
+    assert!(matches!(answer(&asked, &with_id), Err(Failure::Down(_))));
 }
 
 /// The answer comes from the server the client asked, to its address and
@@ -120,12 +146,16 @@ fn the_answer_packet_comes_from_the_server_asked() {
         let asked = query(0xBEEF, "a.example", TYPE_A, Some(1232));
         let job = job(client, server, asked.clone(), now);
         let (reply, url) = doh
-            .resolve_with(&job, |_, message, timeout| {
-                assert_eq!(&message[..2], &[0, 0]);
-                assert_eq!(&message[2..], &asked[2..]);
-                assert!(timeout <= TIMEOUT);
-                Ok(response(message, 1))
-            })
+            .resolve_with(
+                &job,
+                || true,
+                |_, message, timeout| {
+                    assert_eq!(&message[..2], &[0, 0]);
+                    assert_eq!(&message[2..], &asked[2..]);
+                    assert!(timeout <= TIMEOUT);
+                    Ok(response(message, 1))
+                },
+            )
             .unwrap();
         assert_eq!(url, "https://1.1.1.1/dns-query");
         assert_eq!((reply.src(), reply.dst()), (server.parse().unwrap(), client.parse().unwrap()));
@@ -147,18 +177,21 @@ fn failing_servers_hand_over_to_the_next_and_are_paused() {
     let mut ask = |first: Result<(), Failure>| {
         let mut first = Some(first);
         tried.clear();
-        let got =
-            doh.resolve_with(&job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now()), |s, m, _| {
+        let got = doh.resolve_with(
+            &job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now()),
+            || true,
+            |s, m, _| {
                 tried.push(s.url.clone());
                 match first.take() {
                     Some(Err(failure)) => Err(failure),
                     _ => Ok(response(m, 1)),
                 }
-            });
+            },
+        );
         got.map(|(_, url)| url.to_string())
     };
     for _ in 0..5 {
-        assert_eq!(ask(Err(Failure::Refused(400))).as_deref(), Some("https://8.8.8.8/dns-query"));
+        assert_eq!(ask(Err(Failure::Message("HTTP 400".into()))).as_deref(), Some("https://8.8.8.8/dns-query"));
     }
     assert_eq!(doh.stats(now).server.as_deref(), Some("https://1.1.1.1/dns-query"), "4xx: still in use");
     for round in 1..=STRIKES {
@@ -173,12 +206,57 @@ fn failing_servers_hand_over_to_the_next_and_are_paused() {
     let stats = doh.stats(Instant::now());
     assert_eq!((stats.answered, stats.failed, stats.fallback), (9, 8, 0));
     // A wrong answer counts as a failure as well.
-    let wrong = doh.resolve_with(&job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now()), |_, m, _| {
-        let mut other = response(m, 1);
-        other[1] = 9;
-        Ok(other)
-    });
+    let wrong = doh.resolve_with(
+        &job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now()),
+        || true,
+        |_, m, _| {
+            let mut other = response(m, 1);
+            other[1] = 9;
+            Ok(other)
+        },
+    );
     assert!(wrong.is_none());
+    assert_eq!(doh.stats(Instant::now()).fallback, 1);
+}
+
+/// Answers to another question reject the message, not the server; so
+/// does a timeout in a request that had less than the whole [`TIMEOUT`],
+/// what was left of its query's budget. A timeout with the whole of it
+/// counts.
+#[test]
+fn only_failures_of_the_server_count_against_it() {
+    let doh = Doh::new(servers(&["https://1.1.1.1/dns-query"]));
+    let asked = query(1, "a.example", TYPE_A, None);
+    let other = response(&query(0, "b.example", TYPE_A, None), 1);
+    for _ in 0..2 * STRIKES {
+        let job = job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now());
+        assert!(doh.resolve_with(&job, || true, |_, _, _| Ok(other.clone())).is_none());
+        let late = Instant::now().checked_sub(BUDGET - TIMEOUT + Duration::from_millis(500)).unwrap();
+        let job = self::job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), late);
+        let got = doh.resolve_with(
+            &job,
+            || true,
+            |_, _, timeout| {
+                assert!(timeout < TIMEOUT);
+                Err(Failure::Timeout)
+            },
+        );
+        assert!(got.is_none());
+    }
+    assert!(doh.stats(Instant::now()).server.is_some(), "still in use");
+    for _ in 0..STRIKES {
+        let job = job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now());
+        assert!(doh.resolve_with(&job, || true, |_, _, _| Err(Failure::Timeout)).is_none());
+    }
+    assert_eq!(doh.stats(Instant::now()).server, None, "paused");
+}
+
+/// A stopping engine starts no request.
+#[test]
+fn no_request_once_the_engine_stops() {
+    let doh = doh();
+    let job = job("10.0.0.2:5000", "192.168.1.1:53", query(1, "a.example", TYPE_A, None), Instant::now());
+    assert!(doh.resolve_with(&job, || false, |_, _, _| panic!("a request while stopping")).is_none());
     assert_eq!(doh.stats(Instant::now()).fallback, 1);
 }
 
@@ -230,16 +308,22 @@ fn queries_without_an_answer_go_to_the_fallback() {
     let now = Instant::now();
     let asked = query(1, "a.example", TYPE_A, None);
     let mut calls = 0;
-    let got = doh.resolve_with(&job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), now), |_, _, _| {
-        calls += 1;
-        Err(Failure::Down("connection refused".into()))
-    });
+    let got = doh.resolve_with(
+        &job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), now),
+        || true,
+        |_, _, _| {
+            calls += 1;
+            Err(Failure::Down("connection refused".into()))
+        },
+    );
     assert!(got.is_none());
     assert_eq!(calls, 2, "every server once");
     let old = Instant::now().checked_sub(BUDGET).unwrap();
-    let got = doh.resolve_with(&job("10.0.0.2:5000", "192.168.1.1:53", asked, old), |_, _, _| {
-        panic!("no time left for a request")
-    });
+    let got = doh.resolve_with(
+        &job("10.0.0.2:5000", "192.168.1.1:53", asked, old),
+        || true,
+        |_, _, _| panic!("no time left for a request"),
+    );
     assert!(got.is_none());
     let stats = doh.stats(Instant::now());
     assert_eq!((stats.answered, stats.failed, stats.fallback), (0, 2, 2));
@@ -258,6 +342,9 @@ fn queries_are_taken_once_and_the_queue_is_bounded() {
     assert_eq!(doh.submit(&asked, addr, now), Submit::InFlight);
     let other_server = packet("10.0.0.2:5000", "8.8.8.8:53", query(7, "a.example", TYPE_A, None));
     assert_eq!(doh.submit(&other_server, addr, now), Submit::Queued);
+    // The same id for another question is another query.
+    let other_question = packet("10.0.0.2:5000", "192.168.1.1:53", query(7, "a.example", TYPE_AAAA, None));
+    assert_eq!(doh.submit(&other_question, addr, now), Submit::Queued);
     let job = doh.next(Duration::ZERO).unwrap();
     assert_eq!(job.packet.as_bytes(), asked.as_bytes());
     assert_eq!(doh.submit(&asked, addr, now), Submit::InFlight, "not done yet");
@@ -274,8 +361,8 @@ fn queries_are_taken_once_and_the_queue_is_bounded() {
         packet("10.0.0.2:5000", "192.168.1.1:53", [query(9, "a.example", TYPE_A, None), vec![0; MAX_QUERY]].concat());
     assert_eq!(doh.submit(&not_a_query, addr, now), Submit::Fallback);
     assert_eq!(doh.submit(&too_long, addr, now), Submit::Fallback);
-    // Three wait in the queue.
-    let mut queued = 3;
+    // Four wait in the queue.
+    let mut queued = 4;
     for id in 100.. {
         let q = packet("10.0.0.2:5000", "192.168.1.1:53", query(id, "a.example", TYPE_A, None));
         match doh.submit(&q, addr, now) {
@@ -329,7 +416,7 @@ fn real_servers_answer() {
         let job = job("10.0.0.2:5000", "192.168.1.1:53", asked.clone(), Instant::now());
         // Twice: the second goes over the connection the first left open.
         for _ in 0..2 {
-            let (reply, _) = doh.resolve(&job).unwrap_or_else(|| panic!("{url} did not answer"));
+            let (reply, _) = doh.resolve(&job, || true).unwrap_or_else(|| panic!("{url} did not answer"));
             assert_eq!(&reply.payload()[..2], &[0x42, 0x42]);
             assert!(!dns::parse_response_addrs(reply.payload()).unwrap().is_empty(), "{url}");
         }
