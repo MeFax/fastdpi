@@ -62,7 +62,11 @@
 //!
 //! **Position.** Every flow the table knows counts the client's data
 //! segments and remembers where its first flight started, so each flight
-//! comes with its [`FlowPosition`] for a strategy's `cutoff`.
+//! comes with its [`FlowPosition`] for a strategy's `cutoff` (and
+//! `seqovl`). A connection can carry more than the 4 GiB its sequence
+//! numbers count: where a segment lies is told by its signed distance from
+//! the furthest byte the connection sent, so bytes past 4 GiB are new ones
+//! and not taken for bytes that went out before.
 //!
 //! **Retransmissions.** The bytes of a finished flight are kept for a while.
 //! When the client retransmits the first segment alone (the usual RTO
@@ -86,8 +90,9 @@
 //! flight that repeats bytes which went out before (a retransmission) is
 //! planned on the bytes as they went out, without edits ([`Flight::keep`],
 //! [`Step::Whole`]`::again`). Patches live as long as their connection is
-//! remembered ([`DONE_IDLE`] after its last packet), within
-//! [`PATCH_BUDGET`] per shard and [`MAX_PATCHES`] per connection.
+//! remembered ([`DONE_IDLE`] after its last packet) and it has not sent
+//! [`PATCH_REACH`] past them, within [`PATCH_BUDGET`] per shard and
+//! [`MAX_PATCHES`] per connection.
 
 use crate::pipeline::Held;
 use fastdpi_desync::{FlowPosition, MAX_PLAN_PACKETS};
@@ -143,6 +148,11 @@ const MAX_PATCHES: usize = 64;
 /// Bytes of patches kept per shard; past it the connections whose patches
 /// were used least recently lose them.
 const PATCH_BUDGET: usize = 256 * 1024;
+/// A patch this far behind the furthest byte its connection sent is
+/// dropped: a retransmission is never further back than the largest TCP
+/// window (65535 << 14 bytes, under 1 GiB), and 4 GiB on its sequence
+/// numbers come back for other bytes.
+const PATCH_REACH: i64 = 1 << 30;
 /// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
 /// mode sends before its second ClientHello.
 const CHANGE_CIPHER_SPEC_LEN: usize = fastdpi_proto::tls::CHANGE_CIPHER_SPEC_RECORD_LEN;
@@ -370,14 +380,21 @@ fn names_http_version(stream: &[u8]) -> bool {
 }
 
 /// The client's progress on a connection, for [`FlowPosition`].
+///
+/// A connection can carry more than the 4 GiB its sequence numbers count
+/// before they wrap, so a sequence number is placed by its signed 32-bit
+/// distance from the end of the furthest segment seen (as [`crate::seqs`]
+/// does), not by its distance from the first byte: that one starts over
+/// after 4 GiB, and every byte after it would look sent before.
 #[derive(Debug, Clone, Copy)]
 struct Count {
     /// Sequence number of the first data byte seen on the connection.
     origin: u32,
     /// Data segments seen on the connection.
     packets: u32,
-    /// Bytes from `origin` to the end of the furthest segment seen.
-    reach: usize,
+    /// Bytes from `origin` to the end of the furthest segment seen (more
+    /// than 4 GiB on a long connection).
+    reach: u64,
     /// A second ClientHello started a flight: a connection has no third.
     second_hello: bool,
 }
@@ -388,8 +405,19 @@ impl Count {
         Count { origin: seq, packets: 0, reach: 0, second_hello: false }
     }
 
+    /// Where `seq` lies in the connection's stream, from its first byte;
+    /// negative before it.
+    fn offset(&self, seq: u32) -> i64 {
+        let end = self.origin.wrapping_add(self.reach as u32);
+        self.reach as i64 - i64::from(end.wrapping_sub(seq) as i32)
+    }
+
+    /// Where a flight at `seq` starts in its connection: past 4 GiB its
+    /// relative sequence number stays at the largest value instead of
+    /// starting over (and a `cutoff(s..)` with it).
     fn position(&self, seq: u32, packet: u32) -> FlowPosition {
-        FlowPosition { data_packet: packet, rel_seq: seq.wrapping_sub(self.origin).wrapping_add(1) }
+        let rel_seq = u32::try_from(self.offset(seq).max(0) + 1).unwrap_or(u32::MAX);
+        FlowPosition { data_packet: packet, rel_seq }
     }
 
     fn bump(&mut self) {
@@ -397,23 +425,22 @@ impl Count {
     }
 
     /// Whether a segment at `seq` belongs to this connection: not before
-    /// its first byte (which wraps around to far ahead) and not far past
-    /// the furthest one seen. Anything else is a new connection on the
-    /// same ports.
+    /// its first byte and not far past the furthest one seen. Anything
+    /// else is a new connection on the same ports.
     fn near(&self, seq: u32) -> bool {
-        seq.wrapping_sub(self.origin) as usize <= self.reach.saturating_add(NEAR)
+        (0..=self.reach as i64 + NEAR as i64).contains(&self.offset(seq))
     }
 
     /// Whether a segment at `seq` starts with bytes the connection sent
     /// before (they went out).
     fn repeats(&self, seq: u32) -> bool {
-        (seq.wrapping_sub(self.origin) as usize) < self.reach
+        (0..self.reach as i64).contains(&self.offset(seq))
     }
 
     /// Notes a segment of `len` bytes at `seq` of this connection.
     fn reached(&mut self, seq: u32, len: usize) {
         if self.near(seq) {
-            self.reach = self.reach.max(seq.wrapping_sub(self.origin) as usize + len);
+            self.reach = self.reach.max((self.offset(seq) + len as i64) as u64);
         }
     }
 }
@@ -521,6 +548,7 @@ impl Flights {
                 done.last_seen = now;
                 done.count.bump();
                 done.follow(seg);
+                shard.drop_stale_patches(&key);
             }
             return shard.pass(&key, seg);
         };
@@ -534,7 +562,9 @@ impl Flights {
             let before = done.count;
             done.count.bump();
             let off = seg.seq.wrapping_sub(done.start_seq) as usize;
-            if off == 0 {
+            // The flight's first segment again (not bytes 4 GiB on, whose
+            // sequence numbers come back to it).
+            if off == 0 && before.repeats(seg.seq) {
                 if let Some(mut flight) = done.complete_from_memory(kind, seg) {
                     if let Some(patches) = shard.patches.get(&key) {
                         flight.patch(&patches.list);
@@ -564,6 +594,7 @@ impl Flights {
                 if !next && before.near(seg.seq) {
                     // Data of the connection (a retransmission included).
                     done.follow(seg);
+                    shard.drop_stale_patches(&key);
                     return shard.pass(&key, seg);
                 }
                 if next {
@@ -781,6 +812,7 @@ impl Shard {
                     if let Some(requests) = done.requests.as_mut() {
                         requests.lose();
                     }
+                    self.drop_stale_patches(&key);
                 }
                 self.pass(&key, seg)
             }
@@ -964,6 +996,26 @@ impl Shard {
                     self.patch_bytes -= patches.list.remove(0).bytes.len();
                 }
             }
+        }
+    }
+
+    /// Drops the patches of `key` that lie [`PATCH_REACH`] or more behind
+    /// the furthest byte the connection sent.
+    fn drop_stale_patches(&mut self, key: &FlowKey) {
+        let (Some(done), Some(patches)) = (self.done.get(key), self.patches.get_mut(key)) else { return };
+        let count = done.count;
+        let mut freed = 0;
+        patches.list.retain(|patch| {
+            let end = patch.seq.wrapping_add(patch.bytes.len() as u32);
+            let keep = count.reach as i64 - count.offset(end) < PATCH_REACH;
+            if !keep {
+                freed += patch.bytes.len();
+            }
+            keep
+        });
+        self.patch_bytes -= freed;
+        if patches.list.is_empty() {
+            self.patches.remove(key);
         }
     }
 

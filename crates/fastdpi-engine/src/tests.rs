@@ -1696,6 +1696,55 @@ fn a_request_body_that_looks_like_a_request_is_not_changed() {
     assert_eq!(pipeline.counters.snapshot().http, 2);
 }
 
+/// Sequence numbers wrap after 4 GiB, and a kept-alive connection can
+/// carry more. Past that, a new request is still a new flight (desynced
+/// with its edits, not taken for a retransmission of bytes that went out
+/// before), and data that comes back to the sequence numbers of an edited
+/// request 4 GiB later is not rewritten with that edit.
+#[test]
+fn a_kept_alive_connection_is_followed_past_4_gib() {
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let body_len: u64 = (1 << 32) + 1000;
+    let head = format!("POST /upload HTTP/1.1\r\nHost: blocked.test\r\nContent-Length: {body_len}\r\n\r\n");
+    let start = 7000u32;
+    let first = &segments(head.as_bytes(), &[], start, HTTP_SERVER)[0];
+    let sent = http_bytes(run(&pipeline, first, now), first);
+    assert!(sent.starts_with(b"POST /upload HTTP/1.1\r\nhost: blocked.test"), "the request itself is desynced");
+
+    // The body, handed to the table as the pipeline hands it data that
+    // starts no flight; but the segment that comes back to the edited
+    // bytes' sequence numbers goes through the whole pipeline.
+    let key = fastdpi_packet::FlowKey::from_info(first.info(), true);
+    let chunk = vec![b'x'; 60_000];
+    let back_at = (1u64 << 32) - head.len() as u64;
+    let mut at = 0u64;
+    while at < body_len {
+        let len = chunk.len().min((body_len - at) as usize);
+        let seq = start.wrapping_add(head.len() as u32).wrapping_add(at as u32);
+        if (at..at + len as u64).contains(&back_at) {
+            assert_eq!(seq.wrapping_add((back_at - at) as u32), start, "it carries the request's sequence numbers");
+            let packet = &segments(&chunk[..len], &[], seq, HTTP_SERVER)[0];
+            assert!(matches!(run(&pipeline, packet, now), Action::Reinject), "4 GiB later: data, sent as it is");
+        } else {
+            let segment = crate::reasm::Segment { seq, payload: &chunk[..len], bytes: &chunk[..len], addr: outbound() };
+            let step = pipeline.flights.step(key, segment, None, now);
+            assert!(matches!(step, crate::reasm::Step::Pass), "body byte {at}: {step:?}");
+        }
+        at += len as u64;
+    }
+
+    // Right after the body: the next request, a new flight.
+    let seq = start.wrapping_add(head.len() as u32).wrapping_add(body_len as u32);
+    let next = &segments(LOOKALIKE, &[], seq, HTTP_SERVER)[0];
+    let edited = String::from_utf8_lossy(LOOKALIKE).replace("Host:", "host:");
+    assert_eq!(http_bytes(run(&pipeline, next, now), next), edited.as_bytes(), "the next request is desynced");
+    // Sent again, it goes out as it did.
+    assert_eq!(http_bytes(run(&pipeline, next, now), next), edited.as_bytes(), "a retransmission");
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.http, stats.desynced), (3, 3));
+}
+
 /// Requests on a kept-alive connection, each where the one before ends:
 /// with a body or without, sent in one segment or several, and pipelined
 /// (the next sent before the server answered).
