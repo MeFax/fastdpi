@@ -39,7 +39,11 @@ pub fn relaunch_elevated(args: &[OsString], window: ElevatedWindow, wait: bool) 
 
 /// Starts the current executable with `args` as a detached background
 /// process (no console window, DETACHED_PROCESS | CREATE_NO_WINDOW,
-/// CREATE_NEW_PROCESS_GROUP). Returns its PID.
+/// CREATE_NEW_PROCESS_GROUP). Returns its PID. Its standard handles are
+/// the null device, and it does not inherit this process's own (the
+/// caller's console or pipes), so a caller reading this process's output
+/// through a pipe sees it end when this process exits, not when the
+/// detached one does.
 ///
 /// It starts the image this process runs, held in place while the child
 /// starts ([`crate::install::RunningImage`]), not whatever is at the path
@@ -55,7 +59,8 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<u32> {
 /// Starts `program` with `args` as a detached background process, like
 /// [`spawn_detached`] does the running image: for a program the caller
 /// vouches for, such as a new fastdpi.exe it has just put in a folder only
-/// administrators can change. Returns its PID.
+/// administrators can change, without this process's console or pipe
+/// handles. Returns its PID.
 pub fn spawn_detached_program(program: &std::path::Path, args: &[OsString]) -> io::Result<u32> {
     imp::spawn_program(program, args)
 }
@@ -73,7 +78,11 @@ mod imp {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::ptr;
-    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_FAILED};
+    use windows_sys::Win32::Foundation::{
+        ERROR_CANCELLED, GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        WAIT_FAILED,
+    };
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetExitCodeProcess, INFINITE, WaitForSingleObject,
     };
@@ -168,15 +177,65 @@ mod imp {
     }
 
     pub(super) fn spawn_program(program: &std::path::Path, args: &[OsString]) -> io::Result<u32> {
+        // CreateProcessW is called with bInheritHandles, so the child gets
+        // every inheritable handle of this process: the pipes a caller such
+        // as `fastdpi on 2>&1 | Out-String` gave us as stdout and stderr
+        // among them, which a long-lived child keeps open and the caller's
+        // reader never sees end. Stdio::null hands the child handles of its
+        // own, so these are not needed.
+        let kept_back = StdHandlesKeptBack::new();
         let child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
-            .spawn()?;
+            .spawn();
+        drop(kept_back);
         // Dropping `Child` only closes our handles; the process keeps running.
-        Ok(child.id())
+        Ok(child?.id())
+    }
+
+    /// Clears HANDLE_FLAG_INHERIT on this process's standard handles while
+    /// it lives, then sets it again on those it cleared it on.
+    struct StdHandlesKeptBack(Vec<HANDLE>);
+
+    impl StdHandlesKeptBack {
+        fn new() -> Self {
+            let mut cleared = Vec::with_capacity(3);
+            for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: GetStdHandle returns a borrowed handle (or
+                // null/invalid), which is never closed here.
+                let handle = unsafe { GetStdHandle(stream) };
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    continue;
+                }
+                let mut flags = 0;
+                // SAFETY: valid handle and out-pointer; fails for the
+                // pseudo-handles of pre-Windows 8 consoles, which are skipped.
+                if unsafe { GetHandleInformation(handle, &mut flags) } == 0 || flags & HANDLE_FLAG_INHERIT == 0 {
+                    continue;
+                }
+                // SAFETY: same handle; only its inherit flag changes. A
+                // handle that is both stdout and stderr is cleared (and
+                // recorded) once, since the second look finds it cleared.
+                if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
+                    cleared.push(handle);
+                }
+            }
+            Self(cleared)
+        }
+    }
+
+    impl Drop for StdHandlesKeptBack {
+        fn drop(&mut self) {
+            for &handle in &self.0 {
+                // SAFETY: a standard handle of this process that was
+                // inheritable before `new` cleared the flag; this sets it
+                // back. Failure leaves it uninheritable, which is harmless.
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+            }
+        }
     }
 }
 
@@ -285,5 +344,88 @@ mod tests {
         assert!(output.status.success(), "{log}");
         assert!(log.contains("1 passed"), "{log}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Set for [`spawn_a_sleeper`] by the test that runs it.
+    const SLEEPER: &str = "FASTDPI_TEST_SLEEPER";
+
+    /// Run by [`detached_processes_do_not_hold_the_callers_pipes`] with its
+    /// output in pipes: starts a program that runs for a minute and exits
+    /// right away.
+    #[test]
+    #[ignore = "run by detached_processes_do_not_hold_the_callers_pipes"]
+    fn spawn_a_sleeper() {
+        if std::env::var_os(SLEEPER).is_none() {
+            return;
+        }
+        let ping = crate::install::windows_dir().unwrap().join("System32").join("PING.EXE");
+        let pid = spawn_detached_program(&ping, &["-n".into(), "60".into(), "127.0.0.1".into()]).unwrap();
+        println!("sleeper pid {pid}");
+        // The pipe the test gave us as stdout was inheritable, and is again.
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+        let mut flags = 0;
+        // SAFETY: a borrowed standard handle and a valid out-pointer.
+        assert_ne!(unsafe { GetHandleInformation(GetStdHandle(STD_OUTPUT_HANDLE), &mut flags) }, 0);
+        assert_ne!(flags & HANDLE_FLAG_INHERIT, 0, "stdout was left uninheritable");
+    }
+
+    /// `fastdpi on ... 2>&1 | Out-String` ends when fastdpi does: the engine
+    /// it starts must not hold the write ends of the caller's pipes, or the
+    /// reader waits for the engine to exit.
+    #[test]
+    fn detached_processes_do_not_hold_the_callers_pipes() {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "admin::tests::spawn_a_sleeper", "--nocapture"])
+            .env(SLEEPER, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Each pipe is read line by line, `None` at its end, so the sleeper's
+        // PID is known (and it can be stopped) even when a pipe stays open.
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        fn read_lines(pipe: impl Read + Send + 'static, tx: mpsc::Sender<Option<String>>) {
+            std::thread::spawn(move || {
+                for line in BufReader::new(pipe).lines() {
+                    let Ok(line) = line else { break };
+                    let _ = tx.send(Some(line));
+                }
+                let _ = tx.send(None);
+            });
+        }
+        read_lines(child.stdout.take().unwrap(), tx.clone());
+        read_lines(child.stderr.take().unwrap(), tx);
+
+        // The sleeper runs for a minute; the pipes must end well before.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut log = Vec::new();
+        let mut open = 2;
+        while open > 0 {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Some(line)) => log.push(line),
+                Ok(None) => open -= 1,
+                Err(_) => break,
+            }
+        }
+        let sleeper = log.iter().find_map(|line| line.strip_prefix("sleeper pid ")?.trim().parse::<u32>().ok());
+        if let Some(pid) = sleeper {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let status = child.wait().unwrap();
+        let log = log.join("\n");
+        assert_eq!(open, 0, "a pipe stayed open after the caller exited:\n{log}");
+        assert!(status.success(), "{log}");
+        assert!(sleeper.is_some() && log.contains("1 passed"), "{log}");
     }
 }
