@@ -82,8 +82,8 @@ pub(crate) trait ProcessSource {
     fn admin_only(&self, path: &Path) -> Result<(), String>;
 }
 
-/// The live system (Windows API; nothing is trusted off Windows, where the
-/// process list is empty anyway).
+/// The live system (Windows API). Off Windows nothing is trusted and
+/// listing processes fails, so the guard never pauses there.
 pub(crate) struct SystemProcesses;
 
 impl ProcessSource for SystemProcesses {
