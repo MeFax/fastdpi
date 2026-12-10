@@ -2427,6 +2427,46 @@ fn md5_only_fakes_go_only_to_servers_whose_synack_says_unix() {
     }
 }
 
+/// A plugin's strategy passes the same check as the policy's levels: an
+/// MD5-only fake goes only to a server whose SYN-ACK says Unix. For any
+/// other the policy's decision stands, and that is reported once.
+#[test]
+fn a_plugin_strategy_with_md5_only_fakes_goes_only_to_unix_servers() {
+    let plugin = r#"
+        return {
+          name = "md5",
+          on_connection = function() return { strategy = "fake(fooling=md5sig) split(1)" } end,
+        }
+    "#;
+    let pipeline = pipeline_with(profile(), Some(plugin));
+    let events = pipeline.events.subscribe(16);
+    let now = Instant::now();
+    for (i, (server, synack_ttl, md5_only)) in [
+        ("162.159.135.232:443", Some(64 - 12), true),
+        ("162.159.135.233:443", Some(128 - 17), false),
+        ("162.159.135.234:443", None, false),
+        ("162.159.135.235:443", Some(128 - 9), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut original = hello("discord.com");
+        original.set_dst(addr(server)).unwrap();
+        if let Some(ttl) = synack_ttl {
+            let reply = synack(&original, ttl);
+            assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
+        }
+        let packets = sent(run(&pipeline, &original, now));
+        let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+        let signed = fake.tcp().unwrap().header_len == 40;
+        assert_eq!(signed, md5_only, "{server}");
+        let warnings = events_of(&events, EventKind::PluginError);
+        let expected = usize::from(i == 1);
+        assert_eq!(warnings.len(), expected, "{server}: {warnings:?}");
+        assert!(warnings.iter().all(|w| w.detail.contains("MD5")), "{warnings:?}");
+    }
+}
+
 #[test]
 fn forged_synacks_do_not_steer_the_fake_ttl() {
     let mut p = profile();

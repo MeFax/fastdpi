@@ -34,8 +34,10 @@
 //! of a connection that used the level skipped to counts as a failure of
 //! that level, so the host escalates from there rather than onto the next
 //! MD5-only level, which would be skipped to the same place again. A
-//! strategy forced with `fastdpi run --strategy` bypasses levels and this
-//! check (the CLI warns).
+//! plugin's strategy is checked the same way by the engine, which keeps
+//! the policy's decision when it would send such a fake to a server not
+//! known to be Unix. Only a strategy forced with `fastdpi run --strategy`
+//! bypasses levels and this check (the CLI warns).
 
 use fastdpi_desync::Strategy;
 use serde::{Deserialize, Serialize};

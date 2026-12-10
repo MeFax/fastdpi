@@ -200,6 +200,9 @@ pub(crate) struct Pipeline {
     /// Where the server's resets and answers may fall on the connections
     /// auto mode watches (see [`crate::seqs`]).
     pub server_seqs: ServerSeqs,
+    /// A plugin's strategy with MD5-only fakes was refused for a server not
+    /// known to be Unix (reported once).
+    plugin_md5_refused: AtomicBool,
     /// Tests: makes deciding on a first flight panic.
     #[cfg(test)]
     pub fail_judge: AtomicBool,
@@ -226,6 +229,7 @@ impl Pipeline {
             flights: Flights::default(),
             initials: Initials::default(),
             server_seqs: ServerSeqs::default(),
+            plugin_md5_refused: AtomicBool::new(false),
             #[cfg(test)]
             fail_judge: AtomicBool::new(false),
         }
@@ -805,8 +809,11 @@ impl Pipeline {
     }
 
     /// Lets plugins override the policy's decision; an invalid strategy from
-    /// a plugin is reported and ignored. When the plugins are busy with
-    /// another call for too long, the policy's decision stands.
+    /// a plugin is reported and ignored. So is one with MD5-only fakes for a
+    /// server not known to be Unix, which the policy keeps them from as it
+    /// skips such levels (see `fastdpi_policy::server_os`); reported once.
+    /// When the plugins are busy with another call for too long, the
+    /// policy's decision stands.
     fn consult_plugins(
         &self,
         plugins: &Plugins,
@@ -843,6 +850,22 @@ impl Pipeline {
             fastdpi_plugin::Decision::Pass => Decision::Pass(PassReason::Noop),
             fastdpi_plugin::Decision::Drop => Decision::Drop { host },
             fastdpi_plugin::Decision::Strategy(text) => match text.parse::<fastdpi_desync::Strategy>() {
+                Ok(strategy)
+                    if strategy.md5_only_fakes()
+                        && !fastdpi_policy::server_os::drops_md5_only(self.policy.server_os(info.dst)) =>
+                {
+                    tracing::debug!(host = l7.host(), remote = %info.dst, "plugin strategy with MD5-only fakes refused");
+                    if !self.plugin_md5_refused.swap(true, Ordering::Relaxed) {
+                        let detail = format!(
+                            "plugin strategy '{text}' sends fakes only an MD5 option protects, which a server not \
+                             known to be Unix ({}) may accept as data: fastdpi's own decision applies to such servers",
+                            info.dst
+                        );
+                        tracing::warn!("{detail}");
+                        self.events.notice(EventKind::PluginError, detail);
+                    }
+                    decision
+                }
                 Ok(strategy) => Decision::Desync { strategy: Arc::new(strategy), level, host },
                 Err(e) => {
                     self.events

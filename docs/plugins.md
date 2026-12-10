@@ -287,6 +287,14 @@ decision. That does not count as a failed call. A valid strategy is applied to t
 packet the call was about, with the level of the policy's decision. Check
 `ev.protocol` before you return a strategy written for one protocol.
 
+A returned strategy goes through the same server check as the profile's levels
+(see [profiles](profiles.md), *Windows servers*): when it has a fake that only
+an MD5 option protects (`fake(fooling=md5sig)` without `ttl`, `badseq`, `badsum`
+or `datanoack`) and the server's SYN-ACK does not say Linux or BSD, the engine
+keeps its own decision for that connection, which already skips such levels.
+The first time, it logs a warning and emits a `plugin-error` event; this does not
+count as a failed call either.
+
 When several plugins are enabled, they are asked in `enabled` order. The first
 answer that is not `nil` wins, and later plugins are not called for that packet. A
 failed call counts as `nil`, so the next plugin is still asked.
@@ -488,6 +496,7 @@ way as the policy's own:
 | `"drop"` | `drop`, detail `dropped` |
 | `"pass"` | None; counted as passed in `fastdpi status` |
 | A strategy that does not parse | `plugin-error` |
+| A strategy with MD5-only fakes for a server not known to be Unix | `desync` with fastdpi's own strategy; the first time also `plugin-error` |
 
 Events do not name the plugin that decided. If you need that, log it from the
 plugin. `fastdpi logs --kind plugin-error` shows only rejected strategies.
