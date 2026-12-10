@@ -344,35 +344,61 @@ pub fn remember_profile(files: &EngineFiles, origin: &ProfileOrigin) {
 }
 
 /// Records why a background engine failed to start, for the `fastdpi on`
-/// that is waiting for it (the daemon has no console). It goes into the
-/// data directory's root, which the user who ran `fastdpi on` may read (the
-/// `state` folder is for administrators only).
+/// that is waiting for it (the daemon has no console): `daemon-error.json`
+/// in the data directory's root.
+///
+/// The message may name paths and hosts, and the root lets every user read
+/// what it holds, so the record is created with permissions of its own
+/// ([`fastdpi_sys::datadir::DataRoot::write_restricted`]): SYSTEM and
+/// administrators, and `controller`, the account that ran `fastdpi on`
+/// (`daemon --controller`, the same account the engine lets control it),
+/// may read it; nobody else. An elevated `on` reads it as an administrator,
+/// an unelevated one as that account. Locking the data directory down
+/// deletes it first ([`clear_start_failure`]), so it never takes the
+/// permissions of the rest of the root.
 ///
 /// This may run elevated right after the data directory was refused, so the
 /// record is only written into a root that is no link and reached through
-/// none, and never through a link, whenever one appears
-/// ([`fastdpi_sys::datadir::DataRoot::write`]).
-pub fn record_start_failure(root: &Path, message: &str) {
+/// none, and never through a link, whenever one appears.
+pub fn record_start_failure(root: &Path, message: &str, controller: Option<&str>) {
     let Ok(data) = fastdpi_sys::datadir::DataRoot::open(root, &[], false) else { return };
     let record = serde_json::json!({
         "ts_ms": now_ms(),
         "pid": std::process::id(),
         "error": message,
     });
-    if let Err(e) = data.write(&root.join(START_ERROR_FILE), record.to_string().as_bytes()) {
+    let path = root.join(START_ERROR_FILE);
+    let mut written = data.write_restricted(&path, record.to_string().as_bytes(), controller);
+    if controller.is_some() && written.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput) {
+        // Not a SID: administrators only.
+        written = data.write_restricted(&path, record.to_string().as_bytes(), None);
+    }
+    if let Err(e) = written {
         tracing::debug!("cannot record the start failure in {}: {e}", root.display());
     }
 }
 
-/// The start failure recorded at or after `since_ms`, if any. Read without
+/// The start failure recorded at or after `since_ms`, if any (and if this
+/// account may read it, see [`record_start_failure`]). Read without
 /// following links ([`fastdpi_sys::datadir::DataRoot::read`]): `on` may run
-/// elevated, before the data directory is locked down.
+/// elevated.
 pub fn read_start_failure(root: &Path, since_ms: u64) -> Option<String> {
     let data = fastdpi_sys::datadir::DataRoot::open(root, &[], false).ok()?;
     let bytes = data.read(&root.join(START_ERROR_FILE)).ok()??;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let ts = value.get("ts_ms")?.as_u64()?;
     (ts >= since_ms).then(|| value.get("error")?.as_str().map(str::to_string)).flatten()
+}
+
+/// Deletes the record of an earlier failed start, if there is one, never
+/// through a link ([`fastdpi_sys::datadir::DataRoot::remove`]); before the
+/// data directory is locked down, which would give it the permissions of
+/// the rest of the root (every user reads those).
+pub fn clear_start_failure(root: &Path) {
+    let Ok(data) = fastdpi_sys::datadir::DataRoot::open(root, &[], false) else { return };
+    if let Err(e) = data.remove(&root.join(START_ERROR_FILE)) {
+        tracing::debug!("cannot delete the old start failure in {}: {e}", root.display());
+    }
 }
 
 pub const START_ERROR_FILE: &str = "daemon-error.json";
@@ -392,13 +418,48 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fastdpi-host-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let before = now_ms();
-        record_start_failure(&dir, "no data directory yet");
+        let me = fastdpi_sys::admin::current_user_sid().ok();
+        record_start_failure(&dir, "no data directory yet", me.as_deref());
         assert_eq!(read_start_failure(&dir, before), None, "nothing is created");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(read_start_failure(&dir, before), None);
-        record_start_failure(&dir, "driver missing");
+        record_start_failure(&dir, "driver missing", me.as_deref());
         assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
         assert_eq!(read_start_failure(&dir, now_ms() + 60_000), None, "older than the spawn");
+        clear_start_failure(&dir);
+        assert!(!dir.join(START_ERROR_FILE).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The record may name paths and hosts: only SYSTEM, administrators and
+    /// the account that ran `fastdpi on` (the controller) may read it,
+    /// although the root it is in lets every user read. Without the
+    /// controller even the account that wrote it does not (the tests run
+    /// unelevated: an elevated one reads it as an administrator).
+    #[cfg(windows)]
+    #[test]
+    fn start_failures_are_readable_by_the_controller_only() {
+        if fastdpi_sys::admin::is_elevated() {
+            eprintln!("skipped: an administrator reads every record");
+            return;
+        }
+        let dir = crate::server::tests::temp_home("start-failure-acl");
+        let before = now_ms();
+        record_start_failure(&dir, r"cannot load C:\Users\someone\secret.toml", None);
+        assert!(dir.join(START_ERROR_FILE).exists());
+        assert_eq!(read_start_failure(&dir, before), None, "administrators only");
+        let err = std::fs::read(dir.join(START_ERROR_FILE)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        let me = fastdpi_sys::admin::current_user_sid().unwrap();
+        record_start_failure(&dir, "driver missing", Some(&me));
+        assert_eq!(read_start_failure(&dir, before).as_deref(), Some("driver missing"));
+        // Anything but a SID: administrators only, never entries of its own.
+        record_start_failure(&dir, "not a sid", Some("S-1-1-0)(A;;FA;;;WD"));
+        assert_eq!(read_start_failure(&dir, before), None);
+        // Deleted (by the elevated lockdown; here with access to it again).
+        record_start_failure(&dir, "driver missing", Some(&me));
+        clear_start_failure(&dir);
+        assert!(!dir.join(START_ERROR_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -418,7 +479,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        record_start_failure(&root, "planted");
+        record_start_failure(&root, "planted", None);
         assert!(!target.join(START_ERROR_FILE).exists(), "written through the junction");
         let _ = std::fs::remove_dir(&root);
         let _ = std::fs::remove_dir_all(&dir);

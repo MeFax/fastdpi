@@ -234,6 +234,10 @@ impl Ctx {
         if self.home_explicit() {
             check_chosen_home(root)?;
         }
+        // A record of an earlier failed start (readable by the account that
+        // started that engine only) goes before the lockdown, which would
+        // give it the permissions of the rest of the root.
+        crate::host::clear_start_failure(root);
         // `secure` creates a missing root itself, with its final permissions
         // from the start: one created here would inherit what
         // %ProgramData% passes on, which lets every user add to it.

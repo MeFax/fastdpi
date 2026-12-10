@@ -141,6 +141,19 @@ plain folder that only administrators can change or read, and opens it
 without following a link in its place, so nobody else can have put
 anything there to write through.
 
+### The start-failure record
+
+When the engine that `on` starts in the background fails before it
+answers, it records why in `daemon-error.json` at the top of the data
+directory, for the `on` that waits for it, which shows it. The message
+can name files and hosts, and every user can read the rest of that
+folder, so the record is created readable by SYSTEM, administrators and
+the account that ran `on` (the one the engine lets control it) only:
+an elevated `on` reads it as an administrator, an unelevated one as that
+account, and nobody else can open it. It never exists with the folder's
+own permissions: the lockdown at the next elevated start deletes it first.
+The log in `logs` (administrators only) has the same message.
+
 ### Another data directory
 
 `--home DIR` replaces the data directory with a folder you choose, and so

@@ -78,6 +78,10 @@ pub(super) fn write(data: &DataRoot, path: &Path, contents: &[u8]) -> io::Result
     result
 }
 
+pub(super) fn write_restricted(data: &DataRoot, path: &Path, contents: &[u8], _: Option<&str>) -> io::Result<()> {
+    write(data, path, contents)
+}
+
 pub(super) fn list(data: &DataRoot, dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
     data.relative(dir).ok_or_else(|| outside(&data.root, dir))?;
     let entries = match std::fs::read_dir(dir) {

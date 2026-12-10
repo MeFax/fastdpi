@@ -11,7 +11,7 @@ pub fn daemon(ctx: &Ctx, args: DaemonArgs) -> anyhow::Result<u8> {
         Err(e) => {
             let report = crate::error::report(&e);
             tracing::error!("cannot start the engine: {}", report.message);
-            host::record_start_failure(&ctx.paths.root, &report.message);
+            host::record_start_failure(&ctx.paths.root, &report.message, args.controller.as_deref());
             return Err(e);
         }
     };

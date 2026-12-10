@@ -86,6 +86,17 @@ impl DataRoot {
         imp::write(self, path, contents)
     }
 
+    /// Replaces the file `path` inside the root with `contents` like
+    /// [`write`](Self::write) does, the new file created (Windows) with a
+    /// DACL of its own that nothing is inherited into: SYSTEM and
+    /// Administrators full control, `reader` (a SID, such as the account
+    /// that started the engine) read access, nobody else any. It never
+    /// exists with what its folder passes on, so nobody else could have
+    /// opened it meanwhile. Off Windows a plain [`write`](Self::write).
+    pub fn write_restricted(&self, path: &Path, contents: &[u8], reader: Option<&str>) -> io::Result<()> {
+        imp::write_restricted(self, path, contents, reader)
+    }
+
     /// The plain files in the folder `dir` inside the root, sorted; none
     /// when it, or the root, does not exist. Listed (Windows) while every
     /// folder from the root down is held open, after showing each is a
