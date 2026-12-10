@@ -989,6 +989,30 @@ impl HealthModel {
     }
 }
 
+/// What doh mode gives a client back for its query `message` (with id
+/// 0x5EED) when the DoH server answers with `message` as a response (id 0,
+/// QR set): a response with the client's id that echoes the question asked
+/// and fits what the client takes over UDP (512 bytes, or the EDNS size it
+/// advertises, at most `MAX_UDP_ANSWER`), or nothing.
+fn check_doh_answer(message: &[u8]) {
+    use fastdpi_engine::dns::doh::{MAX_UDP_ANSWER, answer};
+    if message.len() < 3 {
+        return;
+    }
+    let mut query = message.to_vec();
+    query[..2].copy_from_slice(&0x5EEDu16.to_be_bytes());
+    query[2] &= 0x7F;
+    let mut response = message.to_vec();
+    response[..2].copy_from_slice(&[0, 0]);
+    response[2] |= 0x80;
+    let Ok(given) = answer(&query, &response) else { return };
+    assert!(matches!(dns::parse_header(&given), Some((0x5EED, true, _))), "{given:?}");
+    let question = |m: &[u8]| dns::parse_question(m).map(|q| (q.qname, q.qtype, q.qclass)).ok();
+    assert_eq!(question(&given), question(&query), "the answer echoes another question");
+    let size = dns::extensions(&query).ok().and_then(|e| e.udp_size).map(|(size, _)| size.clamp(512, MAX_UDP_ANSWER));
+    assert!(given.len() <= usize::from(size.unwrap_or(512)), "{} bytes for a client taking {size:?}", given.len());
+}
+
 /// DNS queries and answers through the redirector: queries from seven
 /// clients to their servers, answers from the upstream and from others,
 /// IPv6 routes coming and going, time passing. Input: a [`DnsHeader`],
@@ -1020,7 +1044,8 @@ impl HealthModel {
 /// an answer from it to a query in flight or a test query it answers
 /// (never on a reply that answers no query); test queries are due once per
 /// upstream in use, then every [`PROBE_EVERY`] while paused (see
-/// [`HealthModel`]).
+/// [`HealthModel`]). And doh mode's answer to the message, see
+/// [`check_doh_answer`].
 pub fn engine_dns(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = DnsHeader::arbitrary(&mut u).unwrap_or_default();
@@ -1028,6 +1053,7 @@ pub fn engine_dns(data: &[u8]) {
         (0..usize::from(header.ops) % (MAX_OPS + 1)).map(|_| DnsOp::arbitrary(&mut u).unwrap_or_default()).collect();
     let message = u.take_rest();
     let message = &message[..message.len().min(1400)];
+    check_doh_answer(message);
 
     let upstream: SocketAddr = UPSTREAM.parse().unwrap();
     let upstream_v6: SocketAddr = UPSTREAM_V6.parse().unwrap();
