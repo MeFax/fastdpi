@@ -253,21 +253,21 @@ impl Policy {
         let key = rules::protocol_key(rules::learning_key(&host, matched), kind);
         let targeted = listed || learning.auto_listed(&host);
         let entry = learning.store.get(&key);
-        let (strategy, level) = if targeted {
-            let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 };
-            let Some(level) = usable(learned.min(chain.len() - 1)) else {
+        let (strategy, level, learned) = if targeted {
+            let learned = if p.auto.enabled { entry.map_or(0, |e| e.level) } else { 0 }.min(chain.len() - 1);
+            let Some(level) = usable(learned) else {
                 return Decision::Pass(PassReason::NotUnixServer);
             };
-            (Some(chain[level].clone()), Some(level))
+            (Some(chain[level].clone()), Some(level), Some(learned))
         } else {
-            (None, None)
+            (None, None, None)
         };
         let epoch = learning.epoch_of(&key);
         drop(learning);
 
         // Flows carry the learning key (`host#rule` under a rule); the
         // ClientHello in `l7` provides the real session id.
-        self.track(&mut flows, meta, kind, l7, &key, strategy.clone(), level, epoch);
+        self.track(&mut flows, meta, kind, l7, &key, strategy.clone(), level, learned, epoch);
         match (strategy, level) {
             (Some(strategy), Some(level)) => strategy_decision(strategy, level, Some(host)),
             _ => Decision::Pass(PassReason::Observing),
@@ -285,6 +285,7 @@ impl Policy {
         host: &Arc<str>,
         strategy: Option<Arc<Strategy>>,
         level: Option<usize>,
+        learned_level: Option<usize>,
         epoch: u64,
     ) {
         let session_id = match l7 {
@@ -300,6 +301,7 @@ impl Policy {
             if !new_attempt {
                 state.strategy = strategy;
                 state.level = level;
+                state.learned_level = learned_level;
                 state.last_seen = meta.now;
                 state.session_id = session_id.or(state.session_id);
                 return;
@@ -312,6 +314,7 @@ impl Policy {
             app: meta.app.map(str::to_string),
             strategy,
             level,
+            learned_level,
             epoch,
             first_seq: meta.tcp_seq,
             hello_at: meta.now,

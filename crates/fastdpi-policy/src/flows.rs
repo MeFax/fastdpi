@@ -37,6 +37,10 @@ pub(crate) struct FlowState {
     pub strategy: Option<Arc<Strategy>>,
     /// Level of the strategy last applied; a retransmission can move it up.
     pub level: Option<usize>,
+    /// The host's learned level `level` was chosen for: `level` itself, or
+    /// the MD5-only level a server not known to be Unix skipped (see
+    /// `server_os`). None while observing.
+    pub learned_level: Option<usize>,
     /// The host's level epoch when the flow started (see `Learning` in
     /// `learning`): its failures count towards escalating only while the
     /// host is still on the level the flow started at.

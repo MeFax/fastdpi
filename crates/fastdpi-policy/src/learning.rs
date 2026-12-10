@@ -239,8 +239,11 @@ impl Policy {
             entry.last_success = Some(now);
             entry.updated = now;
             // Only a success at (or below) the current level shows that the
-            // current level is enough.
-            if state.level.is_some_and(|l| l <= entry.level) {
+            // current level is enough. A server not known to be Unix gets
+            // the level an MD5-only one is skipped to (see `server_os`): a
+            // success there counts for the learned level it stood in for.
+            let at = |level: Option<usize>| level.is_some_and(|l| l <= entry.level);
+            if at(state.level) || at(state.learned_level) {
                 decay.streak = decay.streak.saturating_add(1);
                 // Something works: the next climb need not be slower.
                 decay.restarts = 0;

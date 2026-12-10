@@ -2657,3 +2657,58 @@ fn a_chain_of_md5_only_fakes_leaves_a_windows_server_alone() {
     assert_eq!(decided(&policy, 5, WINDOWS, "discord.com", now).0, 0);
     assert_eq!(decided(&policy, 6, LINUX, "discord.com", now).0, 1);
 }
+
+/// A success of a connection to a server not known to be Unix, sent at the
+/// level the host's MD5-only level is skipped to, shows that the host's
+/// level works there: it counts towards decay and ends the doubled dwell
+/// like any success at the host's level (see `server_os`).
+#[test]
+fn successes_on_the_level_skipped_to_count_for_the_learned_level() {
+    let mut universal = builtin_profile("universal");
+    universal.auto.success_bytes = 0;
+    let chain = tls_chain(&universal, None);
+    let known = tls_chain(&universal, Some("known"));
+    let mut store = LearnedStore::in_memory("universal");
+    let now = unix_now();
+    let seen = |host: &str, level: usize, strategy: &str| LearnedEntry {
+        last_success: Some(now),
+        updated: now,
+        ..pinned(host, level, tls_strategy(strategy))
+    };
+    store.upsert_with(seen("example.com", 2, &chain[2]), DecayState::changed_at(now));
+    // A host that started `known` over three times, now at its MD5-only
+    // level 0.
+    let restarted = DecayState { restarts: 3, ..DecayState::changed_at(now) };
+    store.upsert_with(seen("www.wattpad.com#known", 0, &known[0]), restarted);
+    let policy = policy_with_store(universal, store);
+    see_servers(&policy);
+    let state = |key: &str| policy.learned_detailed().into_iter().find(|(e, _)| e.host == key);
+    let t = Instant::now();
+    for port in 1..=3u16 {
+        let at = t + SECOND * u32::from(port);
+        let f = flow(port, &format!("{WINDOWS}:443"));
+        let d = policy.decide(&meta(f, 1, at), &tls("example.com"));
+        assert_eq!((level_of(&d), strategy_of(&d)), (Some(4), chain[4].clone()));
+        policy.on_signal(&f, HELLO, at);
+        let f = flow(100 + port, &format!("{WINDOWS}:443"));
+        let d = policy.decide(&meta(f, 1, at), &tls("www.wattpad.com"));
+        assert_eq!((level_of(&d), strategy_of(&d)), (Some(1), known[1].clone()));
+        policy.on_signal(&f, HELLO, at);
+    }
+    assert_eq!(state("example.com").unwrap().1.streak, 3);
+    let (_, decay) = state("www.wattpad.com#known").unwrap();
+    assert_eq!((decay.streak, decay.restarts), (3, 0), "a success ends the doubling");
+
+    // The quiet period lowers the level; the restarted host has nothing
+    // left to remember.
+    policy.advance_clock(DAY + MINUTES);
+    policy.tick(t + MINUTES);
+    let events = policy.take_decay_events();
+    assert!(events.contains(&DecayEvent::Deescalated { host: "example.com".into(), from: 2, to: 1 }), "{events:?}");
+    assert!(
+        events.contains(&DecayEvent::Forgotten { host: "www.wattpad.com#known".into(), stale: false }),
+        "{events:?}"
+    );
+    assert_eq!(state("example.com").unwrap().0.level, 1);
+    assert!(state("www.wattpad.com#known").is_none());
+}

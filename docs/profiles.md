@@ -663,7 +663,9 @@ below, else the connection passes untouched. Rules are covered too:
 fake, which their sites' Linux front ends get from the first connection
 on (the SYN-ACK is confirmed before the hello is decided); any other
 server behind one of their sites gets the second level. The skip is no failure, and the learned level stays; a
-failure on the level skipped to escalates from there (see
+failure on the level skipped to escalates from there, and a success there
+counts for the learned level (towards decay, and it ends a restarted
+host's doubled `dwell`) (see
 [strategies.md](strategies.md#fooling-methods-and-when-a-fake-is-sent)).
 
 **The end of the chain.** When the last level fails the same way, every

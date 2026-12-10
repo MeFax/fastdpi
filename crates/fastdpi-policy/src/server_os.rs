@@ -34,6 +34,8 @@
 //! of a connection that used the level skipped to counts as a failure of
 //! that level, so the host escalates from there rather than onto the next
 //! MD5-only level, which would be skipped to the same place again. A
+//! success there counts for the learned level it stood in for: the host
+//! decays, and a restarted host's doubled dwell ends, as on Unix. A
 //! plugin's strategy is checked the same way by the engine, which keeps
 //! the policy's decision when it would send such a fake to a server not
 //! known to be Unix. Only a strategy forced with `fastdpi run --strategy`
