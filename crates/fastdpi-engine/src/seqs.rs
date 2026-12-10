@@ -15,7 +15,10 @@
 //! the client's `RCV.NXT`: `acked`, what the client's first flight (the
 //! diverted original, never a fake the engine built) acknowledged, and
 //! `high`, the furthest the server's sniffed data in the window got. A
-//! segment is the server's if it lies in `[acked, high + MAX_WINDOW)`.
+//! segment is the server's if it lies in `[acked, high + MAX_WINDOW)`. On
+//! a long transfer with no new client flight `acked` follows `high` to stay
+//! within `MAX_LAG`, the largest window TCP can advertise, so the bounds
+//! keep their meaning in modular arithmetic however much data passes.
 //! `MAX_WINDOW` is the largest window Windows advertises at its default
 //! scale (receive-window auto-tuning "normal"), so no reset or data the
 //! client's stack takes is refused; an off-path sender needs about 256
@@ -32,6 +35,11 @@ use std::time::{Duration, Instant};
 /// The largest receive window Windows advertises at its default window
 /// scale (8): 65535 << 8.
 pub(crate) const MAX_WINDOW: u32 = 65_535 << 8;
+/// The largest window TCP can advertise at all (65535 at scale 14, RFC
+/// 7323). The server sends nothing further than that past what the client
+/// acknowledged, so the client's `RCV.NXT` is never further behind the end
+/// of the server's data, whatever window scale it uses.
+const MAX_LAG: u32 = 65_535 << 14;
 /// Connections tracked at once, as many as the policy's flow table holds
 /// by default. On overflow the quiet ones go, then the oldest eighth.
 const CAPACITY: usize = 65_536;
@@ -44,7 +52,8 @@ struct Window {
     /// The server's sequence number the client last acknowledged.
     acked: u32,
     /// The end of the furthest server data seen in the window (`acked`
-    /// when none was).
+    /// when none was). At most [`MAX_LAG`] past `acked`: `acked` follows
+    /// it up, so the window stays far shorter than half the sequence space.
     high: u32,
     last_seen: Instant,
 }
@@ -53,9 +62,15 @@ impl Window {
     /// Whether a segment of `len` sequence numbers at `seq` overlaps
     /// `[acked, high + MAX_WINDOW)`; an empty one (a reset) must start in it.
     fn admits(&self, seq: u32, len: u32) -> bool {
-        let span = i64::from(self.high.wrapping_sub(self.acked)) + i64::from(MAX_WINDOW);
-        let start = i64::from(seq.wrapping_sub(self.acked) as i32);
-        if len == 0 { (0..span).contains(&start) } else { start + i64::from(len) > 0 && start < span }
+        // Offsets from `acked`, modulo 2^32. The window is at most
+        // MAX_LAG + MAX_WINDOW < 2^31 long, so a segment before it cannot
+        // alias one in it.
+        let span = self.high.wrapping_sub(self.acked) + MAX_WINDOW;
+        if seq.wrapping_sub(self.acked) < span {
+            return true;
+        }
+        // Or it starts before `acked` and reaches into the window.
+        len > 0 && self.acked.wrapping_sub(seq) < len
     }
 }
 
@@ -106,6 +121,9 @@ impl ServerSeqs {
         let end = seq.wrapping_add(used);
         if used > 0 && seq_after(end, w.high) {
             w.high = end;
+            if w.high.wrapping_sub(w.acked) > MAX_LAG {
+                w.acked = w.high.wrapping_sub(MAX_LAG);
+            }
         }
         w.last_seen = now;
         true
@@ -184,6 +202,37 @@ mod tests {
         seqs.acked(f, 0x9000_0000, now);
         assert!(seqs.admit(&f, 0x9000_0000, 0, false, now));
         assert!(!seqs.admit(&f, 5000, 0, false, now));
+    }
+
+    /// A long download with no new client flight moves `high` far past
+    /// `acked`: past 2^31 and around the whole sequence space, its next
+    /// segments and resets must still be the server's.
+    #[test]
+    fn a_long_download_stays_in_the_window() {
+        let seqs = ServerSeqs::default();
+        let now = Instant::now();
+        let f = flow(5);
+        let start = 0x7000_0000u32;
+        seqs.acked(f, start, now);
+        let step = MAX_WINDOW / 2;
+        let mut next = start;
+        let mut moved = 0u64;
+        while moved < 3 * (1u64 << 32) {
+            assert!(seqs.admit(&f, next, step, false, now), "data at +{moved}");
+            next = next.wrapping_add(step);
+            moved += u64::from(step);
+            assert!(seqs.admit(&f, next, 0, false, now), "a reset at the next byte, +{moved}");
+            assert!(seqs.admit(&f, next.wrapping_add(MAX_WINDOW - 1), 0, false, now));
+            assert!(!seqs.admit(&f, next.wrapping_add(MAX_WINDOW), 0, false, now), "beyond the window, +{moved}");
+            assert!(!seqs.admit(&f, next.wrapping_add(0x8000_0000), 0, false, now), "half the space away");
+        }
+        // The client is never further behind than the largest TCP window.
+        assert!(seqs.admit(&f, next.wrapping_sub(MAX_LAG), 0, false, now));
+        assert!(!seqs.admit(&f, next.wrapping_sub(MAX_LAG + 1), 0, false, now));
+        // A new flight inside the window still counts as one.
+        seqs.acked(f, next.wrapping_sub(1000), now);
+        assert!(!seqs.admit(&f, next.wrapping_sub(1001), 0, false, now));
+        assert!(seqs.admit(&f, next.wrapping_sub(1000), 0, false, now));
     }
 
     #[test]
