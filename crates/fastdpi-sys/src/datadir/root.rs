@@ -86,6 +86,17 @@ impl DataRoot {
         imp::write(self, path, contents)
     }
 
+    /// The plain files in the folder `dir` inside the root, sorted; none
+    /// when it, or the root, does not exist. Listed (Windows) while every
+    /// folder from the root down is held open, after showing each is a
+    /// plain directory at its place in the tree, without sharing deletion:
+    /// nothing on the way is a link, or can be swapped for one meanwhile.
+    /// Links in the folder are not plain files and are left out, never
+    /// followed to see what they are.
+    pub fn list(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        imp::list(self, dir)
+    }
+
     /// Creates the file `path` inside the root with `contents`, checked
     /// like [`write`](Self::write); fails with `AlreadyExists` when
     /// anything (a link included) is there already.

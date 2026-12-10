@@ -138,6 +138,7 @@ pub fn test_ctx(home: &std::path::Path, pipe: &str) -> crate::ctx::Ctx {
         pipe: pipe.to_string(),
         service: false,
         elevated: false,
+        secured: std::sync::atomic::AtomicBool::new(false),
     }
 }
 

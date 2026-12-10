@@ -27,16 +27,10 @@ fn check_name(name: &str) -> anyhow::Result<()> {
     }
 }
 
-/// `*.lua` files of the plugins folder, sorted.
-fn plugin_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lua")))
-        .collect();
-    files.sort();
-    files
+/// `*.lua` files of the plugins folder, sorted, listed through `paths`
+/// ([`Ctx::read_paths`]: with administrator rights, never through a link).
+fn plugin_files(paths: &fastdpi_config::Paths) -> Vec<PathBuf> {
+    paths.list_files(&paths.plugins_dir(), "lua")
 }
 
 #[derive(Serialize)]
@@ -68,13 +62,14 @@ fn list(ctx: &Ctx) -> anyhow::Result<u8> {
     let store = ctx.store();
     let profiles: Vec<fastdpi_config::Profile> =
         store.list().into_iter().filter(|e| e.error.is_none()).filter_map(|e| store.load(&e.name).ok()).collect();
-    let rows: Vec<PluginRow> = plugin_files(&dir)
+    let paths = ctx.read_paths();
+    let rows: Vec<PluginRow> = plugin_files(&paths)
         .into_iter()
         .map(|file| {
             let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let enabled_in =
                 profiles.iter().filter(|p| p.plugins.enabled.contains(&stem)).map(|p| p.name.clone()).collect();
-            match fastdpi_plugin::inspect_file(&file) {
+            match fastdpi_plugin::inspect_file_with(&file, &|path| paths.read_file(path)) {
                 Ok(info) => PluginRow {
                     hooks: hooks(&info),
                     name: info.name,
@@ -160,8 +155,9 @@ fn set_enabled(ctx: &Ctx, name: &str, profile: Option<&str>, enable: bool) -> an
     let target = ctx.profile_or_next(profile)?;
     let store = ctx.store();
     super::require_profile(&store, &target)?;
+    let paths = ctx.read_paths();
     let file = ctx.paths.profile_file(&target);
-    if !file.is_file() {
+    if !paths.file_exists(&file) {
         // Only a built-in remains.
         return Err(Failure::new(format!("'{target}' is a built-in profile and cannot be changed"))
             .hint(format!(
@@ -171,7 +167,7 @@ fn set_enabled(ctx: &Ctx, name: &str, profile: Option<&str>, enable: bool) -> an
             ))
             .into());
     }
-    if enable && !ctx.paths.plugin_file(name).is_file() {
+    if enable && !paths.file_exists(&ctx.paths.plugin_file(name)) {
         return Err(Failure::new(format!("plugin '{name}' not found in {}", ctx.paths.plugins_dir().display()))
             .hint(format!("create it with `fastdpi plugin new {name}`"))
             .into());
@@ -195,7 +191,15 @@ fn set_enabled(ctx: &Ctx, name: &str, profile: Option<&str>, enable: bool) -> an
     }
 
     ctx.prepare_for_changes()?;
-    let original = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
+    // Read as this process reads the data directory, now that it is secured.
+    let original = ctx
+        .read_paths()
+        .read_file(&file)
+        .and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+        })
+        .with_context(|| format!("cannot read {}", file.display()))?;
     let updated = set_plugins_enabled(&original, &enabled)
         .map_err(|e| Failure::new(format!("cannot update {}: {e}", file.display())))?;
     let data = ctx.writable_root()?;
@@ -279,7 +283,8 @@ fn write_atomic(data: &fastdpi_sys::datadir::DataRoot, path: &Path, text: &str) 
 fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     check_name(name)?;
     let dir = ctx.paths.plugins_dir();
-    if !ctx.paths.plugin_file(name).is_file() {
+    let paths = ctx.read_paths();
+    if !paths.file_exists(&ctx.paths.plugin_file(name)) {
         return Err(Failure::new(format!("plugin '{name}' not found in {}", dir.display()))
             .hint(format!("create it with `fastdpi plugin new {name}`"))
             .into());
@@ -292,7 +297,8 @@ fn test(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
     let strategy = profile.as_ref().map(|p| p.tls.strategy.as_str().to_string());
 
     let mut host = PluginHost::new(PluginLimits::default());
-    let infos = host.load_named(&dir, &[name.to_string()], &|_| settings.clone()).map_err(|e| {
+    let read = |path: &Path| paths.read_file(path);
+    let infos = host.load_named_with(&dir, &[name.to_string()], &|_| settings.clone(), &read).map_err(|e| {
         Failure::new(format!("plugin failed to load: {e}"))
             .hint(format!("fix {}", ctx.paths.plugin_file(name).display()))
     })?;

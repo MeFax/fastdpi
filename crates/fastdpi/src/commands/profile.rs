@@ -162,7 +162,7 @@ fn new(ctx: &Ctx, name: &str, from: &str, description: &str) -> anyhow::Result<u
             .hint(format!("choose another name, e.g. `fastdpi profile new my-{name} --from {name}`"))
             .into());
     }
-    if ctx.paths.profile_file(name).exists() {
+    if store.paths().file_exists(&ctx.paths.profile_file(name)) {
         return Err(Failure::new(format!("profile '{name}' already exists"))
             .hint(format!("edit it with `fastdpi profile edit {name}`"))
             .into());
@@ -317,7 +317,7 @@ fn delete(ctx: &Ctx, name: &str, yes: bool) -> anyhow::Result<u8> {
     }
     let path = ctx.paths.profile_file(name);
     let is_builtin = builtin::get(name).is_some();
-    if !path.is_file() {
+    if !ctx.read_paths().file_exists(&path) {
         if is_builtin {
             return Err(Failure::new(format!("'{name}' is a built-in profile and cannot be deleted")).into());
         }
@@ -364,9 +364,12 @@ fn looks_like_path(target: &str) -> bool {
 
 fn validate(ctx: &Ctx, target: &str) -> anyhow::Result<u8> {
     let store = ctx.store();
-    if looks_like_path(target) || (!store.exists(target) && Path::new(target).is_file()) {
+    // Asked through the store's paths: with administrator rights, no link
+    // is followed to find out (`Ctx::read_paths`).
+    let paths = store.paths();
+    if looks_like_path(target) || (!store.exists(target) && paths.file_exists(Path::new(target))) {
         let path = Path::new(target);
-        if !path.is_file() {
+        if !paths.file_exists(path) {
             return Err(Failure::new(format!("{target}: no such file")).into());
         }
         let result = store.load_file(path).and_then(|p| p.validate().map(|w| (p, w)));

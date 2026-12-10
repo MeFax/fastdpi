@@ -137,14 +137,16 @@ pub fn is_reparse_point(path: &Path) -> io::Result<bool> {
     Ok(meta.file_type().is_symlink())
 }
 
-/// The first directory above `path` (absolute) that is a junction, symbolic
-/// link or mount point, if any: whoever controls it decides where `path`
-/// really is.
+/// The first directory above `path` (absolute), from the volume root down,
+/// that is a junction, symbolic link or mount point, if any: whoever
+/// controls it decides where `path` really is. Each folder is looked at
+/// only once every folder above it has shown to be none, so no link is
+/// followed to look at what lies below it (one may lead to another
+/// computer, which would get the credentials of whoever looks).
 pub fn link_above(path: &Path) -> io::Result<Option<PathBuf>> {
-    for ancestor in path.ancestors().skip(1) {
-        if ancestor.parent().is_none() {
-            break; // The volume root (or `/`).
-        }
+    let above: Vec<&Path> = path.ancestors().skip(1).filter(|a| a.parent().is_some()).collect();
+    // From the volume root (or `/`, neither looked at) down.
+    for ancestor in above.into_iter().rev() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(ancestor.to_path_buf())),
             Ok(_) => {}
@@ -884,6 +886,19 @@ mod tests {
         assert!(!is_reparse_point(&dir.join("target")).unwrap());
         assert_eq!(link_above(&link.join("inner").join("file")).unwrap(), Some(link.clone()));
         assert_eq!(link_above(&dir.join("target").join("inner")).unwrap(), None);
+        // The topmost link is the one found: the folders below it are not
+        // looked at, which would follow it to reach them.
+        let deeper = dir.join("target").join("deeper");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&deeper)
+            .arg(dir.join("target").join("inner"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(link_above(&link.join("deeper").join("x").join("file")).unwrap(), Some(link.clone()));
+        let _ = std::fs::remove_dir(&deeper);
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&dir);
     }

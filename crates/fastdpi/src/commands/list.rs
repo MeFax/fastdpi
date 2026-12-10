@@ -25,6 +25,9 @@ pub fn dispatch(ctx: &Ctx, command: ListCommand) -> anyhow::Result<u8> {
 /// Loads a built-in list or a list file: a name in the lists folder (as
 /// profiles reference them), else a path. Lines that hold no valid pattern
 /// are skipped, as the engine skips them, with a warning that quotes them.
+///
+/// Files are found and read through `paths` ([`Ctx::read_paths`]: with
+/// administrator rights, never through a link).
 pub fn load_list(paths: &Paths, name: &str) -> anyhow::Result<HostList> {
     let mut list = HostList::new();
     if builtin::get(name).is_some() {
@@ -34,31 +37,36 @@ pub fn load_list(paths: &Paths, name: &str) -> anyhow::Result<HostList> {
     let path = locate_file(paths, name).ok_or_else(|| {
         Failure::new(format!("host list '{name}' not found")).hint("see the available lists with `fastdpi list show`")
     })?;
-    if let Some(summary) = list.load_file(&path)?.rejected_summary() {
+    if let Some(summary) = load_list_file(paths, &mut list, &path)?.rejected_summary() {
         ui::warning(format!("host list '{name}': {summary}"));
     }
     Ok(list)
 }
 
+/// Adds the list file `path` to `list`, read through `paths`.
+fn load_list_file(
+    paths: &Paths,
+    list: &mut HostList,
+    path: &Path,
+) -> Result<fastdpi_hostlist::LoadStats, fastdpi_hostlist::HostListError> {
+    let bytes = paths
+        .read_list(path)
+        .map_err(|source| fastdpi_hostlist::HostListError::Io { path: path.display().to_string(), source })?;
+    Ok(list.load_bytes(&bytes))
+}
+
 fn locate_file(paths: &Paths, name: &str) -> Option<PathBuf> {
     let in_lists = paths.resolve_list(name);
-    if in_lists.is_file() {
+    if paths.file_exists(&in_lists) {
         return Some(in_lists);
     }
     let given = Path::new(name);
-    given.is_file().then(|| given.to_path_buf())
+    paths.file_exists(given).then(|| given.to_path_buf())
 }
 
 /// `*.txt` files of the lists folder, sorted by name.
 fn user_lists(paths: &Paths) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(paths.lists_dir()) else { return Vec::new() };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
-        .collect();
-    files.sort();
-    files
+    paths.list_files(&paths.lists_dir(), "txt")
 }
 
 #[derive(Serialize)]
@@ -90,10 +98,11 @@ fn show(ctx: &Ctx) -> anyhow::Result<u8> {
             path: None,
         });
     }
-    for path in user_lists(&ctx.paths) {
+    let paths = ctx.read_paths();
+    for path in user_lists(&paths) {
         let mut hosts = HostList::new();
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let (description, stats) = match hosts.load_file(&path) {
+        let (description, stats) = match load_list_file(&paths, &mut hosts, &path) {
             Ok(stats) if stats.rejected > 0 => {
                 let lines = if stats.rejected == 1 { "line" } else { "lines" };
                 (format!("{} invalid {lines} skipped; `fastdpi list cat {name}` shows them", stats.rejected), stats)
@@ -141,7 +150,7 @@ fn show(ctx: &Ctx) -> anyhow::Result<u8> {
 }
 
 fn cat(ctx: &Ctx, name: &str) -> anyhow::Result<u8> {
-    let list = load_list(&ctx.paths, name)?;
+    let list = load_list(&ctx.read_paths(), name)?;
     let patterns = list.patterns();
     if ctx.json() {
         ui::print_json(&patterns)?;
@@ -309,7 +318,8 @@ fn address_matches(paths: &Paths, ips: &[String], ip_lists: &[String], ip: IpAdd
     }
     for name in ip_lists {
         let path = paths.resolve_list(name);
-        let (pattern, error) = match fastdpi_policy::ipset::load_list(&path) {
+        let read = paths.read_list(&path).map(|bytes| fastdpi_policy::ipset::parse_bytes(&bytes));
+        let (pattern, error) = match read {
             Ok((ranges, _)) => (ranges.into_iter().find(|r| r.contains(ip)).map(|r| r.to_string()), None),
             Err(e) => (None, Some(format!("{}: {e}", path.display()))),
         };
@@ -392,7 +402,7 @@ fn load_profile_list(paths: &Paths, name: &str) -> Result<HostList, String> {
     let result = if builtin::get(name).is_some() {
         list.load_builtin(name).map(drop)
     } else {
-        list.load_file(&paths.resolve_list(name)).map(drop)
+        load_list_file(paths, &mut list, &paths.resolve_list(name)).map(drop)
     };
     result.map(|()| list).map_err(|e| e.to_string())
 }
@@ -406,6 +416,12 @@ fn learned_entries(ctx: &Ctx, profile: &str) -> Option<Vec<fastdpi_policy::Learn
         && let Ok(Response::Learned { entries }) = client.request(&Request::Learned)
     {
         return Some(entries);
+    }
+    if ctx.elevated {
+        // Read with administrator rights: only once the data directory is
+        // secured and the file checked (as `fastdpi learned` does it).
+        ctx.prepare_data_dir().ok()?;
+        crate::datadir::EngineFiles::open(ctx).ok()?.check_state().ok()?;
     }
     LearnedStore::load(&ctx.paths.learned_file(), profile).map(|store| store.entries()).ok()
 }
@@ -445,7 +461,7 @@ fn matches(ctx: &Ctx, input: &str, ip: Option<&str>, profile: Option<&str>) -> a
         };
         learned.as_deref().unwrap_or_default().iter().any(|e| listed(&e))
     });
-    let report = match_report(&ctx.paths, &profile, host.as_deref(), ip, auto_listed);
+    let report = match_report(&ctx.read_paths(), &profile, host.as_deref(), ip, auto_listed);
     if ctx.json() {
         ui::print_json(&report)?;
         return Ok(0);

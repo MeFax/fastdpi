@@ -11,8 +11,14 @@
 //! store comes with a reader that checks the handle it reads from (see
 //! [`Paths::with_reader`]), so a file swapped in after the engine checked
 //! the profiles is refused rather than loaded, for a profile, each of its
-//! `extends` bases and a profile file named by path alike. Without a reader
-//! (the CLI's own commands) they are read plainly.
+//! `extends` bases and a profile file named by path alike. A process with
+//! administrator rights reads with a reader even before the data directory
+//! is locked down (one that follows no link at all), and then neither asks
+//! whether a profile exists nor lists the profiles folder by following a
+//! link ([`Paths::file_exists`], [`Paths::list_files`]): a planted link
+//! could lead it to another computer, which would get the administrator's
+//! credentials. Without a reader (a process without administrator rights)
+//! they are read plainly.
 
 use crate::fsutil::{self, io_error};
 use crate::{ConfigError, Paths, Profile, builtin, from_table, is_valid_name, merge, parse_error, template};
@@ -176,7 +182,7 @@ impl ProfileStore {
     }
 
     pub fn exists(&self, name: &str) -> bool {
-        is_valid_name(name) && (builtin::get(name).is_some() || self.paths.profile_file(name).is_file())
+        is_valid_name(name) && (builtin::get(name).is_some() || self.paths.file_exists(&self.paths.profile_file(name)))
     }
 
     // ------------------------------------------------------------------
@@ -202,7 +208,7 @@ impl ProfileStore {
 
     fn source_of(&self, name: &str) -> ProfileSource {
         let path = self.paths.profile_file(name);
-        match (path.is_file(), builtin::get(name).is_some()) {
+        match (self.paths.file_exists(&path), builtin::get(name).is_some()) {
             (true, true) => ProfileSource::UserOverride(path),
             (true, false) => ProfileSource::User(path),
             _ => ProfileSource::Builtin,
@@ -211,11 +217,9 @@ impl ProfileStore {
 
     /// Valid profile names of `*.toml` files in the profiles directory.
     fn user_profile_names(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.paths.profiles_dir()) else { return Vec::new() };
-        entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("toml")))
+        self.paths
+            .list_files(&self.paths.profiles_dir(), "toml")
+            .into_iter()
             .filter_map(|p| p.file_stem()?.to_str().map(str::to_string))
             .filter(|n| is_valid_name(n))
             .collect()

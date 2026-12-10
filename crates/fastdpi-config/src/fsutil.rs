@@ -3,9 +3,13 @@
 //! Every write goes through [`DataRoot`]: the CLI runs these with
 //! administrator rights, and a folder on the way that another account
 //! could change must not redirect the write (see
-//! [`fastdpi_sys::datadir`]).
+//! [`fastdpi_sys::datadir`]). Reads go through the reader of the
+//! [`Paths`] given ([`Paths::read_file`]): an elevated process passes one
+//! that follows no link, so a link planted where a file belongs cannot
+//! lead it anywhere (to another computer, say, which would hand that
+//! server the administrator's credentials).
 
-use crate::ConfigError;
+use crate::{ConfigError, Paths};
 use fastdpi_sys::datadir::DataRoot;
 use std::path::Path;
 
@@ -13,10 +17,13 @@ pub(crate) fn io_error(path: &Path, source: std::io::Error) -> ConfigError {
     ConfigError::Io { path: path.to_path_buf(), source }
 }
 
-/// Reads a UTF-8 text file; `Ok(None)` when it does not exist.
-pub(crate) fn read_optional(path: &Path) -> Result<Option<String>, ConfigError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+/// Reads the UTF-8 text file `path` through the reader of `paths`;
+/// `Ok(None)` when it does not exist.
+pub(crate) fn read_optional(paths: &Paths, path: &Path) -> Result<Option<String>, ConfigError> {
+    match paths.read_file(path) {
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+            io_error(path, std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io_error(path, e)),
     }

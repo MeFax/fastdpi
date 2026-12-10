@@ -18,7 +18,7 @@ pub fn check(ctx: &Ctx, args: CheckArgs) -> anyhow::Result<u8> {
         push_unique(&mut domains, host);
     }
     if let Some(list) = &args.list {
-        for host in list_hosts(&ctx.paths, list)? {
+        for host in list_hosts(&ctx.read_paths(), list)? {
             push_unique(&mut domains, host);
         }
     }

@@ -341,6 +341,20 @@ pub fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
     imp::read_outside(path)
 }
 
+/// The contents of the file `path`, for elevated code that reads a file
+/// before (or without) locking anything down: [`read_outside`] without its
+/// judgement of who may change the file. Refused, before anything is
+/// opened, unless `path` is a full path on a local drive; then every
+/// folder from the volume root down is opened without following it,
+/// nothing on the way may be a link or other reparse point, and the file
+/// must be a plain file found where its path says. Nothing it reads can
+/// lead the process to another computer, which would hand that server the
+/// credentials of the account running it. `NotFound` when it does not
+/// exist. Off Windows a plain read.
+pub fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+    imp::read_local(path)
+}
+
 /// Why elevated code must not open `path` at all, if it must not: it is
 /// not a full path on a local drive, but a network (UNC) or device path, or
 /// on a drive that is a network share, so opening it would hand the

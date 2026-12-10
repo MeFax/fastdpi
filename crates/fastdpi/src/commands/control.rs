@@ -20,9 +20,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(250);
 
 pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
-    let store = ctx.store();
     if let Some(name) = &args.profile {
-        require_profile(&store, name)?;
+        // Elevated, before the data directory is locked down: through
+        // paths that follow no link (`Ctx::read_paths`).
+        require_profile(&ctx.store(), name)?;
     }
     if let Some(mut client) = Client::connect(&ctx.pipe)? {
         if let Some(name) = &args.profile {
@@ -37,17 +38,28 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
 
     // Nothing is running: start the background daemon, with the profile
     // it ran last unless one is named. The daemon records it again.
+    //
+    // Elevated, the data directory is secured before anything more is read
+    // from it (`Ctx::read_paths` then reads only what administrators
+    // control) and before the driver is downloaded into it (the daemon
+    // secures it again before it starts).
+    if ctx.elevated {
+        crate::install::warn_if_unsafe_location(ctx);
+        ctx.prepare_for_changes()?;
+    }
     let next = ctx.starting_profile(args.profile.as_deref())?;
     let name = next.name;
-    let profile = store.load(&name)?;
+    let profile = ctx.store().load(&name)?;
     show_warnings(&profile.validate()?);
     // The daemon runs this same executable with administrator rights, and
     // takes its data directory from `--home` only.
     ctx.check_home_for_elevated("`fastdpi on`")?;
-    crate::install::warn_if_unsafe_location(ctx);
-    // Downloading the driver writes into the data directory: elevated, only
-    // once it is secured (the daemon secures it again before it starts).
-    ctx.prepare_for_changes()?;
+    if !ctx.elevated {
+        crate::install::warn_if_unsafe_location(ctx);
+        // Locks nothing down without rights (the daemon does); a
+        // quarantine folder is refused all the same.
+        ctx.prepare_for_changes()?;
+    }
     ensure_driver(ctx)?;
 
     let mut daemon_args = vec!["daemon".into()];

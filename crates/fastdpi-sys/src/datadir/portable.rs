@@ -33,6 +33,10 @@ pub(super) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+pub(super) fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+    std::fs::read(path)
+}
+
 pub(super) fn why_not_local(_: &Path) -> Option<&'static str> {
     None
 }
@@ -72,6 +76,24 @@ pub(super) fn write(data: &DataRoot, path: &Path, contents: &[u8]) -> io::Result
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+pub(super) fn list(data: &DataRoot, dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    data.relative(dir).ok_or_else(|| outside(&data.root, dir))?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
 }
 
 pub(super) fn create(data: &DataRoot, path: &Path, contents: &[u8]) -> io::Result<()> {

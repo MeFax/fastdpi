@@ -13,10 +13,8 @@ use fastdpi_config::Profile;
 use fastdpi_engine::{EngineStatus, EventKind};
 
 pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
-    // Validate everything that can be checked without rights first, so
-    // mistakes are reported in this terminal rather than in a new window.
-    let store = ctx.store();
-    let origin = match &args.profile_file {
+    let elevated = fastdpi_sys::admin::is_elevated();
+    let profile_file = match &args.profile_file {
         Some(path) => {
             // The elevated engine refuses such a path without opening it
             // (`EngineFiles::check_profile_file`); this process, elevated
@@ -26,19 +24,30 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
                     .hint("copy it to a local drive, or save it as a profile with `fastdpi profile new NAME`")
                     .into());
             }
-            store.load_file(path).map_err(|e| {
-                Failure::new(format!("cannot load {}: {e}", path.display()))
-                    .hint("check it with `fastdpi profile validate <file>`")
-            })?;
-            ProfileOrigin::File(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
+            Some(std::path::absolute(path).unwrap_or_else(|_| path.clone()))
         }
-        None => {
-            let name = ctx.starting_profile(args.profile.as_deref())?.name;
-            super::require_profile(&store, &name)?;
-            store.load(&name)?;
-            ProfileOrigin::Name(name)
-        }
+        None => None,
     };
+    if !elevated {
+        // Validate everything that can be checked without rights first, so
+        // mistakes are reported in this terminal rather than in a new
+        // window. With them, nothing is read before the data directory is
+        // secured below.
+        let store = ctx.store();
+        match &args.profile_file {
+            Some(path) => {
+                store.load_file(path).map_err(|e| {
+                    Failure::new(format!("cannot load {}: {e}", path.display()))
+                        .hint("check it with `fastdpi profile validate <file>`")
+                })?;
+            }
+            None => {
+                let name = ctx.starting_profile(args.profile.as_deref())?.name;
+                super::require_profile(&store, &name)?;
+                store.load(&name)?;
+            }
+        }
+    }
     if let Some(strategy) = &args.strategy {
         let parsed = strategy
             .parse::<fastdpi_desync::Strategy>()
@@ -49,7 +58,7 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
     }
 
     crate::install::warn_if_unsafe_location(ctx);
-    if !fastdpi_sys::admin::is_elevated() {
+    if !elevated {
         return crate::elevate::relaunch_and_wait(ctx, "`fastdpi run`");
     }
     if Client::connect(&ctx.pipe)?.is_some() {
@@ -57,9 +66,19 @@ pub fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<u8> {
             .hint("watch it with `fastdpi logs`, or stop it with `fastdpi stop` first")
             .into());
     }
+    // Secured first: the profile, `config.toml` and everything they name
+    // are read only afterwards, from checked files (no link followed, and
+    // only what administrators control), the profile file named by path
+    // too (`ProfileOrigin::load_checked`).
     ctx.prepare_data_dir()?;
-    // Loaded again from checked files: the load above, made before the data
-    // directory was secured, only reported mistakes early.
+    let origin = match profile_file {
+        Some(path) => ProfileOrigin::File(path),
+        None => {
+            let name = ctx.starting_profile(args.profile.as_deref())?.name;
+            super::require_profile(&ctx.store(), &name)?;
+            ProfileOrigin::Name(name)
+        }
+    };
     let files = EngineFiles::open(ctx)?;
     crate::logging::attach_file(&files);
     let profile = origin.load_checked(&files)?;

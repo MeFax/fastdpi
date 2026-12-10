@@ -28,6 +28,17 @@
 //! Nothing may be reached through a link or another reparse point, and in
 //! an elevated process (or the service) nothing may be changeable by other
 //! accounts either.
+//!
+//! An elevated process (or the service) reads nothing from the data
+//! directory plainly, not even before it is locked down: its
+//! configuration, profiles, plugins and lists come through
+//! [`checked_paths`] ([`Ctx::store`](crate::ctx::Ctx::store),
+//! [`Ctx::config`](crate::ctx::Ctx::config)), which opens no file and
+//! lists no folder through a link, so a link a standard user planted in a
+//! directory they created first (`%ProgramData%` lets them) cannot lead it
+//! to another computer, which would hand that server the administrator's
+//! (or the machine's) credentials. Commands that start an engine lock the
+//! directory down first and read only then.
 
 use crate::ctx::Ctx;
 use crate::error::Failure;
@@ -54,14 +65,29 @@ pub fn is_data_dir_entry(name: &std::ffi::OsStr) -> bool {
         || (text.starts_with('.') && text.to_ascii_lowercase().ends_with(".tmp"))
 }
 
+/// True when neither `root` nor any folder above it is a junction, symbolic
+/// link or other reparse point, looked at from the top down without
+/// following any ([`fastdpi_sys::fsacl::link_above`]); a missing root is
+/// plain. Only then does a process with administrator rights open or list
+/// `root` by its path: a link a standard user planted there could lead it
+/// to another computer, which would get its credentials. (The checked
+/// reads and the lockdown refuse such a root anyway.)
+pub fn plain_root(root: &Path) -> bool {
+    matches!(fastdpi_sys::fsacl::link_above(root), Ok(None))
+        && !matches!(fastdpi_sys::fsacl::is_reparse_point(root), Ok(true))
+}
+
 /// Refuses `root` as the data directory when it is a quarantine folder or
 /// lies in one ([`fastdpi_sys::datadir::quarantine_on_path`]), named so
-/// either as given or as the system resolves it (a short 8.3 name or a link
-/// on the way may hide the name): fastdpi never loads what a rebuild left
-/// out because another account could have planted it.
+/// either as given or as the system resolves it (a short 8.3 name on the
+/// way may hide the name): fastdpi never loads what a rebuild left out
+/// because another account could have planted it. The path is resolved
+/// only when no link is on it ([`plain_root`]): resolving would follow one,
+/// and a root that is or lies behind a link is refused by everything that
+/// reads or locks down the data directory anyway.
 pub fn refuse_quarantine(root: &Path) -> anyhow::Result<()> {
     use fastdpi_sys::datadir::quarantine_on_path;
-    let resolved = root.ancestors().find_map(|p| std::fs::canonicalize(p).ok());
+    let resolved = if plain_root(root) { root.ancestors().find_map(|p| std::fs::canonicalize(p).ok()) } else { None };
     let Some(folder) = quarantine_on_path(root).or_else(|| resolved.as_deref().and_then(quarantine_on_path)) else {
         return Ok(());
     };
@@ -89,6 +115,11 @@ pub const QUARANTINE_ADVICE: &str = "Review what is in it from an elevated termi
 /// it ([`fastdpi_sys::datadir::Secured::quarantined`]). Listing the root
 /// needs no elevation; what is inside is for administrators only.
 pub fn quarantine_folders(root: &Path) -> Vec<PathBuf> {
+    // Not through a link: a root that is one holds no quarantine of
+    // fastdpi's.
+    if !plain_root(root) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
     let mut folders: Vec<PathBuf> = entries
         .flatten()
@@ -354,10 +385,64 @@ impl EngineFiles {
     /// The data directory's paths, with list files, profiles and plugins
     /// read through [`read_file`](Self::read_file): what the engine
     /// compiles profiles and loads plugins with, at start and on every
-    /// reload, and what [`store`](Self::store) reads profiles with.
+    /// reload, and what [`store`](Self::store) reads profiles with. Its
+    /// folders are listed without following links
+    /// ([`DataRoot::list`]).
     pub fn engine_paths(&self) -> Paths {
         let files = self.clone();
-        self.paths.clone().with_reader(Arc::new(move |path: &Path| files.read_file(path)))
+        let data = self.data.clone();
+        self.paths
+            .clone()
+            .with_reader(Arc::new(move |path: &Path| files.read_file(path)))
+            .with_lister(Arc::new(move |dir: &Path| data.list(dir)))
+    }
+}
+
+/// `paths` as a process with administrator rights (elevated, or the
+/// service) reads them, whether or not the data directory has been locked
+/// down: every file is read from a handle that was checked first, and
+/// nothing is opened or listed through a link. Inside the data directory
+/// as [`DataRoot::read`] and [`DataRoot::list`] do it (with `protected`,
+/// once the directory is locked down, only what other accounts cannot
+/// change is read); outside it only a file on a local drive reached
+/// without links ([`fastdpi_sys::datadir::read_local`], or, with
+/// `protected`, [`fastdpi_sys::datadir::read_outside`], which also refuses
+/// files other accounts could change). The data root is opened again for
+/// every read: a missing one holds nothing.
+pub fn checked_paths(paths: &Paths, protected: bool) -> Paths {
+    let (root, list_root) = (paths.root.clone(), paths.root.clone());
+    paths.clone().with_reader(Arc::new(move |path: &Path| read_checked(&root, path, protected))).with_lister(Arc::new(
+        move |dir: &Path| match checked_root(&list_root, protected)? {
+            Some(data) => data.list(dir),
+            None => Ok(Vec::new()),
+        },
+    ))
+}
+
+/// The data root `root`, checked; `None` when it does not exist.
+fn checked_root(root: &Path, protected: bool) -> std::io::Result<Option<DataRoot>> {
+    match DataRoot::open(root, LAYOUT.private, protected) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A read of [`checked_paths`].
+fn read_checked(root: &Path, path: &Path, protected: bool) -> std::io::Result<Vec<u8>> {
+    let missing = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("{} does not exist", path.display()));
+    if !path.starts_with(root) {
+        // Spelled otherwise (another case, `..`): read as a file outside,
+        // which follows no link either.
+        return if protected {
+            fastdpi_sys::datadir::read_outside(path)
+        } else {
+            fastdpi_sys::datadir::read_local(path)
+        };
+    }
+    match checked_root(root, protected)? {
+        Some(data) => data.read(path)?.ok_or_else(missing),
+        None => Err(missing()),
     }
 }
 
@@ -389,15 +474,17 @@ pub fn outside_file_is_admin_only(path: &Path) -> Result<(), String> {
         return Err(format!("it {why}"));
     }
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    // The folders above first, from the top: looking at the file itself
+    // goes through them, and must not follow a link among them.
+    match fastdpi_sys::fsacl::link_above(&path) {
+        Ok(None) => {}
+        Ok(Some(link)) => return Err(format!("{} on its path is a junction or symbolic link", link.display())),
+        Err(e) => return Err(e.to_string()),
+    }
     match fastdpi_sys::fsacl::is_reparse_point(&path) {
         Ok(false) => {}
         Ok(true) => return Err("it is a junction, symbolic link or other reparse point".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("it does not exist".into()),
-        Err(e) => return Err(e.to_string()),
-    }
-    match fastdpi_sys::fsacl::link_above(&path) {
-        Ok(None) => {}
-        Ok(Some(link)) => return Err(format!("{} on its path is a junction or symbolic link", link.display())),
         Err(e) => return Err(e.to_string()),
     }
     match fastdpi_sys::fsacl::writable_by_non_admins(&path) {

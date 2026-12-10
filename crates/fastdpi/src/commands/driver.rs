@@ -90,7 +90,9 @@ pub fn driver_status(ctx: &Ctx) -> DriverStatus {
     let search = candidates
         .into_iter()
         .map(|(dir, verdict)| SearchDir {
-            present: driver::files_present(&dir),
+            // A link is not looked through to see what it holds (see
+            // `driver::check_dir`, which refused it).
+            present: !matches!(verdict, Err(driver::Rejection::Link(_))) && driver::files_present(&dir),
             usable: verdict.is_ok(),
             problem: match verdict {
                 Err(driver::Rejection::Missing) | Ok(()) => None,

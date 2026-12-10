@@ -61,11 +61,6 @@ pub fn service_args(ctx: &Ctx, profile: Option<&str>, controller: Option<&str>) 
 /// from the ACLs before it is registered.
 fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8> {
     require_admin("install the service")?;
-    let store = ctx.store();
-    // Without `-p` the service decides at each start, like `fastdpi on`.
-    let name = ctx.starting_profile(profile)?.name;
-    super::require_profile(&store, &name)?;
-    super::show_warnings(&store.load(&name)?.validate()?);
     if service::query(SERVICE_NAME)? != ServiceState::NotInstalled {
         return Err(Failure::new("the fastdpi service is already installed")
             .hint("reinstall with `fastdpi service uninstall` first")
@@ -76,12 +71,20 @@ fn install(ctx: &Ctx, profile: Option<&str>, manual: bool) -> anyhow::Result<u8>
             .hint("stop it first with `fastdpi stop`; the service runs the engine from now on")
             .into());
     }
+    // Secured before anything is read from it: `config.toml` and the
+    // profiles come from checked files only.
     ctx.prepare_data_dir()?;
     // SYSTEM loads the profile, its plugins and lists from the data
     // directory: check them the way the service will, before it is
     // registered. A `--home` directory must be limited to administrators.
     let files = crate::datadir::EngineFiles::open_at(&ctx.paths, true)?;
-    files.check_profile(&files.store()?.load(&name)?)?;
+    let store = files.store()?;
+    // Without `-p` the service decides at each start, like `fastdpi on`.
+    let name = ctx.starting_profile(profile)?.name;
+    super::require_profile(&store, &name)?;
+    let loaded = store.load(&name)?;
+    super::show_warnings(&loaded.validate()?);
+    files.check_profile(&loaded)?;
     super::ensure_driver(ctx)?;
 
     let dir = install::prepare_install_dir()?;

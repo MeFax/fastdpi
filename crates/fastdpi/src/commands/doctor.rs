@@ -103,8 +103,23 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
 
     let root = &ctx.paths.root;
     let quarantine = crate::datadir::refuse_quarantine(root).err().map(|e| crate::error::report(&e));
+    // With administrator rights nothing is looked at through a link: a data
+    // directory that is one, or is reached through one, is only reported
+    // (it could lead to another computer, which would get this account's
+    // credentials).
+    let linked_root = ctx.privileged() && !crate::datadir::plain_root(root);
     findings.push(if let Some(refusal) = quarantine {
         finding("data directory", Level::Fail, refusal.message, refusal.hint.as_deref())
+    } else if linked_root {
+        finding(
+            "data directory",
+            Level::Fail,
+            format!(
+                "{} is a junction, symbolic link or other reparse point, or is reached through one; fastdpi does                  not follow it",
+                root.display()
+            ),
+            Some("the next elevated start moves a link that another account made aside, or refuses to start"),
+        )
     } else if !root.is_dir() {
         finding(
             "data directory",
@@ -127,13 +142,13 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
 
     // What the next elevated start would have to repair (or refuse).
     // A `--home` directory may be refused outright (see `prepare_data_dir`).
-    let refused = (elevated && ctx.home_explicit() && root.is_dir())
+    let refused = (elevated && ctx.home_explicit() && !linked_root && root.is_dir())
         .then(|| crate::ctx::check_chosen_home(root).err())
         .flatten()
         .map(|e| crate::error::report(&e));
     if let Some(refusal) = refused {
         findings.push(finding("data security", Level::Fail, refusal.message, refusal.hint.as_deref()));
-    } else if elevated && root.is_dir() {
+    } else if elevated && !linked_root && root.is_dir() {
         findings.push(match fastdpi_sys::datadir::audit(root, &crate::datadir::LAYOUT) {
             Ok(problems) if problems.is_empty() => finding(
                 "data security",
@@ -162,9 +177,11 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     }
 
     let config_path = ctx.paths.config_file();
-    let config = GeneralConfig::load(&config_path);
+    // Read as this process reads the data directory (`Ctx::read_paths`).
+    let read_paths = ctx.read_paths();
+    let config = GeneralConfig::load_in(&read_paths);
     findings.push(match &config {
-        Ok(_) if config_path.is_file() => {
+        Ok(_) if read_paths.file_exists(&config_path) => {
             finding("config", Level::Ok, format!("{} parses", config_path.display()), None)
         }
         Ok(_) => finding("config", Level::Ok, "no config.toml (defaults in use)", None),
@@ -548,7 +565,14 @@ pub fn doctor(ctx: &Ctx) -> anyhow::Result<u8> {
             }
         }
         let log = ctx.logs_dir().join(crate::logging::LOG_FILE);
-        if log.is_file() {
+        // Listed, not opened: with administrator rights without following
+        // links (`Ctx::read_paths`).
+        let logged = if ctx.privileged() {
+            ctx.read_paths().list_files(&ctx.logs_dir(), "log").contains(&log)
+        } else {
+            log.is_file()
+        };
+        if logged {
             println!("{}", p.dim(format!("engine log: {}", log.display())));
         }
     }

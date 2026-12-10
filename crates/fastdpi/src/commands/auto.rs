@@ -24,9 +24,14 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
     // new elevated window opens.
     let domains = target_domains(&args.domains)?;
     let controls = control_hosts(&args)?;
-    let store = ctx.store();
-    require_profile(&store, &args.base)?;
-    store.load(&args.base)?;
+    let elevated = fastdpi_sys::admin::is_elevated();
+    if !elevated {
+        // With administrator rights the base is read only once the data
+        // directory is secured, below.
+        let store = ctx.store();
+        require_profile(&store, &args.base)?;
+        store.load(&args.base)?;
+    }
     if !args.dry_run {
         check_save_name(&args.save_as)?;
     }
@@ -34,13 +39,16 @@ pub fn auto(ctx: &Ctx, args: AutoArgs) -> anyhow::Result<u8> {
         ui::warning("--apply does nothing with --dry-run (no profile is saved)");
     }
     crate::install::warn_if_unsafe_location(ctx);
-    if !fastdpi_sys::admin::is_elevated() {
+    if !elevated {
         return crate::elevate::relaunch_and_wait(ctx, "`fastdpi auto`");
     }
+    // Secured first, then read from checked files: the engine compiles its
+    // lists.
     ctx.prepare_data_dir()?;
-    // Again from checked files: the engine compiles its lists.
     let files = crate::datadir::EngineFiles::open(ctx)?;
-    let base = files.store()?.load(&args.base)?;
+    let store = files.store()?;
+    require_profile(&store, &args.base)?;
+    let base = store.load(&args.base)?;
     files.check_profile(&base)?;
     ensure_driver(ctx)?;
 

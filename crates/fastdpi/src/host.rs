@@ -364,10 +364,13 @@ pub fn record_start_failure(root: &Path, message: &str) {
     }
 }
 
-/// The start failure recorded at or after `since_ms`, if any.
+/// The start failure recorded at or after `since_ms`, if any. Read without
+/// following links ([`fastdpi_sys::datadir::DataRoot::read`]): `on` may run
+/// elevated, before the data directory is locked down.
 pub fn read_start_failure(root: &Path, since_ms: u64) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(START_ERROR_FILE)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let data = fastdpi_sys::datadir::DataRoot::open(root, &[], false).ok()?;
+    let bytes = data.read(&root.join(START_ERROR_FILE)).ok()??;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let ts = value.get("ts_ms")?.as_u64()?;
     (ts >= since_ms).then(|| value.get("error")?.as_str().map(str::to_string)).flatten()
 }

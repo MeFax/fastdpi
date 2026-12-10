@@ -27,6 +27,13 @@ fn main() -> ExitCode {
     // Before anything can load a DLL by name: this process may run with
     // administrator rights from a folder others can write.
     fastdpi_sys::process::restrict_dll_search();
+    // With administrator rights, before any path is opened: no junction a
+    // standard user made is followed, whatever opens it (Windows 11 22H2
+    // and later; older systems go on without it). fastdpi's own reads
+    // refuse links in the data directory anyway (`Ctx::read_paths`).
+    if fastdpi_sys::admin::is_elevated() {
+        fastdpi_sys::process::enforce_redirection_trust();
+    }
     let cli = match parse_cli(std::env::args_os().collect()) {
         Ok(cli) => cli,
         Err(Parse::GroupHelp(help)) => {
@@ -118,12 +125,11 @@ fn init_logging(ctx: &ctx::Ctx, command: &Command) {
         _ => false,
     };
     // Only the level is read here: the file is opened once the data
-    // directory has been checked (`logging::attach_file`).
-    let file_level = if engine_process && ctx.paths.check_no_links(&ctx.paths.config_file()).is_ok() {
-        ctx.config().ok().filter(|c| c.log_to_file).map(|c| c.log_level)
-    } else {
-        None
-    };
+    // directory has been checked (`logging::attach_file`). With
+    // administrator rights `config.toml` is read without following links,
+    // though the directory is not locked down yet (`Ctx::config`).
+    let file_level =
+        if engine_process { ctx.config().ok().filter(|c| c.log_to_file).map(|c| c.log_level) } else { None };
     let console_extra = match command {
         // Show what the plugin logs while it is being tested.
         Command::Plugin(cli::PluginCommand::Test { .. }) => Some("fastdpi::plugin=info"),

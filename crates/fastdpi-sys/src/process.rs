@@ -64,6 +64,20 @@ pub fn restrict_dll_search() -> bool {
     imp::restrict_dll_search()
 }
 
+/// Turns on Windows' redirection guard for this process
+/// (`ProcessRedirectionTrustPolicy`, enforced): from then on it does not
+/// follow a junction that an account other than an administrator created,
+/// whatever API opens the path. Defense in depth for elevated processes,
+/// whose own checks already refuse links in the data directory: a
+/// standard user could otherwise plant one that leads an administrator's
+/// process somewhere else (to another computer, which would hand it the
+/// administrator's credentials). Call it early in `main`, only with
+/// administrator rights. Returns false when it could not be turned on
+/// (Windows before 11 22H2 knows no such policy; always off Windows).
+pub fn enforce_redirection_trust() -> bool {
+    imp::enforce_redirection_trust()
+}
+
 /// How long a failed lookup is remembered.
 const NEGATIVE_TTL: Duration = Duration::from_secs(1);
 
@@ -157,6 +171,33 @@ mod imp {
         unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) != 0 }
     }
 
+    /// `PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY`: one `DWORD` of flags,
+    /// bit 0 `EnforceRedirectionTrust`, bit 1 `AuditRedirectionTrust`.
+    /// Defined here: windows-sys has it only behind a feature this crate
+    /// does not otherwise need.
+    #[repr(C)]
+    struct RedirectionTrustPolicy {
+        flags: u32,
+    }
+
+    const ENFORCE_REDIRECTION_TRUST: u32 = 1;
+
+    pub(super) fn enforce_redirection_trust() -> bool {
+        use windows_sys::Win32::System::Threading::{ProcessRedirectionTrustPolicy, SetProcessMitigationPolicy};
+        let policy = RedirectionTrustPolicy { flags: ENFORCE_REDIRECTION_TRUST };
+        // SAFETY: the buffer is a `PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY`
+        // (a single u32 of flags, `repr(C)`), valid for the call, and its
+        // exact size is passed. Older Windows rejects the policy class with
+        // an error and changes nothing.
+        unsafe {
+            SetProcessMitigationPolicy(
+                ProcessRedirectionTrustPolicy,
+                (&raw const policy).cast(),
+                size_of::<RedirectionTrustPolicy>(),
+            ) != 0
+        }
+    }
+
     pub(super) fn list() -> std::io::Result<Vec<ProcessEntry>> {
         // SAFETY: plain call; the returned handle is taken over right away.
         let snapshot = unsafe { owned_handle(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)) }?;
@@ -214,6 +255,10 @@ mod imp {
     use std::path::PathBuf;
 
     pub(super) fn restrict_dll_search() -> bool {
+        false
+    }
+
+    pub(super) fn enforce_redirection_trust() -> bool {
         false
     }
 
@@ -351,6 +396,60 @@ mod tests {
         cache.get_with(1, resolve);
         cache.get_with(1, resolve);
         assert_eq!(calls.get(), 2);
+    }
+
+    /// Runs again in a child process (the policy cannot be turned off
+    /// again, and the other tests follow junctions they make): with the
+    /// redirection guard on, a junction this account made (no
+    /// administrator's, as the tests run) is not followed, while the folder
+    /// it points to still reads.
+    #[cfg(windows)]
+    #[test]
+    fn the_redirection_guard_refuses_junctions_users_made() {
+        const CHILD: &str = "FASTDPI_REDIRECTION_TEST_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(dir);
+            if !enforce_redirection_trust() {
+                println!("redirection-guard=unavailable");
+                return;
+            }
+            let direct = std::fs::read(dir.join("target").join("x.txt")).is_ok();
+            let through = std::fs::read(dir.join("link").join("x.txt"));
+            println!("redirection-guard=on direct={direct} through={}", through.is_ok());
+            return;
+        }
+        if crate::admin::is_elevated() {
+            eprintln!("skipped: the guard only refuses junctions that non-administrators made");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fastdpi-redirection-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::write(dir.join("target").join("x.txt"), b"x").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("link"))
+            .arg(dir.join("target"))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::the_redirection_guard_refuses_junctions_users_made", "--nocapture"])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir(dir.join("link"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let report = stdout.lines().find(|l| l.starts_with("redirection-guard=")).unwrap_or_else(|| {
+            panic!("the child reported nothing: {stdout}{}", String::from_utf8_lossy(&output.stderr))
+        });
+        if report == "redirection-guard=unavailable" {
+            eprintln!("skipped: this Windows has no redirection guard");
+            return;
+        }
+        assert_eq!(report, "redirection-guard=on direct=true through=false");
     }
 
     #[cfg(windows)]

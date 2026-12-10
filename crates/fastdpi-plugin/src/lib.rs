@@ -827,10 +827,20 @@ fn read_source(path: &Path, read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>) ->
 /// Reads only the metadata of a plugin file (sandboxed evaluation, hooks are
 /// not called). Used by `fastdpi plugin list`.
 pub fn inspect_file(path: &Path) -> Result<PluginInfo, PluginError> {
+    inspect_file_with(path, &read_plain)
+}
+
+/// [`inspect_file`], the file read by `read` (as
+/// [`PluginHost::load_named_with`] reads it): a process with administrator
+/// rights passes one that follows no link.
+pub fn inspect_file_with(
+    path: &Path,
+    read: &dyn Fn(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<PluginInfo, PluginError> {
     let display = path.display().to_string();
     let stem = path.file_stem().map_or_else(|| display.clone(), |s| s.to_string_lossy().into_owned());
     let origin = path.file_name().map_or_else(|| display.clone(), |s| s.to_string_lossy().into_owned());
-    let source = read_source(path, &read_plain).map_err(|err| match err {
+    let source = read_source(path, read).map_err(|err| match err {
         ReadError::NotFound => PluginError::NotFound(display.clone()),
         ReadError::Io(source) => PluginError::Io { path: display.clone(), source },
         ReadError::Invalid(message) => PluginError::Invalid { name: stem.clone(), message },

@@ -9,7 +9,7 @@
 //! fastdpi changes single keys of the file ([`GeneralConfig::edit_text`]):
 //! the rest of it, comments included, stays as the user wrote it.
 
-use crate::{ConfigError, ProfileStore, fsutil, parse_error};
+use crate::{ConfigError, Paths, ProfileStore, fsutil, parse_error};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -66,9 +66,22 @@ pub struct NextProfile {
 }
 
 impl GeneralConfig {
-    /// Loads `path`, returning defaults when the file does not exist.
+    /// Loads `path`, returning defaults when the file does not exist. Read
+    /// plainly: a process with administrator rights uses
+    /// [`load_in`](Self::load_in) with paths that follow no link.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        match fsutil::read_optional(path)? {
+        Self::load_with(&Paths::with_root(folder_of(path)), path)
+    }
+
+    /// Loads the `config.toml` of `paths` ([`Paths::config_file`]) through
+    /// their reader ([`Paths::read_file`]), returning defaults when it does
+    /// not exist.
+    pub fn load_in(paths: &Paths) -> Result<Self, ConfigError> {
+        Self::load_with(paths, &paths.config_file())
+    }
+
+    fn load_with(paths: &Paths, path: &Path) -> Result<Self, ConfigError> {
+        match fsutil::read_optional(paths, path)? {
             Some(text) => Self::parse(&text, &path.display().to_string()),
             None => Ok(Self::default()),
         }
@@ -90,8 +103,18 @@ impl GeneralConfig {
     /// file counts as empty), written like [`save`](Self::save). Returns
     /// the new settings.
     pub fn update(path: &Path, changes: &[(&str, Option<&str>)]) -> Result<Self, ConfigError> {
+        Self::update_with(&Paths::with_root(folder_of(path)), path, changes)
+    }
+
+    /// [`update`](Self::update) for the `config.toml` of `paths`, read
+    /// through their reader ([`Paths::read_file`]).
+    pub fn update_in(paths: &Paths, changes: &[(&str, Option<&str>)]) -> Result<Self, ConfigError> {
+        Self::update_with(paths, &paths.config_file(), changes)
+    }
+
+    fn update_with(paths: &Paths, path: &Path, changes: &[(&str, Option<&str>)]) -> Result<Self, ConfigError> {
         let origin = path.display().to_string();
-        let text = fsutil::read_optional(path)?.unwrap_or_default();
+        let text = fsutil::read_optional(paths, path)?.unwrap_or_default();
         let edited = Self::edit_text(&text, &origin, changes)?;
         if edited != text {
             fsutil::write_atomic(&folder_of(path), path, &edited)?;

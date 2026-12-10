@@ -256,6 +256,31 @@ pub(in crate::datadir) fn write(data: &DataRoot, path: &Path, contents: &[u8]) -
     Ok(())
 }
 
+pub(in crate::datadir) fn list(data: &DataRoot, dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let relative = data.relative(dir).ok_or_else(|| outside(&data.root, dir))?;
+    let names: Vec<&OsStr> = relative.iter().collect();
+    let folders = match Folders::open(data, &names, false) {
+        Ok(Some(folders)) => folders,
+        Ok(None) => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    // Listed by path while every folder on the way is held open without
+    // sharing deletion: none can be renamed and replaced meanwhile.
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&folders.path).map_err(|e| with_path(&folders.path, "cannot list", e))? {
+        let entry = entry.map_err(|e| with_path(&folders.path, "cannot list", e))?;
+        // What the listing says, not what a link would lead to: a link
+        // is not a plain file here.
+        if entry.file_type().is_ok_and(|t| t.is_file()) {
+            files.push(entry.path());
+        }
+    }
+    drop(folders);
+    files.sort();
+    Ok(files)
+}
+
 pub(in crate::datadir) fn create(data: &DataRoot, path: &Path, contents: &[u8]) -> io::Result<()> {
     let Some((folders, name)) = locate(data, path, true)? else {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("cannot create the folder of {}", path.display())));
@@ -465,6 +490,36 @@ mod tests {
         assert!(err.to_string().contains("outside the data directory"), "{err}");
         drop(folders);
         fs::rename(root.join("profiles"), root.join("other")).unwrap();
+    }
+
+    /// `list`: the plain files of a folder, never through a link on the
+    /// way, links in it left out, the folders held while it lists.
+    #[test]
+    fn listings_follow_no_links() {
+        let home = TempDir::new("list");
+        let root = home.0.join("fastdpi");
+        let elsewhere = home.0.join("elsewhere");
+        fs::create_dir_all(root.join("profiles").join("sub")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(root.join("profiles").join("b.toml"), b"").unwrap();
+        fs::write(root.join("profiles").join("a.toml"), b"").unwrap();
+        fs::write(elsewhere.join("planted.toml"), b"").unwrap();
+        junction(&root.join("profiles").join("linked"), &elsewhere);
+        let data = DataRoot::open(&root, &[], false).unwrap();
+        let listed = data.list(&root.join("profiles")).unwrap();
+        assert_eq!(listed, [root.join("profiles").join("a.toml"), root.join("profiles").join("b.toml")]);
+        assert_eq!(data.list(&root.join("plugins")).unwrap(), Vec::<PathBuf>::new(), "a missing folder");
+        assert!(data.list(&home.0).is_err(), "outside the root");
+        // A folder that is a junction is refused, not listed.
+        junction(&root.join("lists"), &elsewhere);
+        let err = data.list(&root.join("lists")).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
+        // A root that is gone lists nothing.
+        let other = home.0.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let gone = DataRoot::open(&other, &[], false).unwrap();
+        fs::remove_dir(&other).unwrap();
+        assert_eq!(gone.list(&other.join("profiles")).unwrap(), Vec::<PathBuf>::new());
     }
 
     #[test]

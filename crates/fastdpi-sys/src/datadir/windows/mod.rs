@@ -23,10 +23,10 @@ mod testutil;
 mod write;
 
 pub(super) use lockdown::secure;
-pub(super) use outside::{read_outside, why_not_local};
+pub(super) use outside::{read_local, read_outside, why_not_local};
 pub(super) use read::{check, open_root, read};
 pub(super) use survey::audit;
-pub(super) use write::{create, remove, rename, write};
+pub(super) use write::{create, list, remove, rename, write};
 
 /// Open the object a path names, never what it may point to; directories
 /// too.

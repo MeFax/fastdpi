@@ -30,11 +30,19 @@ use std::sync::Arc;
 /// `NotFound`.
 pub type FileReader = Arc<dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync>;
 
+/// Lists the plain files of a folder of the data directory (see
+/// [`Paths::list_files`]): none when it does not exist.
+pub type DirLister = Arc<dyn Fn(&Path) -> std::io::Result<Vec<PathBuf>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
-    /// How lists, profiles and plugins are read; plain reads when `None`.
+    /// How lists, profiles, plugins and `config.toml` are read; plain
+    /// reads when `None`.
     reader: Option<FileReader>,
+    /// How the folders of profiles, plugins and lists are listed; plainly
+    /// when `None`.
+    lister: Option<DirLister>,
 }
 
 /// Two layouts are equal when their roots are: the reader is how files are
@@ -49,7 +57,11 @@ impl Eq for Paths {}
 
 impl std::fmt::Debug for Paths {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Paths").field("root", &self.root).field("checked_reads", &self.reader.is_some()).finish()
+        f.debug_struct("Paths")
+            .field("root", &self.root)
+            .field("checked_reads", &self.reader.is_some())
+            .field("checked_lists", &self.lister.is_some())
+            .finish()
     }
 }
 
@@ -88,7 +100,7 @@ impl Paths {
     }
 
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into(), reader: None }
+        Self { root: root.into(), reader: None, lister: None }
     }
 
     /// These paths, with list files, profiles (`extends` bases and a profile
@@ -103,14 +115,58 @@ impl Paths {
         self
     }
 
-    /// The contents of `path`, a list, profile or plugin file, through the
-    /// reader given with [`with_reader`](Self::with_reader), else read
-    /// plainly. `NotFound` when it does not exist.
+    /// These paths, with the folders of profiles, plugins and lists listed
+    /// by `lister` ([`list_files`](Self::list_files)): elevated code passes
+    /// one that follows no link to the folder and none in it.
+    pub fn with_lister(mut self, lister: DirLister) -> Self {
+        self.lister = Some(lister);
+        self
+    }
+
+    /// True when files are read through a reader
+    /// ([`with_reader`](Self::with_reader)): the paths of an elevated
+    /// process, which must not follow links to see whether a file exists
+    /// either ([`file_exists`](Self::file_exists)).
+    pub fn checked(&self) -> bool {
+        self.reader.is_some()
+    }
+
+    /// The contents of `path`, a list, profile, plugin or configuration
+    /// file, through the reader given with [`with_reader`](Self::with_reader),
+    /// else read plainly. `NotFound` when it does not exist.
     pub fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
         match &self.reader {
             Some(reader) => reader(path),
             None => std::fs::read(path),
         }
+    }
+
+    /// Whether there is a file at `path`. With a reader it is asked (a file
+    /// it refuses is there, and says why when it is loaded); a link is
+    /// never followed to find out. Otherwise [`Path::is_file`].
+    pub fn file_exists(&self, path: &Path) -> bool {
+        if self.reader.is_none() {
+            return path.is_file();
+        }
+        !matches!(self.read_file(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// The plain files in the folder `dir` (of profiles, plugins or lists)
+    /// whose extension is `extension` (any case), sorted; none when it
+    /// cannot be listed. Through the lister given with
+    /// [`with_lister`](Self::with_lister), else listed plainly (links to
+    /// files count as files there).
+    pub fn list_files(&self, dir: &Path, extension: &str) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = match &self.lister {
+            Some(lister) => lister(dir).unwrap_or_default(),
+            None => match std::fs::read_dir(dir) {
+                Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect(),
+                Err(_) => Vec::new(),
+            },
+        };
+        files.retain(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)));
+        files.sort();
+        files
     }
 
     /// The contents of the list file `path` (from [`resolve_list`](Self::resolve_list)),

@@ -117,6 +117,7 @@ fails, prints the engine log path if the file exists, and supports `--json`.
 | `fastdpi service` | Failure: the service runs a binary other accounts can change | `fastdpi service uninstall`, then `service install` (elevated) |
 | `data directory` | Warning: missing, or read-only for this user | Normal: `on`, `run` and `driver install` create it; only administrators change it |
 | `data directory` | Failure: not writable while elevated | Check the folder's permissions |
+| `data directory` | Failure (elevated): it is a junction, symbolic link or other reparse point, or is reached through one; fastdpi does not follow it | `fastdpi on`, `run` or `service install` moves a link another account made aside, or refuses to start (see [Links in the data directory](#links-in-the-data-directory)) |
 | `data security` | Warning (elevated, default data directory only): a link, a reparse point, or permissions the next elevated start would have to repair; the first problem is named | `fastdpi on`, `run` or `service install` repairs it, or refuses to start (see [Links in the data directory](#links-in-the-data-directory)) |
 | `quarantine` | Warning: a `quarantine-<date>-<time>` folder holds files a rebuild of the data directory left out, because another account could have planted them | Review them from an elevated terminal, copy back only what you recognize, then delete the folder (see [Links in the data directory](#links-in-the-data-directory)) |
 | `config` | Failure: `config.toml` does not parse | Fix it, or delete it to go back to the defaults |

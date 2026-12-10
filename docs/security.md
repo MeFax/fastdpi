@@ -33,6 +33,40 @@ readable by administrators only. Junctions and symbolic links in it are
 removed or refused, never followed (see
 [troubleshooting](troubleshooting.md#links-in-the-data-directory)).
 
+### Reads before the lockdown
+
+A standard user can create `%ProgramData%\fastdpi` before fastdpi first
+runs elevated, and put a junction in it (or make it one) that leads to
+`\RPC Control`, where an object-manager link can point at a file on
+another computer. An elevated process that opened `config.toml` through
+it would authenticate to that computer with the administrator's (or, for
+the service, the machine's) credentials. So with administrator rights
+fastdpi reads nothing from the data directory plainly, not even before it
+has locked it down:
+
+* `on`, `run`, `auto`, `service install`, the daemon and the service lock
+  the directory down first and read `config.toml`, the profile and what
+  it names only afterwards, from checked handles, and only what
+  administrators control. `run --profile-file` is not opened before then
+  either, and then only on a local drive, through no link, and only if
+  administrators alone can change it.
+* Every other elevated command (`status`, `profile`, `plugin`, `list`,
+  `doctor`, ...) reads `config.toml`, profiles, plugins and lists through
+  handles opened without following links, folder by folder from the data
+  directory down, and checks where each one really is before it reads.
+  It lists the profiles, plugins and lists folders while holding every
+  folder on the way, so none can be swapped for a link meanwhile, and
+  never asks whether a file exists by opening it through a link. A file
+  you name outside the data directory is read the same way, and only from
+  a local drive. A data directory that is, or is reached through, a link
+  is refused (`fastdpi doctor` reports it without looking inside). Before
+  that check, no folder above it is looked at through a link either.
+* On Windows 11 22H2 and later, elevated fastdpi also turns on Windows'
+  redirection guard for itself: it does not follow a junction that a
+  non-administrator created, whatever opens the path.
+
+Without administrator rights fastdpi reads its data directory as before.
+
 ### Rebuilt when another account could have touched it
 
 Any user can create that folder before fastdpi first runs elevated, and a

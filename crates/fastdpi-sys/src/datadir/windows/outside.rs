@@ -37,6 +37,16 @@ fn local_drive(absolute: &Path) -> Result<u8, &'static str> {
 }
 
 pub(in crate::datadir) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
+    read_checked(path, true)
+}
+
+pub(in crate::datadir) fn read_local(path: &Path) -> io::Result<Vec<u8>> {
+    read_checked(path, false)
+}
+
+/// [`read_outside`], judging who may change the file and the folders
+/// above it only with `check_access` ([`read_local`] does not).
+fn read_checked(path: &Path, check_access: bool) -> io::Result<Vec<u8>> {
     use std::path::Component;
     let refuse = |why: &str| io::Error::new(io::ErrorKind::PermissionDenied, format!("{} {why}", path.display()));
     let absolute = std::path::absolute(path)?;
@@ -59,6 +69,9 @@ pub(in crate::datadir) fn read_outside(path: &Path) -> io::Result<Vec<u8>> {
     let mut current = PathBuf::from(format!("{}:\\", char::from(letter)));
     let meta = READ_CONTROL | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
     let judge = |file: &File, at: &Path, role: Role| -> io::Result<()> {
+        if !check_access {
+            return Ok(());
+        }
         let security = Security::of_handle(file.as_raw_handle())?;
         match evaluate_with(security.owner, security.dacl, role, Rules::default())? {
             None => Ok(()),
@@ -177,6 +190,30 @@ mod tests {
         // A link is never followed, wherever it leads.
         junction(&home.0.join("link"), &system32);
         assert!(crate::datadir::read_outside(&home.0.join("link").join("svchost.exe")).is_err());
+        fs::remove_dir(home.0.join("link")).unwrap();
+    }
+
+    /// `read_local` reads files any account could change (elevated code
+    /// shows or validates them, never runs them), but nothing it reads may
+    /// lead elsewhere: no network path, no link on the way.
+    #[test]
+    fn local_reads_take_any_local_file_but_follow_nothing() {
+        for path in [r"\\attacker.invalid\share\x.toml", r"\\?\UNC\attacker.invalid\share\x.toml", r"\\.\pipe\x"] {
+            let err = crate::datadir::read_local(Path::new(path)).unwrap_err();
+            assert!(err.to_string().contains("network or device path"), "{path}: {err}");
+        }
+        let home = TempDir::new("local");
+        let mine = home.0.join("mine.toml");
+        fs::write(&mine, b"extends = \"minimal\"").unwrap();
+        assert_eq!(crate::datadir::read_local(&mine).unwrap(), b"extends = \"minimal\"");
+        let err = crate::datadir::read_local(&home.0.join("missing.toml")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        let target = home.0.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("x.toml"), b"planted").unwrap();
+        junction(&home.0.join("link"), &target);
+        let err = crate::datadir::read_local(&home.0.join("link").join("x.toml")).unwrap_err();
+        assert!(err.to_string().contains("junction"), "{err}");
         fs::remove_dir(home.0.join("link")).unwrap();
     }
 }

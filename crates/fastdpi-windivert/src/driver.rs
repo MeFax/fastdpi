@@ -299,15 +299,31 @@ pub(crate) fn pin(dir: &Path, trust: Trust) -> Result<Pinned, Rejection> {
 
 /// [`pin`] with the expected `(file, sha256)` pairs as a parameter.
 fn pin_against(dir: &Path, trust: Trust, expected: &[(&'static str, &str)]) -> Result<Pinned, Rejection> {
-    if !files_present(dir) {
-        return Err(Rejection::Missing);
+    // Nothing is looked at through a link, not even whether the files are
+    // there: the folder, and every folder above it from the top down, is
+    // shown to be none first (a link could lead an elevated process to
+    // another computer, which would get its credentials).
+    match fastdpi_sys::fsacl::link_above(dir) {
+        Ok(None) => {}
+        Ok(Some(link)) => return Err(Rejection::Link(link)),
+        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", dir.display()))),
     }
-    for path in [dir.to_path_buf()].into_iter().chain(expected.iter().map(|(name, _)| dir.join(name))) {
+    match fastdpi_sys::fsacl::is_reparse_point(dir) {
+        Ok(false) => {}
+        Ok(true) => return Err(Rejection::Link(dir.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
+        Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", dir.display()))),
+    }
+    for path in expected.iter().map(|(name, _)| dir.join(name)) {
         match fastdpi_sys::fsacl::is_reparse_point(&path) {
             Ok(false) => {}
             Ok(true) => return Err(Rejection::Link(path)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Rejection::Missing),
             Err(e) => return Err(Rejection::Unreadable(format!("{}: {e}", path.display()))),
         }
+    }
+    if !files_present(dir) {
+        return Err(Rejection::Missing);
     }
     let dir = fastdpi_sys::fsacl::canonical(dir).map_err(|e| Rejection::Unreadable(e.to_string()))?;
     let mut files = Vec::with_capacity(expected.len());

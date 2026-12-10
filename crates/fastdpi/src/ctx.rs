@@ -40,6 +40,10 @@ pub struct Ctx {
     /// This process runs with administrator rights, read once at start
     /// (tests build contexts that are not, whoever runs them).
     pub elevated: bool,
+    /// [`prepare_data_dir`](Self::prepare_data_dir) locked the data
+    /// directory down: from then on this (privileged) process reads only
+    /// what other accounts cannot change ([`read_paths`](Self::read_paths)).
+    pub secured: std::sync::atomic::AtomicBool,
 }
 
 impl Ctx {
@@ -82,7 +86,8 @@ impl Ctx {
         };
         let (pipe, ignored_pipe) = control_pipe(pipe_env, privileged);
         let warnings = ignored_home.into_iter().chain(ignored_pipe).collect();
-        (Ctx { global, paths, home, pipe, service, elevated }, warnings)
+        let secured = std::sync::atomic::AtomicBool::new(false);
+        (Ctx { global, paths, home, pipe, service, elevated, secured }, warnings)
     }
 
     /// The data directory was chosen, with `--home` or (without
@@ -118,24 +123,50 @@ impl Ctx {
         self.global.json
     }
 
-    pub fn store(&self) -> ProfileStore {
-        ProfileStore::new(self.paths.clone())
+    /// This process has administrator rights: it is elevated, or the
+    /// service.
+    pub fn privileged(&self) -> bool {
+        self.elevated || self.service
     }
 
-    /// `config.toml` (defaults when missing).
+    /// The data directory's paths as this process reads them. Without
+    /// administrator rights plainly, as before. With them through
+    /// [`crate::datadir::checked_paths`], from the first read on: nothing
+    /// is opened or listed through a link, even before the directory is
+    /// locked down (a standard user may have created it, and planted a
+    /// link that leads to another computer, which would then get the
+    /// administrator's credentials); once [`prepare_data_dir`](Self::prepare_data_dir)
+    /// has locked it down, only what other accounts cannot change is read.
+    pub fn read_paths(&self) -> Paths {
+        if !self.privileged() {
+            return self.paths.clone();
+        }
+        let secured = self.secured.load(std::sync::atomic::Ordering::SeqCst);
+        crate::datadir::checked_paths(&self.paths, secured)
+    }
+
+    /// The profile store, read as [`read_paths`](Self::read_paths) says.
+    pub fn store(&self) -> ProfileStore {
+        ProfileStore::new(self.read_paths())
+    }
+
+    /// `config.toml` (defaults when missing), read as
+    /// [`read_paths`](Self::read_paths) says.
     pub fn config(&self) -> anyhow::Result<GeneralConfig> {
         let path = self.paths.config_file();
-        GeneralConfig::load(&path).map_err(|e| {
+        GeneralConfig::load_in(&self.read_paths()).map_err(|e| {
             Failure::new(e.to_string()).hint(format!("fix or delete {} to use the defaults", path.display())).into()
         })
     }
 
     /// Changes keys of `config.toml` ([`GeneralConfig::update`]: the rest
-    /// of the file stays as it is), never through a link.
+    /// of the file stays as it is), never through a link: read as
+    /// [`read_paths`](Self::read_paths) says, written through the checked
+    /// data root.
     pub fn update_config(&self, changes: &[(&str, Option<&str>)]) -> anyhow::Result<GeneralConfig> {
         let path = self.paths.config_file();
         self.paths.check_no_links(&path)?;
-        GeneralConfig::update(&path, changes).with_context(|| format!("cannot save {}", path.display()))
+        GeneralConfig::update_in(&self.read_paths(), changes).with_context(|| format!("cannot save {}", path.display()))
     }
 
     /// The profile an engine starts with when none is named: the last one
@@ -267,6 +298,7 @@ impl Ctx {
                 }
             }
         }
+        self.secured.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 
@@ -649,6 +681,103 @@ mod tests {
             refused(crate::datadir::EngineFiles::open_at(&ctx.paths, false).unwrap_err());
             assert_eq!(std::fs::read(root.join("profiles").join("default.toml")).unwrap(), b"planted");
         }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The data directory a standard user created first, as a junction
+    /// (to `\RPC Control`, say, whose object-manager links can lead to
+    /// another computer): an elevated process reads nothing through it,
+    /// not even before it is locked down: not `config.toml`, no profile,
+    /// list or plugin, no listing of their folders. Without elevation it is
+    /// read plainly, as before.
+    #[cfg(windows)]
+    #[test]
+    fn privileged_processes_read_nothing_through_a_planted_link() {
+        let home = crate::server::tests::temp_home("privileged-links");
+        let attacker = home.join("attacker");
+        for dir in ["profiles", "lists", "plugins"] {
+            std::fs::create_dir_all(attacker.join(dir)).unwrap();
+        }
+        std::fs::write(attacker.join("config.toml"), "default-profile = \"planted\"\n").unwrap();
+        std::fs::write(attacker.join("profiles").join("planted.toml"), "extends = \"minimal\"\n").unwrap();
+        std::fs::write(attacker.join("lists").join("planted.txt"), "*\n").unwrap();
+        std::fs::write(attacker.join("plugins").join("planted.lua"), "return {}").unwrap();
+        let root = home.join("fastdpi");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&root)
+            .arg(&attacker)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut ctx = crate::server::tests::test_ctx(&root, "unused");
+
+        // Without administrator rights: plain reads, as before (profiles
+        // were refused behind links already, but looked for through them).
+        assert_eq!(ctx.config().unwrap().default_profile, "planted");
+        assert!(ctx.store().list().iter().any(|e| e.name == "planted"));
+
+        ctx.elevated = true;
+        let refused = |text: String| assert!(text.contains("junction"), "{text}");
+        refused(crate::error::report(&ctx.config().unwrap_err()).message);
+        refused(ctx.store().load("planted").unwrap_err().to_string());
+        refused(ctx.store().load("minimal").unwrap_err().to_string());
+        assert!(!ctx.store().list().iter().any(|e| e.name == "planted"), "the folder is not listed");
+        let paths = ctx.read_paths();
+        refused(paths.read_file(&paths.config_file()).unwrap_err().to_string());
+        assert!(paths.list_files(&paths.lists_dir(), "txt").is_empty());
+        assert!(paths.list_files(&paths.plugins_dir(), "lua").is_empty());
+        refused(crate::error::report(&crate::commands::list::load_list(&paths, "planted").unwrap_err()).message);
+        refused(crate::error::report(&ctx.update_config(&[("default-profile", Some("x"))]).unwrap_err()).message);
+        assert_eq!(std::fs::read_to_string(attacker.join("config.toml")).unwrap(), "default-profile = \"planted\"\n");
+        // Nor is the link resolved to look for a quarantine folder.
+        crate::datadir::refuse_quarantine(&root).unwrap();
+        assert!(crate::datadir::quarantine_folders(&root).is_empty());
+
+        // A file outside the data directory: no link on its way either, and
+        // never a network path.
+        let outside = home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("mine.toml"), "extends = \"minimal\"\n").unwrap();
+        let linked = home.join("linked");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&linked)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // (A data directory not made yet: the base is the built-in.)
+        let mut plain = crate::server::tests::test_ctx(&home.join("not-yet"), "unused");
+        plain.elevated = true;
+        let store = plain.store();
+        assert_eq!(store.load_file(&outside.join("mine.toml")).unwrap().name, "mine");
+        refused(store.load_file(&linked.join("mine.toml")).unwrap_err().to_string());
+        let unc = store.load_file(Path::new(r"\\attacker.invalid\share\mine.toml")).unwrap_err().to_string();
+        assert!(unc.contains("network or device path"), "{unc}");
+
+        let _ = std::fs::remove_dir(&linked);
+        let _ = std::fs::remove_dir(&root);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Once `prepare_data_dir` has locked the data directory down, a
+    /// privileged process only reads what administrators control: a
+    /// directory others can change (the temp folder, here) is refused.
+    #[cfg(windows)]
+    #[test]
+    fn secured_processes_read_only_what_administrators_control() {
+        let home = crate::server::tests::temp_home("secured-reads");
+        Paths::with_root(&home).ensure().unwrap();
+        std::fs::write(home.join("config.toml"), "default-profile = \"minimal\"\n").unwrap();
+        let mut ctx = crate::server::tests::test_ctx(&home, "unused");
+        ctx.elevated = true;
+        assert_eq!(ctx.config().unwrap().default_profile, "minimal", "not locked down yet: no link, so read");
+        ctx.secured.store(true, std::sync::atomic::Ordering::SeqCst);
+        let report = crate::error::report(&ctx.config().unwrap_err());
+        assert!(report.message.contains("not limited to administrators"), "{}", report.message);
         let _ = std::fs::remove_dir_all(&home);
     }
 
