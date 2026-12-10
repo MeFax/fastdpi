@@ -570,6 +570,24 @@ mod seeds {
                     m
                 }),
             ),
+            // An answer damaged on its way (bit 7) is passed on as it came
+            // and answers nothing; the intact copy then does.
+            seed(
+                "damaged_answers",
+                dns_input(
+                    true,
+                    true,
+                    &[
+                        dns_op(q, 0, 0, 1, 0),
+                        dns_op(r | 0x80, 0, 0, 1, 0),
+                        dns_op(r, 0, 0, 1, 0),
+                        dns_op(q, 2, 1, 2, 0),
+                        dns_op(r | 0x80, 2, 0, 2, 0),
+                        dns_op(r, 2, 0, 2, 0),
+                    ],
+                    &a,
+                ),
+            ),
         ]
     }
 

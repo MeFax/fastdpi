@@ -502,8 +502,10 @@ impl DnsRedirector {
         }
         let question = question_of(packet.payload());
         let mut redirected = packet.clone();
-        // The checksums are fixed by set_dst below. A query whose records do
-        // not parse goes as it is.
+        // The checksums are fixed by set_dst below. Unlike a reply's, a
+        // query's are not checked first: it has not been on the wire yet,
+        // and with checksum offload they are a placeholder the NIC fills in.
+        // A query whose records do not parse goes as it is.
         let edns = fastdpi_proto::dns::clamp_udp_payload_size(redirected.payload_mut(), EDNS_UDP_SIZE)
             .is_ok_and(|size| size.is_some());
         redirected.set_dst(upstream).ok()?;
@@ -531,8 +533,12 @@ impl DnsRedirector {
     /// given back, shows the upstream is there (see the module docs).
     /// Anyone can send a packet from the upstream's address: one that
     /// answers no query must not keep a dead upstream in use.
+    ///
+    /// A reply whose checksums are bad (damaged on its way) answers
+    /// nothing: rewriting its source would compute a valid checksum over
+    /// the damaged bytes. Passed on as it came, it is dropped by the client.
     pub fn restore_reply(&self, packet: &Packet, now: Instant) -> Option<Packet> {
-        if !self.is_upstream_reply(packet) {
+        if !self.is_upstream_reply(packet) || !packet.verify_checksums() {
             return None;
         }
         let (id, is_response, rcode) = fastdpi_proto::dns::parse_header(packet.payload())?;
@@ -1121,6 +1127,44 @@ mod tests {
         assert!(
             dns.restore_reply(&reply("77.88.8.8:1253", "10.0.0.2:5000", 8), now + Duration::from_secs(11)).is_none()
         );
+    }
+
+    /// Rewriting the source recomputes the checksum: a reply damaged on its
+    /// way would reach the client as a valid packet. It is passed on as it
+    /// came (from the upstream, with its bad checksum), and its query still
+    /// waits for the real answer.
+    #[test]
+    fn a_reply_with_a_bad_checksum_is_not_restored() {
+        let dns = redirector();
+        dns.set_v6_route(true);
+        let now = Instant::now();
+        for (client, server, upstream) in [
+            ("10.0.0.2:5000", "192.168.1.1:53", "77.88.8.8:1253"),
+            ("[2001:db8::2]:5000", "[2001:4860:4860::8888]:53", "[2a02:6b8::feed:ff]:1253"),
+        ] {
+            dns.redirect_query(&query(client, server, 7), now).unwrap();
+            let good = reply(upstream, client, 7);
+            let mut bytes = good.as_bytes().to_vec();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0x01; // a bit flipped in transit
+            let damaged = Packet::from_slice(&bytes).unwrap();
+            assert!(!damaged.verify_checksums());
+            assert!(dns.restore_reply(&damaged, now).is_none(), "{client}");
+            let mut bad_sum = good.clone();
+            bad_sum.corrupt_transport_checksum();
+            assert!(dns.restore_reply(&bad_sum, now).is_none(), "{client}");
+            assert_eq!(dns.pending(), 1, "the query still waits");
+            let back = dns.restore_reply(&good, now).unwrap();
+            assert_eq!(back.src(), server.parse().unwrap());
+            assert!(back.verify_checksums());
+            assert_eq!(dns.pending(), 0);
+        }
+        // A damaged IPv4 header too.
+        dns.redirect_query(&query("10.0.0.2:5001", "192.168.1.1:53", 8), now).unwrap();
+        let mut bytes = reply("77.88.8.8:1253", "10.0.0.2:5001", 8).into_bytes();
+        bytes[10] ^= 0x10;
+        assert!(dns.restore_reply(&Packet::from_slice(&bytes).unwrap(), now).is_none());
+        assert_eq!(dns.pending(), 1);
     }
 
     #[test]

@@ -902,7 +902,8 @@ pub struct DnsOp {
     /// another port than 53 (`arg`). Bit 4: a query with the QR bit as it
     /// is in the message, not cleared. Bit 5: `arg % 16` seconds pass first.
     /// Bit 6: an answer of the message's header alone, its record counts
-    /// zeroed (an error answer without the question, with an rcode).
+    /// zeroed (an error answer without the question, with an rcode). Bit 7:
+    /// an answer damaged on its way (its UDP checksum broken).
     pub kind: u8,
     /// Which client (two IPv4, two global IPv6 sockets; then a link-local
     /// and a unique-local IPv6 one and an IPv4 link-local one, which cannot
@@ -1008,8 +1009,10 @@ impl HealthModel {
 /// pipeline would redirect (one that parses) is; an answer from the upstream is restored
 /// to the address and port the client asked, unchanged otherwise, only for
 /// a query in flight and within the timeout, only when it echoes the
-/// query's question or is an error without one, never twice; an answer in time
-/// for a query in flight is never lost; nothing else is touched. Each
+/// query's question or is an error without one, never twice, and never when
+/// its checksum is bad (such an answer answers nothing: it is passed on as it
+/// came); an answer in time for a query in flight is never lost; nothing else
+/// is touched. Each
 /// upstream's redirect pauses (its queries are left alone) after
 /// [`STRIKES`] queries in a row expire with no answer from it since they
 /// left, or a test query it does not answer, for [`PAUSE`], and resumes on
@@ -1127,8 +1130,14 @@ pub fn engine_dns(data: &[u8]) {
                     payload.truncate(12);
                     payload[4..].fill(0);
                 }
-                let answer = UdpPacketBuilder::new(from, client).payload(payload).build();
-                let from_upstream = from == upstream || (header.v6_upstream && from == upstream_v6);
+                let mut answer = UdpPacketBuilder::new(from, client).payload(payload).build();
+                let damaged = op.kind & 0x80 != 0;
+                if damaged {
+                    answer.corrupt_transport_checksum();
+                }
+                // A damaged answer is no answer: it leaves its query pending
+                // and says nothing about the upstream.
+                let from_upstream = !damaged && (from == upstream || (header.v6_upstream && from == upstream_v6));
                 // An answer takes its query off the table only when it is a
                 // response that echoes the query's question (when the query
                 // had one that parses), or an error with no question (RFC
@@ -1155,6 +1164,7 @@ pub fn engine_dns(data: &[u8]) {
                 match dns_redirector.restore_reply(&answer, now) {
                     Some(restored) => {
                         assert!(!spoofed, "an answer from another server than the upstream was rewritten");
+                        assert!(!damaged, "an answer with a bad checksum was given a valid one");
                         let (asked, at, _) = entry.expect("an answer restored for no query in flight");
                         assert!(elapsed - at <= DNS_TTL, "a late answer was restored");
                         assert_eq!(restored.src(), asked, "an answer is not restored to the server the client asked");
