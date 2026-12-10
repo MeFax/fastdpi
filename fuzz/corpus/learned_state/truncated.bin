@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "profiles": {
+    "turkey": {
+      "x.com": {
+        "level": 3,
+        "auto_listed": true,
+        "successes": 12,
+        "failures": 1,
+        "last_success": 1764300000,
+        "last_failure": 1764200000,
+        "updated": 1764300000,
+        "strategy": {
+          "chain": "tls",
+          "text": "fakedsplit(sni+1, fooling=md5sig)"
+        },
+        "since": 1764250000,
+        "streak": 4,
+        "proven": 2,
+        "backoff": 1,
+        "restarts": 1
+      }
+    },
+    "universal": {
+      "discord.com": {
+        "level": 2,
+        "auto_listed": true,
+        "successes": 12,
+        "failures": 1,
+        "last_success": 1764300000,
+        "last_failure": 1764200000,
+        "updated": 1764300000,
+        "strategy": {
+          "chain": "tls",
+          "text": "fake(ttl=auto) disorder(2)"
+        },
+        "since": 1764250000,
+        "streak": 4,
+        "proven": 2,
+        "backoff": 1,
+        "restarts": 1
+      },
+      "gateway.discord.gg#discord": {
+        "level": 1,
+        "auto_listed": true,
+        "successes": 12,
+        "failures": 1,
+        "last_su

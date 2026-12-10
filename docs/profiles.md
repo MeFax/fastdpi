@@ -727,8 +727,11 @@ failing subdomains cannot push out the levels your sites were learned at;
 an entry that had a success goes only when no such entry is left. Within
 each group, level-0 entries that are not auto-listed go first, longest
 unseen first, then the others in the same order. A file saved as UTF-16 or with a byte order mark loads too; one that cannot be
-used is renamed to `learned.json.bad-<UTC time>` and learning starts fresh
+used, or is larger than 16 MiB, is renamed to `learned.json.bad-<UTC time>`
+and learning starts fresh
 (see [troubleshooting.md](troubleshooting.md#auto-mode-and-learned-state)).
+A full profile takes 1 to 4 MB of the file; a save that would write more than
+16 MiB first drops the levels of the profiles used longest ago.
 
 ## `[anticheat]`
 

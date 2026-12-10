@@ -57,6 +57,7 @@ replay_tests! {
     strategy: 2000,
     profile: 1500,
     hostlist: 2000,
+    learned_state: 200,
 }
 
 fn host() -> Replay {
@@ -213,6 +214,7 @@ mod seeds {
             "strategy" => strategy(),
             "profile" => profile(),
             "hostlist" => hostlist(),
+            "learned_state" => learned_state(),
             other => panic!("no seeds for {other}"),
         }
     }
@@ -577,6 +579,97 @@ upstream = "77.88.8.8:1253"
         let utf16: Vec<u8> =
             [0xFF, 0xFE].into_iter().chain(edge_cases.encode_utf16().flat_map(u16::to_le_bytes)).collect();
         out.push(seed("utf16le_bom", utf16));
+        out
+    }
+
+    fn learned_state() -> Seeds {
+        use fastdpi_policy::{DecayState, LearnedEntry, LearnedStore, LearnedStrategy, RuleKind};
+        let learned = |host: &str, level: usize, chain: RuleKind, text: &str| LearnedEntry {
+            host: host.into(),
+            level,
+            auto_listed: level > 0,
+            successes: 12,
+            failures: 1,
+            last_success: Some(1_764_300_000),
+            last_failure: Some(1_764_200_000),
+            updated: 1_764_300_000,
+            strategy: Some(LearnedStrategy { chain, text: text.into() }),
+        };
+        let decay = DecayState {
+            since: Some(1_764_250_000),
+            streak: 4,
+            proven: Some(2),
+            was_listed: false,
+            backoff: 1,
+            restarts: 1,
+        };
+        // As fastdpi writes it: two profiles, TLS and plain-HTTP keys, keys
+        // under a rule, strategies and decay state.
+        let dir = std::env::temp_dir().join(format!("fastdpi-learned-seed-{}", std::process::id()));
+        let path = dir.join("state").join("learned.json");
+        let mut store = LearnedStore::load(&path, "universal").unwrap();
+        store.upsert_with(learned("discord.com", 2, RuleKind::Tls, "fake(ttl=auto) disorder(2)"), decay);
+        store.upsert(learned("http:discord.com", 1, RuleKind::Http, "hostcase split(2)"));
+        store.upsert(learned("gateway.discord.gg#discord", 1, RuleKind::Tls, "split(1) seqovl(681)"));
+        store.upsert(learned("http:www.example.co.uk#rules[1]", 0, RuleKind::Http, "hostcase"));
+        store.upsert(LearnedEntry {
+            strategy: None,
+            ..learned("rr1---sn-4g5e6nzl.googlevideo.com", 0, RuleKind::Tls, "")
+        });
+        store.switch_profile("turkey");
+        store.upsert_with(learned("x.com", 3, RuleKind::Tls, "fakedsplit(sni+1, fooling=md5sig)"), decay);
+        store.save().unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut out = vec![seed("written", written.clone())];
+        out.push(seed("utf8_bom", [&[0xEF, 0xBB, 0xBF][..], written.as_bytes()].concat()));
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain(written.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain(written.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        out.push(seed("utf16le_bom", le));
+        out.push(seed("utf16be_bom", be));
+        out.push(seed("truncated", &written.as_bytes()[..written.len() / 2]));
+        // Written before decay and strategies were kept.
+        out.push(seed(
+            "before_decay",
+            r#"{ "version": 1, "profiles": { "default": {
+    "discord.com": { "level": 2, "auto_listed": false, "successes": 3, "failures": 1,
+                     "last_success": 1700000000, "updated": 1700000000 },
+    "blocked.test": { "level": 0, "auto_listed": true, "updated": 1700000000 } } } }"#,
+        ));
+        // Written when TLS and HTTP shared one level per host.
+        out.push(seed(
+            "shared_protocols",
+            r#"{ "version": 1, "profiles": { "default": {
+    "a.com": { "level": 1, "auto_listed": true, "updated": 1,
+               "strategy": { "chain": "http", "text": "hostcase split(2)" } },
+    "http:a.com": { "level": 2, "auto_listed": false, "updated": 2 },
+    "b.com": { "level": 2, "auto_listed": false, "updated": 1,
+               "strategy": { "chain": "tls", "text": "disorder(1)" } },
+    "d.com#r": { "level": 1, "auto_listed": false, "updated": 1,
+                 "strategy": { "chain": "http", "text": "split(2)" } } } } }"#,
+        ));
+        // Hand edits: nulls, unknown fields, extreme numbers, odd keys.
+        out.push(seed(
+            "hand_edited",
+            r##"{ "version": 1, "comment": "mine", "profiles": { "": {}, "default": {
+    "Example.COM.": { "level": 18446744073709551615, "auto_listed": true, "successes": 4294967295,
+                      "failures": 4294967295, "last_success": null, "last_failure": 18446744073709551615,
+                      "updated": 18446744073709551615, "backoff": 255, "restarts": 255, "streak": 7,
+                      "proven": 18446744073709551615, "was_listed": true, "note": [1, 2] },
+    "co.uk": { "level": 1 }, "192.0.2.1": { "level": 1 }, "[2001:db8::1]": { "level": 1 },
+    "http:": { "level": 0 }, "#": { "level": 0 }, "\u00e9.example": { "level": 1 } } } }"##,
+        ));
+        // More subdomains of one site than a profile keeps.
+        let flood: Vec<String> = (0..80)
+            .map(|i| format!(r#""x{i}.flood.example": {{ "level": {}, "successes": 1, "updated": {i} }}"#, i % 3))
+            .chain(std::iter::once(r#""keep.org": { "level": 1, "updated": 0 }"#.to_string()))
+            .collect();
+        out.push(seed(
+            "one_site_flood",
+            format!(r#"{{ "version": 1, "profiles": {{ "default": {{ {} }} }} }}"#, flood.join(", ")),
+        ));
+        out.push(seed("other_version", r#"{ "version": 2, "profiles": {} }"#));
         out
     }
 }

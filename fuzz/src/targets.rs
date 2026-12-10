@@ -39,6 +39,7 @@ pub const ALL: &[(&str, Target)] = &[
     ("strategy", strategy),
     ("profile", profile),
     ("hostlist", hostlist),
+    ("learned_state", learned_state),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1039,87 @@ pub fn hostlist(data: &[u8]) {
                 assert_eq!(from_file.patterns(), patterns, "a UTF-8 file with a BOM loads differently");
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fastdpi-policy
+
+/// A learned-state file (`state\learned.json`), whatever is in it: loading
+/// never panics and keeps every cap, in every profile of the file; saving
+/// and loading again gives the same state; maintenance and a new entry keep
+/// the caps.
+pub fn learned_state(data: &[u8]) {
+    use fastdpi_policy::{DecayRules, LearnedEntry, LearnedStore};
+    let dir = scratch_dir("learned_state").join("state");
+    let _ = std::fs::remove_dir_all(&dir);
+    let (path, input) = (dir.join("learned.json"), dir.join("input.json"));
+    if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, data).is_err() {
+        return;
+    }
+    let _ = std::fs::write(&input, data);
+    let mut store = LearnedStore::load(&path, "default").expect("a readable state file loads");
+    check_learned_caps(&store);
+    let loaded = store.detailed();
+    store.save().expect("the learned state saves");
+    let saved = std::fs::read(&path).expect("the saved state reads");
+    assert!(saved.len() <= fastdpi_policy::learned::MAX_FILE_BYTES);
+    let aside = std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
+    let again = LearnedStore::load(&path, "default").expect("the saved state loads");
+    assert_eq!(std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0), aside, "the saved state was set aside");
+    assert_eq!(again.detailed(), loaded, "saving and loading changed the state");
+
+    // Every profile of the file, as saved and as it was.
+    let file: serde_json::Value = serde_json::from_slice(&saved).expect("the saved state is JSON");
+    let profiles = file.get("profiles").and_then(serde_json::Value::as_object).expect("the saved state has profiles");
+    for name in profiles.keys().take(16) {
+        let saved = LearnedStore::load(&path, name).expect("the saved state loads");
+        check_learned_caps(&saved);
+        if std::fs::metadata(&input).is_ok() {
+            let original = LearnedStore::load(&input, name).expect("the input loads");
+            assert_eq!(saved.detailed(), original.detailed(), "profile {name:?} changed on saving");
+        }
+    }
+
+    let mut store = again;
+    let rules = DecayRules { decay_after: 86_400, decay_successes: 3, hostlist_expire: 30 * 86_400, forget_after: 0 };
+    for now in [0, 1_800_000_000, u64::MAX] {
+        let _ = store.maintain(now, &rules);
+        check_learned_caps(&store);
+    }
+    let first = store.entries().into_iter().next();
+    let host = first.map_or_else(|| "fuzz.example".to_string(), |e| format!("new.{}", e.host));
+    store.upsert(LearnedEntry {
+        host: host.clone(),
+        level: 1,
+        auto_listed: true,
+        successes: 1,
+        failures: 0,
+        last_success: Some(u64::MAX),
+        last_failure: None,
+        updated: u64::MAX,
+        strategy: None,
+    });
+    assert!(store.get(&host).is_some(), "a new entry was dropped");
+    check_learned_caps(&store);
+}
+
+/// The caps a learned store keeps: entries per profile and per site, decay
+/// counters, and every entry under its own key.
+fn check_learned_caps(store: &fastdpi_policy::LearnedStore) {
+    use fastdpi_policy::learned::{MAX_ENTRIES, MAX_PER_SITE, site_of};
+    let entries = store.detailed();
+    assert!(entries.len() <= MAX_ENTRIES, "{} entries", entries.len());
+    let mut sites: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (entry, decay) in &entries {
+        *sites.entry(site_of(&entry.host)).or_default() += 1;
+        assert!(
+            decay.backoff <= fastdpi_policy::decay::MAX_BACKOFF && decay.restarts <= fastdpi_policy::decay::MAX_BACKOFF
+        );
+        assert_eq!(store.get(&entry.host), Some(entry), "an entry is not under its own key");
+    }
+    if let Some((site, n)) = sites.iter().find(|(_, n)| **n > MAX_PER_SITE) {
+        panic!("{n} entries of site {site:?}");
     }
 }
 

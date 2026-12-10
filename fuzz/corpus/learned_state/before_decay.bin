@@ -1,0 +1,4 @@
+{ "version": 1, "profiles": { "default": {
+    "discord.com": { "level": 2, "auto_listed": false, "successes": 3, "failures": 1,
+                     "last_success": 1700000000, "updated": 1700000000 },
+    "blocked.test": { "level": 0, "auto_listed": true, "updated": 1700000000 } } } }

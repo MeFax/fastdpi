@@ -42,9 +42,10 @@
 //!
 //! The file is read as UTF-8, with or without a byte order mark, or as
 //! UTF-16 with one (what Notepad and PowerShell may save after a hand
-//! edit). A file that is none of these, does not parse, or has another
-//! version is renamed to `learned.json.bad-<UTC time>` and learning starts
-//! fresh, logged as a warning: a damaged file never stops the engine from
+//! edit). A file that is none of these, does not parse, has another
+//! version, or is larger than [`MAX_FILE_BYTES`] (read no further) is
+//! renamed to `learned.json.bad-<UTC time>` and learning starts fresh,
+//! logged as a warning: a damaged file never stops the engine from
 //! starting, and the next save does not destroy what may still be
 //! recoverable by hand.
 //!
@@ -72,6 +73,12 @@ pub const MAX_ENTRIES: usize = 4096;
 /// Entries kept per site (registrable domain, see [`site_of`]), at most.
 pub const MAX_PER_SITE: usize = 64;
 
+/// The largest state file loaded, in bytes: four profiles of
+/// [`MAX_ENTRIES`] entries, as fastdpi writes them (1 to 4 MB each), and
+/// more. A larger file is set aside unread; saves drop the levels of the
+/// profiles used longest ago rather than write one.
+pub const MAX_FILE_BYTES: usize = 16 << 20;
+
 /// How much an entry is worth keeping, least first.
 ///
 /// Entries that never had a success go before every entry that had one,
@@ -97,7 +104,7 @@ fn entry_worth(e: &LearnedEntry) -> Worth {
 /// its host (`example.co.uk` for `http:www.example.co.uk#rule`), or the
 /// host itself when it has none (a public suffix, an address). Always a
 /// suffix of the host without its trailing dot.
-fn site_of(key: &str) -> &str {
+pub fn site_of(key: &str) -> &str {
     let host = crate::rules::host_of(key);
     let host = host.strip_suffix('.').unwrap_or(host);
     crate::psl::registrable_domain(host).unwrap_or(host)
@@ -313,21 +320,26 @@ impl LearnedStore {
 
     /// Loads the namespace of `profile` from `path`. A missing file yields an
     /// empty store. So does a file that cannot be used (not UTF-8 or UTF-16
-    /// text, not valid JSON, another version): it is renamed to
-    /// `learned.json.bad-<UTC time>` (see the module docs), logged with
-    /// tracing::warn. Only a file that cannot be read at all (access
+    /// text, not valid JSON, another version, over [`MAX_FILE_BYTES`]): it
+    /// is renamed to `learned.json.bad-<UTC time>` (see the module docs),
+    /// logged with tracing::warn. Only a file that cannot be read at all (access
     /// denied) is an error.
     pub fn load(path: &Path, profile: &str) -> Result<Self, PolicyError> {
         // A folder that cannot be opened safely (a link) is reported by the
         // first save, which tries again.
         let folder = path.parent().and_then(|dir| DataRoot::open(dir, &[], false).ok());
         let mut store = Self { path: Some(path.to_path_buf()), folder, ..Self::in_memory(profile) };
-        let bytes = match std::fs::read(path) {
+        let bytes = match read_at_most(path, MAX_FILE_BYTES) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
             Err(e) => return Err(state_error(path, e)),
         };
-        match parse(&bytes) {
+        let parsed = if bytes.len() > MAX_FILE_BYTES {
+            Err(format!("larger than {} MiB", MAX_FILE_BYTES >> 20))
+        } else {
+            parse(&bytes)
+        };
+        match parsed {
             Ok(mut file) => {
                 for namespace in file.profiles.values_mut() {
                     store.dirty |= trim(namespace);
@@ -495,8 +507,9 @@ impl LearnedStore {
 
     /// Atomic write (a new file with a random name renamed over the old
     /// one, through [`DataRoot::write`]: links are never followed),
-    /// preserving other profiles' namespaces. No-op for in-memory stores.
-    /// Clears the dirty flag.
+    /// preserving other profiles' namespaces, but for those used longest ago
+    /// while the file would be over [`MAX_FILE_BYTES`]. No-op for in-memory
+    /// stores. Clears the dirty flag.
     pub fn save(&mut self) -> Result<(), PolicyError> {
         let Some(path) = self.path.clone() else {
             self.dirty = false;
@@ -511,9 +524,30 @@ impl LearnedStore {
         if !current.is_empty() {
             profiles.insert(self.profile.clone(), current);
         }
-        let file = LearnedFile { version: FILE_VERSION, profiles };
-        let json = serde_json::to_string_pretty(&file)
-            .map_err(|e| PolicyError::State { path: path.clone(), message: e.to_string() })?;
+        let mut file = LearnedFile { version: FILE_VERSION, profiles };
+        let to_json = |file: &LearnedFile| {
+            serde_json::to_string_pretty(file)
+                .map_err(|e| PolicyError::State { path: path.clone(), message: e.to_string() })
+        };
+        let mut json = to_json(&file)?;
+        while json.len() > MAX_FILE_BYTES {
+            let oldest = file
+                .profiles
+                .iter()
+                .filter(|(name, _)| **name != self.profile)
+                .min_by_key(|(name, namespace)| (last_seen(namespace), *name))
+                .map(|(name, _)| name.clone());
+            let Some(oldest) = oldest else { break };
+            tracing::warn!(
+                path = %path.display(),
+                profile = %oldest,
+                "learned state would be larger than {} MiB: the levels of the profile used longest ago are dropped",
+                MAX_FILE_BYTES >> 20
+            );
+            file.profiles.remove(&oldest);
+            self.others.remove(&oldest);
+            json = to_json(&file)?;
+        }
         self.folder()?.write(&path, json.as_bytes()).map_err(|e| state_error(&path, e))?;
         self.dirty = false;
         Ok(())
@@ -623,6 +657,21 @@ impl LearnedStore {
 
 fn state_error(path: &Path, e: std::io::Error) -> PolicyError {
     PolicyError::State { path: path.to_path_buf(), message: e.to_string() }
+}
+
+/// The first `limit + 1` bytes of the file at `path`, at most: enough to
+/// tell a file over `limit` without reading all of it.
+fn read_at_most(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// When an entry of `namespace` was last seen (Unix seconds).
+fn last_seen(namespace: &Namespace) -> u64 {
+    let seen = |e: &StoredEntry| [Some(e.updated), e.last_success, e.last_failure].into_iter().flatten().max();
+    namespace.values().filter_map(seen).max().unwrap_or(0)
 }
 
 /// The state in the file's `bytes`, or why it cannot be used.
@@ -1236,6 +1285,62 @@ mod tests {
         for profile in ["a", "b"] {
             assert_eq!(LearnedStore::load(&path, profile).unwrap().len(), MAX_ENTRIES, "{profile}");
         }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn files_over_the_size_cap_are_set_aside() {
+        let path = temp_file("huge");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = STATE.as_bytes().to_vec();
+        bytes.resize(MAX_FILE_BYTES, b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let store = LearnedStore::load(&path, "default").unwrap();
+        assert_eq!(store.get("discord.com").map(|e| e.level), Some(2));
+        assert!(set_aside_names(&path).is_empty());
+
+        bytes.push(b' ');
+        std::fs::write(&path, &bytes).unwrap();
+        let store = LearnedStore::load(&path, "default").unwrap();
+        assert!(store.is_empty() && !path.exists());
+        let aside = set_aside_names(&path);
+        assert_eq!(aside.len(), 1, "{aside:?}");
+        assert_eq!(std::fs::metadata(path.with_file_name(&aside[0])).unwrap().len(), bytes.len() as u64);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn saves_never_write_a_file_too_large_to_load() {
+        let path = temp_file("file-cap");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Profiles p1 to p5, used last at 1 to 5, of about 3 MB each.
+        let text = "x".repeat(3000);
+        let strategy = |at: usize| format!(r#""updated": {at}, "strategy": {{ "chain": "tls", "text": "{text}" }}"#);
+        let namespace = |p: usize| {
+            let entries: Vec<String> =
+                (0..1000).map(|i| format!(r#""h{i}-p{p}.com": {{ "level": 1, {} }}"#, strategy(p))).collect();
+            format!(r#""p{p}": {{ {} }}"#, entries.join(", "))
+        };
+        let profiles: Vec<String> = (1..=5).map(namespace).collect();
+        let file = format!(r#"{{ "version": 1, "profiles": {{ {} }} }}"#, profiles.join(", "));
+        assert!(file.len() < MAX_FILE_BYTES);
+        std::fs::write(&path, file).unwrap();
+
+        // The profile in use grows the file past the cap: the profile used
+        // longest ago goes.
+        let mut store = LearnedStore::load(&path, "new").unwrap();
+        let learned = LearnedStrategy { chain: RuleKind::Tls, text: text.clone() };
+        for i in 0..600 {
+            store.upsert(LearnedEntry { strategy: Some(learned.clone()), ..entry(&format!("h{i}-new.com"), 1) });
+        }
+        store.save().unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_FILE_BYTES as u64);
+        assert!(set_aside_names(&path).is_empty());
+        for (profile, len) in [("p1", 0), ("p2", 1000), ("p5", 1000), ("new", 600)] {
+            assert_eq!(LearnedStore::load(&path, profile).unwrap().len(), len, "{profile}");
+        }
+        store.switch_profile("p1");
+        assert!(store.is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

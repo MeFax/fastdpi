@@ -1,0 +1,8 @@
+{ "version": 1, "profiles": { "default": {
+    "a.com": { "level": 1, "auto_listed": true, "updated": 1,
+               "strategy": { "chain": "http", "text": "hostcase split(2)" } },
+    "http:a.com": { "level": 2, "auto_listed": false, "updated": 2 },
+    "b.com": { "level": 2, "auto_listed": false, "updated": 1,
+               "strategy": { "chain": "tls", "text": "disorder(1)" } },
+    "d.com#r": { "level": 1, "auto_listed": false, "updated": 1,
+                 "strategy": { "chain": "http", "text": "split(2)" } } } } }
