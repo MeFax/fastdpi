@@ -716,8 +716,13 @@ level load it as the TLS level, unless HTTP set it last (its strategy names
 the `http` chain): then it becomes the HTTP level. `fastdpi learned` shows
 a Protocol column once plain HTTP has levels of its own. Each profile keeps
 at most 4096 entries, so wildcard subdomains cannot grow the file (rewritten
-every 30 seconds) without bound. Beyond that, entries that never had a
-success go first, fewest failures first, so a page that hits thousands of
+every 30 seconds) without bound, and at most 64 of one site (registrable
+domain: `a.example.co.uk`, `http:b.example.co.uk` and `example.co.uk#rule`
+are all `example.co.uk`): a new host of a site that has 64 takes the place
+of that site's least valuable entry, never another site's, so a page that
+makes the browser hit thousands of subdomains of one site, even ones that
+work, cannot push out the levels of your other sites. Beyond 4096, entries
+that never had a success go first, fewest failures first, so a page that hits thousands of
 failing subdomains cannot push out the levels your sites were learned at;
 an entry that had a success goes only when no such entry is left. Within
 each group, level-0 entries that are not auto-listed go first, longest

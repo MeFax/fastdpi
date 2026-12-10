@@ -33,9 +33,12 @@
 //! except an entry whose `strategy` names the `http` chain: HTTP set that
 //! level last, so it moves to its `http:` key (and is written back so).
 //!
-//! Each profile keeps at most [`MAX_ENTRIES`] entries; beyond that the
-//! least valuable are dropped, entries that never had a success before
-//! any that had one (see [`worth`]).
+//! Each profile keeps at most [`MAX_ENTRIES`] entries, and at most
+//! [`MAX_PER_SITE`] of one site (registrable domain, counting every
+//! protocol and rule): beyond that the least valuable are dropped, entries
+//! that never had a success before any that had one (see [`worth`]); a new
+//! host of a full site drops one of that site's own entries, never another
+//! site's.
 //!
 //! The file is read as UTF-8, with or without a byte order mark, or as
 //! UTF-16 with one (what Notepad and PowerShell may save after a hand
@@ -66,6 +69,9 @@ const FILE_VERSION: u32 = 1;
 /// (see [`worth`]), when an entry is added and when a file is loaded.
 pub const MAX_ENTRIES: usize = 4096;
 
+/// Entries kept per site (registrable domain, see [`site_of`]), at most.
+pub const MAX_PER_SITE: usize = 64;
+
 /// How much an entry is worth keeping, least first.
 ///
 /// Entries that never had a success go before every entry that had one,
@@ -87,25 +93,54 @@ fn entry_worth(e: &LearnedEntry) -> Worth {
     worth(e.level, e.auto_listed, e.successes, e.failures, [Some(e.updated), e.last_success, e.last_failure])
 }
 
-/// Trims a namespace read from a file to [`MAX_ENTRIES`]. True when it
-/// was over.
+/// The site the entry under `key` belongs to: the registrable domain of
+/// its host (`example.co.uk` for `http:www.example.co.uk#rule`), or the
+/// host itself when it has none (a public suffix, an address). Always a
+/// suffix of the host without its trailing dot.
+fn site_of(key: &str) -> &str {
+    let host = crate::rules::host_of(key);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    crate::psl::registrable_domain(host).unwrap_or(host)
+}
+
+/// Whether the entry under `key` belongs to `site`. The suffix test spares
+/// the Public Suffix List lookup for nearly every other entry.
+fn in_site(key: &str, site: &str) -> bool {
+    let host = crate::rules::host_of(key);
+    host.strip_suffix('.').unwrap_or(host).ends_with(site) && site_of(key) == site
+}
+
+fn stored_worth(e: &StoredEntry) -> Worth {
+    worth(e.level, e.auto_listed, e.successes, e.failures, [Some(e.updated), e.last_success, e.last_failure])
+}
+
+/// Trims a namespace read from a file to [`MAX_PER_SITE`] entries per site,
+/// then to [`MAX_ENTRIES`], least valuable first. True when it was over.
 fn trim(namespace: &mut Namespace) -> bool {
+    let mut sites: HashMap<&str, Vec<(Worth, &String)>> = HashMap::new();
+    for (key, e) in namespace.iter() {
+        sites.entry(site_of(key)).or_default().push((stored_worth(e), key));
+    }
+    let mut over: Vec<String> = Vec::new();
+    for ranked in sites.values_mut().filter(|ranked| ranked.len() > MAX_PER_SITE) {
+        ranked.sort_unstable();
+        let excess = ranked.len() - MAX_PER_SITE;
+        over.extend(ranked[..excess].iter().map(|(_, key)| (*key).clone()));
+    }
+    drop(sites);
+    for key in &over {
+        namespace.remove(key);
+    }
     let excess = namespace.len().saturating_sub(MAX_ENTRIES);
-    if excess == 0 {
-        return false;
+    if excess > 0 {
+        let mut ranked: Vec<(Worth, String)> =
+            namespace.iter().map(|(key, e)| (stored_worth(e), key.clone())).collect();
+        ranked.sort_unstable();
+        for (_, key) in ranked.into_iter().take(excess) {
+            namespace.remove(&key);
+        }
     }
-    let mut ranked: Vec<(Worth, String)> = namespace
-        .iter()
-        .map(|(key, e)| {
-            let seen = [Some(e.updated), e.last_success, e.last_failure];
-            (worth(e.level, e.auto_listed, e.successes, e.failures, seen), key.clone())
-        })
-        .collect();
-    ranked.sort_unstable();
-    for (_, key) in ranked.into_iter().take(excess) {
-        namespace.remove(&key);
-    }
-    true
+    !over.is_empty() || excess > 0
 }
 
 /// What auto mode knows about one host.
@@ -360,10 +395,27 @@ impl LearnedStore {
     }
 
     /// Adds a new entry, evicting the least valuable others (see [`worth`])
-    /// while the store is over [`MAX_ENTRIES`].
+    /// of its site while the site is over [`MAX_PER_SITE`], then of any
+    /// site while the store is over [`MAX_ENTRIES`]. Never the new one.
     fn insert(&mut self, record: Record) {
         let key = record.entry.host.clone();
         self.entries.insert(key.clone(), record);
+        let site = site_of(&key);
+        let mut same_site: Vec<(Worth, &String)> = self
+            .entries
+            .iter()
+            .filter(|(other, _)| **other != key && in_site(other, site))
+            .map(|(other, r)| (entry_worth(&r.entry), other))
+            .collect();
+        let excess = (same_site.len() + 1).saturating_sub(MAX_PER_SITE);
+        if excess > 0 {
+            same_site.sort_unstable();
+            let victims: Vec<String> = same_site[..excess].iter().map(|(_, other)| (*other).clone()).collect();
+            for victim in victims {
+                tracing::debug!(host = %victim, site, "learned state is full for this site: least valuable dropped");
+                self.entries.remove(&victim);
+            }
+        }
         while self.entries.len() > MAX_ENTRIES {
             let victim = self
                 .entries
@@ -981,14 +1033,14 @@ mod tests {
         // Old, but worth keeping: a level above 0, an auto-listed host.
         store.upsert(seen("level.com", 2, 1));
         store.upsert(LearnedEntry { auto_listed: true, ..seen("listed.com", 0, 2) });
-        // Wildcard-subdomain churn at level 0.
+        // Churn at level 0, each host a site of its own.
         for i in 0..MAX_ENTRIES {
-            store.upsert(seen(&format!("s{i}.churn.com"), 0, 100 + i as u64));
+            store.upsert(seen(&format!("s{i}-churn.com"), 0, 100 + i as u64));
         }
         assert_eq!(store.len(), MAX_ENTRIES);
         assert!(store.get("level.com").is_some() && store.get("listed.com").is_some());
-        assert!(store.get("s0.churn.com").is_none() && store.get("s1.churn.com").is_none());
-        assert!(store.get("s2.churn.com").is_some());
+        assert!(store.get("s0-churn.com").is_none() && store.get("s1-churn.com").is_none());
+        assert!(store.get("s2-churn.com").is_some());
 
         // Nothing but valuable entries: the longest unseen goes, never the
         // one just learned.
@@ -1030,7 +1082,7 @@ mod tests {
         // anything above, auto-listed and escalated as auto mode does.
         for i in 0..MAX_ENTRIES {
             let at = 1000 + i as u64;
-            store.upsert(failing(&format!("x{i}.flood.example"), i % 3, 1 + (i % 2) as u32, at));
+            store.upsert(failing(&format!("x{i}-flood.example"), i % 3, 1 + (i % 2) as u32, at));
         }
         assert_eq!(store.len(), MAX_ENTRIES);
         for i in 0..MAX_ENTRIES / 2 {
@@ -1064,13 +1116,107 @@ mod tests {
         assert!(store.entries.values().all(|r| r.entry.successes > 0));
     }
 
+    /// What a hostile site's subdomain leaves when its server resets the
+    /// first two connections and lets the third through: worked, escalated
+    /// and newer than anything the user learned.
+    fn escalated_and_worked(host: &str, at: u64) -> LearnedEntry {
+        LearnedEntry {
+            auto_listed: true,
+            successes: 1,
+            failures: 0,
+            last_success: Some(at),
+            last_failure: Some(at - 1),
+            updated: at,
+            ..entry(host, 2)
+        }
+    }
+
+    #[test]
+    fn one_site_cannot_flush_the_levels_of_the_others() {
+        let mut store = LearnedStore::in_memory("p");
+        // The user's levels, long ago, each on a site of its own.
+        let user = MAX_ENTRIES - MAX_PER_SITE;
+        for i in 0..user {
+            store.upsert(LearnedEntry { last_success: Some(5), updated: 5, ..entry(&format!("site{i}.com"), 1) });
+        }
+        // Thousands of subdomains of one site, under every protocol and a
+        // rule, each worked after escalating.
+        for i in 0..2 * MAX_ENTRIES {
+            let at = 1000 + i as u64;
+            let key = match i % 3 {
+                0 => format!("x{i}.evil.example"),
+                1 => format!("http:x{i}.evil.example"),
+                _ => format!("x{i}.evil.example#rule"),
+            };
+            store.upsert(escalated_and_worked(&key, at));
+        }
+        for i in 0..user {
+            let host = format!("site{i}.com");
+            assert_eq!(store.get(&host).map(|e| e.level), Some(1), "{host}");
+        }
+        let evil = store.entries().into_iter().filter(|e| e.host.contains("evil.example")).count();
+        assert_eq!(evil, MAX_PER_SITE);
+        // The newest of the site stays: its own least valuable went.
+        assert!(store.get(&format!("x{}.evil.example", 2 * MAX_ENTRIES - 2)).is_some());
+        assert!(store.get("x0.evil.example").is_none());
+
+        // Within a site the least valuable go first, as across the store:
+        // the site's churn takes the place of one of its levels at most,
+        // and never one of another site.
+        let mut store = LearnedStore::in_memory("p");
+        for i in 0..MAX_PER_SITE {
+            store.upsert(LearnedEntry {
+                last_success: Some(5),
+                updated: 5,
+                ..entry(&format!("a{i}.example.co.uk"), 1)
+            });
+        }
+        store.upsert(entry("other.co.uk", 1));
+        for i in 0..100 {
+            store.upsert(failing(&format!("f{i}.example.co.uk"), 0, 1, 1000 + i));
+        }
+        assert_eq!(store.len(), MAX_PER_SITE + 1);
+        assert!(store.get("other.co.uk").is_some() && store.get("a0.example.co.uk").is_none());
+        assert!((1..MAX_PER_SITE).all(|i| store.get(&format!("a{i}.example.co.uk")).is_some()));
+        assert!(store.get("f99.example.co.uk").is_some() && store.get("f98.example.co.uk").is_none());
+        // The bare name belongs to its site; an address is a site of its own.
+        store.upsert(entry("example.co.uk", 1));
+        assert!(store.get("example.co.uk").is_some() && store.get("f99.example.co.uk").is_none());
+        assert_eq!(store.len(), MAX_PER_SITE + 1);
+        store.upsert(entry("192.0.2.1", 1));
+        assert_eq!(store.len(), MAX_PER_SITE + 2);
+    }
+
+    #[test]
+    fn files_with_too_many_entries_of_one_site_load_trimmed() {
+        let path = temp_file("per-site");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entries: Vec<String> = (0..MAX_PER_SITE + 10)
+            .map(|i| format!(r#""s{i}.churn.com": {{ "level": 1, "auto_listed": false, "updated": {i} }}"#))
+            .chain(std::iter::once(r#""keep.org": { "level": 1, "auto_listed": false, "updated": 0 }"#.to_string()))
+            .collect();
+        let namespace = format!("{{ {} }}", entries.join(", "));
+        let text = format!(r#"{{ "version": 1, "profiles": {{ "a": {namespace}, "b": {namespace} }} }}"#);
+        std::fs::write(&path, text).unwrap();
+        let mut store = LearnedStore::load(&path, "a").unwrap();
+        assert_eq!(store.len(), MAX_PER_SITE + 1);
+        assert!(store.get("keep.org").is_some() && store.get("s9.churn.com").is_none());
+        assert!(store.get("s10.churn.com").is_some());
+        assert!(store.is_dirty());
+        store.save().unwrap();
+        for profile in ["a", "b"] {
+            assert_eq!(LearnedStore::load(&path, profile).unwrap().len(), MAX_PER_SITE + 1, "{profile}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
     #[test]
     fn oversized_files_load_and_save_bounded() {
         let path = temp_file("bounded");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let namespace = |n: usize| -> String {
             let entries: Vec<String> = (0..n)
-                .map(|i| format!(r#""s{i}.churn.com": {{ "level": 0, "auto_listed": false, "updated": {i} }}"#))
+                .map(|i| format!(r#""s{i}-churn.com": {{ "level": 0, "auto_listed": false, "updated": {i} }}"#))
                 .collect();
             format!(
                 "{{ {}, \"keep.com\": {{ \"level\": 1, \"auto_listed\": false, \"updated\": 0 }} }}",
@@ -1083,8 +1229,8 @@ mod tests {
         std::fs::write(&path, text).unwrap();
         let mut store = LearnedStore::load(&path, "a").unwrap();
         assert_eq!(store.len(), MAX_ENTRIES);
-        assert!(store.get("keep.com").is_some() && store.get("s50.churn.com").is_none());
-        assert!(store.get("s51.churn.com").is_some());
+        assert!(store.get("keep.com").is_some() && store.get("s50-churn.com").is_none());
+        assert!(store.get("s51-churn.com").is_some());
         assert!(store.is_dirty());
         store.save().unwrap();
         for profile in ["a", "b"] {
