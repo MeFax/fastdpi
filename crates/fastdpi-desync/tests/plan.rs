@@ -641,6 +641,53 @@ fn badseq_is_not_trusted_for_huge_fakes() {
 }
 
 #[test]
+fn badseq_fakes_end_before_the_flight_starts() {
+    // An 11004-byte request in one (TSO) packet, its Host 2000 bytes in. A
+    // fake for the segment behind `midsld` sits 10000 bytes behind that
+    // segment, not behind the packet: its tail would land on the first
+    // bytes of the request, which the server has not received yet.
+    let mut request = format!("GET / HTTP/1.1\r\nX-Pad: {}\r\nHost: {HOST}\r\n\r\n", "a".repeat(2000)).into_bytes();
+    request.resize(11_004, b'b');
+    let packet = tcp(&request);
+    let l7 = L7::Http(http::parse_request(&request).unwrap());
+    for strategy in [
+        "fakeddisorder(midsld)",
+        "fakedsplit(midsld)",
+        "fakeddisorder(midsld, fooling=badseq)",
+        "fake(payload=zero) split(midsld)",
+        "fake(fooling=badseq, payload=zero) disorder(midsld)",
+        "fake(fooling=badseq) split(midsld)",
+    ] {
+        // Unknown distance (badseq backs the guessed TTL), a server too
+        // close for any TTL (badseq instead).
+        for hops in [None, Some(2)] {
+            let parts = plan_with(strategy, &packet, &l7, hops);
+            for fake in parts.iter().filter(|p| !is_real(p, &packet)) {
+                let rel = i64::from(fake.tcp().unwrap().seq.wrapping_sub(SEQ) as i32);
+                let len = fake.payload().len();
+                assert!(
+                    rel + len as i64 <= 0,
+                    "{strategy} ({hops:?}): fake seq_off={rel} len={len} reaches the flight"
+                );
+            }
+            // Every fake that keeps a TTL above 2 reaches the server.
+            assert_stream_preserved(&parts, &packet, Some(2), strategy);
+        }
+    }
+    // The fakes that fit are still sent: the one for the first segment of
+    // a faked split, and a short fake ahead of the whole flight.
+    let parts = plan_with("fakeddisorder(midsld)", &packet, &l7, None);
+    assert_eq!(parts.iter().filter(|p| !is_real(p, &packet)).count(), 1);
+    let parts = plan_with("fake(fooling=badseq) split(midsld)", &packet, &l7, None);
+    assert_eq!(parts.iter().filter(|p| !is_real(p, &packet)).count(), 1);
+    // A fake exactly as long as the shift ends where the flight starts.
+    let packet = tcp(&[b'x'; 10_000]);
+    let parts = plan_with("fake(fooling=badseq, payload=zero) split(1)", &packet, &L7::Unknown, None);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].tcp().unwrap().seq, SEQ - 10_000);
+}
+
+#[test]
 fn ts_fooling_moves_the_timestamp_back() {
     let hello = client_hello();
     let l7 = L7::Tls(tls::parse_client_hello(&hello).unwrap());

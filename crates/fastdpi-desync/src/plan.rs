@@ -129,6 +129,8 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
 
     let (real, l7) = transform_http(strategy, packet, l7);
     let payload = real.payload();
+    // Where the real data of this packet starts in the stream (UDP: unused).
+    let flight = info.tcp().map_or(0, |t| t.seq);
     let mut out = Vec::new();
     let mut fakes = Vec::new();
 
@@ -137,7 +139,7 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
             let bytes = fake_payload(opts, &l7, payload, action_seed(ctx.seed, index));
             // A fake that cannot be built (it would exceed 64 KiB) is skipped.
             if let Ok(fake) = real.try_with_payload(&bytes)
-                && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx)
+                && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx, flight)
             {
                 note_fake_hello(&mut fakes, &l7, &bytes, ttl);
             }
@@ -195,7 +197,7 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
         let (start, end, segment) = &segments[i];
         if let (Some(opts), Some(stream)) = (faked, &fake_stream)
             && let Ok(fake) = segment.try_with_payload(&slice_padded(stream, *start, *end))
-            && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx)
+            && let Some(ttl) = push_fakes(&mut out, fake, opts, ctx, flight)
         {
             stream_sent = Some(ttl);
         }
@@ -351,9 +353,16 @@ fn seq_overlap(segment: &Packet, n: usize, decoy: &[u8]) -> Option<Packet> {
 
 /// Fools `fake` according to `opts` and appends `repeat` copies. Returns
 /// None when the fake is not sent, otherwise its TTL when it is
-/// TTL-limited (see [`FakeHello::ttl`]).
-fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<Option<u8>> {
-    let (fooled, ttl) = fool(fake, opts, ctx)?;
+/// TTL-limited (see [`FakeHello::ttl`]). `flight` is the sequence number
+/// of the first real byte of the packet the fake belongs to.
+fn push_fakes(
+    out: &mut Vec<Packet>,
+    fake: Packet,
+    opts: &FakeOpts,
+    ctx: &DesyncContext,
+    flight: u32,
+) -> Option<Option<u8>> {
+    let (fooled, ttl) = fool(fake, opts, ctx, flight)?;
     out.extend(std::iter::repeat_n(fooled, usize::from(opts.repeat.max(1))));
     Some(ttl)
 }
@@ -371,9 +380,14 @@ fn push_fakes(out: &mut Vec<Packet>, fake: Packet, opts: &FakeOpts, ctx: &Desync
 /// MD5-only fake (no `ttl`) is sent as asked; the policy keeps it away
 /// from servers that look like Windows.
 ///
+/// badseq fools a fake only when the whole of it, moved back, ends before
+/// `flight` (the first real byte of the packet): a fake for a segment far
+/// into a large packet, or a long one, would otherwise lay its tail over
+/// real bytes the server has not received yet, and take their place.
+///
 /// Returns the fooled fake and, when a safe TTL should keep it from the
 /// server (with or without other fooling), that TTL.
-fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packet, Option<u8>)> {
+fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext, flight: u32) -> Option<(Packet, Option<u8>)> {
     let mut ttl_safe = false;
     let mut needs_backup = false;
     if opts.has(Fooling::Ttl) {
@@ -418,9 +432,11 @@ fn fool(mut fake: Packet, opts: &FakeOpts, ctx: &DesyncContext) -> Option<(Packe
     {
         rejected = true;
     }
-    // badseq puts the fake 10000 bytes behind the window; a longer fake
-    // would reach into it.
-    let badseq_fits = fake.payload().len() < BADSEQ_SEQ_DELTA as usize;
+    // badseq puts the fake 10000 bytes behind its own position, which is
+    // past the flight's start for every segment but the first. The fake
+    // must end before the flight starts, or it reaches into the window.
+    let behind = i64::from(tcp.seq.wrapping_sub(flight) as i32) - i64::from(BADSEQ_SEQ_DELTA);
+    let badseq_fits = behind + fake.payload().len() as i64 <= 0;
     let backup = needs_backup && !rejected && !opts.has(Fooling::BadSum);
     if badseq_fits && (opts.has(Fooling::BadSeq) || backup) {
         fake.set_tcp_seq(tcp.seq.wrapping_sub(BADSEQ_SEQ_DELTA));

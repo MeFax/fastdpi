@@ -421,9 +421,14 @@ strategy](#trying-a-strategy)). The rule:
   `fake(ttl=auto, fooling=md5sig)` to a server 2 hops away goes out with
   the real TTL, the MD5 option and `badseq`, and is not sent at all when
   it is too long for `badseq`.
-- `badseq` is applied only to fakes shorter than 10000 bytes; `md5sig` only
-  when the TCP header has room for the option; `ts` only when the packet
-  carries a timestamp.
+- `badseq` is applied only when the whole fake, moved 10000 bytes back,
+  still ends before the packet's first byte: a fake for a segment that
+  starts `s` bytes into the packet must be at most `10000 - s` bytes long.
+  A longer one (a fake behind a cut deep inside a large TSO packet, or a
+  long fake of its own) would lay its tail over real bytes the server has
+  not received yet, and the server would keep the fake's bytes in their
+  place. `md5sig` is applied only when the TCP header has room for the
+  option; `ts` only when the packet carries a timestamp.
 - If no method applied and the TTL is not safe, the fake is not sent at all.
 
 UDP fakes are always sent: datagrams are independent, a QUIC fake has its
