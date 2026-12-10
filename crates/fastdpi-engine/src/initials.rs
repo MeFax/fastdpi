@@ -532,9 +532,10 @@ mod tests {
         assert_eq!(initials.held(), 0);
     }
 
-    /// Flows from 10.0.0.2 port `port` to 203.0.113.`remote`:443.
-    fn flow_to(port: u16, remote: u8) -> FlowKey {
-        let remote = format!("203.0.113.{remote}:443").parse().unwrap();
+    /// Flows from 10.0.0.2 port `port` to remote address number `remote`
+    /// (in 198.18.0.0/15), port 443.
+    fn flow_to(port: u16, remote: u16) -> FlowKey {
+        let remote = format!("198.18.{}.{}:443", remote >> 8, remote & 0xff).parse().unwrap();
         FlowKey { protocol: 17, local: format!("10.0.0.2:{port}").parse().unwrap(), remote }
     }
 
@@ -570,7 +571,7 @@ mod tests {
         let start = Instant::now();
         let at = |i: usize| start + Duration::from_millis(i as u64);
         // Every group from another source, so only the table's limit counts.
-        let flows = one_shard(&initials, SHARD_HOLDS + 2, (0..=255).map(|r| flow_to(50_000, r)));
+        let flows = one_shard(&initials, SHARD_HOLDS + 2, (0..4096).map(|r| flow_to(50_000, r)));
         for (i, &flow) in flows[..SHARD_HOLDS].iter().enumerate() {
             assert!(matches!(step_on(&initials, flow, &datagram(i, 1200), at(i)), InitialStep::Held), "{i}");
         }
@@ -593,7 +594,7 @@ mod tests {
         let at = |i: usize| start + Duration::from_millis(i as u64);
         // Older groups of other sources, then one source's groups from many
         // ports to one server.
-        let others = one_shard(&initials, 3, (1..=255).map(|r| flow_to(50_000, r)));
+        let others = one_shard(&initials, 3, (1..4096).map(|r| flow_to(50_000, r)));
         let target = initials.shard_index(&(others[0], incomplete(1).dcid));
         let replays: Vec<FlowKey> = (20_000..u16::MAX)
             .map(|port| flow_to(port, 0))
@@ -629,7 +630,7 @@ mod tests {
         let len = 20_000;
         let fit = SHARD_HELD_BYTES / len;
         assert!(fit < SOURCE_HOLDS, "the byte budget, not the count, ends the shard");
-        let flows = one_shard(&initials, fit + 1, (0..=255).map(|r| flow_to(50_000, r)));
+        let flows = one_shard(&initials, fit + 1, (0..4096).map(|r| flow_to(50_000, r)));
         for (g, &flow) in flows[..fit].iter().enumerate() {
             assert!(matches!(step_on(&initials, flow, &datagram(g, len), at(g)), InitialStep::Held), "{g}");
         }
