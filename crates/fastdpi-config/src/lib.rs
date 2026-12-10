@@ -21,6 +21,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub mod builtin;
+mod doh;
 mod fsutil;
 mod general;
 pub mod iprange;
@@ -31,6 +32,7 @@ pub mod store;
 mod template;
 mod validate;
 
+pub use doh::{DohServer, MAX_DOH_SERVERS};
 pub use general::{DEFAULT_PROFILE, DEFAULT_PROFILE_KEY, GeneralConfig, LAST_PROFILE_KEY, NextProfile};
 pub use iprange::IpRange;
 pub use paths::Paths;
@@ -150,9 +152,10 @@ fn specs(texts: &[&str]) -> Vec<StrategySpec> {
 impl Profile {
     /// Semantic validation: every strategy parses, ports are non-empty when
     /// the rule is enabled, app names look like executables, DNS upstream is
-    /// set when mode is redirect, numbers are in range, plugin names are
-    /// valid identifiers. Returns non-fatal warnings on success (e.g.
-    /// `targets.all = true` combined with `scope.mode = "global"`).
+    /// set when mode is redirect or doh, `doh` URLs parse, numbers are in
+    /// range, plugin names are valid identifiers. Returns non-fatal warnings
+    /// on success (e.g. `targets.all = true` combined with
+    /// `scope.mode = "global"`).
     pub fn validate(&self) -> Result<Vec<String>, ConfigError> {
         validate::profile(self)
     }
@@ -582,6 +585,10 @@ pub enum DnsMode {
     /// Rewrite plain DNS queries (UDP/53) to `upstream` (typically a resolver
     /// on a non-standard port that ISP interception does not see).
     Redirect,
+    /// Answer plain DNS queries (UDP/53) with what a DNS-over-HTTPS
+    /// resolver of `doh` says; while none answers, queries are redirected
+    /// as in `redirect` mode.
+    Doh,
 }
 
 /// Which queries to a resolver at a private address (RFC 1918, unique-local
@@ -624,6 +631,9 @@ pub struct DnsConfig {
     pub exclude_tunnels: bool,
     /// Which queries to resolvers at private addresses are redirected.
     pub private_resolvers: PrivateResolvers,
+    /// DNS-over-HTTPS resolvers of `mode = "doh"`, in the order they are
+    /// tried (see [`DohServer`] for the syntax).
+    pub doh: Vec<String>,
 }
 
 impl Default for DnsConfig {
@@ -637,6 +647,7 @@ impl Default for DnsConfig {
             exclude_servers: vec![],
             exclude_tunnels: true,
             private_resolvers: PrivateResolvers::Gateway,
+            doh: vec!["https://1.1.1.1/dns-query".into(), "https://8.8.8.8/dns-query".into()],
         }
     }
 }
@@ -652,6 +663,11 @@ impl DnsConfig {
     /// are left out.
     pub fn servers(&self) -> Vec<IpRange> {
         self.exclude_servers.iter().filter_map(|entry| entry.parse().ok()).collect()
+    }
+
+    /// `doh` as servers. Entries that do not validate are left out.
+    pub fn doh_servers(&self) -> Vec<DohServer> {
+        self.doh.iter().filter_map(|entry| entry.parse().ok()).collect()
     }
 }
 

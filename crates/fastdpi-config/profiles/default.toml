@@ -76,7 +76,7 @@ ports = "19294-19344, 50000-65535"
 strategy = "fake(repeat=6, ttl=auto)"
 
 [dns]
-mode = "off"               # "redirect" sends plain DNS to `upstream`
+mode = "off"               # "redirect" sends plain DNS to `upstream`, "doh" over HTTPS to `doh`
 upstream = "77.88.8.8:1253"
 only-targets = true
 # Local names (single labels, .local, .lan, .home.arpa, .internal, ...) and
@@ -88,6 +88,9 @@ exclude-tunnels = true     # leave queries sent through a VPN or tunnel adapter 
 # when it is the network's gateway (a home router passing them on to the
 # ISP), "all" always, "none" never.
 private-resolvers = "gateway"
+# DNS-over-HTTPS servers of mode "doh", tried in order. A server named by
+# its host name needs its addresses after '#': "https://dns.example/dns-query#192.0.2.53".
+doh = ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
 
 [auto]
 enabled = true

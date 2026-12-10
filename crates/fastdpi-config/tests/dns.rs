@@ -68,3 +68,29 @@ fn private_resolvers_are_the_gateway_only_unless_told_otherwise() {
     assert!(dns("private-resolvers = \"some\"").is_err());
     assert!(Profile::default().to_toml().contains("private-resolvers = \"gateway\""));
 }
+
+#[test]
+fn doh_mode_takes_https_urls_and_is_never_the_default() {
+    for (name, text) in builtin::profiles() {
+        let profile = parse_profile(text, name).unwrap();
+        assert_ne!(profile.dns.mode, DnsMode::Doh, "{name}");
+    }
+    let p = dns("mode = \"doh\"").unwrap();
+    let urls: Vec<String> = p.dns.doh_servers().into_iter().map(|s| s.url).collect();
+    assert_eq!(urls, ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]);
+    let p = dns(r#"mode = "doh"
+doh = ["https://dns.example:8443/q#192.0.2.53", "https://[2001:db8::1]/dns-query"]"#)
+    .unwrap();
+    let servers = p.dns.doh_servers();
+    assert_eq!((servers[0].host.as_str(), servers[0].port), ("dns.example", 8443));
+    assert_eq!(servers[1].addrs, ["2001:db8::1".parse::<std::net::IpAddr>().unwrap()]);
+    // The profile round-trips.
+    assert_eq!(parse_profile(&p.to_toml(), "t.toml").unwrap().dns, p.dns);
+
+    assert_eq!(invalid_field("mode = \"doh\"\ndoh = []"), "dns.doh");
+    assert_eq!(invalid_field(&format!("doh = [{}]", vec!["\"https://1.1.1.1/dns-query\""; 9].join(", "))), "dns.doh");
+    // Entries are checked in every mode, as the other lists are.
+    assert_eq!(invalid_field("doh = [\"https://1.1.1.1/dns-query\", \"https://dns.example/q\"]"), "dns.doh[1]");
+    // doh mode falls back to the redirect upstream: it must be real.
+    assert_eq!(invalid_field("mode = \"doh\"\nupstream = \"0.0.0.0:53\""), "dns.upstream");
+}

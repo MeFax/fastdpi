@@ -1,6 +1,9 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
-use crate::{ConfigError, DnsMode, IpRange, Profile, QuicAction, ScopeMode, is_valid_label, is_valid_name};
+use crate::{
+    ConfigError, DnsMode, DohServer, IpRange, MAX_DOH_SERVERS, Profile, QuicAction, ScopeMode, is_valid_label,
+    is_valid_name,
+};
 use fastdpi_hostlist::HostPattern;
 use std::ops::RangeInclusive;
 
@@ -193,10 +196,11 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     check_selectors("targets", &t.lists, &t.domains, &t.exclude, &t.ips, &t.ip_lists)?;
     rules(p, &mut warnings)?;
 
-    if p.dns.mode == DnsMode::Redirect {
+    if p.dns.mode != DnsMode::Off {
+        // doh mode redirects to it while no DoH server answers.
         let upstream = p.dns.upstream;
         if upstream.ip().is_unspecified() || upstream.port() == 0 {
-            return Err(invalid("dns.upstream", "redirect mode needs a real upstream address and port"));
+            return Err(invalid("dns.upstream", "redirect and doh modes need a real upstream address and port"));
         }
         if !upstream.is_ipv4() {
             return Err(invalid("dns.upstream", "must be an IPv4 address; use upstream-v6 for IPv6"));
@@ -215,6 +219,15 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     }
     for (i, entry) in p.dns.exclude_servers.iter().enumerate() {
         entry.parse::<IpRange>().map_err(|e| invalid(format!("dns.exclude-servers[{i}]"), e))?;
+    }
+    if p.dns.mode == DnsMode::Doh && p.dns.doh.is_empty() {
+        return Err(invalid("dns.doh", "doh mode needs a DNS-over-HTTPS server, e.g. \"https://1.1.1.1/dns-query\""));
+    }
+    if p.dns.doh.len() > MAX_DOH_SERVERS {
+        return Err(invalid("dns.doh", format!("at most {MAX_DOH_SERVERS} servers")));
+    }
+    for (i, entry) in p.dns.doh.iter().enumerate() {
+        entry.parse::<DohServer>().map_err(|e| invalid(format!("dns.doh[{i}]"), e))?;
     }
 
     in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;
