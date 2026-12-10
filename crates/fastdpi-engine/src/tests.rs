@@ -1,3 +1,4 @@
+use crate::dns::doh::{Doh, Submit};
 use crate::dns::{DnsRedirector, Scope};
 use crate::events::EventBus;
 use crate::flows::OwnerTable;
@@ -75,12 +76,14 @@ fn pipeline_with(profile: Profile, plugin: Option<&str>) -> Pipeline {
         host.load_source("test.lua", source, None).unwrap();
         Arc::new(Plugins::new(host))
     });
-    let dns = (profile.dns.mode == DnsMode::Redirect)
+    let dns = (profile.dns.mode != DnsMode::Off)
         .then(|| Arc::new(DnsRedirector::new(profile.dns.upstream, profile.dns.upstream_v6, Duration::from_secs(10))));
+    let doh = (profile.dns.mode == DnsMode::Doh).then(|| Arc::new(Doh::new(profile.dns.doh_servers())));
     Pipeline::new(
         policy,
         plugins,
         dns,
+        doh,
         OwnerTable::new(1024, Duration::from_secs(60)),
         fastdpi_sys::process::NameCache::new(Duration::from_secs(1), 16),
         false,
@@ -423,7 +426,7 @@ fn an_upstream_that_does_not_answer_is_given_up_on() {
     let now = Instant::now();
     let status = |at: Instant| {
         let mut stats = pipeline.counters.snapshot();
-        crate::runtime::dns_stats(&mut stats, Some(&dns), at);
+        crate::runtime::dns_stats(&mut stats, Some(&dns), None, at);
         stats
     };
     for id in 1..=3 {
@@ -448,6 +451,82 @@ fn an_upstream_that_does_not_answer_is_given_up_on() {
     assert_eq!(stats.dns_pauses, 1);
     let json = serde_json::to_value(&stats).unwrap();
     assert_eq!((json["dns_paused"].as_array().map(Vec::len), json["dns_pauses"].as_u64()), (Some(0), Some(1)));
+}
+
+/// In doh mode the queries the redirect would take are handed to the DoH
+/// threads and dropped, a retransmission too; the answer is injected
+/// inbound from the server the client asked, the query going out should
+/// that fail. The scope and only-targets keep their meaning.
+#[test]
+fn doh_mode_answers_queries_over_https() {
+    let mut p = profile();
+    p.dns.mode = DnsMode::Doh;
+    let pipeline = pipeline_with(p, None);
+    let doh = pipeline.doh.load_full().unwrap();
+    let now = Instant::now();
+    let query = dns_query("discord.com", 0x1234);
+    assert!(pipeline.urgent(query.as_bytes(), true, now), "taken at once when the workers are behind");
+    assert!(matches!(run(&pipeline, &query, now), Action::Drop));
+    assert!(matches!(run(&pipeline, &query, now), Action::Drop), "asked again meanwhile");
+    let job = doh.next(Duration::ZERO).unwrap();
+    assert!(doh.next(Duration::ZERO).is_none(), "taken once");
+    assert_eq!(job.packet.as_bytes(), query.as_bytes());
+    // Not targeted, and a local name: as in redirect mode.
+    assert!(matches!(run(&pipeline, &dns_query("example.org", 7), now), Action::Reinject));
+    assert!(matches!(run(&pipeline, &dns_query("nas.lan", 8), now), Action::Reinject));
+    assert!(doh.next(Duration::ZERO).is_none());
+    let stats = pipeline.counters.snapshot();
+    assert_eq!((stats.dns_redirected, stats.dns_skipped, stats.dropped), (0, 0, 0));
+
+    let mut payload = fastdpi_proto::dns::build_query(0x1234, "discord.com", 1);
+    payload[2] |= 0x80;
+    let answer = UdpPacketBuilder::new(query.dst(), query.src()).payload(payload).build();
+    let Action::Emit { out, fallback } =
+        pipeline.doh_answered(&job, Some((answer.clone(), "https://1.1.1.1/dns-query")))
+    else {
+        panic!("not injected")
+    };
+    let [Out::Built(injected, addr)] = &out[..] else { panic!("{out:?}") };
+    assert_eq!(injected.as_bytes(), answer.as_bytes());
+    assert!(!addr.outbound(), "injected inbound");
+    assert!(matches!(&fallback[..], [Out::Current]), "the query goes out if the answer cannot be injected");
+    doh.done(&job);
+    assert!(matches!(run(&pipeline, &query, now), Action::Drop), "a new query once answered");
+}
+
+/// No DoH server answered, or none is in use: the query is redirected to
+/// the upstream, or sent on unchanged while that is paused too.
+#[test]
+fn doh_mode_falls_back_to_the_redirect_then_the_system() {
+    let mut p = profile();
+    p.dns.mode = DnsMode::Doh;
+    let pipeline = pipeline_with(p, None);
+    let doh = pipeline.doh.load_full().unwrap();
+    let now = Instant::now();
+    let query = dns_query("discord.com", 1);
+    run(&pipeline, &query, now);
+    let job = doh.next(Duration::ZERO).unwrap();
+    let redirected = sent(pipeline.doh_answered(&job, None));
+    assert_eq!(redirected[0].dst(), addr("77.88.8.8:1253"));
+    assert_eq!(pipeline.counters.snapshot().dns_redirected, 1);
+
+    // No server in use: the redirect at once.
+    pipeline.doh.store(Some(Arc::new(Doh::new(Vec::new()))));
+    let query = dns_query("discord.com", 2);
+    assert_eq!(sent(run(&pipeline, &query, now))[0].dst(), addr("77.88.8.8:1253"));
+    let doh = pipeline.doh.load_full().unwrap();
+    assert_eq!(doh.submit(&query, outbound(), now), Submit::Fallback);
+    // The upstream paused as well: to the server the system asked.
+    let dns = pipeline.dns.load_full().unwrap();
+    dns.probes_due(now);
+    dns.probed(addr("77.88.8.8:1253"), false, now);
+    assert!(matches!(run(&pipeline, &dns_query("discord.com", 3), now), Action::Reinject));
+    assert!(matches!(pipeline.doh_answered(&job, None), Action::Reinject));
+    let mut stats = pipeline.counters.snapshot();
+    crate::runtime::dns_stats(&mut stats, Some(&dns), Some(&doh), now);
+    let doh = stats.doh.unwrap();
+    assert_eq!((doh.server, doh.fallback), (None, 3));
+    assert_eq!(stats.dns_redirected, 2);
 }
 
 #[test]

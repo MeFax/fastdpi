@@ -7,6 +7,7 @@
 //! Every path ends in the original bytes being sent unchanged unless a
 //! decision says otherwise, so the engine never black-holes a connection.
 
+use crate::dns::doh::{Doh, Job, Submit};
 use crate::dns::{DnsRedirector, Query};
 use crate::events::{EventBus, now_ms};
 use crate::flows::OwnerTable;
@@ -188,6 +189,8 @@ pub(crate) struct Pipeline {
     pub policy: Arc<Policy>,
     pub plugins: ArcSwapOption<Plugins>,
     pub dns: ArcSwapOption<DnsRedirector>,
+    /// DNS over HTTPS (`[dns] mode = "doh"`); `dns` is its fallback.
+    pub doh: ArcSwapOption<Doh>,
     pub owners: OwnerTable,
     pub names: fastdpi_sys::process::NameCache,
     /// Resolve the sender's PID even if the profile does not need it (tuner
@@ -213,6 +216,7 @@ impl Pipeline {
         policy: Arc<Policy>,
         plugins: Option<Arc<Plugins>>,
         dns: Option<Arc<DnsRedirector>>,
+        doh: Option<Arc<Doh>>,
         owners: OwnerTable,
         names: fastdpi_sys::process::NameCache,
         track_pid: bool,
@@ -221,6 +225,7 @@ impl Pipeline {
             policy,
             plugins: ArcSwapOption::new(plugins),
             dns: ArcSwapOption::new(dns),
+            doh: ArcSwapOption::new(doh),
             owners,
             names,
             track_pid: AtomicBool::new(track_pid),
@@ -258,7 +263,8 @@ impl Pipeline {
     ///
     /// * a packet the DNS redirect would take ([`DnsRedirector::handles`]):
     ///   a query that must not reach the system's resolver unredirected, or
-    ///   an answer from the upstream;
+    ///   an answer from the upstream; in doh mode every UDP query to port
+    ///   53;
     /// * a client's TCP segment with data of a connection whose first
     ///   flight is held, or whose bytes went out edited
     ///   ([`Flights::pending`]): passed on, it would overtake the held
@@ -266,6 +272,9 @@ impl Pipeline {
     pub(crate) fn urgent(&self, bytes: &[u8], outbound: bool, now: Instant) -> bool {
         let Ok(info) = fastdpi_packet::parse(bytes) else { return false };
         if self.dns.load().as_ref().is_some_and(|dns| dns.handles(&info, outbound, now)) {
+            return true;
+        }
+        if outbound && info.is_udp() && info.dst_port == 53 && self.doh.load().is_some() {
             return true;
         }
         outbound
@@ -764,24 +773,67 @@ impl Pipeline {
         if !self.policy.dns_should_redirect(&question.qname) {
             return Action::Reinject;
         }
-        match dns.query(&packet, &question, addr.network().0, now) {
-            Query::Redirected(redirected) => {
-                bump(&self.counters.dns_redirected);
-                if self.events.has_subscribers() {
-                    let detail = format!("query sent to {}", redirected.dst());
-                    self.emit(EventKind::DnsRedirect, Some("dns"), Some(&question.qname), None, None, None, &detail);
-                }
-                Action::replace(vec![redirected], addr)
-            }
-            Query::Skipped(why) => {
-                // Left to the server the system asked: a name only it can
-                // answer, or an exclusion of the profile.
-                bump(&self.counters.dns_skipped);
-                tracing::debug!(name = %question.qname, server = %packet.dst(), "DNS query not redirected: {why}");
-                Action::Reinject
-            }
-            Query::Untouched => Action::Reinject,
+        let if_idx = addr.network().0;
+        let Some(doh) = self.doh.load_full() else {
+            return match dns.query(&packet, &question, if_idx, now) {
+                Query::Redirected(redirected) => self.redirected(redirected, &question.qname, addr),
+                Query::Skipped(why) => self.skipped(&packet, &question.qname, why),
+                Query::Untouched => Action::Reinject,
+            };
+        };
+        if let Some(why) = dns.skip(&packet, &question, if_idx, now) {
+            return self.skipped(&packet, &question.qname, why);
         }
+        match doh.submit(&packet, addr, now) {
+            // Answered later (see `doh_answered`).
+            Submit::Queued | Submit::InFlight => Action::Drop,
+            Submit::Fallback => self.dns_fallback(&packet, &question.qname, addr, now),
+        }
+    }
+
+    /// A query redirected to the upstream, in place of the client's.
+    fn redirected(&self, redirected: Packet, qname: &str, addr: Address) -> Action {
+        bump(&self.counters.dns_redirected);
+        if self.events.has_subscribers() {
+            let detail = format!("query sent to {}", redirected.dst());
+            self.emit(EventKind::DnsRedirect, Some("dns"), Some(qname), None, None, None, &detail);
+        }
+        Action::replace(vec![redirected], addr)
+    }
+
+    /// A query left to the server the system asked: a name only it can
+    /// answer, or an exclusion of the profile.
+    fn skipped(&self, packet: &Packet, qname: &str, why: crate::dns::Skip) -> Action {
+        bump(&self.counters.dns_skipped);
+        tracing::debug!(name = %qname, server = %packet.dst(), "DNS query not redirected: {why}");
+        Action::Reinject
+    }
+
+    /// A query DNS over HTTPS does not answer: redirected while the
+    /// upstream takes it, else sent on unchanged.
+    fn dns_fallback(&self, packet: &Packet, qname: &str, addr: Address, now: Instant) -> Action {
+        match self.dns.load().as_ref().and_then(|dns| dns.redirect_query(packet, now)) {
+            Some(redirected) => self.redirected(redirected, qname, addr),
+            None => Action::Reinject,
+        }
+    }
+
+    /// What becomes of `job`, a query [`Doh::submit`] took, given what
+    /// [`Doh::resolve`] made of it: the answer is injected, with the query
+    /// as the fallback should that fail; without one, the fallback takes
+    /// the query. The action is for `job`'s packet and address.
+    pub(crate) fn doh_answered(&self, job: &Job, resolved: Option<(Packet, &str)>) -> Action {
+        let qname = || fastdpi_proto::dns::parse_question(job.packet.payload()).map(|q| q.qname).unwrap_or_default();
+        let Some((answer, url)) = resolved else {
+            return self.dns_fallback(&job.packet, &qname(), job.addr, Instant::now());
+        };
+        if self.events.has_subscribers() {
+            let detail = format!("answered by {url}");
+            self.emit(EventKind::DnsRedirect, Some("dns"), Some(&qname()), None, None, None, &detail);
+        }
+        let mut inbound = job.addr;
+        inbound.set_outbound(false);
+        Action::replace(vec![answer], inbound)
     }
 
     // ------------------------------------------------------------------

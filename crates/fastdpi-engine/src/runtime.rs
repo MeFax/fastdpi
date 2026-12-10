@@ -1,5 +1,6 @@
 //! Threads and WinDivert handle lifecycle behind [`crate::Engine`].
 
+use crate::dns::doh::Doh;
 use crate::dns::{DnsRedirector, Scope, route_exists};
 use crate::guard::{GuardAction, GuardRunner, SystemProcesses};
 use crate::pipeline::{Action, Counters, Held, Out, Pipeline, send_emit};
@@ -204,6 +205,8 @@ pub(crate) struct Inner {
     holds_wake: Condvar,
     stop: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// The DoH threads run (started with the first profile in doh mode).
+    doh_threads: AtomicBool,
 }
 
 /// The plugins `profile` enables, each file read through `paths`
@@ -220,15 +223,22 @@ fn load_plugins(profile: &Profile, paths: &Paths) -> Result<Option<Arc<Plugins>>
     Ok(Some(Arc::new(Plugins::new(host))))
 }
 
+/// The DNS redirect of `profile`: in redirect mode, and as the fallback of
+/// doh mode.
 fn dns_redirector(profile: &Profile) -> Option<Arc<DnsRedirector>> {
     let dns = &profile.dns;
-    if dns.mode != DnsMode::Redirect {
+    if dns.mode == DnsMode::Off {
         return None;
     }
     let redirector =
         Arc::new(DnsRedirector::new(dns.upstream, dns.upstream_v6, DNS_ENTRY_TTL).with_scope(Scope::from_config(dns)));
     check_v6_route(&redirector);
     Some(redirector)
+}
+
+/// The DoH servers of `profile`, in doh mode.
+fn doh_client(profile: &Profile) -> Option<Arc<Doh>> {
+    (profile.dns.mode == DnsMode::Doh).then(|| Arc::new(Doh::new(profile.dns.doh_servers())))
 }
 
 /// Looks the route to the IPv6 upstream up again (no packet is sent) and
@@ -264,12 +274,13 @@ fn probe_dns(dns: &Arc<DnsRedirector>, now: Instant) {
     }
 }
 
-/// The DNS redirect's health, into `stats`.
-pub(crate) fn dns_stats(stats: &mut Stats, dns: Option<&DnsRedirector>, now: Instant) {
+/// The DNS redirect's health and the DoH counters, into `stats`.
+pub(crate) fn dns_stats(stats: &mut Stats, dns: Option<&DnsRedirector>, doh: Option<&Doh>, now: Instant) {
     if let Some(dns) = dns {
         stats.dns_paused = dns.paused_upstreams(now);
         stats.dns_pauses = dns.pauses();
     }
+    stats.doh = doh.map(|doh| doh.stats(now));
 }
 
 impl Inner {
@@ -303,6 +314,7 @@ impl Inner {
             policy,
             plugins,
             dns_redirector(&profile),
+            doh_client(&profile),
             crate::flows::OwnerTable::new(65_536, Duration::from_secs(600)),
             fastdpi_sys::process::NameCache::new(Duration::from_secs(30), 4096),
             tuner,
@@ -329,6 +341,7 @@ impl Inner {
             holds_wake: Condvar::new(),
             stop: AtomicBool::new(false),
             threads: Mutex::new(Vec::new()),
+            doh_threads: AtomicBool::new(false),
         });
 
         {
@@ -365,6 +378,24 @@ impl Inner {
         spawn("fastdpi-maintenance".into(), Box::new(Inner::maintenance_loop));
         if !self.tuner {
             spawn("fastdpi-guard".into(), Box::new(Inner::guard_loop));
+        }
+        drop(threads);
+        self.spawn_doh_threads();
+    }
+
+    /// Starts the DoH threads once a profile uses DNS over HTTPS; they run
+    /// until the engine stops.
+    fn spawn_doh_threads(self: &Arc<Self>) {
+        if self.pipeline.doh.load().is_none() || self.doh_threads.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut threads = self.threads.lock();
+        for i in 0..crate::dns::doh::WORKERS {
+            let inner = self.clone();
+            match std::thread::Builder::new().name(format!("fastdpi-doh-{i}")).spawn(move || inner.doh_loop()) {
+                Ok(handle) => threads.push(handle),
+                Err(e) => tracing::error!("cannot start a DoH thread: {e}"),
+            }
         }
     }
 
@@ -517,7 +548,7 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn reload(&self, profile: Profile) -> Result<(), EngineError> {
+    pub(crate) fn reload(self: &Arc<Self>, profile: Profile) -> Result<(), EngineError> {
         let mut control = self.control.lock();
         if control.stopped {
             return Err(EngineError::Stopped);
@@ -532,7 +563,11 @@ impl Inner {
             self.pipeline.plugins.store(load_plugins(&profile, &self.paths)?);
         }
         if old.dns != profile.dns {
+            // Queries waiting for the old DoH servers are lost: their
+            // clients ask again.
             self.pipeline.dns.store(dns_redirector(&profile));
+            self.pipeline.doh.store(doh_client(&profile));
+            self.spawn_doh_threads();
         }
         let name = profile.name.clone();
         self.pipeline.policy.swap_profile(compiled);
@@ -605,7 +640,7 @@ impl Inner {
         stats.learning_held = policy.learning_held;
         stats.tracked_flows = policy.tracked_flows as u64;
         stats.learned_hosts = policy.learned_hosts as u64;
-        dns_stats(&mut stats, self.pipeline.dns.load().as_deref(), Instant::now());
+        dns_stats(&mut stats, self.pipeline.dns.load().as_deref(), self.pipeline.doh.load().as_deref(), Instant::now());
         let plugins = self.pipeline.plugins.load_full().map(|p| p.names().to_vec());
         EngineStatus {
             state: self.state(),
@@ -691,6 +726,12 @@ impl Inner {
                 counters.panics.fetch_add(1, Ordering::Relaxed);
                 Action::Reinject
             });
+        self.perform(handle, bytes, addr, action);
+    }
+
+    /// Sends what `action` says for the packet `bytes` (with `addr`).
+    fn perform(&self, handle: &Handle, bytes: &[u8], addr: Address, action: Action) {
+        let counters = &self.pipeline.counters;
         match action {
             Action::Reinject => self.send(handle, bytes, &addr),
             Action::Drop => {}
@@ -726,6 +767,29 @@ impl Inner {
                     }
                 });
                 counters.injected.fetch_add(built, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Answers the queries DNS over HTTPS took (see [`crate::dns::doh`]),
+    /// one at a time, while the engine runs. A query whose answer comes
+    /// while the handles are closed is lost: the client asks again.
+    fn doh_loop(self: Arc<Self>) {
+        while !self.stop.load(Ordering::Acquire) {
+            let Some(doh) = self.pipeline.doh.load_full() else {
+                self.wait(Duration::from_secs(1));
+                continue;
+            };
+            let Some(job) = doh.next(Duration::from_millis(500)) else { continue };
+            let pipeline = &self.pipeline;
+            let answered = || pipeline.doh_answered(&job, doh.resolve(&job));
+            let action = std::panic::catch_unwind(AssertUnwindSafe(answered)).unwrap_or_else(|_| {
+                pipeline.counters.panics.fetch_add(1, Ordering::Relaxed);
+                Action::Reinject
+            });
+            doh.done(&job);
+            if let Some(handles) = self.handles.load_full() {
+                self.perform(&handles.divert, job.packet.as_bytes(), job.addr, action);
             }
         }
     }

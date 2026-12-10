@@ -20,7 +20,8 @@
 //!   traffic. Deciding on a first flight the reassembly held (below) has
 //!   its own guard, so that on a panic all of its held packets go out
 //!   unchanged, not only the last one. Outbound DNS queries / inbound DNS
-//!   replies are handled by the DNS redirector instead of the policy;
+//!   replies are handled by the DNS redirector instead of the policy (in
+//!   doh mode, queries are handed to the DoH threads and dropped);
 //!   inbound resets and redirects forged by passive DPI are dropped when
 //!   `advanced.drop-passive-dpi` is on.
 //!   Inbound SYN-ACKs from TLS/HTTP ports are diverted too: they go to
@@ -48,6 +49,10 @@
 //!   `save_learned` (every 30 s when dirty), DNS map expiry, expiry of
 //!   finished flows; every 30 s, whether the IPv6 DNS upstream has a route
 //!   (IPv6 queries are only redirected while it has).
+//! * **DoH** (`dns::doh::WORKERS`, started with the first profile in doh
+//!   mode) – post the DNS queries the workers handed over to a DNS-over-HTTPS
+//!   server and inject the answers inbound, or send the queries on to the
+//!   redirect's upstream (or unchanged) when no server answers in time.
 //! * **plugins** – only while a plugin has `on_result`: calls it for the
 //!   outcomes the sniffer and maintenance threads queue (bounded, lossy),
 //!   so a slow plugin never holds those threads up. Workers call
@@ -214,6 +219,10 @@ pub struct Stats {
     /// Times a DNS redirect paused since the `[dns]` settings were applied.
     #[serde(default)]
     pub dns_pauses: u64,
+    /// DNS over HTTPS in doh mode, since the `[dns]` settings were applied
+    /// (see [`dns::doh`]); None in the other modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doh: Option<dns::doh::DohStats>,
     pub tls: u64,
     pub http: u64,
     pub quic: u64,

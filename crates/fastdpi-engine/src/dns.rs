@@ -1,5 +1,10 @@
 //! Transparent DNS redirection (pure logic; the engine feeds packets).
 //!
+//! In doh mode the queries the redirect would take are answered over
+//! DNS over HTTPS instead ([`doh`]), within the same [`scope`]; the
+//! redirect described here is then the fallback for queries no DoH server
+//! answers.
+//!
 //! Outbound UDP/53 queries the policy wants redirected get their destination
 //! rewritten to the configured upstream (e.g. `77.88.8.8:1253`). The original
 //! destination is remembered under `(client address, txid)`, next to those of
@@ -61,6 +66,7 @@
 //! the other fragments go on unchanged and are discarded by the client's
 //! stack when reassembly times out.
 
+pub mod doh;
 pub mod scope;
 
 pub use scope::{Scope, Skip};
@@ -486,15 +492,20 @@ impl DnsRedirector {
         if !packet.info().is_udp() || packet.dst().port() != 53 || self.upstream_for(packet, now).is_none() {
             return Query::Untouched;
         }
-        let skip = if packet.info().is_fragment {
-            Some(Skip::Fragment)
-        } else {
-            self.scope.skip(question, packet.payload(), packet.dst().ip(), if_idx, now)
-        };
-        if let Some(skip) = skip {
+        if let Some(skip) = self.skip(packet, question, if_idx, now) {
             return Query::Skipped(skip);
         }
         self.redirect_query(packet, now).map_or(Query::Untouched, Query::Redirected)
+    }
+
+    /// Why the scope leaves the outbound query `packet` for `question`,
+    /// sent through interface `if_idx`, to the server it was sent to, if
+    /// it does. DNS over HTTPS keeps to it as the redirect does.
+    pub fn skip(&self, packet: &Packet, question: &DnsQuestion, if_idx: u32, now: Instant) -> Option<Skip> {
+        if packet.info().is_fragment {
+            return Some(Skip::Fragment);
+        }
+        self.scope.skip(question, packet.payload(), packet.dst().ip(), if_idx, now)
     }
 
     /// Outbound query → rewritten packet (checksums fixed), or None when the

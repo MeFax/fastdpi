@@ -289,7 +289,8 @@ pub enum Sent {
 /// profile, built as the engine builds it, less what needs the system: no
 /// plugins, the global scope (no process lookups), learning in memory, and
 /// the DNS redirect (when the profile has it) with the built-in scope rules
-/// only.
+/// only. In doh mode no DoH server is asked: queries go to the redirect,
+/// as when none is in use.
 pub struct Pipeline(crate::pipeline::Pipeline);
 
 impl Pipeline {
@@ -302,7 +303,7 @@ impl Pipeline {
         let compiled = fastdpi_policy::CompiledProfile::compile(&profile, &paths).map_err(|e| e.to_string())?;
         let learned = fastdpi_policy::LearnedStore::in_memory(&profile.name);
         let policy = fastdpi_policy::Policy::new(compiled, learned, fastdpi_policy::PolicyOptions::default());
-        let dns = (profile.dns.mode == fastdpi_config::DnsMode::Redirect).then(|| {
+        let dns = (profile.dns.mode != fastdpi_config::DnsMode::Off).then(|| {
             std::sync::Arc::new(crate::dns::DnsRedirector::new(
                 profile.dns.upstream,
                 profile.dns.upstream_v6,
@@ -313,6 +314,7 @@ impl Pipeline {
             std::sync::Arc::new(policy),
             None,
             dns,
+            None,
             crate::flows::OwnerTable::new(1024, Duration::from_secs(60)),
             fastdpi_sys::process::NameCache::new(Duration::from_secs(1), 16),
             false,
