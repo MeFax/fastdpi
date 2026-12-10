@@ -666,6 +666,15 @@ reparse point inside it.
   elevated terminal copy it (`copy`, not `move`, so it takes the
   permissions of its new folder) back to its place, and delete the
   quarantine folder.
+- **Files too large or sparse are not copied at all.** A standard user
+  can also plant a sparse file of terabytes that takes no disk space;
+  copied by the elevated rebuild, at every start, it would fill the
+  system drive. A file over 64 MiB, or any sparse file, is neither
+  carried over nor quarantined, and is deleted with the old folder:
+  `deleted X from the data directory: it is a sparse file of N bytes, so
+  it was not copied into the rebuilt directory or the quarantine` (also
+  in the log at error level). Nothing fastdpi keeps there comes near
+  that size.
 - **A file or link in place of the data directory is moved aside.** A
   standard user can create `%ProgramData%\fastdpi` as a file, or as a
   junction or symbolic link to somewhere else, before the first elevated

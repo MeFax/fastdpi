@@ -46,9 +46,13 @@
 //!   copied into a quarantine folder at the top of the tree
 //!   (`quarantine-<date>-<time>`, [`is_quarantine`]) that only SYSTEM and
 //!   administrators may open, and that nothing loads, for an administrator
-//!   to review ([`Secured::quarantined`]). A file that other accounts could
-//!   write also makes the tree count as one to rebuild, so it never keeps
-//!   its contents through an in-place repair either.
+//!   to review ([`Secured::quarantined`]). A file too large to copy
+//!   ([`MAX_COPY_BYTES`]) or sparse is not copied anywhere, so a planted
+//!   sparse file of terabytes cannot fill the drive; it is reported
+//!   ([`Secured::left_out`]) and deleted with the old tree. A file that
+//!   other accounts could write also makes the tree count as one to
+//!   rebuild, so it never keeps its contents through an in-place repair
+//!   either.
 //!
 //!   Whether repaired or rebuilt, every entry is changed, deleted or read
 //!   only through a handle shown to be at its place in the tree, and the
@@ -171,6 +175,12 @@ pub struct Secured {
     /// The quarantine folder those went to (`<root>\quarantine-<date>-<time>`),
     /// when there are any.
     pub quarantine: Option<PathBuf>,
+    /// Files a rebuild neither carried over nor copied into the quarantine,
+    /// because they are larger than [`MAX_COPY_BYTES`] or sparse: copying
+    /// one could fill the drive (a standard user can plant a sparse file of
+    /// terabytes before the first elevated run). They are deleted with the
+    /// old tree.
+    pub left_out: Vec<LeftOut>,
     /// What stood where the root belongs when it was not a folder but a
     /// file, or a junction, symbolic link or other reparse point, that an
     /// account other than SYSTEM, Administrators and TrustedInstaller owns:
@@ -191,6 +201,21 @@ pub struct Quarantined {
     /// [`Secured::moved_aside`], its new name.
     pub moved_to: PathBuf,
     /// Why, e.g. `PC\bob owns it` or `BUILTIN\Users can modify it`.
+    pub reason: String,
+}
+
+/// Largest file a rebuild copies, into the new tree or into the quarantine
+/// (see [`Secured::left_out`]). What the data directory holds is far
+/// smaller: a plugin is at most 1 MiB, a log file rotates at 5 MiB.
+pub const MAX_COPY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A file that a rebuild left out without a copy (see
+/// [`Secured::left_out`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    /// Where it was.
+    pub path: PathBuf,
+    /// Why, e.g. `it is a sparse file`.
     pub reason: String,
 }
 

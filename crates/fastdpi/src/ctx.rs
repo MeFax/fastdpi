@@ -159,6 +159,19 @@ impl Ctx {
                 link.display()
             ));
         }
+        for item in &secured.left_out {
+            tracing::error!(
+                "deleted {} from the data directory ({}): a file that large, or sparse, is not copied",
+                item.path.display(),
+                item.reason
+            );
+            crate::ui::warning(format!(
+                "deleted {} from the data directory: {}, so it was not copied into the rebuilt directory or the \
+                 quarantine",
+                item.path.display(),
+                item.reason
+            ));
+        }
         if let Some(folder) = &secured.quarantine {
             report_quarantine(folder, &secured.quarantined);
         }

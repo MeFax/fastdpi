@@ -9,11 +9,11 @@ use super::lockdown::create_dir_with;
 use super::quarantine::{Quarantine, untrusted_contents};
 use super::repair::repair;
 use super::{ATTEMPTS, Node, Principals, SHARE_ALL};
-use crate::datadir::{Layout, Secured};
+use crate::datadir::{Layout, LeftOut, MAX_COPY_BYTES, Secured};
 use crate::fsacl::{Security, untrusted_owner};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FileRenameInfo,
-    READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_READ, FileRenameInfo, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+    WRITE_DAC, WRITE_OWNER,
 };
 
 /// Replaces the tree at `root` with a copy made of new folders and files
@@ -85,6 +86,7 @@ pub(super) fn rebuild(root: &Path, layout: &Layout<'_>, who: &Principals, report
     report.rebuilt = true;
     report.removed_links.append(&mut copy.removed_links);
     report.removed_hard_links.append(&mut copy.removed_hard_links);
+    report.left_out.append(&mut copy.left_out);
     report.refreshed += copy.refreshed;
     if !quarantine.items.is_empty() {
         report.quarantine = Some(root.join(&quarantine.name));
@@ -247,7 +249,9 @@ fn in_use(root: &Path, owner: Option<&str>, err: io::Error) -> io::Error {
 /// ([`Node::staged`]). Links and extra names of hard-linked files are
 /// left out, reported as removed. A file that another account owns or
 /// could change ([`untrusted_contents`]) goes to `quarantine` instead:
-/// whoever planted it must not have it adopted by elevated code.
+/// whoever planted it must not have it adopted by elevated code. A file
+/// too large or sparse to copy ([`not_copied`]) goes nowhere: it is
+/// reported as left out, and deleted with the old tree.
 ///
 /// Every entry is opened without following links, for reading while
 /// denying writers, and used only once its handle is shown to be at
@@ -291,6 +295,12 @@ fn copy_entries(
         } else if info.nNumberOfLinks > 1 {
             tracing::warn!("left the hard link {} out of the rebuilt data directory", path.display());
             report.removed_hard_links.push(path);
+        } else if let Some(mut reason) = not_copied(&info) {
+            if let Some(untrusted) = untrusted_contents(&file, who) {
+                reason = format!("{reason}, and {untrusted}");
+            }
+            tracing::warn!("left {} out of the rebuilt data directory ({reason}); it is deleted", path.display());
+            report.left_out.push(LeftOut { path, reason });
         } else if let Some(reason) = untrusted_contents(&file, who) {
             quarantine.put(file, &path, &relative.join(&name), reason, who)?;
         } else {
@@ -301,16 +311,38 @@ fn copy_entries(
     Ok(())
 }
 
+/// Why the file behind `info` is not copied at all, if it is not: it is
+/// sparse, or larger than [`MAX_COPY_BYTES`]. Written out densely by an
+/// elevated copy, a sparse file of terabytes that any account can make
+/// would fill the drive.
+fn not_copied(info: &BY_HANDLE_FILE_INFORMATION) -> Option<String> {
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+        Some(format!("it is a sparse file of {size} bytes"))
+    } else if size > MAX_COPY_BYTES {
+        Some(format!("it is larger than {} MiB ({size} bytes)", MAX_COPY_BYTES >> 20))
+    } else {
+        None
+    }
+}
+
 /// Writes what is left to read of `src` into the new file `target`, with
-/// the descriptor of `node`.
-pub(super) fn copy_file(mut src: File, target: &Path, node: Node, who: &Principals) -> io::Result<()> {
+/// the descriptor of `node`. Fails past [`MAX_COPY_BYTES`], should the
+/// file have grown since it was looked at (the rebuild fails then, and its
+/// new tree is deleted).
+pub(super) fn copy_file(src: File, target: &Path, node: Node, who: &Principals) -> io::Result<()> {
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
         .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER | SYNCHRONIZE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(target)?;
-    io::copy(&mut src, &mut out)?;
+    if io::copy(&mut src.take(MAX_COPY_BYTES + 1), &mut out)? > MAX_COPY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("it is larger than {} MiB", MAX_COPY_BYTES >> 20),
+        ));
+    }
     out.sync_all()?;
     set_security(&out, node, who)
 }
@@ -318,11 +350,84 @@ pub(super) fn copy_file(mut src: File, target: &Path, node: Node, who: &Principa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::datadir::MAX_COPY_BYTES;
     use crate::datadir::windows::testutil::{
         LAYOUT, TempDir, audit_as_me, compromised, expose, give_to, id_at, id_of, junction, secure_as_me, set_dacl_of,
     };
+    use crate::datadir::windows::testutil::{private_dacl, set_dacl};
     use crate::fsacl::{Role, Security, evaluate_with};
     use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    /// Creates `path` as a sparse file of `len` bytes, none of them on
+    /// disk, as any account may.
+    fn make_sparse(path: &Path, len: u64) {
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let file = File::create(path).unwrap();
+        let mut returned = 0u32;
+        // SAFETY: valid handle opened for writing; the control code takes
+        // no buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+        file.set_len(len).unwrap();
+    }
+
+    #[test]
+    fn files_too_large_or_sparse_are_left_out_not_copied() {
+        // A standard user may plant a sparse file of terabytes before the
+        // first elevated run: copied, into the new tree or the
+        // quarantine, it would fill the drive at every start.
+        let home = TempDir::new("rebuild-large");
+        let root = home.0.join("fastdpi");
+        fs::create_dir_all(root.join("lists")).unwrap();
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        let mine = root.join("lists").join("mine.txt");
+        fs::write(&mine, b"example.com\n").unwrap();
+        // Over the cap; allocated, never written, so quick to make.
+        let large = root.join("lists").join("large.txt");
+        File::create(&large).unwrap().set_len(MAX_COPY_BYTES + 1).unwrap();
+        // Sparse, and others could change it: it would be quarantined.
+        let sparse = root.join("profiles").join("default.toml");
+        make_sparse(&sparse, 1 << 20);
+        set_dacl(&sparse, &private_dacl("(A;;FA;;;WD)"));
+        expose(&root);
+
+        let report = secure_as_me(&root).unwrap();
+        assert!(report.rebuilt, "{report:?}");
+        let mut left: Vec<_> = report.left_out.iter().map(|l| (l.path.clone(), l.reason.clone())).collect();
+        left.sort();
+        assert_eq!(left.iter().map(|(p, _)| p).collect::<Vec<_>>(), [&large, &sparse], "{report:?}");
+        assert!(left[0].1.contains("larger than 64 MiB"), "{}", left[0].1);
+        assert!(left[1].1.contains("sparse") && left[1].1.contains("Everyone"), "{}", left[1].1);
+        assert!(report.quarantined.is_empty() && report.quarantine.is_none(), "nothing copied: {report:?}");
+        assert!(!large.exists() && !sparse.exists(), "not carried over");
+        assert_eq!(fs::read(&mine).unwrap(), b"example.com\n", "the rest is");
+        assert_eq!(audit_as_me(&root), []);
+        assert_eq!(home.names(), ["fastdpi"], "deleted with the old tree");
+    }
+
+    #[test]
+    fn copies_stop_at_the_cap() {
+        let home = TempDir::new("copy-cap");
+        let src = home.0.join("src.bin");
+        File::create(&src).unwrap().set_len(MAX_COPY_BYTES + 1).unwrap();
+        let target = home.0.join("dst.bin");
+        let err =
+            copy_file(File::open(&src).unwrap(), &target, Node::File { private: true }, &Principals::current_user())
+                .unwrap_err();
+        assert!(err.to_string().contains("larger than 64 MiB"), "{err}");
+    }
 
     #[test]
     fn folders_others_could_change_are_rebuilt_and_old_handles_left_behind() {
