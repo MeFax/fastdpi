@@ -12,7 +12,9 @@
 //!   with no more than the first 5 bytes of a hello, which cannot show it
 //!   is one yet, see [`kind_of`]); the flow's next segments are held
 //!   behind it until the hello is complete (for HTTP: the Host header or
-//!   the end of the head is in), [`HOLD_TIMEOUT`] passes or a cap is hit;
+//!   the end of the head is in), [`HOLD_TIMEOUT`] passes or a cap is hit
+//!   (but for a segment whose bytes went out before, see
+//!   **Retransmissions**);
 //! * **caps**: a flight holds at most [`MAX_FLIGHT`] bytes of stream,
 //!   [`MAX_SEGMENTS`] segments and [`MAX_HELD_PER_FLIGHT`] bytes of
 //!   original packets (a first segment larger than that is not held at
@@ -65,7 +67,13 @@
 //! When the client retransmits the first segment alone (the usual RTO
 //! retransmission) the flight is completed from memory, so the policy sees
 //! the retransmission of the same hello and the desync is applied to the
-//! whole hello again, as on the first attempt.
+//! whole hello again, as on the first attempt. When nothing completes it
+//! (the bytes were pushed out of memory, the flight was released on its
+//! timeout, or it came whole and is sent again in pieces), the segment is
+//! decided on alone at once ([`Step::Whole`]), like a flight the table has
+//! no room for: the rest of the flight went out before it, or follows only
+//! once the server acknowledges it, so held it would only wait for the
+//! timeout and go out unchanged.
 //!
 //! **Edited bytes.** A strategy's HTTP host edits change bytes of a flight,
 //! and the server may already hold some of them when the client sends them
@@ -748,6 +756,7 @@ impl Shard {
         count.bump();
         let position = count.position(seg.seq, count.packets);
         let patches = self.patches.get(&key).map(|p| p.list.clone()).unwrap_or_default();
+        // Its bytes went out before (patches are of bytes that did).
         let keep = again || overlaps(seg.seq, seg.payload.len(), &patches);
         // The segment as its bytes went out before.
         let again = || {
@@ -781,8 +790,15 @@ impl Shard {
                 self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
                 self.pass(&key, seg)
             }
+            // Decided on alone at once: a segment whose bytes went out
+            // before, which nothing completes (a retransmission whose flight
+            // was pushed out of memory, released on its timeout or came
+            // whole): the rest of its flight went out before it too, or
+            // follows only once the server acknowledges it, so held it would
+            // only wait for the timeout and go out unchanged. Or a flight
+            // the table has no room for.
             Progress::Incomplete
-                if self.holds.len() >= MAX_HOLDS || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET =>
+                if keep || self.holds.len() >= MAX_HOLDS || self.held_bytes + seg.bytes.len() > SHARD_HELD_BUDGET =>
             {
                 self.mark_done(key, kind, seg.seq, Framed::Request(seg.payload), count, None, now);
                 Step::Whole { position, again: again() }

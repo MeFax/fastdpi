@@ -19,7 +19,7 @@ use fastdpi_desync::{DesyncContext, Strategy, Verdict};
 use fastdpi_engine::EngineEvent;
 use fastdpi_engine::dns::{DnsRedirector, PAUSE, PROBE_EVERY, STRIKES};
 use fastdpi_engine::fuzzing::{
-    self, DONE_IDLE, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, Originals, Outcome, Step,
+    self, DONE_IDLE, Flight, Flights, HOLD_TIMEOUT, InitialStep, Initials, MAX_FLIGHT, Originals, Outcome, Step,
 };
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_proto::{L7, dns, http, quic, tls};
@@ -142,6 +142,8 @@ struct Hold {
 /// Checked: every segment is sent, swallowed as a repeat of held bytes, or
 /// held and later released once, unchanged and in order (or planned on);
 /// nothing held is sent ahead of its flight; holds end on their deadline;
+/// the first segment of a flight the table remembers, sent again, is never
+/// held (its bytes went out before);
 /// a complete flight is the bytes that came, with the original segment
 /// boundaries; and `fit` cuts a plan for it (and `fit_single` one for a
 /// flight in one packet) so that the real bytes are sent exactly once, no
@@ -163,6 +165,9 @@ pub fn engine_flights(data: &[u8]) {
     let mut fates: Vec<Fate> = Vec::new();
     let mut holds: HashMap<u8, Hold> = HashMap::new();
     let mut completed: HashMap<u8, Vec<Vec<u8>>> = HashMap::new();
+    // Where the flight the table remembers last on each flow starts, as
+    // long as it surely remembers it.
+    let mut starts: HashMap<u8, u32> = HashMap::new();
 
     for (index, op) in ops.iter().enumerate() {
         let flow = (op.kind >> 4) & 1;
@@ -189,6 +194,7 @@ pub fn engine_flights(data: &[u8]) {
             SegmentOp::EXPIRE_DONE => {
                 elapsed += Duration::from_secs(u64::from(op.at) % 300);
                 flights.expire_done(start + elapsed);
+                starts.clear();
                 continue;
             }
             SegmentOp::WAIT => {
@@ -222,6 +228,12 @@ pub fn engine_flights(data: &[u8]) {
         let offset = |hold: &Hold| i64::from(seq.wrapping_sub(hold.start_seq) as i32);
         match step {
             Step::Pass => {
+                // A first segment too large to hold is remembered as a
+                // flight's start, unless it is none: which, the model cannot
+                // tell.
+                if payload.len() > MAX_FLIGHT && starts_flight(payload) {
+                    starts.remove(&flow);
+                }
                 if let Some(hold) = holds.get(&flow) {
                     assert!(
                         offset(hold) + payload.len() as i64 <= 0,
@@ -241,6 +253,7 @@ pub fn engine_flights(data: &[u8]) {
                 assert!(position.data_packet >= 1);
                 check_plan_single(&packet, &header);
                 completed.remove(&flow);
+                starts.insert(flow, seq);
             }
             Step::Held => {
                 fates[i] = Fate::Held;
@@ -258,6 +271,7 @@ pub fn engine_flights(data: &[u8]) {
                     }
                     None => {
                         assert!(starts_flight(payload), "held a segment that starts nothing");
+                        assert_ne!(starts.insert(flow, seq), Some(seq), "held the first segment of a flight again");
                         holds.insert(
                             flow,
                             Hold { start_seq: seq, len: payload.len(), packets: vec![i], since: elapsed },

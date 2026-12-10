@@ -208,6 +208,18 @@ mod seeds {
                     TLS_CHROME_DISCORD,
                 ),
             ),
+            // The first segment of a flight released on its timeout, sent
+            // again: nothing completes it, so it is decided on alone.
+            seed(
+                "chrome_timeout_then_retransmission",
+                flights(
+                    5,
+                    12,
+                    false,
+                    &[segment(0, 1460), op(SegmentOp::EXPIRE, 200), segment(1460, chrome), op(SegmentOp::AGAIN, 0)],
+                    TLS_CHROME_DISCORD,
+                ),
+            ),
             // Two connections at once.
             seed(
                 "two_flows",

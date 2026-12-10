@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 pub const HOLD_TIMEOUT: Duration = reasm::HOLD_TIMEOUT;
 /// How long a finished flow is remembered without a packet.
 pub const DONE_IDLE: Duration = reasm::DONE_IDLE;
+/// Largest flight held: a first segment with more payload is never held.
+pub const MAX_FLIGHT: usize = reasm::MAX_FLIGHT;
 /// What [`fit_single`] lets a plan grow to (when the original is shorter).
 pub const MIN_PATH_MTU: usize = reasm::MIN_PATH_MTU;
 

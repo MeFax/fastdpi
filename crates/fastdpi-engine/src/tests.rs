@@ -822,7 +822,9 @@ fn a_segment_straddling_the_flight_start_does_not_overtake_it() {
     let out = sends(run(&pipeline, &straddling, now), &straddling);
     assert_eq!(out, vec![segs[0].clone(), straddling], "the held segment first, then the straddling one");
     assert_eq!(pipeline.flights.held(), 0);
-    // Bytes wholly before the flight still pass at once.
+    // Bytes wholly before the flight still pass at once (on a connection
+    // of its own: the first segment, sent again, is not held again).
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
     assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
     let before = TcpPacketBuilder::new(addr(CLIENT), addr(SERVER))
         .seq(1000 - 5)
@@ -906,6 +908,97 @@ fn retransmitted_first_segment_is_completed_from_memory() {
 
     // A retransmission of the second segment passes as it is.
     assert!(matches!(run(&pipeline, &segs[1], later), Action::Reinject));
+}
+
+/// Pushes the remembered bytes of every flight finished before `now` out of
+/// memory (the oldest go first): large flights finish on a thousand other
+/// connections, far more than the memory budget of any shard holds.
+fn crowd_out_remembered_flights(pipeline: &Pipeline, now: Instant) {
+    let hello = hello_of(16_000);
+    for port in 0..1000u16 {
+        let client = addr(&format!("10.0.0.3:{}", 20_000 + port));
+        for range in [0..8000, 8000..hello.payload().len()] {
+            let packet = TcpPacketBuilder::new(client, addr(SERVER))
+                .seq(1 + range.start as u32)
+                .ack(77)
+                .ttl(128)
+                .payload(&hello.payload()[range])
+                .build();
+            let info = packet.info();
+            let segment = crate::reasm::Segment {
+                seq: info.tcp().unwrap().seq,
+                payload: packet.payload(),
+                bytes: packet.as_bytes(),
+                addr: outbound(),
+            };
+            let kind = crate::reasm::kind_of(packet.payload());
+            let step = pipeline.flights.step(fastdpi_packet::FlowKey::from_info(info, true), segment, kind, now);
+            assert!(matches!(step, crate::reasm::Step::Held | crate::reasm::Step::Complete(_)), "{step:?}");
+        }
+    }
+}
+
+/// A retransmitted first segment that nothing completes any more (the bytes
+/// of its flight were pushed out of memory, or the flight went out unchanged
+/// on its timeout) is desynced on its own at once. Held, it would wait for
+/// a rest that went out long before and leave unchanged on the timeout,
+/// its server name in clear, just when auto mode counts on retransmissions
+/// to escalate.
+#[test]
+fn a_retransmitted_first_segment_nothing_completes_is_desynced_alone() {
+    for released in [false, true] {
+        let pipeline = pipeline_with(profile(), None);
+        let events = pipeline.events.subscribe(16);
+        let now = Instant::now();
+        // Chrome's hello has its server name in the first segment.
+        let segs = segments(TLS_CHROME_DISCORD, &[MSS], 1000, SERVER);
+        assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+        if released {
+            let mut out = Vec::new();
+            assert_eq!(pipeline.expire(now + HOLD_TIMEOUT, &mut |held| out.extend(held_packets(held))), 1);
+            assert_eq!(out, segs[..1], "released unchanged");
+            assert!(matches!(run(&pipeline, &segs[1], now + HOLD_TIMEOUT), Action::Reinject));
+        } else {
+            assert!(matches!(run(&pipeline, &segs[1], now), Action::Emit { .. }));
+            crowd_out_remembered_flights(&pipeline, now + Duration::from_millis(10));
+        }
+
+        let later = now + Duration::from_secs(1);
+        let action = run(&pipeline, &segs[0], later);
+        assert!(!matches!(action, Action::Hold), "released {released}: held");
+        assert_eq!(pipeline.flights.held(), 0);
+        let packets = sends(action, &segs[0]);
+        assert_eq!(stream_of(&packets, &segs[0]), segs[0].payload(), "released {released}");
+        assert!(packets.iter().any(|p| !is_real(p, &segs[0])), "released {released}: a fake goes first");
+        assert!(packets.iter().all(|p| p.len() <= segs[0].len()), "released {released}");
+        let desync = events_of(&events, EventKind::Desync);
+        assert_eq!(desync.last().and_then(|e| e.host.as_deref()), Some("discord.com"), "released {released}");
+        assert_eq!(pipeline.counters.snapshot().desynced, if released { 1 } else { 2 });
+        // The rest of the flight, sent again, passes as it is.
+        assert!(matches!(run(&pipeline, &segs[1], later), Action::Reinject), "released {released}");
+    }
+}
+
+/// The same for a request whose first segment went out edited: sent again
+/// with nothing to complete it, it goes out at once, as it went out before,
+/// whatever the strategy is now.
+#[test]
+fn a_retransmitted_first_segment_nothing_completes_goes_out_as_before() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    // The first segment ends in the Host line: an edited byte, not the name.
+    let segs = segments(EDITED, &[22], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+    carries(&sends(run(&pipeline, &segs[1], now), &segs[1]), edited, 3000, "first");
+    crowd_out_remembered_flights(&pipeline, now + Duration::from_millis(10));
+    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()));
+
+    let action = run(&pipeline, &segs[0], now + Duration::from_secs(1));
+    assert!(!matches!(action, Action::Hold), "held");
+    let out = sends(action, &segs[0]);
+    carries(&out, edited, 3000, "again");
+    assert_eq!(out.iter().map(|p| p.payload().len()).sum::<usize>(), 22);
 }
 
 #[test]
@@ -1680,8 +1773,9 @@ fn edits_of_earlier_requests_on_a_connection_are_remembered() {
 
 /// Two requests sent in one segment: only the first is a flight, the
 /// second goes out with it unchanged. Sent again in pieces, the first
-/// request is a flight once more, and the second is no new flight to edit
-/// where that one ends: its bytes went out already.
+/// request is a flight once more (its first piece, which nothing completes,
+/// decided on at once), and the second is no new flight to edit where that
+/// one ends: its bytes went out already.
 #[test]
 fn a_request_that_went_out_with_the_one_before_is_not_edited_later() {
     let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
@@ -1692,8 +1786,7 @@ fn a_request_that_went_out_with_the_one_before_is_not_edited_later() {
     let both = &segments(&stream, &[], 3000, HTTP_SERVER)[0];
     carries(&sends(run(&pipeline, both, now), both), &expected, 3000, "both");
     let again = segments(&stream, &[20, EDITED.len()], 3000, HTTP_SERVER);
-    assert!(matches!(run(&pipeline, &again[0], now), Action::Hold));
-    for segment in &again[1..] {
+    for segment in &again {
         carries(&sends(run(&pipeline, segment, now), segment), &expected, 3000, "again");
     }
 }
