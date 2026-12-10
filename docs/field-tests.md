@@ -117,8 +117,21 @@ What it shows:
 - Fakes the DPI should drop for a bad sequence number or checksum (`t3`),
   and plain splits or disorders without fakes (`t4`, `t5`), open nothing
   the DNS redirect alone did not.
+- GoodbyeDPI `-5` (`t1`) is not harmless on this line either: its fakes
+  reached no server, yet `www.isbank.com.tr`, a Windows bank site that
+  opens without desync (2 of 2 in `t0`), failed both requests with it
+  (0 of 2). In `universal` it is the second level, so a host only gets
+  there after the first level failed. With two requests per site, a
+  difference on a single site is weak evidence; it was not re-measured.
 - `libgen.is` and `sci-hub.se` fail in every run, the baseline included:
   their addresses are blocked, which no desync can help with.
+- Three of `universal`'s seven TLS levels opened nothing extra on this
+  line: the bad sequence number or checksum fake (GoodbyeDPI `-9`, `t3`,
+  which opened nothing the DNS redirect alone did not), the faked disorder
+  (`fakeddisorder`) and the sequence overlap (`seqovl`). The last two were
+  not in this matrix; in the auto mode rounds below every site a strategy
+  could open was already open at an earlier level. They stay in the chain
+  for DPIs elsewhere that these modes are known to work on.
 
 ## `universal` with auto mode (December 9 and 10)
 

@@ -15,9 +15,13 @@
 #   if it lives that long anyway, a server without the MD5 key drops it.
 #   Of every strategy tried it broke none of the sites that work without
 #   fastdpi, and it opened most of the blocked ones.
-# - Second, GoodbyeDPI -5: a low-TTL fake without the MD5 option, as safe
-#   for those servers. A host that only timed out at the first level (a
-#   slow server, not a blocked one) moves there, not onto the next fake.
+# - Second, GoodbyeDPI -5: a low-TTL fake without the MD5 option. A host
+#   only gets here after the first level failed there; one that only timed
+#   out at it (a slow server, not a blocked one) moves here, not onto the
+#   next fake. Its fakes reached no server in the test, but it is not
+#   harmless either: it broke one Windows bank site that opens without
+#   desync (www.isbank.com.tr, 2 of 2 without, 0 of 2 with it). With two
+#   requests per site, one site's difference is weak evidence.
 # - An MD5-signed fake alone opened the rest (Wattpad, Grindr, Roblox's
 #   content host), but broke a fifth of the unblocked sites, all of them
 #   Windows servers (banks, government sites, Outlook, Office, Netflix),
