@@ -59,7 +59,9 @@ fn keygen() -> Result {
 fn sign(sums: &Path) -> Result {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read the key from stdin: {e}"))?;
-    let pkcs8 = hex::decode(text.trim()).map_err(|_| "stdin holds no key in hex".to_string())?;
+    // A PowerShell pipe may start with a byte order mark.
+    let text = text.trim().trim_start_matches('\u{feff}');
+    let pkcs8 = hex::decode(text).map_err(|_| "stdin holds no key in hex".to_string())?;
     let key = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|e| format!("not an Ed25519 key: {e}"))?;
     let id = release::key_id(key.public_key().as_ref());
     if !release::RELEASE_KEYS.iter().any(|known| *known == hex::encode(key.public_key())) {

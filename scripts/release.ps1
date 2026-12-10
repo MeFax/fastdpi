@@ -42,6 +42,8 @@ Add-Type -AssemblyName System.Security
 function Invoke-Checked {
     param([string]$File, [string[]]$Arguments, [string]$InputText)
     $ErrorActionPreference = 'Continue'
+    # Plain ASCII on stdin: a UTF-8 console encoding would put a byte order mark first.
+    $OutputEncoding = New-Object System.Text.ASCIIEncoding
     if ($InputText) { $InputText | & $File @Arguments } else { & $File @Arguments }
     if ($LASTEXITCODE -ne 0) { throw "$File $($Arguments -join ' ') failed with exit code $LASTEXITCODE" }
 }
