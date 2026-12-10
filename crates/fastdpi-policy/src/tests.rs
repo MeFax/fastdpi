@@ -721,6 +721,95 @@ fn blocked_sites_failing_among_working_ones_are_no_outage() {
     assert!(!stats.learning_held && stats.outages == 0, "{stats:?}");
 }
 
+/// `www.site{i}.example`: a site of its own for each `i`.
+fn site(i: u16) -> String {
+    format!("www.site{i}.example")
+}
+
+/// An outage shows only once 8 sites failed: under `universal`
+/// (`targets.all`, `fail-threshold = 2`) a captive portal that resets TLS
+/// escalated the first 7 before it did. Those changes were the outage's:
+/// the hold undoes them, restoring every entry exactly as it was (its
+/// strategy pin and decay state included). What was learned before the
+/// outage's window stays.
+#[test]
+fn an_outage_undoes_the_escalations_it_caused_before_it_showed() {
+    let universal = builtin_profile("universal");
+    let chain = tls_chain(&universal, None);
+    let mut store = LearnedStore::in_memory("universal");
+    // On probation at level 1, lowered from 3: its first failure goes
+    // straight back to 3 (and doubles the next quiet period).
+    let probation =
+        DecayState { since: Some(unix_now()), streak: 2, proven: Some(3), was_listed: false, backoff: 1, restarts: 0 };
+    let seen = LearnedEntry { last_success: Some(unix_now()), updated: unix_now(), ..learned(&site(0), 1) };
+    store.upsert_with(LearnedEntry { strategy: Some(tls_strategy(&chain[1])), ..seen }, probation);
+    let policy = policy_with_store(universal, store);
+    let t = Instant::now();
+    // A real block, learned well before the outage.
+    assert_eq!(escalations(&two_failures(&policy, 900, "blocked.example", t)), [(0, 1)]);
+    let before = policy.learned_detailed();
+    assert_eq!(before.len(), 2);
+
+    let start = t + 30 * SECOND;
+    let mut out = Vec::new();
+    for i in 0..8u16 {
+        out.extend(two_failures(&policy, 2 * i, &site(i), start + SECOND * u32::from(i)));
+    }
+    let mut expected = vec![(1, 3)];
+    expected.extend([(0, 1); 6]);
+    assert_eq!(escalations(&out), expected, "reported as they happened");
+    assert!(policy.stats().learning_held);
+    assert_eq!(policy.learned_detailed(), before, "every escalation of the outage undone");
+    let later = start + 20 * SECOND;
+    assert_eq!(decided(&policy, 100, UNSEEN, &site(0), later), (1, chain[1].clone()));
+    assert_eq!(decided(&policy, 101, UNSEEN, &site(1), later), (0, chain[0].clone()));
+    assert_eq!(decided(&policy, 102, UNSEEN, "blocked.example", later), (1, chain[1].clone()));
+}
+
+/// The same under `turkey`, which lists failing hosts on its own
+/// (`targets.auto-hostlist`): the first 7 sites were listed, or listed
+/// again from probation, before the outage showed.
+#[test]
+fn an_outage_undoes_the_hosts_it_listed_before_it_showed() {
+    let mut store = LearnedStore::in_memory("turkey");
+    // Expired from the automatic list: on probation, one failure lists it.
+    let expired = DecayState { since: Some(unix_now()), was_listed: true, backoff: 2, ..DecayState::default() };
+    let seen = LearnedEntry { last_success: Some(unix_now()), updated: unix_now(), ..learned(&site(0), 0) };
+    store.upsert_with(seen, expired);
+    let policy = policy_with_store(builtin_profile("turkey"), store);
+    let t = Instant::now();
+    policy.tick(t);
+    let before = policy.learned_detailed();
+    assert_eq!(before.len(), 1);
+
+    let mut out = Vec::new();
+    for i in 0..8u16 {
+        out.extend(two_failures(&policy, 2 * i, &site(i), t + SECOND * u32::from(i)));
+    }
+    let listed = out.iter().filter(|o| o.kind == OutcomeKind::AutoListed).count();
+    assert_eq!(listed, 7, "{out:?}");
+    assert!(policy.stats().learning_held);
+    assert_eq!(policy.learned_detailed(), before, "every listing of the outage undone");
+    assert_eq!(policy.stats().auto_listed, 0);
+    let d = policy.decide(&meta(flow(100, "203.0.113.5:443"), 1, t + 20 * SECOND), &tls(&site(1)));
+    assert_eq!(pass_reason(&d), PassReason::Observing, "no longer listed");
+}
+
+/// The changes an outage may undo are bounded, and only those of its
+/// window are undone.
+#[test]
+fn the_changes_an_outage_may_undo_are_bounded() {
+    let mut learning = learning::Learning::new(LearnedStore::in_memory("default"));
+    let t = Instant::now();
+    learning.remember("old.example", t);
+    let later = t + outage::WINDOW + SECOND;
+    for i in 0..1000 {
+        learning.remember(&format!("h{i}.example"), later);
+    }
+    assert_eq!(learning.undo_recent(later), 256);
+    assert_eq!(learning.undo_recent(later), 0, "undone once");
+}
+
 #[test]
 fn resets_and_http_block_pages() {
     let policy = policy_with(base_profile());

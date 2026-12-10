@@ -432,6 +432,7 @@ impl Policy {
             Some(target) => {
                 let target = rules::normalize_key(target);
                 learning.windows.retain(|key, _| !rules::forgets(&target, key));
+                learning.forget_changes(|key| !rules::forgets(&target, key));
                 // Back to level 0: flows in flight tested the old level.
                 let keys: Vec<String> = learning
                     .store

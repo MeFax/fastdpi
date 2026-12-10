@@ -4,10 +4,10 @@
 
 use crate::flows::FlowState;
 use crate::{
-    CompiledProfile, DecayEvent, DecayRules, LearnedStore, LearnedStrategy, Outcome, OutcomeKind, Policy, RuleKind,
-    decay, outage, rules,
+    CompiledProfile, DecayEvent, DecayRules, DecayState, LearnedEntry, LearnedStore, LearnedStrategy, Outcome,
+    OutcomeKind, Policy, RuleKind, decay, outage, rules,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ const MAX_DECAY_EVENTS: usize = 1024;
 /// How long a level change is remembered in memory (beyond the longest
 /// dwell). Far longer than a flow waits for its verdict.
 const RUN_MEMORY: Duration = Duration::from_secs(600);
+
+/// Changes kept in the [`Learning::journal`], at most: far more than the
+/// sites an outage needs to show (see [`outage`]). The oldest go first.
+const MAX_JOURNAL: usize = 256;
 
 /// Mutable auto-mode state.
 pub(crate) struct Learning {
@@ -47,6 +51,22 @@ pub(crate) struct Learning {
     last_epoch: u64,
     /// Holds learning during broad outages.
     pub(crate) outage: outage::OutageGuard,
+    /// What failures changed in the store within the last
+    /// [`outage::WINDOW`], oldest first, with what each change replaced: an
+    /// outage that shows undoes what its first failures taught (see
+    /// [`Learning::undo_recent`]).
+    journal: VecDeque<Change>,
+}
+
+/// A learned entry as a failure found it, before changing it.
+#[derive(Debug, Clone)]
+struct Change {
+    at: Instant,
+    key: String,
+    /// The entry and its decay state; None when there was none.
+    before: Option<(LearnedEntry, DecayState)>,
+    /// The key's stay on its level (see [`Run`]).
+    run: Option<Run>,
 }
 
 /// A host's stay on its current level.
@@ -71,6 +91,60 @@ impl Learning {
             base_epoch: 0,
             last_epoch: 0,
             outage: outage::OutageGuard::default(),
+            journal: VecDeque::new(),
+        }
+    }
+
+    /// Remembers `key`'s entry as it is, before a failure at `now` changes
+    /// it, so that an outage showing soon after can undo the change.
+    pub(crate) fn remember(&mut self, key: &str, now: Instant) {
+        self.prune_journal(now);
+        if self.journal.len() >= MAX_JOURNAL {
+            self.journal.pop_front();
+        }
+        let before = self.store.get(key).cloned().map(|e| (e, self.store.decay(key).copied().unwrap_or_default()));
+        let run = self.runs.get(key).copied();
+        self.journal.push_back(Change { at: now, key: key.to_string(), before, run });
+    }
+
+    /// Undoes what failures changed within [`outage::WINDOW`] before `now`,
+    /// when an outage showed: they were the outage's failures. Every entry
+    /// is restored as it was before its first such change (one a failure
+    /// created is removed), and keeps its stay on its level; flows in
+    /// flight tested the level undone and no longer count. Entries the
+    /// store evicted to make room for new ones are not brought back.
+    /// Returns the keys restored.
+    pub(crate) fn undo_recent(&mut self, now: Instant) -> usize {
+        self.prune_journal(now);
+        let mut restored = HashSet::new();
+        // Newest first: each key ends as its oldest change found it.
+        while let Some(change) = self.journal.pop_back() {
+            match change.before {
+                Some((entry, decay)) => self.store.upsert_with(entry, decay),
+                None => {
+                    self.store.remove(&change.key);
+                }
+            }
+            self.last_epoch += 1;
+            let run = match change.run {
+                Some(run) => Run { epoch: self.last_epoch, ..run },
+                None => Run { epoch: self.last_epoch, at: now, dwell: false },
+            };
+            self.runs.insert(change.key.clone(), run);
+            restored.insert(change.key);
+        }
+        restored.len()
+    }
+
+    /// Forgets the changes made to keys `keep` rejects: they were
+    /// forgotten, nothing to undo there.
+    pub(crate) fn forget_changes(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.journal.retain(|change| keep(&change.key));
+    }
+
+    fn prune_journal(&mut self, now: Instant) {
+        while self.journal.front().is_some_and(|c| now.saturating_duration_since(c.at) > outage::WINDOW) {
+            self.journal.pop_front();
         }
     }
 
@@ -100,6 +174,8 @@ impl Learning {
         self.last_epoch += 1;
         self.base_epoch = self.last_epoch;
         self.runs.clear();
+        // The store was switched, rebased or cleared: nothing to undo.
+        self.journal.clear();
     }
 
     /// Whether `host` has stayed long enough on its level to move on:

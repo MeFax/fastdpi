@@ -175,6 +175,10 @@ impl Policy {
         let Failure { host, rule, chain, current: from, entry, mut decay, tally, now, .. } = failure;
         let unix = self.unix_now();
         let pin = |level: usize| chain.get(level).map(|s| LearnedStrategy::new(rule, s));
+        if transition != Transition::Count {
+            // An outage that shows soon after undoes it (see `learns_from`).
+            learning.remember(host, now);
+        }
         match transition {
             Transition::Count => None,
             Transition::Reinstate { to } => {
@@ -293,8 +297,20 @@ fn learns_from(
             outage::Verdict::Learn => {}
             outage::Verdict::Held => return false,
             outage::Verdict::Started => {
-                // Failures counted before it showed were the outage's.
+                // Failures counted before it showed were the outage's, and
+                // so is what they changed: with `fail-threshold` 2, the
+                // first sites escalated or were listed before the outage
+                // could show.
                 learning.windows.clear();
+                let undone = learning.undo_recent(now);
+                if undone > 0 {
+                    tracing::warn!(
+                        undone,
+                        "outage: undid what failures in the {} s before it showed taught auto mode about {undone} \
+                         host(s)",
+                        outage::WINDOW.as_secs()
+                    );
+                }
                 return false;
             }
         }

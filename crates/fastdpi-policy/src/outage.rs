@@ -11,7 +11,8 @@
 //! did not succeed, and at most one site succeeded for every [`RATIO`]
 //! failing ones, learning holds: failures are still reported, but they
 //! neither count nor escalate nor list a host, and the failures counted
-//! just before are dropped. The hold ends once [`RECOVERY_SITES`] sites
+//! just before are dropped, as is what they changed within [`WINDOW`]
+//! (`Learning::undo_recent`). The hold ends once [`RECOVERY_SITES`] sites
 //! succeeded since it began, or [`COOLDOWN`] after the last failure that
 //! still met the rule. Censorship looks different: a few blocked sites fail
 //! while the rest of the page loads.

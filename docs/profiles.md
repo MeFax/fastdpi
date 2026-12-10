@@ -673,7 +673,12 @@ contacted would climb its chain or be listed. So when at least 8 sites
 20 seconds without succeeding, and at most one site worked for every 4
 failing ones, learning holds: failures are still reported, but they
 neither count nor escalate nor list a host, and those counted just before
-are dropped. It ends once 3 sites worked since it began, or 60 seconds
+are dropped. What those earlier failures already changed is undone too:
+with `fail-threshold = 2` the first sites escalate (or are listed) before
+the eighth shows the outage, so every escalation, listing, relisting and
+restart made in the 20 seconds before is rolled back, each entry restored
+exactly as it was (its strategy and decay state included), and a log line
+says how many hosts that was. It ends once 3 sites worked since it began, or 60 seconds
 after the last failure that still met the rule. It is logged once as a
 warning, and `fastdpi status` shows `outages` and `learning held` while
 it lasts. A real block looks different (a few sites fail while the rest
