@@ -666,7 +666,7 @@ impl Pipeline {
         if let Some(plugins) = plugins
             && !matches!(decision, Decision::Pass(PassReason::OutOfScope))
         {
-            decision = self.consult_plugins(&plugins, decision, l7, info, pid, app.as_deref());
+            decision = self.consult_plugins(&plugins, decision, l7, info, &meta.flow, pid, app.as_deref());
         }
 
         match decision {
@@ -814,13 +814,17 @@ impl Pipeline {
     /// server not known to be Unix, which the policy keeps them from as it
     /// skips such levels (see `fastdpi_policy::server_os`); reported once.
     /// When the plugins are busy with another call for too long, the
-    /// policy's decision stands.
+    /// policy's decision stands. A connection a plugin decided on tested
+    /// none of the policy's levels: the policy stops tracking it, so auto
+    /// mode learns nothing from it.
+    #[allow(clippy::too_many_arguments)]
     fn consult_plugins(
         &self,
         plugins: &Plugins,
         decision: Decision,
         l7: &L7,
         info: &PacketInfo,
+        flow: &FlowKey,
         pid: Option<u32>,
         app: Option<&str>,
     ) -> Decision {
@@ -846,10 +850,12 @@ impl Pipeline {
             tracing::debug!(host = l7.host(), "plugins busy: decided without them");
             return decision;
         };
-        match answer {
-            fastdpi_plugin::Decision::Default => decision,
-            fastdpi_plugin::Decision::Pass => Decision::Pass(PassReason::Noop),
-            fastdpi_plugin::Decision::Drop => Decision::Drop { host },
+        let overridden = match answer {
+            fastdpi_plugin::Decision::Default => None,
+            // Passing what the policy passes changes nothing.
+            fastdpi_plugin::Decision::Pass if matches!(decision, Decision::Pass(_)) => None,
+            fastdpi_plugin::Decision::Pass => Some(Decision::Pass(PassReason::Noop)),
+            fastdpi_plugin::Decision::Drop => Some(Decision::Drop { host }),
             fastdpi_plugin::Decision::Strategy(text) => match text.parse::<fastdpi_desync::Strategy>() {
                 Ok(strategy)
                     if strategy.md5_only_fakes()
@@ -865,15 +871,22 @@ impl Pipeline {
                         tracing::warn!("{detail}");
                         self.events.notice(EventKind::PluginError, detail);
                     }
-                    decision
+                    None
                 }
-                Ok(strategy) => Decision::Desync { strategy: Arc::new(strategy), level, host },
+                Ok(strategy) => Some(Decision::Desync { strategy: Arc::new(strategy), level, host }),
                 Err(e) => {
                     self.events
                         .notice(EventKind::PluginError, format!("plugin returned an invalid strategy '{text}': {e}"));
-                    decision
+                    None
                 }
             },
+        };
+        match overridden {
+            Some(decision) => {
+                self.policy.untrack(flow);
+                decision
+            }
+            None => decision,
         }
     }
 

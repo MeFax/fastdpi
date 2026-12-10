@@ -340,6 +340,14 @@ impl Policy {
         self.pid_scope.store(pid.map_or(NO_PID, u64::from), Ordering::Release);
     }
 
+    /// Stops tracking `flow`: what happens to it says nothing about the
+    /// level [`Policy::decide`] chose, so it neither succeeds nor fails
+    /// (for a connection a plugin dropped, sent unchanged or desynced with
+    /// its own strategy). A later first flight on it is tracked again.
+    pub fn untrack(&self, flow: &FlowKey) {
+        self.flows.lock().remove(flow);
+    }
+
     /// Changes made by decay since the last call (oldest first, at most
     /// the latest 1024). Decay runs inside [`Policy::tick`].
     pub fn take_decay_events(&self) -> Vec<DecayEvent> {

@@ -301,10 +301,15 @@ failed call counts as `nil`, so the next plugin is still asked.
 
 Plugin answers have side effects worth knowing:
 
-- **Auto mode does not see the override.** The policy records the connection
-  before plugins are asked. Successes, failures and escalations are counted for
-  the strategy and level the policy chose. `on_result` also reports the policy's
-  strategy, not the plugin's.
+- **Auto mode learns nothing from an override.** A connection a plugin dropped,
+  passed or desynced with its own strategy tested none of the policy's levels,
+  so the policy stops tracking it: its timeouts, resets and retransmissions
+  neither count as failures nor escalate or auto-list the host, its successes
+  do not count either, and `on_result` is not called for it. A plugin that
+  returns `"pass"` for a connection fastdpi would pass anyway (a host it only
+  observes) changes nothing, and that connection is still tracked. When the
+  plugin's answer is ignored (an invalid strategy, or one refused for the
+  server, see above), the policy's decision and its tracking stand.
 - **Process lookups.** While a plugin with `on_connection` is loaded, the engine
   looks up the sending process for every judged packet, even when the profile
   does not need it.
@@ -332,7 +337,8 @@ fastdpi's outcome tracking:
 See [profiles.md](profiles.md#auto) for the details. A connection that ends without
 either, such as one the client closes first, is not reported.
 
-Only connections the policy tracks are reported. For hosts it targets, both
+Only connections the policy tracks are reported, so none that a plugin's
+`on_connection` answer decided (see above). For hosts it targets, both
 successes and failures arrive. For hosts it only observes for
 `targets.auto-hostlist`, only failures arrive, with `strategy` nil. QUIC and voice
 connections never produce results. Every plugin with `on_result` is called, in

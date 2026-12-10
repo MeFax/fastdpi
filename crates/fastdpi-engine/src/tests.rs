@@ -555,6 +555,55 @@ fn plugins_can_override_decisions() {
     assert!(kinds.contains(&EventKind::PluginError), "{kinds:?}");
 }
 
+/// A connection a plugin decided on (dropped, sent unchanged or desynced
+/// its own way) tested none of the policy's levels: its timeouts and
+/// retransmissions neither count nor escalate nor list its host. A plugin
+/// that passes what the policy only observes changes nothing, and the
+/// policy still learns from it.
+#[test]
+fn a_plugin_override_teaches_auto_mode_nothing() {
+    let plugin = r#"
+        return {
+          name = "override",
+          on_connection = function(ev)
+            if ev.host == "dropped.test" or ev.host == "seen.example" then return "drop" end
+            if ev.host == "passed.test" then return "pass" end
+            if ev.host == "own.test" then return { strategy = "disorder(1)" } end
+            if ev.host == "observed.example" then return "pass" end
+          end,
+        }
+    "#;
+    let mut p = profile();
+    p.targets.domains = vec!["dropped.test".into(), "passed.test".into(), "own.test".into()];
+    p.tls.fallback = vec!["split(2)".into()];
+    let pipeline = pipeline_with(p, Some(plugin));
+    let events = pipeline.events.subscribe(64);
+    let now = Instant::now();
+    let hosts = ["dropped.test", "passed.test", "own.test", "seen.example"];
+    for (i, host) in hosts.iter().enumerate() {
+        for attempt in 0..2u16 {
+            let port = 50100 + 10 * i as u16 + attempt;
+            // Sent three times: the client retransmits what got no answer.
+            for _ in 0..3 {
+                let _ = run(&pipeline, &hello_from(host, port), now);
+            }
+        }
+    }
+    assert_eq!(pipeline.policy.stats().tracked_flows, 0);
+    let out = pipeline.policy.tick(now + Duration::from_secs(10));
+    assert!(out.is_empty(), "{out:?}");
+    let stats = pipeline.policy.stats();
+    assert_eq!((stats.failures, stats.escalations, stats.auto_listed), (0, 0, 0));
+    assert!(pipeline.policy.learned().is_empty());
+    assert!(events_of(&events, EventKind::Escalated).is_empty());
+
+    // The policy passes an untargeted host too: nothing changed, it counts.
+    let _ = run(&pipeline, &hello_from("observed.example", 50200), now);
+    let out = pipeline.policy.tick(now + Duration::from_secs(10));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(pipeline.policy.stats().failures, 1);
+}
+
 /// A plugin cannot turn one hello into a flood: a strategy over the
 /// packet caps is an invalid answer, reported, and the policy decides.
 #[test]
