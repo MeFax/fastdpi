@@ -116,14 +116,17 @@ powershell -File .github/scripts/install-windivert.ps1
 ## Releasing
 
 Releases are built and signed on the maintainer's computer, not in CI, and
-published with `gh`. The signing key is an Ed25519 key in PKCS#8 form that
-never enters the repository; its public half is in `RELEASE_KEYS`
+published with `gh`. The signing key is an Ed25519 key that never enters
+the repository and rests encrypted with DPAPI for the maintainer's Windows
+account; its public half is in `RELEASE_KEYS`
 (`crates/fastdpi/src/release.rs`), and `fastdpi update` installs only
 releases signed with a key listed there (see
 [Updates](docs/security.md#updates)).
 
 1. Bump `version` in the workspace `Cargo.toml`, update `Cargo.lock`
-   (`cargo check`), run the checks above and commit.
+   (`cargo check`), run the checks above and commit. The release is built
+   from that commit: `release.ps1` refuses a working tree with changes,
+   and a `v<version>` tag that points at another commit.
 2. Build, pack and sign:
 
    ```text
@@ -133,19 +136,28 @@ releases signed with a key listed there (see
    It builds `fastdpi.exe` (`cargo build --release --locked`), packs it
    with the licenses and the README into
    `dist/fastdpi-<version>-x86_64-pc-windows-msvc.zip`, writes
-   `dist/SHA256SUMS`, signs it into `dist/SHA256SUMS.sig` with the key at
-   `$env:FASTDPI_RELEASE_KEY` (default
-   `%USERPROFILE%\.fastdpi-release\release-ed25519.pk8`; `-Key` names
-   another), checks the result the way `fastdpi update` checks a download
-   (`cargo run --example release-sign -- verify dist`), and prints the
+   `dist/SHA256SUMS`, decrypts the key in memory (default
+   `%USERPROFILE%\.fastdpi-release\release-ed25519.pk8.dpapi`;
+   `$env:FASTDPI_RELEASE_KEY` or `-Key` names another) and hands it to
+   `cargo run --example release-sign -- sign` on its stdin, which writes
+   `dist/SHA256SUMS.sig`. It then checks the result the way `fastdpi
+   update` checks a download (`release-sign verify dist`) and prints the
    `gh release create` command for the commit it built. `-OutDir` writes
    elsewhere.
 3. Push the commit, then run the printed command. The release must not be
    a draft or a pre-release: `fastdpi update` and the installer take
    GitHub's latest release.
 
-A new key: `cargo run --example release-sign -- keygen DIR` writes
-`DIR\release-ed25519.pk8` and prints the public key. Limit the file to
-your account (`icacls DIR /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`),
-keep a backup offline, and add the public key to `RELEASE_KEYS` as
-described under [Key rotation](docs/security.md#key-rotation).
+A new key: `powershell -File scripts/release.ps1 -NewKey -Key PATH`
+writes it encrypted to PATH (in a folder limited to your account) and
+prints the public key, which goes into `RELEASE_KEYS` as described under
+[Key rotation](docs/security.md#key-rotation). DPAPI ties the key to that
+account: keep one offline backup, written once with
+
+```powershell
+Add-Type -AssemblyName System.Security
+[Text.Encoding]::ASCII.GetString([Security.Cryptography.ProtectedData]::Unprotect(
+    [IO.File]::ReadAllBytes('PATH'), $null, 'CurrentUser')) | Set-Content -Encoding ascii E:\fastdpi-release-key.hex
+```
+
+on removable media that is kept offline, never on a synced or shared drive.

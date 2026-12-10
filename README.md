@@ -42,8 +42,10 @@ against the release's `SHA256SUMS`, puts `fastdpi.exe` in
 `C:\Program Files\fastdpi\` and adds that folder to `PATH`. Then open a
 new terminal and run `fastdpi on`. `-Service` also runs `fastdpi service
 install` (start at boot), `-Uninstall` removes fastdpi again (its data
-directory, `%ProgramData%\fastdpi`, stays) and `-DryRun` only says what
-would change; through `irm`, pass them like this:
+directory, `%ProgramData%\fastdpi`, stays), `-DryRun` only says what
+would change, and `-ZipPath FILE` installs a release you downloaded (from
+an elevated PowerShell only: it trusts those files as they are); through
+`irm`, pass them like this:
 `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/MeFax/fastdpi/main/install.ps1))) -Service`.
 The installer checks the archive's hash over HTTPS only; fastdpi checks
 the signature of every update it installs afterwards (see
@@ -54,7 +56,8 @@ asks GitHub once a day for the latest release, downloads a newer one,
 checks its Ed25519 signature and checksum, and installs it the next time
 fastdpi starts; `fastdpi status` says when one is waiting. `fastdpi
 update` installs it at once and restarts the engine (`--check` only
-looks); no release older than the running one is ever installed.
+looks; a foreground `fastdpi run` is left to you); no release older than
+the running one is ever installed.
 `auto-update = false` in `config.toml` turns the daily check off.
 
 **By hand:** download `fastdpi-<version>-x86_64-pc-windows-msvc.zip` and

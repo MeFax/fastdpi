@@ -29,9 +29,10 @@ A release is a GitHub release of `MeFax/fastdpi` with three files:
 licenses and the README; not WinDivert, which the engine downloads and
 checks against its pinned hashes as before), `SHA256SUMS`, and
 `SHA256SUMS.sig`, an Ed25519 signature of the exact bytes of
-`SHA256SUMS`. Releases are built and signed on the maintainer's computer
-(`scripts/release.ps1`, see CONTRIBUTING.md) with a key that is kept
-there, never in the repository or on GitHub; `fastdpi.exe` carries the
+`SHA256SUMS`. Releases are built from a clean checkout and signed on the
+maintainer's computer (`scripts/release.ps1`, see CONTRIBUTING.md) with a
+key that is kept there, encrypted with DPAPI for the maintainer's Windows
+account, never in the repository or on GitHub; `fastdpi.exe` carries the
 public keys it accepts.
 
 Before `fastdpi update`, or the engine, installs a release:
@@ -41,12 +42,17 @@ Before `fastdpi update`, or the engine, installs a release:
 * `SHA256SUMS` must name exactly one archive for this platform, and the
   version is part of that name, so a signed `SHA256SUMS` of an older
   release cannot pass for a newer one. A release that is not newer than
-  the running version is never installed.
+  the running version is never installed, and the `fastdpi.exe` it
+  replaces must still be the program that runs: one that another update
+  replaced meanwhile (and that may be newer) is left alone.
 * The archive must match its line in `SHA256SUMS` and hold `fastdpi.exe`.
 
 A release the engine downloaded is checked again, from the bytes that are
-then installed, when it is installed: what lies in the data directory is
-believed only as far as its signature goes.
+then installed, when it is installed. With administrator rights that
+happens only after the data directory has been locked down, and only
+files that administrators alone can change are read (like `config.toml`,
+see [Reads before the lockdown](#reads-before-the-lockdown)); even then
+what lies there is believed only as far as its signature goes.
 
 Where an update may go:
 
@@ -64,15 +70,26 @@ Where an update may go:
 
 The running program cannot be overwritten, so it is renamed to
 `fastdpi.exe.old` and the new one takes its name; a failure puts the old
-one back. The next start deletes `fastdpi.exe.old`, with administrator
-rights only from a folder that only administrators can change.
+one back. `fastdpi.exe.old` stays, as the way back, until the new version
+has started an engine; then it is deleted, with administrator rights only
+from a folder that only administrators can change. If an update is killed
+between the two renames (the service, say, at shutdown), the next start
+of a fastdpi in that folder finds no `fastdpi.exe` and puts
+`fastdpi.exe.old` back under that name.
+
+`fastdpi update` restarts what ran the old program: the service, or the
+background engine `fastdpi on` started, with the same profile and, when
+it was off, off from the start. A foreground `fastdpi run` is left alone;
+end it and start it again.
 
 ### Automatic updates
 
 With `auto-update` on (the default; `auto-update = false` in `config.toml`
 turns it off), the daemon and the service ask for the latest release two
-minutes after they start and then at most once a day (a failed attempt is
-tried again an hour later). That is one request to
+minutes after they start and then at most once a day. A check counts once
+fastdpi knows there is nothing newer (or no release at all) or has kept a
+newer one; a failed request or download is tried again an hour later.
+That is one request to
 `https://api.github.com/repos/MeFax/fastdpi/releases/latest` with the
 header `User-Agent: fastdpi/<version>` and nothing else about you or the
 computer; fastdpi sends no other telemetry. When the release is newer, its
@@ -80,14 +97,16 @@ three files are downloaded from
 `https://github.com/MeFax/fastdpi/releases/download/v<version>/`, checked
 as above, and kept in `%ProgramData%\fastdpi\update` together with the
 time of the last check. `fastdpi status` then says that an update is
-waiting. It is installed, after the checks above once more:
+waiting. It is installed, after the lockdown and the checks above once
+more:
 
 * by `fastdpi on`, before it starts an engine, when it may replace the
   executable; the new program then carries on with the command;
 * otherwise by the elevated daemon that `on` starts, which then starts the
   new program in its place;
 * by the service when it stops, so that its next start runs the new
-  version.
+  version (`fastdpi service uninstall` deletes it first, so the stop it
+  asks for installs nothing).
 
 ### When GitHub is compromised
 
@@ -103,14 +122,32 @@ The installer is weaker, and only used once. Windows PowerShell 5.1 cannot
 check Ed25519 signatures, so `install.ps1` relies on HTTPS and on GitHub:
 it checks the archive against `SHA256SUMS` from the same release, which
 catches a damaged download but not someone who controls the repository,
-its releases or `install.ps1` itself. To check a release yourself, verify
+its releases or `install.ps1` itself. It keeps the download in memory,
+and asks for administrator rights by starting PowerShell again with its
+own text in the command line: no file that your programs could change
+meanwhile runs elevated, and it does not download the script again
+(which could differ from what you started). `-ZipPath` installs a zip and
+`SHA256SUMS` from your disk as they are, so it only runs from an elevated
+PowerShell, where you vouch for those files. To check a release yourself, verify
 the signature from a checkout with
 `cargo run --example release-sign -- verify DIR` (DIR holding the three
 files): it uses the keys and the checks `fastdpi update` uses.
 
+### The release key
+
+Automatic updates are on by default, so the release key is the most
+valuable secret of the project: whoever holds it and can publish a release
+(or controls GitHub's downloads) can run their code as SYSTEM or as an
+administrator on every fastdpi with `auto-update` on within a day. It is
+kept on one computer, encrypted with DPAPI for one Windows account
+(decrypted only in memory while a release is signed), with one offline
+backup. That protects it on a lost or copied disk, not from malware
+running as that account. If you would rather approve each update, set
+`auto-update = false` and run `fastdpi update` yourself.
+
 ### Key rotation
 
-A new key (`cargo run --example release-sign -- keygen DIR`) is added to
+A new key (`scripts/release.ps1 -NewKey -Key PATH`) is added to
 `RELEASE_KEYS` in `crates/fastdpi/src/release.rs` next to the old one, in a
 release signed with the old key. Later releases are signed with the new
 key, and the old one is removed once those are out. A build trusts exactly
