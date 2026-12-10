@@ -724,8 +724,8 @@ pub struct AutoConfig {
 }
 
 impl Default for AutoConfig {
-    /// A host stays at least 5 seconds on a level (as long as an unanswered
-    /// hello takes to fail), levels decay after a day of successes without
+    /// A host stays at least 5 seconds on a level (as long as a handshake
+    /// cut off mid-flight takes to fail), levels decay after a day of successes without
     /// failures, auto-listed hosts expire after 30 days without failures,
     /// entries unseen for 90 days are forgotten.
     fn default() -> Self {

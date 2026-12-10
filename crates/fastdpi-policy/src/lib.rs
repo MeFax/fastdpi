@@ -189,8 +189,19 @@ pub struct PolicyStats {
 /// Tunables that are not part of the profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyOptions {
-    /// No ServerHello/RST within this time after the last ClientHello → failure.
+    /// No ServerHello/RST within this time after the last ClientHello →
+    /// failure. Longer than [`Self::flight_timeout`]: a blackholing DPI
+    /// never answers at all, while a slow server does, late (a VPN
+    /// provider's site took 7 to 9 s in the field), and blaming it would
+    /// escalate a site nobody blocks. Resets and hellos sent a third time
+    /// count as they come, whatever this is.
     pub handshake_timeout: Duration,
+    /// A server stopped in the middle of its handshake flight before the
+    /// client sent anything, or a TLS 1.2 server that did not answer the
+    /// client's Finished, fails after this (see
+    /// `Confirm::stuck_in_handshake`): the server is there and talking,
+    /// so slowness explains a stop mid-flight far less than silence.
+    pub flight_timeout: Duration,
     /// Tracked flows are forgotten after this idle time.
     pub flow_ttl: Duration,
     /// Max tracked flows (oldest evicted).
@@ -201,7 +212,7 @@ pub struct PolicyOptions {
     /// after the answer got nothing back. A merely idle one (the server
     /// finished its last write) has not. A server stopped in the middle of
     /// its handshake flight before the client sent anything is judged
-    /// after `handshake_timeout` instead.
+    /// after `flight_timeout` instead.
     pub stall_timeout: Duration,
     /// Such a connection that keeps receiving but stays below
     /// `auto.success-bytes` this long after the answer is let go without a
@@ -215,7 +226,8 @@ impl Default for PolicyOptions {
     /// let go) before it could count as stalled.
     fn default() -> Self {
         Self {
-            handshake_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(10),
+            flight_timeout: Duration::from_secs(5),
             flow_ttl: Duration::from_secs(60),
             max_flows: 65536,
             stall_timeout: Duration::from_secs(15),

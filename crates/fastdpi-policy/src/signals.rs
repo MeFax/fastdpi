@@ -253,11 +253,8 @@ impl Policy {
             },
             Some(c)
                 if c.stall_clock().is_some_and(|at| {
-                    let limit = if c.stuck_in_handshake() {
-                        self.options.handshake_timeout
-                    } else {
-                        self.options.stall_timeout
-                    };
+                    let limit =
+                        if c.stuck_in_handshake() { self.options.flight_timeout } else { self.options.stall_timeout };
                     since(at) >= limit
                 }) =>
             {

@@ -558,7 +558,15 @@ desynced TLS connection must also receive `success-bytes` from the server,
 counted from its ServerHello, because some DPI lets the handshake through
 and freezes the connection after about 16 KB. Failures are:
 
-- no answer within 5 seconds. For plain HTTP only a desynced request
+- no answer within 10 seconds of the last hello. Not 5: a slow server
+  is not a blocked one (in the field a VPN provider's site took 7 to 9
+  seconds and was not blocked), and two connections blamed on it would
+  escalate a site nobody blocks; one slower than 10 seconds still is. A
+  DPI that blackholes a connection never answers at all, and resets and
+  hellos sent a third time count as they come, so the price is that a
+  block that only goes silent escalates about 5 seconds later. A
+  handshake cut off mid-flight is still judged after 5 seconds (below).
+  For plain HTTP only a desynced request
   counts, and as weak evidence (`no response head (timeout)`): it moves the
   host's HTTP level like a stall, never lists it. A long poll or a slow
   upload gets no response head in time either, while a request a DPI drops

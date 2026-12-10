@@ -261,9 +261,10 @@ fn hosts_reached_through_an_ip_set_still_learn() {
     for port in 1..=2 {
         policy.decide(&meta(flow(port, "198.51.100.9:443"), 1, now), &tls("cloudflare-ech.com"));
     }
-    let out = policy.tick(now + 6 * SECOND);
+    let timeout = policy.options.handshake_timeout;
+    let out = policy.tick(now + timeout);
     assert!(out.iter().any(|o| o.kind == OutcomeKind::Escalated { from: 0, to: 1 }), "{out:?}");
-    let d = policy.decide(&meta(flow(3, "198.51.100.9:443"), 1, now + 7 * SECOND), &tls("cloudflare-ech.com"));
+    let d = policy.decide(&meta(flow(3, "198.51.100.9:443"), 1, now + timeout + SECOND), &tls("cloudflare-ech.com"));
     assert_eq!(level_of(&d), Some(1));
 }
 
@@ -460,8 +461,9 @@ fn auto_listed_hosts_expire_and_return_on_one_failure() {
     // A connection started before it was listed again fails after: its
     // hello, sent again (desynced now), then its timeout do not escalate
     // it. (One retransmission is no failure of its own.)
-    assert_eq!(level_of(&policy.decide(&meta(stale, 1, t + 2 * MINUTES + 6 * SECOND), &tls(host))), Some(0));
-    let out = policy.tick(t + 2 * MINUTES + 12 * SECOND);
+    let resent = t + 2 * MINUTES + policy.options.handshake_timeout + SECOND;
+    assert_eq!(level_of(&policy.decide(&meta(stale, 1, resent), &tls(host))), Some(0));
+    let out = policy.tick(resent + policy.options.handshake_timeout);
     assert_eq!(out.len(), 1, "{out:?}");
     assert!(escalations(&out).is_empty(), "{out:?}");
     assert_eq!(level_of(&succeeding_connection(&policy, 7, host, t + 3 * MINUTES)), Some(0));
@@ -513,7 +515,7 @@ fn concurrent_failures_at_an_old_level_do_not_escalate_twice() {
     for port in 1..=4 {
         policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls("discord.com"));
     }
-    let outcomes = policy.tick(now + 6 * SECOND);
+    let outcomes = policy.tick(now + policy.options.handshake_timeout);
     let escalations: Vec<_> = outcomes.iter().filter(|o| matches!(o.kind, OutcomeKind::Escalated { .. })).collect();
     assert_eq!(escalations.len(), 1, "{outcomes:?}");
     assert_eq!(policy.learned()[0].level, 1);
@@ -697,7 +699,7 @@ fn an_outage_hold_ends_after_a_quiet_cooldown() {
     assert!(policy.stats().learning_held);
     policy.tick(t + 30 * SECOND);
     assert!(policy.stats().learning_held);
-    policy.tick(t + 5 * SECOND + outage::COOLDOWN);
+    policy.tick(t + policy.options.handshake_timeout + outage::COOLDOWN);
     assert!(!policy.stats().learning_held);
     assert_eq!(escalations(&two_failures(&policy, 100, "site0.example", t + 90 * SECOND)), [(0, 1)]);
 }
@@ -1317,6 +1319,30 @@ fn a_connection_stuck_mid_write_or_unanswered_stalls() {
     assert_eq!(policy.stats().stalls, 2);
 }
 
+/// A slow server is not a blocked one: in the field a VPN provider's site
+/// took 7 to 9 seconds to answer its ClientHello and was not blocked.
+/// Two such connections must not escalate it. A server that never answers
+/// still fails, after `handshake_timeout`, while a handshake flight cut off
+/// mid-write is still judged after the shorter `flight_timeout`.
+#[test]
+fn a_server_slow_to_answer_is_not_blamed() {
+    let policy = policy_with(base_profile());
+    let now = Instant::now();
+    assert!(policy.options.handshake_timeout >= 10 * SECOND);
+    assert!(policy.options.flight_timeout < policy.options.handshake_timeout);
+    for port in 1..=2 {
+        let f = flow(port, "203.0.113.5:443");
+        policy.decide(&meta(f, 1, now), &tls("discord.com"));
+        assert!(policy.tick(now + 9 * SECOND).is_empty(), "blamed after 9 s");
+        policy.on_signal(&f, HELLO, now + 9 * SECOND);
+    }
+    assert_eq!(policy.stats().failures, 0);
+    let f = flow(3, "203.0.113.5:443");
+    policy.decide(&meta(f, 1, now), &tls("discord.com"));
+    assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
+    assert_eq!(failure_reason(&policy.tick(now + policy.options.handshake_timeout)), "no answer (timeout)");
+}
+
 #[test]
 fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     // Field: a Turkish government site's firewall let 3544 bytes of the
@@ -1329,8 +1355,8 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.decide(&meta(f, 1, now), &tls("discord.com"));
     policy.on_signal(&f, HELLO, now);
     policy.on_signal(&f, data(0, 3544), now);
-    assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
-    let out = policy.tick(now + policy.options.handshake_timeout);
+    assert!(policy.tick(now + policy.options.flight_timeout - SECOND).is_empty());
+    let out = policy.tick(now + policy.options.flight_timeout);
     assert_eq!(failure_reason(&out), "stalled after 3544 bytes");
 
     // Past the handshake flight, or once the client has sent data, the
@@ -1339,13 +1365,13 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.decide(&meta(g, 1, now), &tls("discord.com"));
     policy.on_signal(&g, HELLO, now);
     policy.on_signal(&g, data(0, 20_000), now);
-    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty());
+    assert!(policy.tick(now + policy.options.flight_timeout).is_empty());
     let h = flow(3, "203.0.113.5:443");
     policy.decide(&meta(h, 1, now), &tls("discord.com"));
     policy.on_signal(&h, HELLO, now);
     policy.on_signal(&h, data(0, 3000), now);
     policy.on_signal(&h, Signal::ClientData, now);
-    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty());
+    assert!(policy.tick(now + policy.options.flight_timeout).is_empty());
     let out = policy.tick(now + policy.options.stall_timeout);
     let reasons = format!("{out:?}");
     assert!(reasons.contains("stalled after 3000 bytes") && reasons.contains("stalled after 20000 bytes"), "{out:?}");
@@ -1359,8 +1385,8 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.on_signal(&k, Signal::ServerHello { session_id: None, tls12: true }, now);
     policy.on_signal(&k, write_end(0, 3544), now);
     policy.on_signal(&k, Signal::ClientData, now);
-    assert!(policy.tick(now + policy.options.handshake_timeout - SECOND).is_empty());
-    assert_eq!(failure_reason(&policy.tick(now + policy.options.handshake_timeout)), "stalled after 3544 bytes");
+    assert!(policy.tick(now + policy.options.flight_timeout - SECOND).is_empty());
+    assert_eq!(failure_reason(&policy.tick(now + policy.options.flight_timeout)), "stalled after 3544 bytes");
 
     // A resumed TLS 1.2 session (the server echoes the client's own
     // session id) has the server's Finished first: nothing is owed after
@@ -1370,7 +1396,7 @@ fn a_handshake_flight_cut_off_mid_write_fails_as_soon_as_a_missing_answer() {
     policy.on_signal(&r, Signal::ServerHello { session_id: SessionId::new(&[9; 32]), tls12: true }, now);
     policy.on_signal(&r, write_end(0, 200), now);
     policy.on_signal(&r, Signal::ClientData, now);
-    assert!(policy.tick(now + policy.options.handshake_timeout).is_empty(), "resumed: no 5 s rule");
+    assert!(policy.tick(now + policy.options.flight_timeout).is_empty(), "resumed: no 5 s rule");
 }
 
 #[test]
@@ -2091,7 +2117,7 @@ fn connections_in_flight_during_a_reload_do_not_count() {
         policy.decide(&meta(flow(port, "203.0.113.5:443"), 1, now), &tls("discord.com"));
     }
     policy.swap_profile(CompiledProfile::compile(&base_profile(), &paths()).unwrap());
-    let out = policy.tick(now + 6 * SECOND);
+    let out = policy.tick(now + policy.options.handshake_timeout);
     assert_eq!(out.len(), 2, "both fail: {out:?}");
     assert!(policy.learned().is_empty(), "but say nothing about the reloaded chain");
 }
@@ -2374,8 +2400,8 @@ fn md5_only(strategy: &str) -> bool {
 
 #[test]
 fn turkey_lists_a_slow_unlisted_server_on_a_ttl_limited_fake() {
-    // e-Devlet is not blocked, but its server can take more than 5 s to
-    // answer. Two such timeouts within `auto.window` auto-list it, and its
+    // e-Devlet is not blocked, but its server can be slow to answer (more
+    // than 5 s in the field). Two timeouts within `auto.window` auto-list it, and its
     // next connections used to get the MD5-only fake, which breaks it (a
     // Windows server accepts MD5-signed segments).
     let turkey = fastdpi_config::ProfileStore::new(paths()).load("turkey").unwrap();

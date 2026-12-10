@@ -328,7 +328,7 @@ fastdpi's outcome tracking:
   desynced TLS connection, `auto.success-bytes` must also come back from the
   server (a connection the server closes before that is not reported).
 - **Failure:** a reset (with `auto.reset-is-failure`), a first flight retransmitted
-  twice (with `auto.retransmit-is-failure`), no answer within 5 seconds, an HTTP block
+  twice (with `auto.retransmit-is-failure`), no answer within 10 seconds, an HTTP block
   page, a ServerHello that answers a fake, a plaintext TLS alert from the
   server after a desync, or a desynced TLS connection that
   is stuck below `auto.success-bytes` (its server stopped in the middle of a

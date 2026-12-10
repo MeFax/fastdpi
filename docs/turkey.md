@@ -129,7 +129,7 @@ From tests on a Türk Telekom line in December 2026, with this profile:
   Windows servers that accept segments with an MD5 option. That is why
   `turkey` starts with them only for its listed sites. A site the
   automatic host list picks up need not be blocked at all (a slow
-  government server that took more than 5 seconds to answer twice gets
+  government server that took more than 10 seconds to answer twice gets
   listed too), so it starts with a fake that has a low TTL as well, and
   reaches the MD5-only fake only after that and GoodbyeDPI `-5` failed.
   Only a server whose SYN-ACK TTL says Linux or BSD (64 or less) gets an
