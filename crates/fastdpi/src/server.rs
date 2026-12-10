@@ -38,9 +38,14 @@ use std::time::{Duration, Instant};
 /// Concurrent connections served on the main pipe; more are dropped right
 /// away.
 const MAX_CONNECTIONS: usize = 32;
-/// Of those, how many one account (or all unidentified clients together)
-/// may hold once it is identified.
+/// Of those, how many one account may hold.
 const MAX_PER_ACCOUNT: usize = 4;
+/// How many clients whose account cannot be read at all (neither from
+/// their token nor from their process) may hold together...
+const MAX_UNIDENTIFIED: usize = 4;
+/// ... and how many of those one process may hold, so that one client
+/// cannot take the whole share alone.
+const MAX_PER_UNIDENTIFIED_PROCESS: usize = 1;
 /// Concurrent connections served on the authorized pipe.
 const MAX_AUTHORIZED_CONNECTIONS: usize = 16;
 /// Concurrent event streams: they last long, so they may not take every
@@ -409,7 +414,7 @@ impl ControlServer {
             connections: AtomicUsize::new(0),
             authorized: AtomicUsize::new(0),
             subscribers: AtomicUsize::new(0),
-            accounts: Mutex::new(HashMap::new()),
+            holders: Mutex::new(Holders::default()),
         });
         let mut server =
             ControlServer { backend, listeners: vec![main.clone(), authorized.clone()], closing, threads: Vec::new() };
@@ -463,9 +468,8 @@ struct Shared {
     /// Connections on the authorized pipe.
     authorized: AtomicUsize,
     subscribers: AtomicUsize,
-    /// Identified connections on the main pipe, by account (upper-case SID;
-    /// empty for unidentified clients).
-    accounts: Mutex<HashMap<String, usize>>,
+    /// Connections on the main pipe, by who holds them.
+    holders: Mutex<Holders>,
 }
 
 /// Which limited resource a [`Slot`] holds.
@@ -510,36 +514,101 @@ impl Drop for Slot {
     }
 }
 
-/// One of an account's connections on the main pipe, given back on drop.
+/// Who a connection on the main pipe counts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Holder {
+    /// An account (upper-case SID).
+    Account(String),
+    /// A client whose account cannot be read at all, by its process when
+    /// that is known.
+    Unidentified(Option<u32>),
+}
+
+impl Holder {
+    /// The account `sid` when it is known, else the client process `pid`.
+    fn of(sid: Option<&str>, pid: Option<u32>) -> Holder {
+        match sid {
+            Some(sid) => Holder::Account(sid.to_ascii_uppercase()),
+            None => Holder::Unidentified(pid),
+        }
+    }
+}
+
+/// The main pipe's connections by who holds them: each account its own
+/// share, and the clients whose account cannot be read one small share
+/// together, of which each process gets only a part.
+#[derive(Debug, Default)]
+struct Holders {
+    accounts: HashMap<String, usize>,
+    unidentified: usize,
+    processes: HashMap<u32, usize>,
+}
+
+impl Holders {
+    /// Counts one more connection for `holder` unless it holds all it may.
+    fn take(&mut self, holder: &Holder) -> bool {
+        match holder {
+            Holder::Account(sid) => {
+                let held = self.accounts.entry(sid.clone()).or_insert(0);
+                if *held >= MAX_PER_ACCOUNT {
+                    return false;
+                }
+                *held += 1;
+            }
+            Holder::Unidentified(pid) => {
+                let by_process = pid.map_or(0, |pid| self.processes.get(&pid).copied().unwrap_or(0));
+                if self.unidentified >= MAX_UNIDENTIFIED || by_process >= MAX_PER_UNIDENTIFIED_PROCESS {
+                    return false;
+                }
+                self.unidentified += 1;
+                if let Some(pid) = pid {
+                    *self.processes.entry(*pid).or_insert(0) += 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// Gives back a connection [`take`](Self::take) counted for `holder`.
+    fn give_back(&mut self, holder: &Holder) {
+        fn release<K: std::hash::Hash + Eq>(map: &mut HashMap<K, usize>, key: &K) {
+            if let Some(held) = map.get_mut(key) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    map.remove(key);
+                }
+            }
+        }
+        match holder {
+            Holder::Account(sid) => release(&mut self.accounts, sid),
+            Holder::Unidentified(pid) => {
+                self.unidentified = self.unidentified.saturating_sub(1);
+                if let Some(pid) = pid {
+                    release(&mut self.processes, pid);
+                }
+            }
+        }
+    }
+}
+
+/// One connection's place in its holder's share of the main pipe, given
+/// back on drop.
 struct AccountSlot {
     shared: Arc<Shared>,
-    account: String,
+    holder: Holder,
 }
 
 impl AccountSlot {
-    /// Takes one for the account `sid` (`None`: not known) unless it holds
-    /// all it may.
-    fn take(shared: &Arc<Shared>, sid: Option<&str>) -> Option<AccountSlot> {
-        let account = sid.map(str::to_ascii_uppercase).unwrap_or_default();
-        let mut accounts = shared.accounts.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = accounts.entry(account.clone()).or_insert(0);
-        if *held >= MAX_PER_ACCOUNT {
-            return None;
-        }
-        *held += 1;
-        Some(AccountSlot { shared: shared.clone(), account })
+    /// Takes one for `holder` unless it holds all it may.
+    fn take(shared: &Arc<Shared>, holder: Holder) -> Option<AccountSlot> {
+        let taken = shared.holders.lock().unwrap_or_else(PoisonError::into_inner).take(&holder);
+        taken.then(|| AccountSlot { shared: shared.clone(), holder })
     }
 }
 
 impl Drop for AccountSlot {
     fn drop(&mut self) {
-        let mut accounts = self.shared.accounts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = accounts.get_mut(&self.account) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                accounts.remove(&self.account);
-            }
-        }
+        self.shared.holders.lock().unwrap_or_else(PoisonError::into_inner).give_back(&self.holder);
     }
 }
 
@@ -568,7 +637,7 @@ fn accept_loop(listener: &PipeListener, shared: &Arc<Shared>, lane: Lane) {
             Lane::Authorized => None,
             Lane::Main => {
                 let sid = stream.peer_process_account();
-                match AccountSlot::take(shared, sid.as_deref()) {
+                match AccountSlot::take(shared, Holder::of(sid.as_deref(), stream.peer_pid())) {
                     Some(account) => Some(account),
                     None => {
                         tracing::info!(
@@ -668,13 +737,18 @@ impl Connection {
                 Some(known) => &*known,
                 unknown => {
                     let identified = identify(&writer);
-                    let sid = identified.as_ref().map(|p| p.user_sid.as_str());
                     // Counted again for the account it connected as, when
-                    // that is not the one its process runs as.
-                    let key = sid.map(str::to_ascii_uppercase).unwrap_or_default();
-                    if self.lane == Lane::Main && self.account.as_ref().is_none_or(|slot| slot.account != key) {
-                        let Some(slot) = AccountSlot::take(&self.shared, sid) else {
-                            let who = sid.unwrap_or("unidentified clients");
+                    // that is not the one its process runs as. A client
+                    // whose token cannot be believed keeps the place it got
+                    // by its process.
+                    let sid = identified.as_ref().map(|p| p.user_sid.as_str());
+                    let holder = sid.map(|sid| Holder::of(Some(sid), None));
+                    if self.lane == Lane::Main
+                        && let Some(holder) = holder
+                        && self.account.as_ref().is_none_or(|slot| slot.holder != holder)
+                    {
+                        let Some(slot) = AccountSlot::take(&self.shared, holder) else {
+                            let who = sid.unwrap_or_default();
                             tracing::info!("control pipe: too many connections from {who}, dropping one");
                             send(&mut writer, &Response::Error { message: TOO_MANY_FROM_ACCOUNT.into() })?;
                             return Ok(());
@@ -1311,6 +1385,80 @@ pub mod tests {
         Client::connect(&pipe).unwrap().unwrap().status().unwrap();
         // A connection that ends gives its place back.
         drop(held.pop());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = Client::connect_to(&pipe) {
+            assert!(Instant::now() < deadline, "{e:#}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn each_account_has_its_own_share_and_unidentified_processes_a_part_of_theirs() {
+        let mut holders = Holders::default();
+        let alice = Holder::of(Some("S-1-5-21-1-2-3-1001"), Some(10));
+        let bob = Holder::of(Some("s-1-5-21-1-2-3-1002"), Some(11));
+        assert_eq!(alice, Holder::of(Some("s-1-5-21-1-2-3-1001"), Some(99)), "by account, whatever the process");
+        for _ in 0..MAX_PER_ACCOUNT {
+            assert!(holders.take(&alice));
+        }
+        assert!(!holders.take(&alice), "alice's share is full");
+        assert!(holders.take(&bob), "bob's is his own");
+        // Clients whose account is unknown: one place per process, a few
+        // in all, apart from every account's.
+        assert!(holders.take(&Holder::Unidentified(Some(20))));
+        assert!(!holders.take(&Holder::Unidentified(Some(20))), "one process cannot fill the share alone");
+        for pid in 21..20 + MAX_UNIDENTIFIED as u32 {
+            assert!(holders.take(&Holder::Unidentified(Some(pid))), "{pid}");
+        }
+        assert!(!holders.take(&Holder::Unidentified(Some(50))), "the share is full");
+        assert!(!holders.take(&Holder::Unidentified(None)));
+        assert!(holders.take(&bob), "accounts are unaffected");
+        holders.give_back(&Holder::Unidentified(Some(20)));
+        assert!(holders.take(&Holder::Unidentified(None)), "a place came back");
+        holders.give_back(&Holder::Unidentified(None));
+        assert!(holders.take(&Holder::Unidentified(Some(20))));
+        holders.give_back(&alice);
+        assert!(holders.take(&alice));
+        for _ in 0..MAX_PER_ACCOUNT {
+            holders.give_back(&alice);
+        }
+        assert!(!holders.accounts.contains_key("S-1-5-21-1-2-3-1001"), "emptied entries go");
+        for pid in 20..20 + MAX_UNIDENTIFIED as u32 {
+            holders.give_back(&Holder::Unidentified(Some(pid)));
+        }
+        assert_eq!(holders.unidentified, 0);
+        assert!(holders.processes.is_empty());
+    }
+
+    /// A client that allows only identification is served (as anyone is,
+    /// with the aggregate status) but its token cannot be believed: it
+    /// still counts for the account its process runs as, not in the small
+    /// share of clients whose account cannot be read at all, which it would
+    /// otherwise help fill for everyone else in it.
+    #[test]
+    fn clients_that_allow_only_identification_count_for_their_account() {
+        let (pipe, _server) = limited_server(FakeBackend::new(), |_| {});
+        let ask = |stream: &mut PipeStream, reader: &mut BufReader<PipeStream>, request: &Request| {
+            stream.write_all(ipc::encode(request).as_bytes()).unwrap();
+            let line = ipc::read_line(reader, ipc::MAX_RESPONSE_LINE).unwrap().expect("an answer");
+            ipc::decode::<Response>(&line).unwrap()
+        };
+        let held: Vec<_> = (0..MAX_PER_ACCOUNT)
+            .map(|_| {
+                let mut stream = PipeStream::connect_identify_only(&pipe, Duration::from_secs(2)).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let hello = ask(&mut stream, &mut reader, &Request::Hello { version: PROTOCOL_VERSION });
+                assert!(matches!(hello, Response::Hello { .. }), "{hello:?}");
+                let Response::Status { status } = ask(&mut stream, &mut reader, &Request::Status) else { panic!() };
+                assert!(status.controllers.is_empty(), "not authorized, so not told");
+                (stream, reader)
+            })
+            .collect();
+        let err = Client::connect_to(&pipe).err().expect("this account's share is taken");
+        let report = crate::error::report(&err);
+        assert!(report.message.contains(TOO_MANY_FROM_ACCOUNT), "{}", report.message);
+        Client::connect(&pipe).unwrap().unwrap().status().unwrap();
+        drop(held);
         let deadline = Instant::now() + Duration::from_secs(5);
         while let Err(e) = Client::connect_to(&pipe) {
             assert!(Instant::now() < deadline, "{e:#}");

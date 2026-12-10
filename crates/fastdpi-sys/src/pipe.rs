@@ -202,6 +202,14 @@ impl PipeStream {
         Ok(PipeStream { inner: imp::Stream::connect(&full_name(name), timeout)? })
     }
 
+    /// [`connect`](Self::connect), letting the server only identify this
+    /// client (SECURITY_IDENTIFICATION), not act as it: the server's
+    /// [`peer_token`](Self::peer_token) then fails with `PermissionDenied`.
+    /// What a client that does not trust the server can do.
+    pub fn connect_identify_only(name: &str, timeout: Duration) -> io::Result<PipeStream> {
+        Ok(PipeStream { inner: imp::Stream::connect_identify_only(&full_name(name), timeout)? })
+    }
+
     /// PID of the process on the other end (GetNamedPipeClientProcessId /
     /// ServerProcessId).
     ///
@@ -360,7 +368,7 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_WRITE_DATA,
         OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_CONTEXT_TRACKING, SECURITY_EFFECTIVE_ONLY,
-        SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, WriteFile,
+        SECURITY_IDENTIFICATION, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
@@ -607,6 +615,10 @@ mod imp {
 
         pub(crate) fn connect(name: &str, timeout: Duration) -> io::Result<Self> {
             Self::connect_with(name, timeout, CLIENT_QOS)
+        }
+
+        pub(crate) fn connect_identify_only(name: &str, timeout: Duration) -> io::Result<Self> {
+            Self::connect_with(name, timeout, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
         }
 
         /// [`connect`](Self::connect) with the security quality of service
@@ -1130,6 +1142,11 @@ mod imp {
                 let err = server.join().unwrap().unwrap_err();
                 assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{qos:#x}: {err}");
             }
+            let name = pipe_name("identification");
+            let server = identify_one(&name);
+            let mut client = Stream::connect_identify_only(&name, Duration::from_secs(5)).unwrap();
+            client.write(b"ping").unwrap();
+            assert_eq!(server.join().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
 
         /// Identification-level tokens any program can get: this process's
@@ -1255,6 +1272,9 @@ mod imp {
 
     impl Stream {
         pub(crate) fn connect(_: &str, _: Duration) -> io::Result<Self> {
+            Err(crate::unsupported())
+        }
+        pub(crate) fn connect_identify_only(_: &str, _: Duration) -> io::Result<Self> {
             Err(crate::unsupported())
         }
         pub(crate) fn peer_pid(&self) -> Option<u32> {

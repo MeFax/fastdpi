@@ -87,9 +87,11 @@
 //! account of the process that opened it (a client is only identified by
 //! its token once it has sent a line, and silent clients must not get
 //! around the limit), and again for the account of its token once it is
-//! identified, if that differs. Connections whose account cannot be told
-//! count as one account. The authorized pipe serves at most 16. At most 8
-//! live event streams run at once.
+//! identified, if that differs; a client whose token cannot be believed
+//! (it allows only identification) stays counted for its process's account.
+//! Clients whose account cannot be read at all, from their token or their
+//! process, share 4 more, at most 1 per process. The authorized pipe serves
+//! at most 16. At most 8 live event streams run at once.
 
 use fastdpi_engine::EngineStatus;
 use fastdpi_policy::LearnedEntry;
