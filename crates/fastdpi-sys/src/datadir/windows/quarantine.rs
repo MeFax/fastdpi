@@ -260,7 +260,9 @@ mod tests {
                 .unwrap();
         assert!(report.rebuilt);
         assert_eq!(report.quarantined.iter().map(|q| &q.path).collect::<Vec<_>>(), [&planted], "{report:?}");
-        assert!(report.quarantined[0].reason.contains("owns"), "{}", report.quarantined[0].reason);
+        // The reason names the first untrusted folder on the way: here the
+        // temporary root (the test account's) or `profiles` (Users').
+        assert!(report.quarantined[0].reason.ends_with("a folder it was in"), "{}", report.quarantined[0].reason);
         assert!(!planted.exists());
     }
 
