@@ -401,14 +401,18 @@ dependencies = [
  "fastdpi-proto",
  "fastdpi-sys",
  "fastdpi-windivert",
+ "hex",
  "owo-colors",
+ "ring",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
  "tracing",
  "tracing-subscriber",
  "windows-service",
+ "zip",
 ]
 
 [[package]]

@@ -29,6 +29,11 @@ clap_complete.workspace = true
 owo-colors.workspace = true
 comfy-table.workspace = true
 ctrlc.workspace = true
+# Releases: checksums signed with Ed25519 (`src/release.rs`).
+ring.workspace = true
+sha2.workspace = true
+hex.workspace = true
+zip.workspace = true
 fastdpi-packet.workspace = true
 fastdpi-proto.workspace = true
 fastdpi-hostlist.workspace = true
