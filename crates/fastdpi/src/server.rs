@@ -1483,9 +1483,11 @@ pub mod tests {
         let hello_as_anonymous = || {
             let mut stream = PipeStream::connect(&pipe, Duration::from_secs(2)).ok()?;
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            // A refused connection may already be closed: the write then
+            // fails (broken pipe), which means refused as well.
             stream
                 .write_all_as_anonymous(ipc::encode(&Request::Hello { version: PROTOCOL_VERSION }).as_bytes())
-                .unwrap();
+                .ok()?;
             let line = ipc::read_line(&mut reader, ipc::MAX_RESPONSE_LINE).ok()??;
             matches!(ipc::decode::<Response>(&line).unwrap(), Response::Hello { .. }).then_some((stream, reader))
         };
