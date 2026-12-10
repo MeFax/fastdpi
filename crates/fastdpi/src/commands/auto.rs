@@ -11,6 +11,7 @@ use fastdpi_check::tune::{BypassController, TuneOptions, TuneProgress, TuneProto
 use fastdpi_check::{CheckOptions, ProbeOutcome};
 use fastdpi_config::{Paths, Profile, StrategyChain, StrategySpec, builtin, is_valid_name};
 use fastdpi_engine::{Engine, EngineOptions, EngineState};
+use fastdpi_policy::OverrideMode;
 use serde::Serialize;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -249,7 +250,12 @@ impl BypassController for EngineController<'_> {
         if self.cancel.load(Ordering::SeqCst) {
             anyhow::bail!("cancelled");
         }
-        let result = self.engine.set_strategy_override(Some(strategy)).and_then(|()| self.engine.set_enabled(true));
+        // Gated: MD5-only fakes reach only the servers auto mode would send
+        // them to, so a Windows control site is judged as it would be used.
+        let result = self
+            .engine
+            .set_strategy_override(Some(strategy), OverrideMode::Gated)
+            .and_then(|()| self.engine.set_enabled(true));
         if let Err(e) = &result {
             tracing::warn!("cannot apply {strategy}: {e}");
             self.apply_error.get_or_insert_with(|| e.to_string());
@@ -259,7 +265,7 @@ impl BypassController for EngineController<'_> {
 
     fn clear(&mut self) -> anyhow::Result<()> {
         self.engine.set_enabled(false)?;
-        self.engine.set_strategy_override(None)?;
+        self.engine.set_strategy_override(None, OverrideMode::Gated)?;
         Ok(())
     }
 

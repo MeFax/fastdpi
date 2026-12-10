@@ -159,7 +159,10 @@ window would leave it off until `fastdpi on`.
    out; if all work, nothing is tuned.
 3. **Candidates**, from the least invasive (plain splits and disorders)
    through fakes every server rejects, TTL-limited fakes, fakes only an
-   MD5 option protects and faked splits to IP fragmentation. An MD5-only
+   MD5 option protects and faked splits to IP fragmentation. The tuner's
+   engine applies a candidate as auto mode would: fakes only an MD5
+   option protects go only to servers whose SYN-ACK says Linux or BSD,
+   and a connection to any other goes out untouched. An MD5-only
    candidate is skipped (`skipped: the server of ... looks like Windows`)
    when the SYN-ACK of a domain's server, as the tuner's engine saw it,
    says Windows, which takes such fakes as data; the engine sees a server
@@ -196,8 +199,11 @@ window would leave it off until `fastdpi on`.
    tried on the sites that need them. In the field tests an MD5-only fake
    broke 11 of 49 sites that work without it (see
    [field-tests.md](field-tests.md)); `www.office.com` and
-   `outlook.live.com` were among them. `--no-controls` skips this check
-   (offline, or when a control site is unreliable on your line).
+   `outlook.live.com` were among them. Auto mode now keeps such fakes
+   from Windows servers, and so does the tuner: an MD5-only candidate
+   that opens a Linux or BSD site is not refused for Office or Outlook,
+   which it leaves untouched. `--no-controls` skips this check (offline,
+   or when a control site is unreliable on your line).
 5. By default the run stops at the first passing candidate and saves it:
    the least invasive strategy that works, not necessarily the fastest. A
    candidate is dropped at its first failed probe. With `--full` every

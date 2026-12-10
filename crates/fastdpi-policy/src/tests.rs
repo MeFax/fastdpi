@@ -954,12 +954,46 @@ fn override_for_the_tuner() {
     let policy = policy_with(base_profile());
     let now = Instant::now();
     let m = meta(flow(1, "203.0.113.5:443"), 1, now);
-    policy.set_override(Some("disorder(2)".parse().unwrap()));
-    assert_eq!(strategy_of(&policy.decide(&m, &tls("not-in-any-list.example"))), "disorder(2)");
-    assert_eq!(strategy_of(&policy.decide(&m, &tls("safe.blocked.test"))), "disorder(2)");
-    assert!(matches!(policy.decide(&m, &quic(Some("x.example"))), Decision::Drop { .. }));
-    policy.set_override(None);
+    for mode in [OverrideMode::Forced, OverrideMode::Gated] {
+        policy.set_override(Some("disorder(2)".parse().unwrap()), mode);
+        assert_eq!(strategy_of(&policy.decide(&m, &tls("not-in-any-list.example"))), "disorder(2)");
+        assert_eq!(strategy_of(&policy.decide(&m, &tls("safe.blocked.test"))), "disorder(2)");
+        assert!(matches!(policy.decide(&m, &quic(Some("x.example"))), Decision::Drop { .. }));
+    }
+    policy.set_override(None, OverrideMode::Gated);
     assert_eq!(pass_reason(&policy.decide(&m, &tls("safe.blocked.test"))), PassReason::Excluded);
+}
+
+/// The tuner's override sends MD5-only fakes only where auto mode would:
+/// to a server known to be Unix. Any other is left alone, as a site that
+/// works without bypass (a Windows control site) would be at runtime. A
+/// forced override (`run --strategy`) goes everywhere.
+#[test]
+fn a_gated_override_keeps_md5_only_fakes_from_servers_not_known_to_be_unix() {
+    let policy = policy_with(base_profile());
+    see_servers(&policy);
+    let now = Instant::now();
+    let decide = |port, remote: &str, l7: &L7| policy.decide(&meta(flow(port, &format!("{remote}:443")), 1, now), l7);
+    let printed = |s: &str| s.parse::<fastdpi_desync::Strategy>().unwrap().to_string();
+    let md5 = "fake(fooling=md5sig) split(1)";
+    policy.set_override(Some(md5.parse().unwrap()), OverrideMode::Gated);
+    assert_eq!(strategy_of(&decide(1, LINUX, &tls("www.wattpad.com"))), printed(md5));
+    assert_eq!(strategy_of(&decide(2, LINUX, &tls_without_sni())), printed(md5));
+    for remote in [WINDOWS, UNSEEN, GEAR] {
+        assert_eq!(pass_reason(&decide(3, remote, &tls("www.office.com"))), PassReason::NotUnixServer, "{remote}");
+        assert_eq!(pass_reason(&decide(4, remote, &tls_without_sni())), PassReason::NotUnixServer, "{remote}");
+        assert_eq!(pass_reason(&decide(5, remote, &http("www.office.com"))), PassReason::NotUnixServer, "{remote}");
+    }
+    // Fakes a TTL (or a bad sequence number) protects as well go everywhere.
+    for safe in ["fake(ttl=auto, fooling=md5sig) split(1)", "fake(fooling=badseq|md5sig) split(1)"] {
+        policy.set_override(Some(safe.parse().unwrap()), OverrideMode::Gated);
+        assert_eq!(strategy_of(&decide(6, WINDOWS, &tls("www.office.com"))), printed(safe));
+    }
+    policy.set_override(Some(md5.parse().unwrap()), OverrideMode::Forced);
+    for remote in [LINUX, WINDOWS, UNSEEN, GEAR] {
+        assert_eq!(strategy_of(&decide(7, remote, &tls("www.office.com"))), printed(md5), "{remote}");
+    }
+    assert_eq!((policy.stats().failures, policy.stats().escalations), (0, 0));
 }
 
 #[test]

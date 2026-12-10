@@ -38,8 +38,11 @@
 //! decays, and a restarted host's doubled dwell ends, as on Unix. A
 //! plugin's strategy is checked the same way by the engine, which keeps
 //! the policy's decision when it would send such a fake to a server not
-//! known to be Unix. Only a strategy forced with `fastdpi run --strategy`
-//! bypasses levels and this check (the CLI warns).
+//! known to be Unix. The tuner's candidates go through the same check
+//! (`OverrideMode::Gated`), so a candidate is judged on the servers it
+//! would reach at runtime: a control site on Windows is left alone rather
+//! than broken by a fake it would never get. Only a strategy forced with
+//! `fastdpi run --strategy` bypasses levels and this check (the CLI warns).
 
 use fastdpi_desync::Strategy;
 use serde::{Deserialize, Serialize};

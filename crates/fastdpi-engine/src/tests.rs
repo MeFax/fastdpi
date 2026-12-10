@@ -10,7 +10,7 @@ use crate::{EngineEvent, EventKind};
 use fastdpi_config::{DnsMode, Paths, Profile, QuicAction};
 use fastdpi_packet::{Packet, TcpFlags, TcpPacketBuilder, UdpPacketBuilder};
 use fastdpi_plugin::{PluginHost, PluginLimits};
-use fastdpi_policy::{CompiledProfile, LearnedStore, Policy, PolicyOptions};
+use fastdpi_policy::{CompiledProfile, LearnedStore, OverrideMode, Policy, PolicyOptions};
 use fastdpi_proto::tls::FakeClientHelloOptions;
 use fastdpi_windivert::Address;
 use std::net::SocketAddr;
@@ -1041,7 +1041,7 @@ fn a_retransmitted_first_segment_nothing_completes_goes_out_as_before() {
     assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
     carries(&sends(run(&pipeline, &segs[1], now), &segs[1]), edited, 3000, "first");
     crowd_out_remembered_flights(&pipeline, now + Duration::from_millis(10));
-    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()));
+    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()), OverrideMode::Forced);
 
     let action = run(&pipeline, &segs[0], now + Duration::from_secs(1));
     assert!(!matches!(action, Action::Hold), "held");
@@ -1844,7 +1844,7 @@ fn edited_bytes_go_out_the_same_way_every_time() {
 
     // The client sends either segment again (its edited copy was lost),
     // after the strategy changed to one that edits differently.
-    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()));
+    pipeline.policy.set_override(Some("hostmixcase split(2)".parse().unwrap()), OverrideMode::Forced);
     let later = now + Duration::from_secs(1);
     for (i, segment) in segs.iter().enumerate() {
         let action = run(&pipeline, segment, later);
@@ -1873,7 +1873,7 @@ fn edited_bytes_of_a_whole_flight_go_out_the_same_way_every_time() {
     let action = run(&pipeline, whole, now);
     carries(&fallback_of(&action, whole), edited, 3000, "fallback");
     carries(&sends(action, whole), edited, 3000, "first");
-    pipeline.policy.set_override(Some("split(2)".parse().unwrap()));
+    pipeline.policy.set_override(Some("split(2)".parse().unwrap()), OverrideMode::Forced);
     for cuts in [&[][..], &[20], &[18]] {
         let mut out = Vec::new();
         for packet in segments(EDITED, cuts, 3000, HTTP_SERVER) {
@@ -1897,7 +1897,7 @@ fn bytes_that_went_out_unchanged_are_not_edited_on_a_retransmission() {
     let segs = segments(EDITED, &[26], 3000, HTTP_SERVER);
     assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
     carries(&sends(run(&pipeline, &segs[1], now), &segs[1]), EDITED, 3000, "first");
-    pipeline.policy.set_override(Some("hostcase hostspace split(2)".parse().unwrap()));
+    pipeline.policy.set_override(Some("hostcase hostspace split(2)".parse().unwrap()), OverrideMode::Forced);
     for segment in &segs {
         carries(&sends(run(&pipeline, segment, now), segment), EDITED, 3000, "again");
     }
@@ -2907,6 +2907,42 @@ fn a_plugin_strategy_with_md5_only_fakes_goes_only_to_unix_servers() {
         let expected = usize::from(i == 1);
         assert_eq!(warnings.len(), expected, "{server}: {warnings:?}");
         assert!(warnings.iter().all(|w| w.detail.contains("MD5")), "{warnings:?}");
+    }
+}
+
+/// The tuner's candidate meets servers as a level of a chain would: an
+/// MD5-only fake goes to a server whose SYN-ACK says Unix from its first
+/// connection, while a Windows one (a control site such as
+/// `www.office.com`) and one whose system is unknown get the hello
+/// untouched. `run --strategy` forces it on every server.
+#[test]
+fn a_tuner_candidate_with_md5_only_fakes_goes_only_to_unix_servers() {
+    let md5 = "fake(fooling=md5sig) split(1)";
+    for (mode, forced) in [(OverrideMode::Gated, false), (OverrideMode::Forced, true)] {
+        let pipeline = pipeline_with(profile(), None);
+        pipeline.policy.set_override(Some(md5.parse().unwrap()), mode);
+        let now = Instant::now();
+        for (server, synack_ttl, unix) in [
+            ("162.159.135.232:443", Some(64 - 12), true),
+            ("162.159.135.233:443", Some(128 - 17), false),
+            ("162.159.135.234:443", None, false),
+            ("162.159.135.235:443", Some(255 - 9), false),
+        ] {
+            let mut original = hello("www.office.com");
+            original.set_dst(addr(server)).unwrap();
+            if let Some(ttl) = synack_ttl {
+                let reply = synack(&original, ttl);
+                assert!(matches!(pipeline.process(reply.as_bytes(), inbound(), now), Action::Reinject));
+            }
+            let action = run(&pipeline, &original, now);
+            if unix || forced {
+                let packets = sent(action);
+                let fake = packets.iter().find(|q| !is_real(q, &original)).unwrap();
+                assert_eq!(fake.tcp().unwrap().header_len, 40, "{server}: MD5-signed fake");
+            } else {
+                assert!(matches!(action, Action::Reinject), "{server} ({mode:?}): {action:?}");
+            }
+        }
     }
 }
 

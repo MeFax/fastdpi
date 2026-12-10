@@ -1,7 +1,7 @@
 //! [`Policy::decide`]: what to do with a first-flight packet.
 
 use crate::flows::{FlowState, FlowTable};
-use crate::{CompiledProfile, Evidence, NO_PID, Policy, RuleKind, rules, server_os};
+use crate::{CompiledProfile, Evidence, NO_PID, OverrideMode, Policy, RuleKind, rules, server_os};
 use fastdpi_config::QuicAction;
 use fastdpi_desync::Strategy;
 use fastdpi_packet::FlowKey;
@@ -48,7 +48,8 @@ pub enum PassReason {
     /// The server is not known to be Unix (it looks like Windows, or its
     /// system is unknown) and every level the host could use sends fakes
     /// only an MD5 option protects, which Windows accepts as data (see
-    /// [`server_os`]).
+    /// [`server_os`]), or the tuner's candidate does (see
+    /// [`crate::OverrideMode::Gated`]).
     NotUnixServer,
 }
 
@@ -174,8 +175,16 @@ impl Policy {
 
     fn decide_tcp(&self, profile: &CompiledProfile, kind: RuleKind, meta: &PacketMeta<'_>, l7: &L7) -> Decision {
         let host: Option<Arc<str>> = self.tcp_host(profile, kind, meta, l7).map(Arc::from);
-        if let Some(strategy) = self.override_strategy.load_full() {
-            return Decision::Desync { strategy, level: 0, host };
+        if let Some(chosen) = self.override_strategy.load_full() {
+            // A gated override keeps MD5-only fakes from a server not known
+            // to be Unix, as the levels below do.
+            if chosen.mode == OverrideMode::Gated
+                && chosen.strategy.md5_only_fakes()
+                && !server_os::drops_md5_only(self.server_os(meta.flow.remote.ip()))
+            {
+                return Decision::Pass(PassReason::NotUnixServer);
+            }
+            return Decision::Desync { strategy: chosen.strategy.clone(), level: 0, host };
         }
         let rule = profile.rule(kind);
         if !rule.enabled || rule.chain.is_empty() || !rule.ports.contains(meta.flow.remote.port()) {

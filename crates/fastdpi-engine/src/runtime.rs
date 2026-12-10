@@ -9,7 +9,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use fastdpi_config::{DnsMode, Paths, Profile};
 use fastdpi_plugin::{PluginHost, PluginLimits};
-use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, Policy, PolicyOptions};
+use fastdpi_policy::{CompiledProfile, KernelFilters, LearnedStore, OverrideMode, Policy, PolicyOptions};
 use fastdpi_windivert::{Address, Handle, Layer, OpenFlags, Param, ShutdownHow, WinDivert};
 use parking_lot::{Condvar, Mutex};
 use std::hash::{BuildHasher, RandomState};
@@ -294,7 +294,8 @@ impl Inner {
         let policy = Arc::new(Policy::new(compiled, learned, policy_options));
         policy.set_pid_scope(opts.pid_scope);
         if let Some(text) = &opts.strategy_override {
-            policy.set_override(Some(parse_strategy(text)?));
+            // `run --strategy`: on every server (the CLI warns).
+            policy.set_override(Some(parse_strategy(text)?), OverrideMode::Forced);
         }
 
         let plugins = if opts.plugins { load_plugins(&profile, &opts.paths)? } else { None };
@@ -546,9 +547,9 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn set_strategy_override(&self, strategy: Option<&str>) -> Result<(), EngineError> {
+    pub(crate) fn set_strategy_override(&self, strategy: Option<&str>, mode: OverrideMode) -> Result<(), EngineError> {
         let parsed = strategy.map(parse_strategy).transpose()?;
-        self.pipeline.policy.set_override(parsed);
+        self.pipeline.policy.set_override(parsed, mode);
         Ok(())
     }
 

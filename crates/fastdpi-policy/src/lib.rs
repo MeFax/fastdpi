@@ -233,7 +233,7 @@ pub struct Policy {
     flows: Mutex<FlowTable>,
     learning: Mutex<Learning>,
     hops: Mutex<hops::HopCache>,
-    override_strategy: ArcSwapOption<Strategy>,
+    override_strategy: ArcSwapOption<Override>,
     /// `NO_PID` when unset.
     pid_scope: AtomicU64,
     options: PolicyOptions,
@@ -251,6 +251,28 @@ pub struct Policy {
 }
 
 const NO_PID: u64 = u64::MAX;
+
+/// How a strategy set with [`Policy::set_override`] meets the servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverrideMode {
+    /// On every server, MD5-only fakes included: `fastdpi run --strategy`,
+    /// which warns about them.
+    Forced,
+    /// As a level of a chain in auto mode: a strategy with MD5-only fakes
+    /// goes only to a server known to be Unix, and the first flight to any
+    /// other passes untouched ([`PassReason::NotUnixServer`], see
+    /// [`server_os`]). The tuner tries its candidates this way, so it
+    /// judges them (on the sites to unblock and on the control sites) as
+    /// the engine would use them.
+    Gated,
+}
+
+/// A strategy set with [`Policy::set_override`].
+#[derive(Debug)]
+struct Override {
+    strategy: Arc<Strategy>,
+    mode: OverrideMode,
+}
 
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -327,11 +349,10 @@ impl Policy {
     /// Tuner support: when set, every in-scope TLS/HTTP packet is desynced
     /// with this strategy regardless of targets and learning (level 0), and
     /// in-scope QUIC Initials are dropped. `None` restores normal operation.
-    /// Forced on every server: MD5-only fakes are not kept from servers that
-    /// are not known to be Unix (see [`server_os`]); `fastdpi run
-    /// --strategy` warns about them.
-    pub fn set_override(&self, strategy: Option<Strategy>) {
-        self.override_strategy.store(strategy.map(Arc::new));
+    /// `mode` says whether MD5-only fakes are kept from servers that are not
+    /// known to be Unix (see [`OverrideMode`]).
+    pub fn set_override(&self, strategy: Option<Strategy>, mode: OverrideMode) {
+        self.override_strategy.store(strategy.map(|s| Arc::new(Override { strategy: Arc::new(s), mode })));
     }
 
     /// Tuner support: restrict the scope to a single PID (in addition to the

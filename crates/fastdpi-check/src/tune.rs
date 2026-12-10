@@ -5,14 +5,19 @@
 //! (the CLI restricts the engine scope to its own PID, so the rest of the
 //! system is unaffected while tuning).
 //!
-//! **Windows servers.** A candidate with a fake that only a TCP MD5 option
-//! protects (see [`fastdpi_desync::Strategy::md5_only_fakes`]) is skipped
-//! when the server of a domain still being tuned looks like Windows, which
-//! takes such a fake as data: the controller reports what the engine's
-//! SYN-ACKs say ([`BypassController::server_os`]; the tuner's own sockets
-//! cannot read a TTL without raw access). The engine sees a server's
-//! SYN-ACK only once it probed it with a candidate applied, so a winner
-//! with such a fake whose servers are not all known comes with a warning.
+//! **Windows servers.** A fake that only a TCP MD5 option protects (see
+//! [`fastdpi_desync::Strategy::md5_only_fakes`]) is taken as data by a
+//! Windows server, so auto mode sends it only to servers whose SYN-ACK
+//! says Unix (`fastdpi_policy::server_os`). The controller applies a
+//! candidate the same way (see [`BypassController::apply`]): a probe of a
+//! server not known to be Unix goes out untouched, as the connection
+//! would at runtime. A candidate with such a fake is skipped when the
+//! server of a domain still being tuned looks like Windows: it could not
+//! unblock it. The controller reports what the engine's SYN-ACKs say
+//! ([`BypassController::server_os`]; the tuner's own sockets cannot read a
+//! TTL without raw access). The engine sees a server's SYN-ACK only once
+//! it probed it with a candidate applied, so a winner with such a fake
+//! whose servers are not all known comes with a warning.
 //!
 //! **Sites that work without it.** The winner may go into a chain every
 //! site uses (the profile level of `universal`), yet the candidates are
@@ -24,7 +29,9 @@
 //! in the field tests (docs/field-tests.md). A control site breaks a
 //! candidate when most of its probes fail ([`CONTROL_PROBES`], or
 //! `attempts` when more): one that fails now and then (a timeout of
-//! `outlook.live.com`) must not refuse every candidate.
+//! `outlook.live.com`) must not refuse every candidate. A control site on
+//! Windows never gets an MD5-only fake, here as at runtime, so it refuses
+//! such a candidate no more than any other.
 
 use crate::{CheckOptions, ProbeOutcome, Resolution, dns, probe, verdict};
 use fastdpi_policy::ServerOs;
@@ -34,7 +41,9 @@ use std::time::Duration;
 
 /// Control sites a winner is also tried on (see the module docs): stable,
 /// served from different networks, and two (Office and Outlook) that the
-/// MD5-only fake broke in the field tests, as it breaks Windows servers.
+/// MD5-only fake broke in the field tests, as it breaks Windows servers
+/// (auto mode, and so the tuner, keeps such fakes from them now; they
+/// still catch a candidate whose fakes reach a server otherwise).
 pub const CONTROL_HOSTS: [&str; 4] = ["www.wikipedia.org", "www.cloudflare.com", "www.office.com", "outlook.live.com"];
 
 /// Probes of each control site per candidate, at least: a majority of
@@ -44,7 +53,10 @@ pub const CONTROL_PROBES: u32 = 3;
 
 /// Applies strategies for the duration of a tuning run.
 pub trait BypassController {
-    /// Activate `strategy` (DSL text) for TLS (or HTTP when tuning HTTP).
+    /// Activate `strategy` (DSL text) for TLS (or HTTP when tuning HTTP),
+    /// as auto mode would use it: when it sends MD5-only fakes, only on
+    /// servers known to be Unix, leaving any other connection untouched
+    /// (the engine's `OverrideMode::Gated`).
     fn apply(&mut self, strategy: &str) -> anyhow::Result<()>;
     /// Disable any bypass (baseline measurement).
     fn clear(&mut self) -> anyhow::Result<()>;
@@ -671,6 +683,88 @@ mod tests {
         assert_eq!(report.best.as_deref(), Some(MD5_ONLY));
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(report.warnings[0].contains("blocked.test"), "{:?}", report.warnings);
+    }
+
+    /// The engine as the CLI's controller drives it: a candidate with
+    /// MD5-only fakes reaches only servers known to be Unix, unless
+    /// `forced` (as before the tuner gated its candidates).
+    struct Engine {
+        active: Option<String>,
+        forced: bool,
+        os: HashMap<IpAddr, ServerOs>,
+    }
+
+    impl BypassController for Engine {
+        fn apply(&mut self, strategy: &str) -> anyhow::Result<()> {
+            self.active = Some(strategy.to_string());
+            Ok(())
+        }
+        fn clear(&mut self) -> anyhow::Result<()> {
+            self.active = None;
+            Ok(())
+        }
+        fn server_os(&mut self, ip: IpAddr) -> Option<ServerOs> {
+            self.os.get(&ip).copied()
+        }
+    }
+
+    /// Tunes `www.wattpad.com` (a Unix server) with the controls
+    /// `www.office.com` (Windows) and `www.wikipedia.org` (Unix), on a line
+    /// where only MD5-only fakes open Wattpad and such a fake breaks
+    /// Office when it gets one.
+    fn run_line(candidates: &[&str], forced: bool) -> TuneReport {
+        let ip = |last: u8| IpAddr::from([192, 0, 2, last]);
+        let addresses =
+            HashMap::from([("www.wattpad.com", ip(1)), ("www.office.com", ip(2)), ("www.wikipedia.org", ip(3))]);
+        let os = HashMap::from([(ip(1), ServerOs::Unix), (ip(2), ServerOs::Windows), (ip(3), ServerOs::Unix)]);
+        let mut opts = options(candidates, true);
+        opts.domains = vec!["www.wattpad.com".into()];
+        opts.controls = Some(vec!["www.office.com".into(), "www.wikipedia.org".into()]);
+        let engine = std::cell::RefCell::new(Engine { active: None, forced, os });
+        let mut resolve = |d: &str| addresses.get(d).copied();
+        let mut probe = |ip: IpAddr, domain: &str| {
+            let engine = engine.borrow();
+            let md5 = engine.active.as_deref().is_some_and(md5_only);
+            let gets_md5 =
+                md5 && (engine.forced || fastdpi_policy::server_os::drops_md5_only(engine.os.get(&ip).copied()));
+            let ok = match domain {
+                "www.wattpad.com" => gets_md5,
+                "www.office.com" => !gets_md5,
+                _ => true,
+            };
+            if ok { ProbeOutcome::Ok { latency_ms: 10, detail: "TLSv1.3".into() } } else { ProbeOutcome::Reset }
+        };
+        struct Shared<'a>(&'a std::cell::RefCell<Engine>);
+        impl BypassController for Shared<'_> {
+            fn apply(&mut self, s: &str) -> anyhow::Result<()> {
+                self.0.borrow_mut().apply(s)
+            }
+            fn clear(&mut self) -> anyhow::Result<()> {
+                self.0.borrow_mut().clear()
+            }
+            fn server_os(&mut self, ip: IpAddr) -> Option<ServerOs> {
+                self.0.borrow_mut().server_os(ip)
+            }
+        }
+        tune_with(&mut Shared(&engine), &opts, &mut |_| {}, &mut resolve, &mut probe)
+    }
+
+    /// An MD5-only winner for a Unix target is not refused because of a
+    /// Windows control site: the engine would never send that site the
+    /// fake, so it is probed untouched, as auto mode would leave it.
+    #[test]
+    fn an_md5_only_winner_for_a_unix_target_is_not_refused_for_windows_controls() {
+        let candidates = ["split(1)", "fake(ttl=auto, fooling=md5sig) split(1)", MD5_ONLY];
+        let report = run_line(&candidates, false);
+        assert_eq!(report.controls, ["www.office.com", "www.wikipedia.org"]);
+        assert_eq!(report.best.as_deref(), Some(MD5_ONLY), "{report:?}");
+        assert!(report.results.iter().all(|r| r.broke.is_empty()), "{:?}", report.results);
+        assert!(report.skipped.is_empty() && report.warnings.is_empty(), "{report:?}");
+
+        // Sent to every server, the fake breaks Office: refused.
+        let report = run_line(&candidates, true);
+        assert_eq!(report.best, None);
+        assert_eq!(report.results[2].broke, ["www.office.com"]);
     }
 
     /// Tunes `blocked.test`, which any candidate unblocks, with the control

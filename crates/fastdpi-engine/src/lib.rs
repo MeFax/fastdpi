@@ -101,7 +101,7 @@
 //! and only then is the handle closed.
 
 use fastdpi_config::{Paths, Profile};
-use fastdpi_policy::{LearnedEntry, ServerOs};
+use fastdpi_policy::{LearnedEntry, OverrideMode, ServerOs};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -148,6 +148,8 @@ pub struct EngineOptions {
     /// Tuner mode: only this PID is in scope and the given strategy (if any)
     /// is forced; learning is not persisted and the anti-cheat guard is off.
     pub pid_scope: Option<u32>,
+    /// `fastdpi run --strategy`: forced on every server, MD5-only fakes
+    /// included ([`OverrideMode::Forced`]).
     pub strategy_override: Option<String>,
     /// Start enabled (true) or opened-but-disabled.
     pub enabled: bool,
@@ -355,9 +357,11 @@ impl Engine {
         self.inner.reload(profile)
     }
 
-    /// Forces a strategy for in-scope TLS/HTTP (tuner); None clears it.
-    pub fn set_strategy_override(&self, strategy: Option<&str>) -> Result<(), EngineError> {
-        self.inner.set_strategy_override(strategy)
+    /// Uses `strategy` for every in-scope TLS/HTTP first flight (tuner);
+    /// None clears it. With [`OverrideMode::Gated`], MD5-only fakes go only
+    /// to servers known to be Unix, as auto mode sends them.
+    pub fn set_strategy_override(&self, strategy: Option<&str>, mode: OverrideMode) -> Result<(), EngineError> {
+        self.inner.set_strategy_override(strategy, mode)
     }
 
     /// New event subscriber (bounded, lossy: slow consumers miss events).

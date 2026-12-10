@@ -547,6 +547,8 @@ where zapret would send them as written.
 - `fastdpi auto SITE` tries curated candidates (plain cuts first, then
   fakes every server rejects, then TTL fakes, MD5-only fakes, faked splits
   and IP fragmentation; MD5-only fakes are skipped when the site's server
-  looks like Windows) and saves the first one that works as a profile (with
+  looks like Windows, and like auto mode the tuner sends them only to
+  servers whose SYN-ACK says Unix, so a Windows control site is probed
+  untouched) and saves the first one that works as a profile (with
   `--full` it tries them all and saves the fastest), see
   [troubleshooting.md](troubleshooting.md).
