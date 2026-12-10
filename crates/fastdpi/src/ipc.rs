@@ -24,7 +24,10 @@
 //! from its PID, which could be reused.
 //!
 //! * Every client may read the aggregate state: `Hello` and `Status`
-//!   (state, profile, counters, plugins, driver).
+//!   (state, profile, counters, plugins, driver). Authorized clients also
+//!   get the controller accounts in it (`EngineStatus::controllers`), so an
+//!   administrator who approved `fastdpi on` for a standard user sees that
+//!   grant.
 //! * Per-host detail is for authorized clients only
 //!   ([`Request::reveals_hosts`]): `Learned` lists the hosts auto mode has
 //!   seen and `Subscribe` streams events naming the hosts being connected
@@ -248,6 +251,7 @@ mod tests {
             windivert: Some(r"C:\fastdpi\WinDivert.dll".into()),
             plugins: vec!["youtube-boost".into()],
             workers: 2,
+            controllers: vec![],
         }
     }
 

@@ -754,6 +754,7 @@ mod seeds {
             windivert: Some(r"C:\ProgramData\fastdpi\driver\WinDivert.dll".into()),
             plugins: vec!["youtube-boost".into()],
             workers: 2,
+            controllers: vec![],
         };
         let entry = LearnedEntry {
             host: "discord.com#discord".into(),
@@ -774,6 +775,13 @@ mod seeds {
             Response::Status {
                 status: EngineStatus {
                     state: EngineState::Paused { reason: ipc::PAUSED_BY_AUTO.into() },
+                    ..status.clone()
+                },
+            },
+            // As an authorized client gets it: with the controller accounts.
+            Response::Status {
+                status: EngineStatus {
+                    controllers: vec!["S-1-5-21-1-2-3-500".into(), "S-1-5-21-1-2-3-1001".into()],
                     ..status.clone()
                 },
             },

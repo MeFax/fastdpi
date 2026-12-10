@@ -68,7 +68,10 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         if let Ok(Some(mut client)) = Client::connect(&ctx.pipe)
             && let Ok(status) = client.status()
         {
-            return report_state(ctx, &status).inspect(|_| warn_silent_upstream(ctx, &status));
+            return report_state(ctx, &status).inspect(|_| {
+                note_controller(ctx, &status);
+                warn_silent_upstream(ctx, &status);
+            });
         }
         if let Some(error) = host::read_start_failure(&ctx.paths.root, since) {
             return Err(Failure::new(format!("the engine failed to start: {error}")).hint(log_hint).into());
@@ -86,6 +89,40 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// After `on` started the engine: when the elevation prompt ran it as
+/// another account (an administrator approving for a standard user), says
+/// that this account may still control it without elevation, which is what
+/// lets a standard user turn their own bypass off.
+fn note_controller(ctx: &Ctx, status: &EngineStatus) {
+    if ctx.json() {
+        return;
+    }
+    let Ok(me) = fastdpi_sys::admin::current_user_sid() else { return };
+    if let Some((note, tip)) = controller_note(&me, &status.controllers) {
+        ui::note(note);
+        ui::tip(tip);
+    }
+}
+
+/// [`note_controller`]'s text, when `controllers` (the engine's own account
+/// first) name this account `me` and another one.
+fn controller_note(me: &str, controllers: &[String]) -> Option<(String, &'static str)> {
+    let is_me = |sid: &String| sid.eq_ignore_ascii_case(me);
+    let others: Vec<&String> = controllers.iter().filter(|sid| !is_me(sid)).collect();
+    if others.is_empty() || !controllers.iter().any(is_me) {
+        return None;
+    }
+    let note = format!(
+        "the engine runs as {}, the account that approved the elevation prompt; this account ({}) may turn it on \
+         and off, stop it and see the hosts it handles without elevation",
+        super::account_names(&others),
+        super::account_names(&[me]),
+    );
+    let tip = "`fastdpi status` from an administrator terminal shows the accounts; to start it without that grant, \
+               run `fastdpi stop`, then `fastdpi on` from an administrator terminal";
+    Some((note, tip))
 }
 
 /// Prints the state after a control command; a failed engine is an error.
@@ -286,6 +323,22 @@ mod tests {
     use super::*;
     use crate::server::tests::{FakeBackend, fake_state, temp_home, test_ctx, unique_pipe};
     use crate::server::{ControlServer, StopReason};
+
+    #[test]
+    fn on_says_when_another_account_approved_the_elevation() {
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        const ADMIN: &str = "S-1-5-21-1-2-3-500";
+        let sids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Elevated as this same account, or nothing known: nothing to say.
+        assert_eq!(controller_note(ME, &sids(&[ME])), None);
+        assert_eq!(controller_note(ME, &[]), None);
+        // Not a controller (cannot happen after `on`): not this account's grant.
+        assert_eq!(controller_note(ME, &sids(&[ADMIN])), None);
+        let (note, tip) = controller_note(&ME.to_ascii_lowercase(), &sids(&[ADMIN, ME])).expect("a note");
+        assert!(note.starts_with(&format!("the engine runs as {ADMIN}, ")), "{note}");
+        assert!(note.contains("this account (s-1-5-21-1-2-3-1001) may turn it on and off"), "{note}");
+        assert!(tip.contains("fastdpi status"), "{tip}");
+    }
 
     #[test]
     fn control_commands_against_a_fake_daemon() {

@@ -609,6 +609,7 @@ impl Inner {
             windivert: Some(self.windivert.path().display().to_string()),
             plugins: plugins.unwrap_or_default(),
             workers: self.workers,
+            controllers: Vec::new(),
         }
     }
 

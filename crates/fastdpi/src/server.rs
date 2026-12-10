@@ -152,6 +152,13 @@ impl AccessPolicy {
         match extra {
             Some(sid) if is_account_sid(sid) => {
                 if !controllers.iter().any(|c| c.eq_ignore_ascii_case(sid)) {
+                    // An administrator who approved the elevation prompt for
+                    // a standard user finds the grant here, in `status` and
+                    // in `doctor`.
+                    let name = fastdpi_sys::admin::account_name(sid).unwrap_or_else(|| sid.to_string());
+                    tracing::info!(
+                        "control pipe: {name} ({sid}), which asked for this engine, may control it without elevation"
+                    );
                     controllers.push(sid.to_string());
                 }
             }
@@ -170,7 +177,8 @@ impl AccessPolicy {
     /// The accounts the authorized pipe admits besides SYSTEM and
     /// administrators: the controllers that are user accounts (a service
     /// running under a virtual account still matches its own token here,
-    /// but reaches the engine through the main pipe).
+    /// but reaches the engine through the main pipe). Also what `status`
+    /// shows authorized clients ([`EngineStatus::controllers`]).
     pub fn pipe_accounts(&self) -> Vec<&str> {
         self.controllers.iter().map(String::as_str).filter(|sid| is_account_sid(sid)).collect()
     }
@@ -676,6 +684,7 @@ impl Connection {
                     &*unknown.insert(identified)
                 }
             };
+            let authorized = options.policy.authorizes(peer.as_ref());
             let request: Request = match ipc::decode(&line) {
                 Ok(request) => request,
                 Err(e) => {
@@ -702,7 +711,7 @@ impl Connection {
                     send(&mut writer, &Response::Error { message: "expected a hello first".into() })?;
                     return Ok(());
                 }
-                ref request if request.refusal().is_some() && !options.policy.authorizes(peer.as_ref()) => {
+                ref request if request.refusal().is_some() && !authorized => {
                     let denied = request.refusal().unwrap_or(ipc::DENIED);
                     let who = peer.as_ref().map_or("an unidentified client", |p| p.user_sid.as_str());
                     tracing::info!("control pipe: refused {request:?} from {who} (pid {:?})", writer.peer_pid());
@@ -721,11 +730,13 @@ impl Connection {
                             }
                         }
                     }
-                    send(&mut writer, &Response::Status { status: self.shared.backend.status() })?;
+                    let status = Response::Status { status: self.shared.backend.status() };
+                    send(&mut writer, &reveal_access(status, &options.policy, authorized))?;
                 }
                 Request::Resume => {
                     drop(lease.take());
-                    send(&mut writer, &Response::Status { status: self.shared.backend.status() })?;
+                    let status = Response::Status { status: self.shared.backend.status() };
+                    send(&mut writer, &reveal_access(status, &options.policy, authorized))?;
                 }
                 Request::Subscribe => {
                     let Some(_slot) = Slot::take(&self.shared, Limit::Subscribers) else {
@@ -741,7 +752,10 @@ impl Connection {
                     let _ = self.shared.stop.try_send(StopReason::Ipc);
                     return Ok(());
                 }
-                other => send(&mut writer, &handle(self.shared.backend.as_ref(), &other))?,
+                other => {
+                    let response = handle(self.shared.backend.as_ref(), &other);
+                    send(&mut writer, &reveal_access(response, &options.policy, authorized))?;
+                }
             }
         }
         Ok(())
@@ -767,6 +781,17 @@ impl Connection {
             }
         }
     }
+}
+
+/// `response` as this client sees it: a status names the accounts that may
+/// control the engine without elevation only for a client `policy`
+/// authorizes, which is one of them or an administrator (see "Who may do
+/// what" in [`crate::ipc`]).
+fn reveal_access(mut response: Response, policy: &AccessPolicy, authorized: bool) -> Response {
+    if authorized && let Response::Status { status } = &mut response {
+        status.controllers = policy.pipe_accounts().into_iter().map(str::to_string).collect();
+    }
+    response
 }
 
 /// The client's account and elevation, `None` when they cannot be read or
@@ -847,6 +872,7 @@ pub mod tests {
                 windivert: None,
                 plugins: vec![],
                 workers: 1,
+                controllers: vec![],
             }
         }
         fn is_enabled(&self) -> bool {
@@ -1097,6 +1123,9 @@ pub mod tests {
         let status = client.status().unwrap();
         assert_eq!(status.state, EngineState::Running);
         assert_eq!(status.stats.diverted, 5, "counters are for everyone");
+        // Who may control the engine is for those who may, and administrators.
+        let controllers: &[&str] = if elevated { &["S-1-5-21-0-0-0-1"] } else { &[] };
+        assert_eq!(status.controllers, controllers);
         let learned = client.request(&Request::Learned).unwrap();
         if elevated {
             assert!(matches!(learned, Response::Learned { entries } if entries.len() == 2));
@@ -1246,6 +1275,26 @@ pub mod tests {
         assert_eq!(client.expect_status(&Request::Disable { unload: false }).unwrap().state, EngineState::Disabled);
         let Response::Ok { .. } = client.request(&Request::Shutdown).unwrap() else { panic!() };
         assert_eq!(stop_rx.recv_timeout(Duration::from_secs(5)).unwrap(), StopReason::Ipc);
+    }
+
+    /// `status` tells an authorized client which accounts may control the
+    /// engine without elevation, whichever request answered with it.
+    #[test]
+    fn authorized_clients_see_the_controller_accounts() {
+        let fake = FakeBackend::new();
+        let pipe = unique_pipe();
+        let (stop_tx, _stop_rx) = crossbeam_channel::bounded(4);
+        let own = fastdpi_sys::admin::current_user_sid().unwrap();
+        let policy = AccessPolicy::for_this_process(Some("S-1-5-21-1-2-3-1001"));
+        let _server = ControlServer::bind_with(&pipe, fake, stop_tx, ServerOptions::new(policy)).unwrap();
+        let expected = [own.as_str(), "S-1-5-21-1-2-3-1001"];
+        let mut client = Client::connect(&pipe).unwrap().unwrap();
+        assert_eq!(client.status().unwrap().controllers, expected);
+        assert_eq!(client.expect_status(&Request::Disable { unload: false }).unwrap().controllers, expected);
+        assert_eq!(client.expect_status(&Request::Pause).unwrap().controllers, expected);
+        assert_eq!(client.expect_status(&Request::Resume).unwrap().controllers, expected);
+        // Through the main pipe as well.
+        assert_eq!(Client::connect_to(&pipe).unwrap().unwrap().status().unwrap().controllers, expected);
     }
 
     #[test]

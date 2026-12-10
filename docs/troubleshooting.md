@@ -557,6 +557,17 @@ If a game still complains:
   continue in a new elevated window that waits for Enter at the end and
   passes back its exit code (`the elevated window exited with code N`).
   Declining UAC gives `the elevation prompt was declined`.
+- The account that ran `fastdpi on` may control the engine it started
+  without elevation (`on`, `off`, `stop`, `use`, `reload`, `logs`,
+  `learned`), even when an administrator approved the UAC prompt with their
+  own account for a standard user: that is what lets the standard user turn
+  their own bypass off. `on` says so in that case (`the engine runs as
+  PC\admin, ...; this account (PC\bob) may turn it on and off ...`), and
+  `fastdpi status` and `fastdpi doctor` show the accounts (`control:
+  without elevation: ...`) to those accounts and to elevated terminals. To
+  start the engine without that grant, `fastdpi stop`, then `fastdpi on`
+  from an administrator terminal. `service install` grants the account that
+  installed the service the same way.
 - `driver install|unload|remove` and `service install` need an elevated
   terminal: `administrator privileges are required to ...`.
 - `permission denied: only an elevated (administrator) process or the

@@ -13,6 +13,13 @@ pub fn current_user_sid() -> io::Result<String> {
     imp::current_user_sid()
 }
 
+/// `DOMAIN\name` of the account with the SID `sid` (`S-1-5-21-…`), when it
+/// resolves on this computer (local accounts, well-known SIDs and cached
+/// domain accounts); `None` off Windows.
+pub fn account_name(sid: &str) -> Option<String> {
+    imp::account_name(sid)
+}
+
 /// How to start the elevated copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElevatedWindow {
@@ -73,6 +80,10 @@ mod imp {
 
     pub(super) fn current_user_sid() -> io::Result<String> {
         token_user_sid(&process_token()?)
+    }
+
+    pub(super) fn account_name(sid: &str) -> Option<String> {
+        crate::win::account_name_of(sid)
     }
 
     pub(super) fn relaunch_elevated(args: &[OsString], window: ElevatedWindow, wait: bool) -> io::Result<Option<i32>> {
@@ -170,6 +181,10 @@ mod imp {
         Err(crate::unsupported())
     }
 
+    pub(super) fn account_name(_: &str) -> Option<String> {
+        None
+    }
+
     pub(super) fn relaunch_elevated(_: &[OsString], _: ElevatedWindow, _: bool) -> io::Result<Option<i32>> {
         Err(crate::unsupported())
     }
@@ -194,6 +209,16 @@ mod tests {
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "{sid}");
         assert_eq!(current_user_sid().unwrap(), sid);
+    }
+
+    #[test]
+    fn account_names_resolve() {
+        let own = account_name(&current_user_sid().unwrap()).expect("own account name");
+        assert!(!own.is_empty());
+        // The domain part is localized.
+        assert!(account_name("S-1-5-18").is_some_and(|name| name.ends_with(r"\SYSTEM")));
+        assert_eq!(account_name("not a SID"), None);
+        assert_eq!(account_name("S-1-5-21-1-2-3-4999"), None, "no such account");
     }
 
     #[test]

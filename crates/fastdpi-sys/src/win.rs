@@ -11,8 +11,8 @@ use windows_sys::Win32::Foundation::{
     LocalFree, TRUE,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+    GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACL, AdjustTokenPrivileges, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
@@ -95,6 +95,22 @@ pub(crate) fn account_name(sid: PSID) -> Option<String> {
         name.resize((name_len as usize).max(name.len()), 0);
         domain.resize((domain_len as usize).max(domain.len()), 0);
     }
+}
+
+/// `DOMAIN\name` of the SID in string form (`S-1-5-21-…`), when it parses
+/// and resolves.
+pub(crate) fn account_name_of(sid: &str) -> Option<String> {
+    let text = wide(sid);
+    let mut raw: PSID = ptr::null_mut();
+    // SAFETY: NUL-terminated string; on success `raw` receives a SID
+    // allocated with LocalAlloc.
+    if unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut raw) } == 0 {
+        return None;
+    }
+    let name = account_name(raw);
+    // SAFETY: allocated by ConvertStringSidToSidW, freed exactly once.
+    unsafe { LocalFree(raw.cast()) };
+    name
 }
 
 /// This process's token, opened for TOKEN_QUERY.

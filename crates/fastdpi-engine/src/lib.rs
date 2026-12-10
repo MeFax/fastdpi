@@ -276,6 +276,12 @@ pub struct EngineStatus {
     pub windivert: Option<String>,
     pub plugins: Vec<String>,
     pub workers: usize,
+    /// SIDs of the user accounts the control pipe obeys without elevation:
+    /// the engine's own and the one that asked for it to be started
+    /// (`--controller`). The engine leaves it empty; the control server
+    /// fills it in for the clients it authorizes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<String>,
 }
 
 /// Live event for `fastdpi run` / `fastdpi logs`.

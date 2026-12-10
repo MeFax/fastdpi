@@ -299,7 +299,17 @@ fn status_rows(p: ui::Painter, status: &EngineStatus) -> Vec<(&'static str, Stri
     if let Some(dll) = &status.windivert {
         rows.push(("driver", format!("{dll}{}{} workers", dot, status.workers)));
     }
+    // Shown to the accounts in it and to administrators only.
+    if !status.controllers.is_empty() {
+        rows.push(("control", format!("without elevation: {}", account_names(&status.controllers))));
+    }
     rows
+}
+
+/// The accounts with these SIDs, by name where it resolves (`PC\bob`).
+pub(crate) fn account_names(sids: &[impl AsRef<str>]) -> String {
+    let name = |sid: &str| fastdpi_sys::admin::account_name(sid).unwrap_or_else(|| sid.to_string());
+    sids.iter().map(|sid| name(sid.as_ref())).collect::<Vec<_>>().join(", ")
 }
 
 #[cfg(test)]
@@ -316,6 +326,7 @@ mod tests {
             windivert: None,
             plugins: vec![],
             workers: 2,
+            controllers: vec![],
         };
         let text = |status: &EngineStatus| {
             status_rows(ui::out(), status)
@@ -371,7 +382,12 @@ mod tests {
         assert!(text(&status).contains("dns skipped 10"));
         status.stats.queue_full = 11;
         assert!(text(&status).contains("unprocessed (workers behind) 11"));
+        assert!(!text(&status).contains("control"), "only shown when the server names them");
+        status.controllers = vec!["S-1-5-21-1-2-3-4999".into(), "S-1-5-18".into()];
+        let control = text(&status);
+        assert!(control.contains("control: without elevation: S-1-5-21-1-2-3-4999, "), "{control}");
         let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["controllers"][0], "S-1-5-21-1-2-3-4999");
         for (key, value) in [
             ("fakes_reached", 3),
             ("stalls", 4),

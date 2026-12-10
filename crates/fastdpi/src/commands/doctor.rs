@@ -222,14 +222,19 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         findings.push(dns_upstream_finding(&started, &profile.dns, DNS_PROBE_TIMEOUT));
     }
 
+    let mut control = None;
     findings.push(match Client::connect(&ctx.pipe) {
         Ok(Some(mut client)) => match client.status() {
-            Ok(status) => engine_finding(client.daemon_pid, &status),
+            Ok(status) => {
+                control = control_finding(&status);
+                engine_finding(client.daemon_pid, &status)
+            }
             Err(e) => finding("engine", Level::Warn, format!("running but not answering: {e:#}"), None),
         },
         Ok(None) => finding("engine", Level::Ok, "not running", None),
         Err(e) => finding("engine", Level::Warn, format!("cannot reach it: {e:#}"), None),
     });
+    findings.extend(control);
 
     let conflicts: Result<Vec<String>, _> = fastdpi_sys::process::list().map(|list| {
         list.into_iter()
@@ -251,6 +256,15 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
     });
 
     findings
+}
+
+/// Which accounts may control the running engine without elevation, when
+/// the engine tells this client (one of them, or an administrator).
+fn control_finding(status: &EngineStatus) -> Option<Finding> {
+    (!status.controllers.is_empty()).then(|| {
+        let accounts = super::account_names(&status.controllers);
+        finding("control", Level::Ok, format!("without elevation: {accounts}"), None)
+    })
 }
 
 /// The running engine's state: a failed engine is a failure, one that
@@ -492,6 +506,7 @@ mod tests {
             windivert: None,
             plugins: vec![],
             workers: 1,
+            controllers: vec![],
         };
         let failed = engine_finding(7, &status(EngineState::Failed { error: "no handle".into() }));
         assert_eq!(failed.level, Level::Fail);
@@ -502,6 +517,12 @@ mod tests {
             assert_eq!(ok.level, Level::Ok);
             assert!(ok.detail.starts_with("running (pid 7, profile default, "), "{ok:?}");
         }
+        assert!(control_finding(&status(EngineState::Running)).is_none(), "not told");
+        let mut told = status(EngineState::Running);
+        told.controllers = vec!["S-1-5-21-1-2-3-4999".into()];
+        let control = control_finding(&told).expect("a finding");
+        assert_eq!((control.check, control.level), ("control", Level::Ok));
+        assert_eq!(control.detail, "without elevation: S-1-5-21-1-2-3-4999");
     }
 
     #[test]

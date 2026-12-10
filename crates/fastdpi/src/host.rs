@@ -141,6 +141,7 @@ impl Backend for LateBackend {
                 windivert: None,
                 plugins: Vec::new(),
                 workers: 0,
+                controllers: Vec::new(),
             },
         }
     }
