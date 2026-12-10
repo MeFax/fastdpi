@@ -296,10 +296,9 @@ mod imp {
 
     fn service_main() {
         let Some(config) = CONFIG.get() else { return };
-        let mut ctx = Ctx::new(config.global.clone());
         // Whatever directory it runs from, SYSTEM only uses files that
-        // administrators alone can change.
-        ctx.service = true;
+        // administrators alone can change, and only a protected pipe.
+        let ctx = Ctx::for_service(config.global.clone());
         let (control_tx, control_rx) = crossbeam_channel::bounded::<()>(4);
         let handler = move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {

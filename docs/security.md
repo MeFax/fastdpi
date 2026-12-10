@@ -122,7 +122,12 @@ started it; `driver unload` always takes an elevated terminal.
 
 Only SYSTEM and elevated administrators can create the control pipe,
 `\\.\pipe\ProtectedPrefix\Administrators\fastdpi`, and every command
-checks who serves it before it believes an answer. Authorized clients use
-a second pipe, `...\fastdpi-authorized`, which Windows opens for nobody
-else, so other users cannot lock them out by opening many connections; on
-the main pipe each account may hold 4 at once.
+checks who serves it before it believes an answer. `FASTDPI_PIPE`, meant
+for tests, renames it only for programs without administrator rights:
+elevated ones and the service ignore it, with a warning, unless it names
+another pipe in that protected prefix, so a value in your user
+environment cannot have the engine serve a name another account may have
+taken first. Authorized clients use a second pipe,
+`...\fastdpi-authorized`, which Windows opens for nobody else, so other
+users cannot lock them out by opening many connections; on the main pipe
+each account may hold 4 at once.

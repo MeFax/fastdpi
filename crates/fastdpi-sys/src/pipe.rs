@@ -52,9 +52,10 @@
 //! owned by SYSTEM or the Administrators group (an elevated server names
 //! the group as owner explicitly), and the process serving the instance must
 //! be elevated, as far as the client may read its token. That also covers
-//! names outside the protected prefix (tests, `FASTDPI_PIPE`) and Windows
-//! versions without it, where a squatter can still block the name but is
-//! never trusted.
+//! names outside the protected prefix (tests, and `FASTDPI_PIPE` in programs
+//! without administrator rights: elevated ones take only a name that
+//! [`is_protected_name`] accepts) and Windows versions without it, where a
+//! squatter can still block the name but is never trusted.
 //!
 //! All handles use overlapped I/O internally, which is what lets one thread
 //! block in `read` while another writes through a [`PipeStream::try_clone`]
@@ -70,6 +71,10 @@ use std::time::Duration;
 /// Default control pipe name, in the namespace only SYSTEM and elevated
 /// administrators can create pipes in (see the module docs).
 pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\fastdpi";
+
+/// Where only SYSTEM and elevated administrators can create pipes (see the
+/// module docs).
+pub const PROTECTED_PREFIX: &str = r"\\.\pipe\ProtectedPrefix\Administrators\";
 
 /// `S-1-5-18`.
 const SYSTEM_SID: &str = "S-1-5-18";
@@ -335,6 +340,19 @@ impl PipeStream {
 
 fn full_name(name: &str) -> String {
     if name.starts_with(r"\\") { name.to_owned() } else { format!(r"\\.\pipe\{name}") }
+}
+
+/// True when `name` (full or bare, as everything here takes it) names a
+/// pipe right in [`PROTECTED_PREFIX`], which a standard user cannot create
+/// first: one plain name after the prefix, nothing that Windows would
+/// resolve elsewhere (`..`, a further `\`, a name of dots and spaces only).
+pub fn is_protected_name(name: &str) -> bool {
+    let full = full_name(name);
+    let Some(rest) = full.get(PROTECTED_PREFIX.len()..) else { return false };
+    full[..PROTECTED_PREFIX.len()].eq_ignore_ascii_case(PROTECTED_PREFIX)
+        && !rest.trim_end_matches(['.', ' ']).is_empty()
+        && !rest.contains(['\\', '/'])
+        && !rest.chars().any(char::is_control)
 }
 
 /// True for the SID of a user account (`S-1-5-21-…` for local and domain
@@ -1382,6 +1400,31 @@ mod tests {
         for bad in ["S-1-5-21)(A;;GA;;;WD", "S-1-1-0"] {
             let err = PipeListener::bind_restricted("fastdpi-never-bound", &[bad]).err().unwrap();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad}");
+        }
+    }
+
+    #[test]
+    fn protected_names_stay_in_the_protected_prefix() {
+        assert!(PIPE_NAME.starts_with(PROTECTED_PREFIX));
+        assert!(is_protected_name(PIPE_NAME));
+        assert!(is_protected_name(r"ProtectedPrefix\Administrators\fastdpi-it-1"));
+        assert!(is_protected_name(r"\\.\pipe\protectedprefix\ADMINISTRATORS\x.y"));
+        for name in [
+            "fastdpi",
+            r"\\.\pipe\fastdpi",
+            r"ProtectedPrefix\Administrators\",
+            r"ProtectedPrefix\Administrators\..",
+            r"ProtectedPrefix\Administrators\. .",
+            r"ProtectedPrefix\Administrators\..\..\fastdpi",
+            r"ProtectedPrefix\Administrators\a/../../b",
+            r"ProtectedPrefix\Administrators\sub\x",
+            "ProtectedPrefix\\Administrators\\x\0y",
+            r"\\?\pipe\ProtectedPrefix\Administrators\x",
+            r"\\host\pipe\ProtectedPrefix\Administrators\x",
+            r"ProtectedPrefix\Administratorsx",
+            "ProtectedPrefix\\Administr\u{e9}",
+        ] {
+            assert!(!is_protected_name(name), "{name}");
         }
     }
 

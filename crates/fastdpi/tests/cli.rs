@@ -2,7 +2,8 @@
 //!
 //! Nothing here needs administrator rights or the network: every command
 //! runs with `FASTDPI_HOME` pointing at a temporary directory and
-//! `FASTDPI_PIPE` at a pipe name no daemon uses.
+//! `FASTDPI_PIPE` at a pipe name no daemon uses (in the protected prefix
+//! when elevated, where the binary takes no other).
 //!
 //! Run as administrator (as on GitHub's Windows runners) the binary is
 //! elevated too and refuses a data directory other accounts could swap,
@@ -27,7 +28,10 @@ impl Home {
         let dir = temp_base().join(format!("fastdpi-it-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Home { dir, pipe: format!("fastdpi-it-{}-{n}", std::process::id()) }
+        // Elevated, the binary only takes a pipe name other accounts cannot
+        // create first.
+        let prefix = if fastdpi_sys::admin::is_elevated() { r"ProtectedPrefix\Administrators\" } else { "" };
+        Home { dir, pipe: format!("{prefix}fastdpi-it-{}-{n}", std::process::id()) }
     }
 
     fn command(&self, args: &[&str]) -> Command {

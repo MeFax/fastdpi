@@ -8,7 +8,9 @@ use fastdpi_config::{GeneralConfig, NextProfile, Paths, ProfileStore};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Overrides the control pipe name (tests and side-by-side installs).
+/// Overrides the control pipe name (tests and side-by-side installs);
+/// with administrator rights only by a name under
+/// [`fastdpi_sys::pipe::PROTECTED_PREFIX`] ([`control_pipe`]).
 pub const PIPE_ENV: &str = "FASTDPI_PIPE";
 
 pub struct Ctx {
@@ -27,17 +29,28 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(global: GlobalArgs) -> Ctx {
+        Ctx::with(global, false)
+    }
+
+    /// The context of the Windows service (SYSTEM).
+    pub fn for_service(global: GlobalArgs) -> Ctx {
+        Ctx::with(global, true)
+    }
+
+    fn with(global: GlobalArgs, service: bool) -> Ctx {
         let home = global.home.clone().filter(|h| !h.as_os_str().is_empty());
         let home_explicit = home.is_some();
         let paths = match home {
             Some(home) => Paths::with_root(std::path::absolute(&home).unwrap_or(home)),
             None => Paths::detect(),
         };
-        let pipe = std::env::var(PIPE_ENV)
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .unwrap_or_else(|| fastdpi_sys::pipe::PIPE_NAME.to_string());
-        Ctx { global, paths, home_explicit, pipe, service: false, elevated: fastdpi_sys::admin::is_elevated() }
+        let elevated = fastdpi_sys::admin::is_elevated();
+        let (pipe, ignored) = control_pipe(std::env::var(PIPE_ENV).ok(), elevated || service);
+        if let Some(warning) = ignored {
+            crate::ui::warning(&warning);
+            tracing::warn!("{warning}");
+        }
+        Ctx { global, paths, home_explicit, pipe, service, elevated }
     }
 
     pub fn json(&self) -> bool {
@@ -238,6 +251,27 @@ impl Ctx {
     }
 }
 
+/// The control pipe name from `FASTDPI_PIPE` (`value`), or
+/// [`PIPE_NAME`](fastdpi_sys::pipe::PIPE_NAME), and a warning when the
+/// variable was ignored. A process with administrator rights (`privileged`:
+/// elevated, or the service) takes only a name under
+/// [`PROTECTED_PREFIX`](fastdpi_sys::pipe::PROTECTED_PREFIX) from it: the
+/// variable may come from a user's environment (an elevated program gets
+/// it from HKCU), and any other name a standard user could create first,
+/// which keeps the engine from serving its pipe.
+fn control_pipe(value: Option<String>, privileged: bool) -> (String, Option<String>) {
+    use fastdpi_sys::pipe::{PIPE_NAME, PROTECTED_PREFIX, is_protected_name};
+    let Some(name) = value.filter(|p| !p.trim().is_empty()) else { return (PIPE_NAME.to_string(), None) };
+    if !privileged || is_protected_name(&name) {
+        return (name, None);
+    }
+    let warning = format!(
+        "ignoring {PIPE_ENV}={name}: with administrator rights fastdpi only uses a control pipe in \
+         {PROTECTED_PREFIX}, where other accounts cannot create one first; using {PIPE_NAME}"
+    );
+    (PIPE_NAME.to_string(), Some(warning))
+}
+
 /// Says what a rebuild of the data directory quarantined
 /// ([`fastdpi_sys::datadir::Secured::quarantined`]): on the console and, at
 /// error level, in the log, which is all a daemon or the service leaves
@@ -351,6 +385,38 @@ mod tests {
         assert!(!home.join("fastdpi").exists(), "nothing was created");
         assert!(Ctx::new(global(None)).protected_data(), "the default directory is always protected");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn administrators_only_take_pipe_names_users_cannot_create_first() {
+        use fastdpi_sys::pipe::PIPE_NAME;
+        // Without administrator rights: any name (tests, side-by-side
+        // installs); a client still checks who serves it.
+        assert_eq!(control_pipe(Some("fastdpi-dev".into()), false), ("fastdpi-dev".to_string(), None));
+        assert_eq!(control_pipe(None, false), (PIPE_NAME.to_string(), None));
+        assert_eq!(control_pipe(Some(" ".into()), true), (PIPE_NAME.to_string(), None));
+        // With them (elevated, or the service), a name a standard user may
+        // create first, which would keep the engine from serving, is
+        // ignored, and said to be.
+        for squattable in [
+            "fastdpi-dev",
+            r"\\.\pipe\fastdpi",
+            r"ProtectedPrefix\Administrators\..\..\fastdpi",
+            r"ProtectedPrefix\Administrators\sub\fastdpi",
+            r"ProtectedPrefix\Administrators\...",
+            r"ProtectedPrefix\Administrators\",
+            r"\\?\pipe\ProtectedPrefix\Administrators\fastdpi",
+            r"\\server\pipe\ProtectedPrefix\Administrators\fastdpi",
+        ] {
+            let (pipe, warning) = control_pipe(Some(squattable.into()), true);
+            assert_eq!(pipe, PIPE_NAME, "{squattable}");
+            let warning = warning.unwrap_or_default();
+            assert!(warning.contains(PIPE_ENV) && warning.contains(squattable), "{warning}");
+        }
+        for protected in [r"ProtectedPrefix\Administrators\fastdpi-it-1", r"\\.\PIPE\protectedprefix\administrators\x"]
+        {
+            assert_eq!(control_pipe(Some(protected.into()), true), (protected.to_string(), None));
+        }
     }
 
     #[test]
