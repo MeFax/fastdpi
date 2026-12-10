@@ -45,16 +45,25 @@ impl OwnerTable {
         let key = key(protocol, local, local_port);
         let mut entries = self.entries.lock();
         if entries.len() >= self.capacity && !entries.contains_key(&key) {
-            entries.retain(|_, (_, at)| now.saturating_duration_since(*at) <= self.ttl);
-            if entries.len() >= self.capacity {
-                // Ports are reused quickly; the oldest binding is the least
-                // likely to still be right.
-                if let Some(oldest) = entries.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k) {
-                    entries.remove(&oldest);
-                }
-            }
+            self.make_room(&mut entries, now);
         }
         entries.insert(key, (pid, now));
+    }
+    /// Drops the expired bindings of a full table, then, if it is still
+    /// full, the oldest eighth: ports are reused quickly, and the oldest
+    /// bindings are the least likely to still be right. A batch at once, so
+    /// that a full table is scanned once per eighth of its inserts, not on
+    /// every socket event, under the lock the packet path takes too.
+    fn make_room(&self, entries: &mut HashMap<Key, (u32, Instant)>, now: Instant) {
+        entries.retain(|_, (_, at)| now.saturating_duration_since(*at) <= self.ttl);
+        if entries.len() < self.capacity {
+            return;
+        }
+        // Ties on the time are broken by the key, so exactly an eighth goes.
+        let mut ages: Vec<(Instant, Key)> = entries.iter().map(|(key, &(_, at))| (at, *key)).collect();
+        let cut = (ages.len() / 8).max(1);
+        let (_, &mut threshold, _) = ages.select_nth_unstable(cut - 1);
+        entries.retain(|key, (_, at)| (*at, *key) > threshold);
     }
     /// The socket of `pid` on `local:local_port` closed. A wildcard bind of
     /// the same process on the port goes with it: a socket that was bound
@@ -85,5 +94,40 @@ impl OwnerTable {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full table drops its oldest bindings an eighth at a time: one
+    /// scan per eighth of the inserts, not one per insert, under the lock
+    /// the packet path takes too. The newest bindings stay.
+    #[test]
+    fn a_full_table_makes_room_in_batches() {
+        let capacity = 1024;
+        let table = OwnerTable::new(capacity, Duration::from_secs(600));
+        let now = Instant::now();
+        let local: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut batches = 0;
+        let total = capacity as u16 * 4;
+        for port in 0..total {
+            let before = table.len();
+            table.insert(6, local, port, u32::from(port), now);
+            let after = table.len();
+            assert!(after <= capacity);
+            if after <= before {
+                batches += 1;
+                assert_eq!(after, capacity - capacity / 8 + 1, "an eighth went at once");
+            }
+            assert_eq!(table.get(6, local, port, now), Some(u32::from(port)), "the newest stays");
+        }
+        // 3 * 1024 inserts past a full table, 128 at a time.
+        assert!(batches <= 3 * 8 + 1, "{batches} batches");
+        // The oldest went first.
+        assert_eq!(table.get(6, local, 0, now), None);
+        assert_eq!(table.get(6, local, total - 1, now), Some(u32::from(total - 1)));
+        assert!(table.get(6, local, total - (capacity - capacity / 8) as u16, now).is_some());
     }
 }
