@@ -651,8 +651,11 @@ reparse point inside it.
   (or `config.toml`, a plugin or a list) before the first elevated start;
   the rebuilt directory would otherwise hand it to the engine with
   administrator rights. So a rebuild only keeps the files that SYSTEM,
-  Administrators or TrustedInstaller own and that no other account could
-  write (their contents or their permissions). Every other file is copied
+  Administrators or TrustedInstaller own, that no other account could
+  write (their contents or their permissions), and that were not in or
+  below a folder another account owned or could change (whoever owns the
+  file: an unelevated program can move a file Administrators own into a
+  folder it made). Every other file is copied
   to the same place under `quarantine-<date>-<time>` at the top of the
   data directory, a folder only SYSTEM and administrators can open and
   that fastdpi never loads anything from: `quarantined X: PC\bob owns it,

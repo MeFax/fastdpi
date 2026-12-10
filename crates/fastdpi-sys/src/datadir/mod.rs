@@ -39,10 +39,19 @@
 //!   directory that is already secure is left alone.
 //!
 //!   A rebuild only carries over files that SYSTEM, Administrators or
-//!   TrustedInstaller own and that no other account could have written
-//!   (their data or their permissions). The others were possibly planted:
-//!   a standard user may create `profiles\default.toml` before the first
-//!   elevated run, and the elevated engine must not adopt it. They are
+//!   TrustedInstaller own, that no other account could have written
+//!   (their data or their permissions), and whose folder and every folder
+//!   above it up to the root, the root included, only those accounts owned
+//!   and could change, both when the tree was surveyed and when it is
+//!   copied. The others were possibly planted: a standard user may create
+//!   `profiles\default.toml` before the first elevated run, and the
+//!   elevated engine must not adopt it. A file's own owner and permissions
+//!   do not show who put it there: an unelevated program of an
+//!   administrator's account can take a file that Administrators own but
+//!   that account may change (elevated tools leave such files in its
+//!   `%TEMP%`), write it, rename it into a folder it made in the tree, and
+//!   drop its own access. So everything in or below a folder another
+//!   account controlled goes too. They are
 //!   copied into a quarantine folder at the top of the tree
 //!   (`quarantine-<date>-<time>`, [`is_quarantine`]) that only SYSTEM and
 //!   administrators may open, and that nothing loads, for an administrator
@@ -53,6 +62,19 @@
 //!   other accounts could write also makes the tree count as one to
 //!   rebuild, so it never keeps its contents through an in-place repair
 //!   either.
+//!
+//!   What is judged is the tree as it is found. A tree that, root
+//!   included, only SYSTEM, Administrators and TrustedInstaller own and can
+//!   change is used as it is, whoever assembled it: the program above
+//!   could build one from folders and files elevated tools left in its
+//!   `%TEMP%` before the first elevated run. No record of the root fastdpi
+//!   created (its file ID in a registry key only administrators may
+//!   change, say) tells the two apart, because every tree made before
+//!   such a record (by an earlier version, by an administrator for
+//!   `--home`, or restored from a backup or copied to another drive, which
+//!   changes file IDs) would have unknown origins, and the only safe
+//!   treatment of that is quarantining all of it, the user's profiles,
+//!   lists and plugins included.
 //!
 //!   Whether repaired or rebuilt, every entry is changed, deleted or read
 //!   only through a handle shown to be at its place in the tree, and the
@@ -169,8 +191,9 @@ pub struct Secured {
     /// it.
     pub rebuilt: bool,
     /// Files a rebuild left out because another account owned them or could
-    /// change what they hold: copied, for review, into the quarantine
-    /// folder ([`quarantine`](Self::quarantine)) instead of their places.
+    /// change what they hold, or owned or could change a folder they were
+    /// in: copied, for review, into the quarantine folder
+    /// ([`quarantine`](Self::quarantine)) instead of their places.
     pub quarantined: Vec<Quarantined>,
     /// The quarantine folder those went to (`<root>\quarantine-<date>-<time>`),
     /// when there are any.
@@ -200,7 +223,8 @@ pub struct Quarantined {
     /// Where its copy is now, in the quarantine folder; for
     /// [`Secured::moved_aside`], its new name.
     pub moved_to: PathBuf,
-    /// Why, e.g. `PC\bob owns it` or `BUILTIN\Users can modify it`.
+    /// Why, e.g. `PC\bob owns it`, `BUILTIN\Users can modify it` or
+    /// `PC\bob owns C:\ProgramData\fastdpi\profiles, a folder it was in`.
     pub reason: String,
 }
 
@@ -239,8 +263,9 @@ impl fmt::Display for Finding {
 /// changing nothing, when [`audit`] finds nothing. A rebuild renames the
 /// root within its parent, which must allow that.
 ///
-/// Files another account owns or could have written are not carried over
-/// by a rebuild but quarantined ([`Secured::quarantined`]).
+/// Files another account owns or could have written, or that were in or
+/// below a folder another account owned or could change, are not carried
+/// over by a rebuild but quarantined ([`Secured::quarantined`]).
 ///
 /// A file or link in place of the root that another account owns is moved
 /// aside, and a new root made ([`Secured::moved_aside`]).

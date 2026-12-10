@@ -42,18 +42,39 @@ something in it or could change one of its folders or files: new folders
 and files take its place and the old ones are deleted, so a handle opened
 earlier only reaches the deleted copy.
 
-Only files that SYSTEM, Administrators or TrustedInstaller own, and that
-no other account could have written, keep their place. Files your own
-account made without elevation count as another account's too: your
-unelevated programs must not decide what the elevated engine loads. If a
-program has something in the folder open, Windows does not let it be
-replaced, and the start fails until that program closes or Windows
-restarts.
+A file keeps its place only if SYSTEM, Administrators or TrustedInstaller
+own it, no other account could have written it, and no other account
+owned or could change the folder it is in or any folder above it, up to
+and including the data directory itself. A file's owner alone does not
+show who put it there: a program running as you without elevation can
+take a file an elevated tool left in your `%TEMP%` (Administrators own it,
+but you may still change it), rewrite it, move it into a folder it made
+in the data directory, and remove its own access. Files your own account
+made without elevation count as another account's too: your unelevated
+programs must not decide what the elevated engine loads. If a program has
+something in the folder open, Windows does not let it be replaced, and
+the start fails until that program closes or Windows restarts.
+
+What fastdpi judges is the folder as it finds it. One that, top to
+bottom, only SYSTEM, Administrators and TrustedInstaller own and can
+change is used as it is, whoever assembled it, and the same program could
+assemble one from folders and files elevated tools left in `%TEMP%`
+before fastdpi first runs elevated. fastdpi keeps no record of the folder
+it created (its file ID in an administrators-only registry key, say) to
+tell the two apart: every data directory made without that record (by an
+earlier version, by you for `--home`, or restored from a backup or copied
+to another drive, which changes file IDs) would be of unknown origin, and
+the only safe answer to that is quarantining all of it, your profiles,
+lists and plugins included. If `%ProgramData%\fastdpi` exists before
+fastdpi has ever run elevated on the PC and you did not create it, delete
+it from an elevated terminal first.
 
 ### Quarantine
 
 Any other file there may have been planted (say, a
-`profiles\default.toml` that sends your DNS elsewhere). It goes to a
+`profiles\default.toml` that sends your DNS elsewhere), and so may
+everything in a folder another account could change, however trusted the
+file itself looks. It goes to a
 `quarantine-<date>-<time>` folder in the data directory that only
 administrators can open and fastdpi never loads. The start goes on without
 it and says so on the console and, at error level, in the log;

@@ -39,7 +39,7 @@ pub(in crate::datadir) fn secure(root: &Path, layout: &Layout<'_>, who: &Princip
     report.changed = true;
     for _ in 0..ATTEMPTS {
         if survey.compromised {
-            rebuild(&root, layout, who, &mut report)?;
+            rebuild(&root, layout, who, &survey.untrusted_dirs, &mut report)?;
         } else {
             repair(&root, layout, who, &mut report, true)?;
         }

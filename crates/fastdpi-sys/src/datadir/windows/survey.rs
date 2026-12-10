@@ -1,9 +1,11 @@
 //! [`audit`](crate::datadir::audit): a walk of the tree that finds what the lockdown must change.
 
-use super::handle::{handle_info, is_dir, is_link, is_reparse, open_no_follow};
+use super::handle::{FileId, file_id, handle_info, is_dir, is_link, is_reparse, open_no_follow};
+use super::quarantine::untrusted_folder;
 use super::{Node, Principals, SHARE_ALL};
 use crate::datadir::{Finding, Layout};
 use crate::fsacl::{Role, Security, evaluate_with, untrusted_owner};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -23,6 +25,11 @@ pub(super) struct Survey {
     /// to folders opened back then, which no change of permissions
     /// revokes, so the tree is rebuilt rather than repaired in place.
     pub(super) compromised: bool,
+    /// The folders (by file ID) that another account owned or could
+    /// change when the walk saw them, with why: a rebuild carries nothing
+    /// found in or below one over ([`untrusted_folder`]), even should the
+    /// folder look trusted by the time it is copied.
+    pub(super) untrusted_dirs: HashMap<FileId, String>,
 }
 
 impl Survey {
@@ -105,11 +112,17 @@ fn inspect(path: &Path, node: Node, who: &Principals, survey: &mut Survey) -> bo
             return false;
         }
     }
-    if !is_reparse(&info) {
+    if !is_reparse(&info) && is_dir {
+        // Whatever is in a folder another account could change may be
+        // that account's, whoever owns it now: a rebuild quarantines it.
+        if let Some(reason) = untrusted_folder(&security, path, who) {
+            survey.compromised = true;
+            survey.untrusted_dirs.insert(file_id(&info), reason);
+        }
+    } else if !is_reparse(&info) {
         // What a file holds is no better than whoever could write it: a
         // rebuild quarantines such files instead of carrying them over.
-        let role = if is_dir { Role::Dir } else { Role::Contents };
-        let changes = evaluate_with(security.owner, security.dacl, role, who.rules(false, false));
+        let changes = evaluate_with(security.owner, security.dacl, Role::Contents, who.rules(false, false));
         if !matches!(changes, Ok(None)) {
             survey.compromised = true;
         }

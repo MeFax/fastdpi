@@ -103,12 +103,32 @@ pub(super) fn untrusted_contents(file: &File, who: &Principals) -> Option<String
     }
 }
 
+/// Why nothing found in the folder `path`, or below it, may be trusted,
+/// whatever its own owner and permissions say: an account other than
+/// SYSTEM, Administrators and TrustedInstaller owns the folder (whose owner
+/// and DACL `security` holds) or could change it (or that cannot be told).
+/// Such an account could have put anything there, files that
+/// Administrators own included (an elevated tool leaves those in the
+/// user's %TEMP%, where the user may still change them, rename them away
+/// and then drop their own access).
+pub(super) fn untrusted_folder(security: &Security, path: &Path, who: &Principals) -> Option<String> {
+    match evaluate_with(security.owner, security.dacl, Role::Dir, who.rules(false, false)) {
+        Ok(None) => None,
+        Ok(Some((sid, account, what))) => {
+            Some(format!("{} {what} {}, a folder it was in", account.unwrap_or(sid), path.display()))
+        }
+        Err(e) => Some(format!("the permissions of {}, a folder it was in, cannot be checked ({e})", path.display())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::datadir::windows::SHARE_ALL;
     use crate::datadir::windows::handle::open_no_follow;
-    use crate::datadir::windows::testutil::{TempDir, audit_as_me, compromised, private_dacl, secure_as_me, set_dacl};
+    use crate::datadir::windows::testutil::{
+        TempDir, audit_as_me, compromised, expose, private_dacl, secure_as_me, set_dacl,
+    };
     use crate::datadir::{Secured, is_quarantine};
     use crate::win::{SecurityDescriptor, enable_privileges};
     use std::ffi::OsStr;
@@ -170,6 +190,78 @@ mod tests {
         assert_eq!(audit_as_me(&root), [], "secure afterwards");
         assert_eq!(secure_as_me(&root).unwrap(), Secured::default(), "nothing more to do");
         assert_eq!(home.names(), ["fastdpi"]);
+    }
+
+    #[test]
+    fn files_in_folders_others_could_change_are_quarantined_whoever_owns_them() {
+        // An unelevated program of an administrator's account can take a
+        // file that Administrators own but it may change (elevated tools
+        // leave such files in %TEMP%), write it, rename it into a folder
+        // it made in the data directory, and drop its own access: the file
+        // then looks like an administrator's. Where it sat gives it away.
+        let home = TempDir::new("quarantine-folder");
+        let root = home.0.join("fastdpi");
+        fs::create_dir_all(root.join("profiles").join("deep")).unwrap();
+        fs::create_dir_all(root.join("lists")).unwrap();
+        let mine = root.join("lists").join("mine.txt");
+        fs::write(&mine, b"example.com\n").unwrap();
+        let planted = root.join("profiles").join("default.toml");
+        fs::write(&planted, b"[dns]\nupstream = \"203.0.113.1\"\n").unwrap();
+        let deeper = root.join("profiles").join("deep").join("universal.toml");
+        fs::write(&deeper, b"planted").unwrap();
+        // The folder lets everyone change it; the files in it are as
+        // trusted as `mine.txt` themselves.
+        expose(&root.join("profiles"));
+        let me = Principals::current_user();
+        for file in [&planted, &deeper] {
+            let file = File::open(file).unwrap();
+            assert_eq!(untrusted_contents(&file, &me), None, "the files themselves look trusted");
+        }
+        assert!(compromised(&root));
+
+        let report = secure_as_me(&root).unwrap();
+        assert!(report.rebuilt, "{report:?}");
+        let mut moved: Vec<_> = report.quarantined.iter().map(|q| (q.path.clone(), q.reason.clone())).collect();
+        moved.sort();
+        assert_eq!(moved.iter().map(|(p, _)| p).collect::<Vec<_>>(), [&deeper, &planted], "{report:?}");
+        for (_, reason) in &moved {
+            assert!(reason.contains("Everyone") && reason.contains("profiles"), "{reason}");
+        }
+        assert!(!planted.exists() && !deeper.exists(), "not adopted");
+        assert!(root.join("profiles").join("deep").is_dir(), "folders are made anew");
+        let quarantine = report.quarantine.unwrap();
+        let copy = fs::read(quarantine.join("profiles").join("default.toml")).unwrap();
+        assert_eq!(copy, b"[dns]\nupstream = \"203.0.113.1\"\n");
+        assert_eq!(fs::read(&mine).unwrap(), b"example.com\n", "files of trusted folders are carried over");
+        assert_eq!(audit_as_me(&root), []);
+    }
+
+    #[test]
+    fn administrators_files_in_a_folder_a_user_owns_are_quarantined() {
+        // The scenario as it happens: a folder a standard user made, and in
+        // it a file that Administrators own and only they and SYSTEM may
+        // change. Judged as the elevated engine judges it.
+        if !crate::admin::is_elevated() {
+            eprintln!("skipped: needs elevation");
+            return;
+        }
+        let home = TempDir::new("quarantine-user-folder");
+        let root = home.0.join("fastdpi");
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        let planted = root.join("profiles").join("default.toml");
+        fs::write(&planted, b"planted").unwrap();
+        set_dacl(&planted, "D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+        crate::datadir::windows::testutil::give_to(&root.join("profiles"), "BU");
+        let admins = Principals::administrators();
+        assert_eq!(untrusted_contents(&File::open(&planted).unwrap(), &admins), None);
+
+        let report =
+            crate::datadir::windows::lockdown::secure(&root, &crate::datadir::windows::testutil::LAYOUT, &admins)
+                .unwrap();
+        assert!(report.rebuilt);
+        assert_eq!(report.quarantined.iter().map(|q| &q.path).collect::<Vec<_>>(), [&planted], "{report:?}");
+        assert!(report.quarantined[0].reason.contains("owns"), "{}", report.quarantined[0].reason);
+        assert!(!planted.exists());
     }
 
     #[test]

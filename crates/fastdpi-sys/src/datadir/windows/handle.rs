@@ -230,6 +230,10 @@ pub(super) fn check_place(file: &File, path: &Path, here: &str) -> io::Result<()
     Ok(())
 }
 
-pub(super) fn file_id(info: &BY_HANDLE_FILE_INFORMATION) -> (u32, u32, u32) {
+/// What tells a file or folder apart from every other while it exists:
+/// the volume's serial number and the file index.
+pub(super) type FileId = (u32, u32, u32);
+
+pub(super) fn file_id(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
     (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow)
 }
