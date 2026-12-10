@@ -276,7 +276,14 @@ impl Policy {
 
     fn apply_decay(&self, profile: &CompiledProfile, learning: &mut Learning, now: Instant) {
         let rules = DecayRules::from_config(&profile.profile.auto);
-        let events = learning.store.maintain(self.unix_now(), &rules);
+        // An entry of a rule the profile does not have keeps its level and
+        // strategy: the level indexes nothing here, and `rebase` moves it
+        // by its strategy when the rule comes back.
+        let orphaned = |e: &LearnedEntry| {
+            let kind = e.strategy.as_ref().map_or(RuleKind::Tls, |s| s.chain);
+            profile.learned_chain(kind, &e.host).is_none()
+        };
+        let events = learning.store.maintain_holding(self.unix_now(), &rules, orphaned);
         for event in &events {
             learning.level_changed(event.host(), now, false);
             match event {

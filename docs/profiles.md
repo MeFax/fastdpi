@@ -717,7 +717,11 @@ left the chain starts again at level 0; strategies are compared as
 `fastdpi` writes them, so spacing does not matter. Entries written before
 fastdpi kept the strategy keep their bare level until a connection at that
 level succeeds or the level changes. Hosts learned under a rule use the key
-`host#rule`; files written before rules existed load unchanged. Plain-HTTP
+`host#rule`; files written before rules existed load unchanged. While the
+profile has no such rule (removed, or renamed), its entries keep their
+level and strategy, decay included, and are only deleted after
+`forget-after`: when the rule comes back, the level follows the strategy
+as above. Plain-HTTP
 levels use the same keys behind `http:` (`http:example.com`,
 `http:discord.com#discord`). Files written when TLS and HTTP shared one
 level load it as the TLS level, unless HTTP set it last (its strategy names

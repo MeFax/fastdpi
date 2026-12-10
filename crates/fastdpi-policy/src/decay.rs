@@ -133,12 +133,15 @@ impl DecayEvent {
 }
 
 /// Applies the rules to one entry at `now`. Returns false when the entry
-/// should be deleted. Pushes what changed to `events`.
+/// should be deleted. Pushes what changed to `events`. With `hold_level`
+/// the level stays where it is and the entry is only forgotten when stale:
+/// its level indexes a chain the profile does not have.
 pub(crate) fn maintain(
     entry: &mut LearnedEntry,
     state: &mut DecayState,
     now: u64,
     rules: &DecayRules,
+    hold_level: bool,
     events: &mut Vec<DecayEvent>,
 ) -> bool {
     let host = &entry.host;
@@ -172,6 +175,9 @@ pub(crate) fn maintain(
     }
 
     let successes = rules.decay_successes.max(1);
+    if hold_level {
+        return true;
+    }
     if rules.decay_after > 0
         && (entry.level > 0 || state.proven.is_some())
         && state.streak >= successes
@@ -229,7 +235,7 @@ mod tests {
     /// Runs maintenance at `now` and returns (kept, events).
     fn run(e: &mut LearnedEntry, s: &mut DecayState, now: u64) -> (bool, Vec<DecayEvent>) {
         let mut events = Vec::new();
-        let kept = maintain(e, s, now, &rules(), &mut events);
+        let kept = maintain(e, s, now, &rules(), false, &mut events);
         (kept, events)
     }
 
@@ -364,7 +370,7 @@ mod tests {
         let mut e = entry(2, true);
         let mut s = DecayState { streak: 100, ..DecayState::changed_at(T0) };
         let mut events = Vec::new();
-        assert!(maintain(&mut e, &mut s, T0 + 10_000 * DAY, &off, &mut events));
+        assert!(maintain(&mut e, &mut s, T0 + 10_000 * DAY, &off, false, &mut events));
         assert!(events.is_empty());
         assert_eq!((e.level, e.auto_listed), (2, true));
     }

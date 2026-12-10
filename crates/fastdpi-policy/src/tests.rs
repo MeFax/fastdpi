@@ -2406,6 +2406,48 @@ fn http_levels_follow_the_http_chain() {
     assert_eq!(strategy_of(&d), "hostcase split(2)");
 }
 
+/// An entry of a rule the profile no longer has keeps its level and its
+/// strategy through decay: its level indexes nothing here, and when the
+/// rule comes back with another chain the level must still follow the
+/// strategy the host learned.
+#[test]
+fn decay_leaves_the_entries_of_a_removed_rule_alone() {
+    let with_rule = |fallback: &[&str]| {
+        let mut p = base_profile();
+        p.rules = vec![fastdpi_config::HostRule {
+            name: "gone".into(),
+            domains: vec!["ruled.test".into()],
+            tls: Some(fastdpi_config::StrategyChain {
+                strategy: "split(1)".into(),
+                fallback: fallback.iter().map(|s| (*s).into()).collect(),
+            }),
+            ..Default::default()
+        }];
+        p
+    };
+    let now = unix_now();
+    let mut store = LearnedStore::in_memory("default");
+    let entry = LearnedEntry {
+        last_success: Some(now),
+        updated: now,
+        ..pinned("ruled.test#gone", 2, tls_strategy("fake disorder(2)"))
+    };
+    store.upsert_with(entry, DecayState { since: Some(now), streak: 10, ..DecayState::default() });
+    // The rule was removed from the profile.
+    let policy = policy_with_store(base_profile(), store);
+    let t = Instant::now();
+    policy.advance_clock(DAY + MINUTES);
+    policy.tick(t + MINUTES);
+    assert!(policy.take_decay_events().is_empty());
+    let entry = policy.learned().into_iter().find(|e| e.host == "ruled.test#gone").unwrap();
+    assert_eq!((entry.level, entry.strategy), (2, Some(tls_strategy("fake disorder(2)"))));
+
+    // The rule is back with the learned strategy elsewhere in its chain.
+    let back = with_rule(&["disorder(3)", "disorder(1)", "fake disorder(2)"]);
+    policy.swap_profile(CompiledProfile::compile(&back, &paths()).unwrap());
+    assert_eq!(level_and_strategy(&policy, 1, "ruled.test"), (Some(3), "fake disorder(2)".into()));
+}
+
 #[test]
 fn a_success_teaches_an_old_entry_its_strategy() {
     let mut store = LearnedStore::in_memory("default");

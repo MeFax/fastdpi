@@ -444,9 +444,24 @@ impl LearnedStore {
     /// Applies the decay rules at `now` (Unix seconds): lowers levels,
     /// unlists and forgets entries. Returns what changed.
     pub fn maintain(&mut self, now: u64, rules: &DecayRules) -> Vec<DecayEvent> {
+        self.maintain_holding(now, rules, |_| false)
+    }
+
+    /// Like [`LearnedStore::maintain`], but the entries `hold` picks keep
+    /// their level (and the strategy it stands for); they are only
+    /// forgotten when unseen for `forget-after`.
+    pub fn maintain_holding(
+        &mut self,
+        now: u64,
+        rules: &DecayRules,
+        hold: impl Fn(&LearnedEntry) -> bool,
+    ) -> Vec<DecayEvent> {
         let mut events = Vec::new();
         let before = self.entries.len();
-        self.entries.retain(|_, r| decay::maintain(&mut r.entry, &mut r.decay, now, rules, &mut events));
+        self.entries.retain(|_, r| {
+            let held = hold(&r.entry);
+            decay::maintain(&mut r.entry, &mut r.decay, now, rules, held, &mut events)
+        });
         if !events.is_empty() || self.entries.len() != before {
             self.dirty = true;
         }
