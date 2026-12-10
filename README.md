@@ -137,7 +137,7 @@ those queries over DNS-over-HTTPS instead, through Cloudflare's `1.1.1.1`
 and Google's `8.8.8.8` by default: the ISP sees TLS to the DoH server
 rather than the queries, and programs still get ordinary DNS answers.
 While no DoH server answers, queries go to the redirect, then to the
-system's resolver. It hides the lookups only: the sites' names still show
+system's resolver (or, with `doh-fallback = "system"`, straight to it). It hides the lookups only: the sites' names still show
 in their TLS handshakes. See
 [DNS over HTTPS](docs/profiles.md#dns-over-https).
 

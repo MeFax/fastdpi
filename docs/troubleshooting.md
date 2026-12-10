@@ -917,15 +917,16 @@ disabled protocol).
 
 - `fastdpi status` shows `doh: no server answering` when every DoH server
   is paused after failing three times in a row: queries then go to the
-  redirect upstream, or to the system's resolver. The log file names each
-  server as it pauses. A network that blocks `1.1.1.1` and `8.8.8.8` (or
+  redirect upstream, or to the system's resolver (`doh-fallback`). The
+  log file names each server as it pauses. A network that blocks `1.1.1.1` and `8.8.8.8` (or
   HTTPS to them) has that effect; list servers it lets through in `[dns]
   doh`, by address, or by name with their addresses after `#`.
 - A server that answers HTTP/1.1 with an error, as Quad9 does (it requires
   HTTP/2), fails every request; fastdpi speaks HTTP/1.1 only.
 - `fastdpi on --doh` applies when the engine starts: against an engine
-  already running without it, it refuses and says so. `fastdpi stop`
-  first, or set `mode = "doh"` in your own profile.
+  that would not answer over DoH with that profile, it refuses before
+  changing anything and says so. `fastdpi stop` first, or set
+  `mode = "doh"` in your own profile.
 - The engine never desyncs its own connections to the DoH servers, nor
   other programs' connections to the same addresses and ports.
 

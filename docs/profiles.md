@@ -386,7 +386,8 @@ answers it over HTTPS (see [DNS over HTTPS](#dns-over-https)).
 | `exclude-servers` | `[]` | resolvers whose queries are never redirected: addresses, CIDR blocks or ranges as in `targets.ips`, e.g. `["10.8.0.1", "fd00::/8"]` |
 | `exclude-tunnels` | `true` | leave queries sent through a VPN or tunnel adapter alone |
 | `private-resolvers` | `"gateway"` | queries to a resolver at a private address: `"gateway"` redirects them only when it is the gateway of the network the query leaves through, `"all"` always, `"none"` never (see below) |
-| `doh` | `["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]` | DNS-over-HTTPS servers of `mode = "doh"`, tried in order (at most 8) |
+| `doh` | `["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]` | DNS-over-HTTPS servers of `mode = "doh"`, tried in order (at most 8, each host and port once, 16 addresses in all) |
+| `doh-fallback` | `"upstream"` | where doh mode sends the queries no DoH server answers: `"upstream"` redirects them as redirect mode does, `"system"` leaves them to the system's resolver (see [DNS over HTTPS](#dns-over-https)) |
 
 `upstream` must be an IPv4 address with a real port, `upstream-v6` an IPv6
 one. Programs that use DNS-over-HTTPS themselves (browsers can) are not
@@ -536,8 +537,9 @@ own (no administrator rights needed) and warn when it goes unanswered.
 
 ### DNS over HTTPS
 
-With `mode = "doh"` (or `fastdpi on --doh` / `fastdpi run --doh`, which
-run any profile that way until the engine stops, without changing it),
+With `mode = "doh"` (or `fastdpi on --doh`, which runs any profile that
+way until the engine stops, without changing it; against an engine
+already running without it, it refuses before changing anything),
 the engine answers the queries the redirect would take itself: it posts
 each one to a DNS-over-HTTPS server (RFC 8484, `application/dns-message`)
 and hands the answer to the program that asked as a UDP packet from the
@@ -555,12 +557,16 @@ of the query.
 mode = "doh"
 only-targets = false
 doh = ["https://1.1.1.1/dns-query", "https://dns.example/dns-query#192.0.2.53,2001:db8::53"]
+doh-fallback = "upstream"
 ```
 
 An entry is an `https://` URL. Its host is an IP address (an IPv6 one in
-brackets), or a name followed by the addresses to reach the server at
-after `#`: the engine never looks a DoH server up, since that lookup would
-be one of the queries it answers. The certificate is checked against the
+brackets), or a name followed by up to four addresses to reach the server
+at after `#`: the engine never looks a DoH server up, since that lookup
+would be one of the queries it answers. A host and port may be listed
+once, and the entries may have 16 addresses in all: the kernel filter
+names each one (see below), and WinDivert compiles filters of limited
+length. The certificate is checked against the
 URL's host, address or name. The defaults, Cloudflare `1.1.1.1` and Google
 `8.8.8.8`, serve DoH on their addresses with certificates that cover them.
 The server must accept HTTP/1.1: Quad9 (`9.9.9.9`) answers HTTP/1.1 with
@@ -568,37 +574,54 @@ an error and requires HTTP/2, which fastdpi does not speak.
 
 The query goes out with ID 0 (RFC 8484) and otherwise as the program sent
 it; the answer gets the program's ID back and is used only when it is a
-DNS response that repeats the question asked. One larger than the program
-accepts over UDP (512 bytes, or the EDNS size its query advertises, at
-most 4096) is replaced by an empty truncated answer, and the program asks
-again over TCP, which the engine does not take: that question goes to the
-server the system asked. A program that asks again while its query is with
-a DoH server gets that answer. The connections are kept open for the next
+DNS response that repeats the question asked, or an error answer without
+a question (RFC 1035 allows one; redirect mode passes it on too). One
+larger than the program accepts over UDP (512 bytes, or the EDNS size its
+query advertises, at most 1232, the DNS Flag Day 2020 value, so the
+packet fits any path) is replaced by an empty truncated answer, and the
+program asks again over TCP, which the engine does not take: that question
+goes to the server the system asked. A program that asks the same question
+again while its query is with a DoH server (same port, server and ID) gets
+that answer. The connections are kept open for the next
 queries; four queries are posted at a time and up to 64 wait.
 
 **Servers and fallback.** A query goes to the first server in use. Each
 request may take three seconds, a query five in all: a server that fails
-(no connection, a TLS or HTTP error, a non-answer) hands the query to the
-next one. Three failures in a row pause a server for ten minutes; an HTTP
-4xx rejects one message, not the server. While every server is paused,
-each is tried again by one query a minute; an answer ends its pause, a
-failure renews it. DNS is never left unanswered: a query no server can take (all
-paused, too many waiting) or answer in time is redirected to `upstream`
-(`upstream-v6`) as in redirect mode, with its own pauses, or, while that
-does not answer either, sent on unchanged to the server the system asked.
+hands the query to the next one. Three failures of a server in a row (no
+connection, a TLS or HTTP error, an answer that is not a DNS response, no
+answer within the whole three seconds) pause it for ten minutes; an HTTP
+4xx, an answer to another question, or no answer within the shorter time
+left of a query's five seconds count against the message, not the
+server. While every server is paused, each is tried again by one query a
+minute; an answer ends its pause, a failure renews it.
+
+A query no server can take (all paused, too many waiting) or answer in
+time goes to the fallback. With `doh-fallback = "upstream"` (the default)
+it is redirected to `upstream` (`upstream-v6`) as in redirect mode, with
+its own pauses, or, while that does not answer either, sent on unchanged
+to the server the system asked. With `"system"` it goes straight to the
+server the system asked, `upstream` is not needed, and the engine sends
+it no test query. `"upstream"` keeps answers from a resolver that hijacks
+them (as in Turkey), at the price of plain DNS to a third party; `"system"`
+sends nothing to a third party but leaves those queries to the ISP's
+resolver. Queries still waiting when the `[dns]` settings change go to
+the new settings' fallback. A query is lost only when its answer (or its
+fallback) is ready while interception is off or being turned off: the
+engine has nothing to send it with, and the program asks again, natively.
 
 **The engine's own connections.** The engine's TLS connections to the DoH
 servers leave through the same TLS port it watches. TCP to and from every
 address and port of the `doh` entries is therefore never diverted, sniffed
 or desynced, whatever the targets say: other programs' connections to
-those addresses and ports included. Their hellos carry no server name when
+those addresses and ports included. The requests use no proxy and follow
+no redirect. Their hellos carry no server name when
 the URL's host is an address (TLS sends none for an address).
 
 `fastdpi status` shows the server in use and how many queries were
 answered, how many requests failed and how many queries went to the
 fallback (`doh: https://1.1.1.1/dns-query · answered 120 · failed 0 ·
-fallback 0`; `stats.doh` in `--json`). With a profile in doh mode
-`fastdpi run` logs each answer as a `dns-redirect` event naming the
+fallback 0`; `stats.doh` in `--json`). In doh mode `fastdpi logs` and
+`fastdpi run` show each answer as a `dns-redirect` event naming the
 server.
 
 What it does not do: the sites you then connect to still see, and show
