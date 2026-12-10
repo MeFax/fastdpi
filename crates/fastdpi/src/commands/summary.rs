@@ -177,6 +177,45 @@ pub fn rows(p: Painter, profile: &Profile, strategy_override: Option<&str>) -> V
     rows
 }
 
+/// What `profile` does beyond the hosts it lists, in one line for `on` and
+/// `run` to say at start: `universal: every site is handled, DNS goes to
+/// 208.67.222.222:5353, QUIC is blocked so browsers use TCP`. `None` for a
+/// profile that handles listed hosts only and leaves other names' DNS
+/// alone. `strategy_override` is `run --strategy`, which drops the QUIC a
+/// profile would desync.
+pub fn system_wide(profile: &Profile, strategy_override: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    let every_site = profile.targets.all && (profile.tls.enabled || profile.http.enabled);
+    if every_site {
+        parts.push(match profile.scope.mode {
+            ScopeMode::Global => "every site is handled".to_string(),
+            ScopeMode::Apps => match profile.scope.apps.as_slice() {
+                [app] => format!("every site is handled in {app}"),
+                apps => format!("every site is handled in {} programs", apps.len()),
+            },
+        });
+    }
+    let dns = &profile.dns;
+    if dns.mode == DnsMode::Redirect && !dns.only_targets {
+        let mut to = dns.upstream.to_string();
+        if let Some(v6) = dns.upstream_v6 {
+            to.push_str(&format!(" and {v6}"));
+        }
+        parts.push(format!("DNS goes to {to}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if every_site && profile.quic.enabled {
+        match profile.quic.action {
+            QuicAction::Pass => {}
+            QuicAction::Desync if !strategy_override => parts.push("QUIC is desynced as well".to_string()),
+            QuicAction::Block | QuicAction::Desync => parts.push("QUIC is blocked so browsers use TCP".to_string()),
+        }
+    }
+    Some(format!("{}: {}", profile.name, parts.join(", ")))
+}
+
 /// What the redirect leaves to the system's resolver.
 fn dns_exclusions(dns: &fastdpi_config::DnsConfig) -> String {
     let mut kept = vec!["local names".to_string()];
@@ -265,6 +304,66 @@ mod tests {
         off.quic.action = QuicAction::Pass;
         let out = text(&rows(plain(), &off, Some("split(1)")));
         assert!(out.contains("http    |off\n") && out.contains("quic    |pass\n"), "{out}");
+    }
+
+    #[test]
+    fn built_in_profiles_say_what_they_do_system_wide() {
+        // An empty data directory: the store serves the built-in profiles.
+        let dir = std::env::temp_dir().join(format!("fastdpi-summary-test-{}", std::process::id()));
+        let store = fastdpi_config::ProfileStore::new(fastdpi_config::Paths::with_root(&dir));
+        let note = |name: &str| system_wide(&store.load(name).unwrap(), false);
+        assert_eq!(
+            note("universal").as_deref(),
+            Some(
+                "universal: every site is handled, DNS goes to 208.67.222.222:5353, QUIC is blocked so browsers use TCP"
+            )
+        );
+        assert_eq!(
+            note("aggressive").as_deref(),
+            Some("aggressive: every site is handled, QUIC is blocked so browsers use TCP")
+        );
+        let browsers = note("browsers").unwrap();
+        assert!(browsers.starts_with("browsers: every site is handled in "), "{browsers}");
+        assert!(browsers.ends_with(" programs, QUIC is blocked so browsers use TCP"), "{browsers}");
+        // Every name's DNS, but only listed sites: QUIC is only blocked for them.
+        let turkey = note("turkey").unwrap();
+        assert!(turkey.starts_with("turkey: DNS goes to ") && !turkey.contains("QUIC"), "{turkey}");
+        // Listed hosts only, DNS of targeted names only: nothing to say.
+        assert_eq!(note("default"), None);
+    }
+
+    #[test]
+    fn the_system_wide_note_follows_the_profile() {
+        let mut profile = Profile { name: "mine".into(), ..Profile::default() };
+        profile.targets.all = true;
+        profile.quic.action = QuicAction::Desync;
+        assert_eq!(system_wide(&profile, false).unwrap(), "mine: every site is handled, QUIC is desynced as well");
+        // `run --strategy` drops the QUIC the profile would desync.
+        assert_eq!(
+            system_wide(&profile, true).unwrap(),
+            "mine: every site is handled, QUIC is blocked so browsers use TCP"
+        );
+        profile.quic.action = QuicAction::Pass;
+        assert_eq!(system_wide(&profile, false).unwrap(), "mine: every site is handled");
+
+        profile.scope.mode = ScopeMode::Apps;
+        profile.scope.apps = vec!["firefox.exe".into()];
+        assert_eq!(system_wide(&profile, false).unwrap(), "mine: every site is handled in firefox.exe");
+
+        // No TCP desync at all: every site is not handled, whatever the targets.
+        profile.tls.enabled = false;
+        profile.http.enabled = false;
+        assert_eq!(system_wide(&profile, false), None);
+
+        profile.dns.mode = DnsMode::Redirect;
+        profile.dns.only_targets = false;
+        profile.dns.upstream_v6 = Some("[2a02:6b8::feed:ff]:1253".parse().unwrap());
+        assert_eq!(
+            system_wide(&profile, false).unwrap(),
+            "mine: DNS goes to 77.88.8.8:1253 and [2a02:6b8::feed:ff]:1253"
+        );
+        profile.dns.only_targets = true;
+        assert_eq!(system_wide(&profile, false), None);
     }
 
     #[test]

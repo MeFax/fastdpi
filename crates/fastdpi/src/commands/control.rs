@@ -29,7 +29,10 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
             client.expect_status(&Request::Use { profile: name.clone() })?;
         }
         let status = client.expect_status(&Request::Enable)?;
-        return report_state(ctx, &status).inspect(|_| warn_silent_upstream(ctx, &status));
+        return report_state(ctx, &status).inspect(|_| {
+            note_system_wide(ctx, &status);
+            warn_silent_upstream(ctx, &status);
+        });
     }
 
     // Nothing is running: start the background daemon, with the profile
@@ -69,6 +72,7 @@ pub fn on(ctx: &Ctx, args: OnArgs) -> anyhow::Result<u8> {
             && let Ok(status) = client.status()
         {
             return report_state(ctx, &status).inspect(|_| {
+                note_system_wide(ctx, &status);
                 note_controller(ctx, &status);
                 warn_silent_upstream(ctx, &status);
             });
@@ -158,6 +162,18 @@ fn report_state(ctx: &Ctx, status: &EngineStatus) -> anyhow::Result<u8> {
             warn_quarantine(ctx);
             Ok(0)
         }
+    }
+}
+
+/// Says what the running profile does beyond the hosts it lists (every
+/// site, DNS for every name, QUIC blocked), once `on` turned it on.
+fn note_system_wide(ctx: &Ctx, status: &EngineStatus) {
+    if ctx.json() || ui::quiet() || status.state != EngineState::Running {
+        return;
+    }
+    let Ok(profile) = ctx.store().load(&status.profile) else { return };
+    if let Some(note) = super::summary::system_wide(&profile, false) {
+        ui::note(note);
     }
 }
 

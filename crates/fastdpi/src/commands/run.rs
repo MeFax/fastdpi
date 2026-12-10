@@ -150,6 +150,9 @@ fn print_header(profile: &Profile, host: &EngineHost, args: &RunArgs) {
         title.push_str(&format!(" {}", p.dim(format!("({})", profile.description))));
     }
     println!("{title}");
+    if let Some(note) = super::summary::system_wide(profile, args.strategy.is_some()) {
+        ui::note(note);
+    }
 
     for (label, value) in super::summary::rows(p, profile, args.strategy.as_deref()) {
         row(label, value);
