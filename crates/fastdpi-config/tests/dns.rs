@@ -93,4 +93,18 @@ doh = ["https://dns.example:8443/q#192.0.2.53", "https://[2001:db8::1]/dns-query
     assert_eq!(invalid_field("doh = [\"https://1.1.1.1/dns-query\", \"https://dns.example/q\"]"), "dns.doh[1]");
     // doh mode falls back to the redirect upstream: it must be real.
     assert_eq!(invalid_field("mode = \"doh\"\nupstream = \"0.0.0.0:53\""), "dns.upstream");
+
+    // One server is listed once, by host and port.
+    let twice = "doh = [\"https://1.1.1.1/dns-query\", \"https://1.1.1.1/other\"]";
+    assert_eq!(invalid_field(twice), "dns.doh[1]");
+    assert!(dns("doh = [\"https://1.1.1.1/dns-query\", \"https://1.1.1.1:8443/dns-query\"]").is_ok());
+    // At most 16 addresses in all, at most 4 per entry.
+    let entry = |i: usize, n: usize| {
+        let addrs: Vec<String> = (0..n).map(|j| format!("192.0.2.{}", i * 4 + j)).collect();
+        format!("\"https://h{i}.example/q#{}\"", addrs.join(","))
+    };
+    let list = |entries: Vec<String>| format!("doh = [{}]", entries.join(", "));
+    assert!(dns(&list((0..4).map(|i| entry(i, 4)).collect())).is_ok());
+    assert_eq!(invalid_field(&list((0..5).map(|i| entry(i, 4)).collect())), "dns.doh");
+    assert_eq!(invalid_field(&list(vec![entry(0, 5)])), "dns.doh[0]");
 }

@@ -46,12 +46,18 @@
 //! sniffed, other programs' connections to them included. The DoH servers
 //! are never looked up: their addresses are in the profile. WinDivert
 //! cannot negate a parenthesized expression, so `<not doh servers>` is
-//! written out (`a.b.c.d` port `p`, and the like for IPv6):
+//! written out, the addresses grouped by family and port (here IPv4
+//! addresses `a` and `b` on port `p`):
 //!
 //! ```text
-//! (!tcp or ((!ip or ip.DstAddr != a.b.c.d or tcp.DstPort != p)
-//!           and (!ip or ip.SrcAddr != a.b.c.d or tcp.SrcPort != p) and ...))
+//! (!tcp or ((!ip or ((tcp.DstPort != p or (ip.DstAddr != a and ip.DstAddr != b))
+//!                    and (tcp.SrcPort != p or (ip.SrcAddr != a and ip.SrcAddr != b))))
+//!           and ...))
 //! ```
+//!
+//! The profile allows at most 16 such addresses (`MAX_DOH_ADDRS`): with
+//! every other part of the filter on, that is well within what WinDivert
+//! compiles.
 //!
 //! **Continuation segments.** A post-quantum ClientHello (Chrome, Edge,
 //! Firefox: 1.8–2 KB) spans two TCP segments and its server_name may be in
@@ -284,21 +290,34 @@ fn not_doh_servers(p: &Profile) -> Option<String> {
     if p.dns.mode != DnsMode::Doh {
         return None;
     }
-    let mut ends: Vec<String> = Vec::new();
+    // Addresses by family and port, in the order of the profile, so each
+    // port is tested once per direction.
+    let mut groups: Vec<(&str, u16, Vec<std::net::IpAddr>)> = Vec::new();
     for server in p.dns.doh_servers() {
-        for ip in &server.addrs {
+        for ip in server.addrs {
             let family = if ip.is_ipv4() { "ip" } else { "ipv6" };
-            for end in [
-                format!("(!{family} or {family}.DstAddr != {ip} or tcp.DstPort != {})", server.port),
-                format!("(!{family} or {family}.SrcAddr != {ip} or tcp.SrcPort != {})", server.port),
-            ] {
-                if !ends.contains(&end) {
-                    ends.push(end);
-                }
+            match groups.iter_mut().find(|(f, port, _)| *f == family && *port == server.port) {
+                Some((_, _, addrs)) if addrs.contains(&ip) => {}
+                Some((_, _, addrs)) => addrs.push(ip),
+                None => groups.push((family, server.port, vec![ip])),
             }
         }
     }
-    (!ends.is_empty()).then(|| format!("(!tcp or ({}))", ends.join(" and ")))
+    let not_to = |family: &str, end: &str, port: u16, addrs: &[std::net::IpAddr]| {
+        let addrs: Vec<String> = addrs.iter().map(|ip| format!("{family}.{end}Addr != {ip}")).collect();
+        format!("(tcp.{end}Port != {port} or ({}))", addrs.join(" and "))
+    };
+    let groups: Vec<String> = groups
+        .iter()
+        .map(|(family, port, addrs)| {
+            format!(
+                "(!{family} or ({} and {}))",
+                not_to(family, "Dst", *port, addrs),
+                not_to(family, "Src", *port, addrs)
+            )
+        })
+        .collect();
+    (!groups.is_empty()).then(|| format!("(!tcp or ({}))", groups.join(" and ")))
 }
 
 /// Replies from the DNS upstream come back to the diverted query's socket
@@ -404,15 +423,15 @@ mod tests {
             p.dns.doh = vec![
                 "https://1.1.1.1/dns-query".into(),
                 "https://dns.example:8443/q#192.0.2.53,2001:db8::53".into(),
-                "https://1.1.1.1/other".into(),
+                "https://1.0.0.1/dns-query".into(),
             ];
         });
-        let own = "(!tcp or ((!ip or ip.DstAddr != 1.1.1.1 or tcp.DstPort != 443) \
-                   and (!ip or ip.SrcAddr != 1.1.1.1 or tcp.SrcPort != 443) \
-                   and (!ip or ip.DstAddr != 192.0.2.53 or tcp.DstPort != 8443) \
-                   and (!ip or ip.SrcAddr != 192.0.2.53 or tcp.SrcPort != 8443) \
-                   and (!ipv6 or ipv6.DstAddr != 2001:db8::53 or tcp.DstPort != 8443) \
-                   and (!ipv6 or ipv6.SrcAddr != 2001:db8::53 or tcp.SrcPort != 8443)))";
+        let own = "(!tcp or ((!ip or ((tcp.DstPort != 443 or (ip.DstAddr != 1.1.1.1 and ip.DstAddr != 1.0.0.1)) \
+                   and (tcp.SrcPort != 443 or (ip.SrcAddr != 1.1.1.1 and ip.SrcAddr != 1.0.0.1)))) \
+                   and (!ip or ((tcp.DstPort != 8443 or (ip.DstAddr != 192.0.2.53)) \
+                   and (tcp.SrcPort != 8443 or (ip.SrcAddr != 192.0.2.53)))) \
+                   and (!ipv6 or ((tcp.DstPort != 8443 or (ipv6.DstAddr != 2001:db8::53)) \
+                   and (tcp.SrcPort != 8443 or (ipv6.SrcAddr != 2001:db8::53))))))";
         assert!(f.divert.starts_with(&format!("!impostor and !loopback and {own} and (")), "{}", f.divert);
         assert!(f.divert.contains("(outbound and udp and udp.DstPort == 53)"));
         assert!(f.divert.contains("udp.SrcPort == 1253 and ip.SrcAddr == 77.88.8.8"), "the fallback's replies");

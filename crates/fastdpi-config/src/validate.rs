@@ -1,8 +1,8 @@
 //! Semantic validation behind [`crate::Profile::validate`].
 
 use crate::{
-    ConfigError, DnsMode, DohServer, IpRange, MAX_DOH_SERVERS, Profile, QuicAction, ScopeMode, is_valid_label,
-    is_valid_name,
+    ConfigError, DnsMode, DohServer, IpRange, MAX_DOH_ADDRS, MAX_DOH_SERVERS, Profile, QuicAction, ScopeMode,
+    is_valid_label, is_valid_name,
 };
 use fastdpi_hostlist::HostPattern;
 use std::ops::RangeInclusive;
@@ -226,8 +226,19 @@ pub(crate) fn profile(p: &Profile) -> Result<Vec<String>, ConfigError> {
     if p.dns.doh.len() > MAX_DOH_SERVERS {
         return Err(invalid("dns.doh", format!("at most {MAX_DOH_SERVERS} servers")));
     }
+    let mut servers: Vec<DohServer> = Vec::new();
     for (i, entry) in p.dns.doh.iter().enumerate() {
-        entry.parse::<DohServer>().map_err(|e| invalid(format!("dns.doh[{i}]"), e))?;
+        let server = entry.parse::<DohServer>().map_err(|e| invalid(format!("dns.doh[{i}]"), e))?;
+        if let Some(j) = servers.iter().position(|s| (&s.host, s.port) == (&server.host, server.port)) {
+            return Err(invalid(format!("dns.doh[{i}]"), format!("the same server as dns.doh[{j}]; list each once")));
+        }
+        servers.push(server);
+    }
+    let mut addrs: Vec<_> = servers.iter().flat_map(|s| s.addrs.iter().map(move |ip| (*ip, s.port))).collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    if addrs.len() > MAX_DOH_ADDRS {
+        return Err(invalid("dns.doh", format!("at most {MAX_DOH_ADDRS} server addresses in all")));
     }
 
     in_range("auto.fail-threshold", p.auto.fail_threshold, FAIL_THRESHOLD)?;

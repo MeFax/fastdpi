@@ -3512,7 +3512,17 @@ fn generated_filters_compile() {
     first_answer.auto.success_bytes = 0;
     let mut http_only = Profile::default();
     http_only.tls.enabled = false;
-    for p in [Profile::default(), everything, tls_only, first_answer, http_only] {
+    // As many DoH server addresses as a profile may have, in as many
+    // groups (family and port) as they can make.
+    let mut most_doh = everything.clone();
+    most_doh.dns.mode = DnsMode::Doh;
+    most_doh.dns.doh = (0..fastdpi_config::MAX_DOH_SERVERS)
+        .map(|i| format!("https://doh{i}.example:{}/dns-query#192.0.2.{i},2001:db8::{i}", 8000 + i))
+        .collect();
+    let addrs: usize = most_doh.dns.doh_servers().iter().map(|s| s.addrs.len()).sum();
+    assert_eq!(addrs, fastdpi_config::MAX_DOH_ADDRS);
+    most_doh.validate().unwrap();
+    for p in [Profile::default(), everything, tls_only, first_answer, http_only, most_doh] {
         let filters = CompiledProfile::compile(&p, &paths).unwrap().filters();
         wd.check_filter(&filters.divert, Layer::Network).unwrap_or_else(|e| panic!("{e}: {}", filters.divert));
         if let Some(sniff) = &filters.sniff {

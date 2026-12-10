@@ -15,6 +15,12 @@ use std::str::FromStr;
 
 /// The most `dns.doh` entries a profile may list.
 pub const MAX_DOH_SERVERS: usize = 8;
+/// The most addresses one entry may give after `#`.
+pub const MAX_DOH_ADDRS_PER_SERVER: usize = 4;
+/// The most addresses all entries may have together: the kernel filter
+/// leaves each one out by name (see `fastdpi_policy::filter`), and
+/// WinDivert takes filters of limited length.
+pub const MAX_DOH_ADDRS: usize = 16;
 
 /// A DNS-over-HTTPS resolver of `dns.doh`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -79,6 +85,9 @@ impl FromStr for DohServer {
                 .map(|ip| ip.parse::<IpAddr>().map_err(|_| format!("'{entry}': '{ip}' is not an IP address")))
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        if addrs.len() > MAX_DOH_ADDRS_PER_SERVER {
+            return Err(format!("'{entry}': at most {MAX_DOH_ADDRS_PER_SERVER} addresses after '#'"));
+        }
         if let Some(ip) = addrs.iter().find(|ip| ip.is_unspecified() || ip.is_multicast()) {
             return Err(format!("'{entry}': {ip} cannot be a server's address"));
         }
@@ -164,6 +173,7 @@ mod tests {
             "https://-bad.example/dns-query#192.0.2.1",
             "https://dns.example/dns-query#",
             "https://dns.example/dns-query#192.0.2.1,nope",
+            "https://dns.example/dns-query#192.0.2.1,192.0.2.2,192.0.2.3,192.0.2.4,192.0.2.5",
             "https://dns.example/dns-query#0.0.0.0",
             "https://224.0.0.1/dns-query",
             "https://1.1.1.1/dns query",

@@ -32,7 +32,7 @@ pub mod store;
 mod template;
 mod validate;
 
-pub use doh::{DohServer, MAX_DOH_SERVERS};
+pub use doh::{DohServer, MAX_DOH_ADDRS, MAX_DOH_ADDRS_PER_SERVER, MAX_DOH_SERVERS};
 pub use general::{DEFAULT_PROFILE, DEFAULT_PROFILE_KEY, GeneralConfig, LAST_PROFILE_KEY, NextProfile};
 pub use iprange::IpRange;
 pub use paths::Paths;
