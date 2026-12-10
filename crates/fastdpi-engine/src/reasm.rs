@@ -93,6 +93,22 @@
 //! remembered ([`DONE_IDLE`] after its last packet) and it has not sent
 //! [`PATCH_REACH`] past them, within [`PATCH_BUDGET`] per shard and
 //! [`MAX_PATCHES`] per connection.
+//!
+//! **Reused ports.** A new connection on the same ports owes nothing to
+//! the old one: not its flight's place, not its patches. One whose first
+//! bytes are far from the old one's tells by its sequence numbers alone
+//! (above), but a clock-driven ISN on a port reused soon lands near them.
+//! The engine sees every SYN-ACK of the ports it reassembles for
+//! ([`Flights::synack`]): one acknowledging another first byte than the
+//! connection's (the byte its first flight starts at, or one up to
+//! [`NEAR`] before it, where other data came first) announces a new
+//! connection, and the client's first data segment, which starts exactly
+//! there, confirms it ([`Flights::step`]), so a forged SYN-ACK cannot make
+//! a live connection forget its patches. FINs and resets are no such sign:
+//! edited bytes can be sent again after the client's FIN, and a reset may
+//! be forged or out of window. A SYN with data (TCP Fast Open) is the
+//! client's own: it starts the connection afresh at once
+//! ([`Flights::forget`]).
 
 use crate::pipeline::Held;
 use fastdpi_desync::{FlowPosition, MAX_PLAN_PACKETS};
@@ -275,6 +291,11 @@ struct Patches {
     list: Vec<Patch>,
     /// When the connection was last seen.
     at: Instant,
+    /// Where the connection's first flight started ([`Count::origin`]).
+    origin: Option<u32>,
+    /// Where a new connection on the same ports starts, as its SYN-ACK
+    /// said (see **Reused ports**).
+    restart: Option<u32>,
 }
 
 /// What [`Flights::step`] made of a segment.
@@ -488,6 +509,9 @@ struct Done {
     /// Where the requests of an HTTP connection end, read from the flight's
     /// start on: the next flight starts only where one ends. None for TLS.
     requests: Option<RequestFraming>,
+    /// Where a new connection on the same ports starts, as its SYN-ACK
+    /// said (see **Reused ports**).
+    restart: Option<u32>,
 }
 
 struct Memory {
@@ -537,6 +561,11 @@ impl Flights {
     pub(crate) fn step(&self, key: FlowKey, seg: Segment<'_>, start: Option<Kind>, now: Instant) -> Step {
         let mut guard = self.shard(&key).lock();
         let shard = &mut *guard;
+        if shard.restarts(&key, seg.seq) {
+            // The first data segment of a new connection on the same ports.
+            shard.forget(&key);
+            shard.drop_patches(&key);
+        }
         if let Some(patches) = shard.patches.get_mut(&key) {
             patches.at = now;
         }
@@ -615,6 +644,40 @@ impl Flights {
             // nothing) it still stands.
         }
         shard.start(key, kind, seg, count, again, now)
+    }
+
+    /// An inbound SYN-ACK of the connection of `key` (`local` is the
+    /// client), acknowledging `ack`: the client's first data byte. Unless
+    /// the connection known for `key` started there (its own SYN-ACK again:
+    /// its first flight starts at that byte, or a little after it when
+    /// other data came first), a new connection on the same ports starts
+    /// there, and the first segment of the client's that does forgets the
+    /// old one (see **Reused ports**).
+    pub(crate) fn synack(&self, key: &FlowKey, ack: u32) {
+        let mut guard = self.shard(key).lock();
+        let shard = &mut *guard;
+        let origin = match shard.done.get(key) {
+            Some(done) => Some(done.count.origin),
+            None => shard.patches.get(key).and_then(|p| p.origin),
+        };
+        if origin.is_some_and(|origin| origin.wrapping_sub(ack) <= NEAR as u32) {
+            return;
+        }
+        if let Some(done) = shard.done.get_mut(key) {
+            done.restart = Some(ack);
+        }
+        if let Some(patches) = shard.patches.get_mut(key) {
+            patches.restart = Some(ack);
+        }
+    }
+
+    /// Forgets the finished flight and the patches of `key`: the client
+    /// opened a new connection on its ports (a SYN with data, TCP Fast
+    /// Open). A flight held for it is left to its deadline.
+    pub(crate) fn forget(&self, key: &FlowKey) {
+        let mut shard = self.shard(key).lock();
+        shard.forget(key);
+        shard.drop_patches(key);
     }
 
     /// Remembers that `patch` went out edited on the connection of `key`
@@ -983,7 +1046,9 @@ impl Shard {
 
     fn add_patch(&mut self, key: FlowKey, patch: Patch, now: Instant) {
         let len = patch.bytes.len();
-        let patches = self.patches.entry(key).or_insert_with(|| Patches { list: Vec::new(), at: now });
+        let origin = self.done.get(&key).map(|d| d.count.origin);
+        let patches =
+            self.patches.entry(key).or_insert_with(|| Patches { list: Vec::new(), at: now, origin, restart: None });
         patches.at = now;
         if patches.list.len() >= MAX_PATCHES {
             self.patch_bytes -= patches.list.remove(0).bytes.len();
@@ -1025,6 +1090,13 @@ impl Shard {
         if patches.list.is_empty() {
             self.patches.remove(key);
         }
+    }
+
+    /// Whether a segment at `seq` starts the new connection a SYN-ACK
+    /// announced on the ports of `key`.
+    fn restarts(&self, key: &FlowKey, seq: u32) -> bool {
+        self.done.get(key).is_some_and(|d| d.restart == Some(seq))
+            || self.patches.get(key).is_some_and(|p| p.restart == Some(seq))
     }
 
     fn drop_patches(&mut self, key: &FlowKey) {
@@ -1070,7 +1142,7 @@ impl Shard {
             }
             requests
         });
-        self.done.insert(key, Done { kind, start_seq, len, count, last_seen: now, memory, requests });
+        self.done.insert(key, Done { kind, start_seq, len, count, last_seen: now, memory, requests, restart: None });
         while self.memory_bytes > MEMORY_BUDGET {
             // Oldest remembered flight first.
             let oldest = self

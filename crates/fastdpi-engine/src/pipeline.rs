@@ -287,6 +287,8 @@ impl Pipeline {
                 // (`outbound_tcp`), so a forged one cannot set it.
                 let flow = FlowKey::from_info(info, false);
                 self.policy.record_synack(&flow, tcp.seq, tcp.ack, info.ttl, now);
+                // It may open a new connection on the ports of an old one.
+                self.flights.synack(&flow, tcp.ack);
                 return Action::Reinject;
             }
             if self.is_passive_dpi(bytes, info) {
@@ -322,6 +324,9 @@ impl Pipeline {
         let payload = &bytes[info.payload_offset..info.payload_offset + info.payload_len];
         let kind = self.flight_kind(payload, info.dst_port);
         if tcp.flags.syn() {
+            // A new connection: nothing of an old one on its ports holds
+            // for it (only a SYN with data is diverted).
+            self.flights.forget(&FlowKey::from_info(info, true));
             // Data on a SYN (TCP Fast Open) goes out unchanged: split, every
             // piece would be a SYN, and a fake would be another connection
             // attempt (the planner refuses it too). When the server does not

@@ -1959,6 +1959,64 @@ fn edits_are_forgotten_with_their_connection() {
     assert!(matches!(run(&pipeline, &segs[1], gone), Action::Reinject));
 }
 
+fn http_synack(seq: u32, ack: u32) -> Packet {
+    TcpPacketBuilder::new(addr(HTTP_SERVER), addr(CLIENT))
+        .seq(seq)
+        .ack(ack)
+        .flags(TcpFlags(TcpFlags::SYN | TcpFlags::ACK))
+        .ttl(52)
+        .build()
+}
+
+/// A new connection on the same ports whose sequence numbers start close
+/// to the old one's (a clock-driven ISN does when a port is reused soon):
+/// what went out edited on the old one, and where its flight was, are
+/// nothing to it. Its SYN-ACK tells, and its first data segment, which
+/// starts where that SYN-ACK says, confirms it. The connection's own
+/// SYN-ACK again, or a forged one, changes nothing.
+#[test]
+fn edits_are_forgotten_when_the_ports_are_reused() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let whole = &segments(EDITED, &[], 3000, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, whole, now), whole), edited, 3000, "first");
+    for ack in [3000, 2990, 0xdead_beef] {
+        let synack = http_synack(9000, ack);
+        assert!(matches!(pipeline.process(synack.as_bytes(), inbound(), now), Action::Reinject));
+        carries(&sends(run(&pipeline, whole, now), whole), edited, 3000, &format!("again after a SYN-ACK for {ack}"));
+    }
+    // The new connection's first bytes lie inside the old one's.
+    let other = b"GET /x HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    let synack = http_synack(5000, 3010);
+    assert!(matches!(pipeline.process(synack.as_bytes(), inbound(), now), Action::Reinject));
+    let first = &segments(other, &[], 3010, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, first, now), first), other, 3010, "new connection");
+    carries(&sends(run(&pipeline, first, now), first), other, 3010, "new connection, again");
+}
+
+/// The same for a new connection opened with TCP Fast Open: its SYN, which
+/// carries its first bytes, is the client's own, and starts it afresh.
+#[test]
+fn edits_are_forgotten_on_a_fast_open_syn() {
+    let edited = b"GET / HTTP/1.1\r\nhost: blocked.test\r\nAccept: */*\r\n\r\n";
+    let pipeline = pipeline_with(blocked_http("hostcase split(host+1)"), None);
+    let now = Instant::now();
+    let whole = &segments(EDITED, &[], 3000, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, whole, now), whole), edited, 3000, "first");
+    let syn = TcpPacketBuilder::new(addr(CLIENT), addr(HTTP_SERVER))
+        .seq(3004)
+        .flags(TcpFlags(TcpFlags::SYN))
+        .ttl(128)
+        .payload(b"GET /".to_vec())
+        .build();
+    assert!(matches!(run(&pipeline, &syn, now), Action::Reinject));
+    // The server took the data: the rest follows the SYN's bytes.
+    let rest = b"x HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    let next = &segments(rest, &[], 3010, HTTP_SERVER)[0];
+    carries(&sends(run(&pipeline, next, now), next), rest, 3010, "after a Fast Open SYN");
+}
+
 /// The runtime sends an action's fallback after its packets only when a
 /// built one of them could not be sent.
 #[test]
