@@ -722,6 +722,37 @@ fn seqovl_prepends_decoy_bytes_before_the_window() {
     assert_stream_preserved(&parts, &packet, None, "seqovl + fake");
 }
 
+/// The decoy lies before the server's receive window only in front of the
+/// client's first byte. In front of a later flight (a second hello behind
+/// its ChangeCipherSpec, a request on a kept-alive connection) it would
+/// cover bytes the server may not have yet: should their segment be lost,
+/// the server would keep the decoy as stream data. There the first segment
+/// starts where its real data does.
+#[test]
+fn seqovl_applies_only_at_the_start_of_the_connection() {
+    let (packet, l7) = tls_case();
+    let strategy: Strategy = "split(1) seqovl(681)".parse().unwrap();
+    let ctx = |position| DesyncContext { hops: Some(12), position, ..DesyncContext::default() };
+    let first_seq = |position: Option<FlowPosition>| match apply(&strategy, &packet, &l7, &ctx(position)) {
+        Verdict::Replace(parts) => {
+            assert_eq!(parts.len(), 2, "{position:?}: still split");
+            assert_stream_preserved(&parts, &packet, Some(12), "seqovl position");
+            parts[0].tcp().unwrap().seq
+        }
+        other => panic!("{position:?}: expected Replace, got {other:?}"),
+    };
+    let at = |data_packet, rel_seq| Some(FlowPosition { data_packet, rel_seq });
+    // The first hello of a connection, or a position not known: the decoy
+    // goes in front.
+    assert_eq!(first_seq(at(1, 1)), SEQ - 681);
+    assert_eq!(first_seq(None), SEQ - 681);
+    // A second hello right after the first or behind its ChangeCipherSpec
+    // (6 bytes), and a later request: no decoy.
+    for position in [at(2, 518), at(3, 524), at(2, 7), at(9, 100_000)] {
+        assert_eq!(first_seq(position), SEQ, "{position:?}");
+    }
+}
+
 #[test]
 fn ipfrag_counts_the_seqovl_decoy_in_front_of_the_first_segment() {
     let (packet, l7) = tls_case();

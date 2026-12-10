@@ -177,7 +177,12 @@ fragments outright, so `ipfrag` strategies come last in the tuner.
 of an automatic fake (a hello for `www.google.com`, or a request for it in
 plain HTTP) and lie before the server's receive window, so the server trims them while a DPI reading the segment sees the
 decoy first. It needs `split`: with `disorder` servers differ in which copy
-of overlapping out-of-order data they keep. A popular value is `681`.
+of overlapping out-of-order data they keep. A popular value is `681`. Only
+a flight at the connection's first byte gets the decoy: in front of a later
+one (a second ClientHello after a HelloRetryRequest, a request on a
+kept-alive connection) it would cover bytes the server may not have yet,
+and the server would keep it as data if their segment were lost. Later
+flights are split without it.
 
 **HTTP edits** keep the request valid for real servers (header names are
 case-insensitive and optional whitespace may sit on either side of a value)

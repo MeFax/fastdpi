@@ -1349,6 +1349,57 @@ fn a_second_hello_behind_its_change_cipher_spec_is_a_new_flight() {
     assert_eq!((stats.reassembled, stats.desynced), (2, 2));
 }
 
+/// `seqovl` puts its decoy in front of the first hello only: there it lies
+/// before the server's receive window. In front of a second hello it would
+/// cover the ChangeCipherSpec (or the end of the first hello), which the
+/// server may not have yet: were that segment lost, the server would keep
+/// the decoy as stream data, drop the real record as a duplicate and abort
+/// the handshake.
+#[test]
+fn seqovl_puts_no_decoy_in_front_of_a_second_hello() {
+    let hello_len = TLS_EDGE_YOUTUBE.len() as u32;
+    // Where each packet starts relative to `seq`, the flight's first byte.
+    let starts = |packets: &[Packet], seq: u32| -> Vec<i32> {
+        packets.iter().filter_map(|p| p.tcp()).map(|t| t.seq.wrapping_sub(seq) as i32).collect()
+    };
+    for together in [true, false] {
+        let pipeline = pipeline_with(youtube("split(1) seqovl(681)"), None);
+        let now = Instant::now();
+        let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+        assert!(matches!(run(&pipeline, &segs[0], now), Action::Hold));
+        let first = sends(run(&pipeline, &segs[1], now), &segs[1]);
+        assert_eq!(starts(&first, 1000)[0], -681, "the first hello gets its decoy");
+
+        let ccs_at = 1000 + hello_len;
+        let hello_at = ccs_at + CCS.len() as u32;
+        let packets = if together {
+            // The ChangeCipherSpec and the second hello in the same segments.
+            let payload = [CCS.as_slice(), TLS_EDGE_YOUTUBE].concat();
+            let retry = segments(&payload, &[MSS], ccs_at, SERVER);
+            assert!(matches!(run(&pipeline, &retry[0], now), Action::Hold));
+            let packets = sends(run(&pipeline, &retry[1], now), &retry[1]);
+            assert_records_first(&packets, ccs_at);
+            packets[1..].to_vec()
+        } else {
+            // The ChangeCipherSpec in a segment of its own, then the hello.
+            let ccs = segments(&CCS, &[], ccs_at, SERVER);
+            assert!(matches!(run(&pipeline, &ccs[0], now), Action::Reinject));
+            let retry = segments(TLS_EDGE_YOUTUBE, &[MSS], hello_at, SERVER);
+            assert!(matches!(run(&pipeline, &retry[0], now), Action::Hold));
+            sends(run(&pipeline, &retry[1], now), &retry[1])
+        };
+        let starts = starts(&packets, hello_at);
+        assert!(
+            starts.iter().all(|&s| s >= 0),
+            "together {together}: a decoy in front of the second hello: {starts:?}"
+        );
+        let reference = combined(TLS_EDGE_YOUTUBE, hello_at, SERVER);
+        assert_eq!(stream_of(&packets, &reference), TLS_EDGE_YOUTUBE, "together {together}");
+        assert!(packets.len() > 2, "together {together}: still split");
+        assert_eq!(pipeline.counters.snapshot().desynced, 2, "together {together}");
+    }
+}
+
 /// A TLS 1.2 client resuming a session answers the server's Finished with
 /// its own ChangeCipherSpec and Finished, right after its hello. The
 /// Finished is a handshake record whose encrypted first byte is 1 about one

@@ -148,7 +148,8 @@ struct Hold {
 /// boundaries; and `fit` cuts a plan for it (and `fit_single` one for a
 /// flight in one packet) so that the real bytes are sent exactly once, no
 /// real segment crosses an original boundary and nothing outgrows the
-/// largest original packet.
+/// largest original packet, and only a flight at the connection's first
+/// byte gets a `seqovl` decoy.
 pub fn engine_flights(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = FlightsHeader::arbitrary(&mut u).unwrap_or_default();
@@ -251,7 +252,7 @@ pub fn engine_flights(data: &[u8]) {
                 assert!(!holds.contains_key(&flow), "a flight is whole while another is held");
                 assert!(starts_flight(payload), "a segment that starts nothing is whole");
                 assert!(position.data_packet >= 1);
-                check_plan_single(&packet, &header);
+                check_plan_single(&packet, &header, position);
                 completed.remove(&flow);
                 starts.insert(flow, seq);
             }
@@ -490,24 +491,26 @@ fn check_plan_flight(flight: &Flight, header: &FlightsHeader, port: u16) {
     assert_eq!(joined, flight.stream, "fit changed the bytes");
 
     let (planned, bounds) = behind_lead(&combined, &flight.bounds);
+    let position = behind_records(flight.position, &combined, &planned);
     let l7 = fastdpi_proto::inspect(6, port, planned.payload());
     let strategies = candidates(&l7);
     let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
-    let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, flight.position));
+    let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, position));
     if let Verdict::Replace(packets) = plan.verdict {
         let real = fastdpi_desync::real_packet(strategy, &planned, &l7);
         let out = fuzzing::fit(packets.clone(), &real, &bounds, flight.max_len);
-        check_cut_plan(strategy, &packets, &out, &real, &bounds, flight.max_len);
+        check_cut_plan(strategy, &packets, &out, &real, &bounds, flight.max_len, position);
     }
 }
 
-/// A flight that came in one packet, planned and cut as the pipeline does.
-fn check_plan_single(packet: &Packet, header: &FlightsHeader) {
+/// A flight that came in one packet at `position`, planned and cut as the
+/// pipeline does.
+fn check_plan_single(packet: &Packet, header: &FlightsHeader, position: fastdpi_desync::FlowPosition) {
     let (planned, bounds) = behind_lead(packet, &[packet.payload().len()]);
+    let position = behind_records(position, packet, &planned);
     let l7 = fastdpi_proto::inspect(6, packet.dst().port(), planned.payload());
     let strategies = candidates(&l7);
     let strategy = &strategies[usize::from(header.strategy) % strategies.len()];
-    let position = fastdpi_desync::FlowPosition { data_packet: 1, rel_seq: 1 };
     let plan = fastdpi_desync::plan_packet(strategy, &planned, &l7, &context(header, position));
     if let Verdict::Replace(packets) = plan.verdict {
         let max_len = packet.len().max(fuzzing::MIN_PATH_MTU);
@@ -517,8 +520,20 @@ fn check_plan_single(packet: &Packet, header: &FlightsHeader) {
         } else {
             fuzzing::fit(packets.clone(), &real, &bounds, max_len)
         };
-        check_cut_plan(strategy, &packets, &out, &real, &bounds, max_len);
+        check_cut_plan(strategy, &packets, &out, &real, &bounds, max_len, position);
     }
+}
+
+/// Where the hello that `planned` carries starts, for a flight at
+/// `position` carried by `whole`: as the pipeline counts it, behind the
+/// records in front of it.
+fn behind_records(
+    position: fastdpi_desync::FlowPosition,
+    whole: &Packet,
+    planned: &Packet,
+) -> fastdpi_desync::FlowPosition {
+    let lead = whole.payload().len() - planned.payload().len();
+    fastdpi_desync::FlowPosition { rel_seq: position.rel_seq.wrapping_add(lead as u32), ..position }
 }
 
 /// Whether a packet is within `max_len`, or could not be: its headers alone
@@ -538,7 +553,9 @@ fn crosses(bounds: &[usize], from: usize, to: usize) -> bool {
 /// the HTTP Host transforms applied) exactly once each; no real segment
 /// across an original boundary; and at most `MAX_PLAN_PACKETS` packets
 /// (or the real data alone), with every byte of the plan in them unless
-/// that cap is reached.
+/// that cap is reached; and a `seqovl` decoy only in front of a flight at
+/// the connection's first byte (`position`), where it lies before the
+/// server's window.
 fn check_cut_plan(
     strategy: &Strategy,
     plan: &[Packet],
@@ -546,6 +563,7 @@ fn check_cut_plan(
     real: &Packet,
     bounds: &[usize],
     max_len: usize,
+    position: fastdpi_desync::FlowPosition,
 ) {
     let fake_len = max_len.max(fuzzing::MIN_PATH_MTU);
     let real_count = out.iter().filter(|p| fuzzing::is_real(p, real)).count();
@@ -582,6 +600,10 @@ fn check_cut_plan(
         i += 1;
         // A seqovl segment starts early, with decoy bytes the server drops.
         let decoy = usize::try_from(-offset).unwrap_or(0);
+        assert!(
+            decoy == 0 || position.rel_seq == 1,
+            "{strategy}: a {decoy}-byte decoy in front of a flight at {position:?}"
+        );
         let from = usize::try_from(offset).unwrap_or(0);
         let real_bytes = data.get(decoy..).unwrap_or_default();
         let to = from + real_bytes.len();

@@ -22,8 +22,9 @@ pub struct DesyncContext {
     pub fallback_ttl: u8,
     /// Seed for fake payload randomness (unique per packet).
     pub seed: u64,
-    /// Where the packet starts in its TCP connection, for `cutoff`; None
-    /// when unknown (UDP), which `cutoff` does not limit.
+    /// Where the packet starts in its TCP connection, for `cutoff` and
+    /// `seqovl` (which only a flight at the connection's first byte gets);
+    /// None when unknown (UDP), which limits neither.
     pub position: Option<FlowPosition>,
 }
 
@@ -92,6 +93,8 @@ const BADSEQ_ACK_DELTA: u32 = 66_000;
 /// * Split positions are resolved, deduplicated, sorted and constrained to
 ///   `1..payload_len`; segmentation of a UDP packet is ignored.
 /// * `ipfrag` applies to the first real packet only.
+/// * `seqovl` applies only to a flight at the start of its connection
+///   (relative sequence number 1, or no position known).
 /// * Past the strategy's `cutoff` (see [`DesyncContext::position`]) →
 ///   `Verdict::Pass`.
 /// * If the plan ends up identical to the original, return `Verdict::Pass`.
@@ -157,12 +160,18 @@ pub fn plan_packet(strategy: &Strategy, packet: &Packet, l7: &L7, ctx: &DesyncCo
     };
     let mut segments = segment(&real, &cuts);
     // Decoy bytes `seqovl` put in front of the first segment's real data.
+    // Only in front of the client's first byte do they lie before the
+    // server's receive window. In front of a later flight they would cover
+    // bytes the server may not have yet (the ChangeCipherSpec before a
+    // second hello): were their segment lost, the server would keep the
+    // decoy as stream data. A position not known is taken for the start.
     let mut overlap = 0;
     let seqovl = strategy.actions.iter().find_map(|a| match a {
         Action::SeqOvl(n) => Some(usize::from(*n)),
         _ => None,
     });
-    if let Some(n) = seqovl.filter(|_| tcp)
+    let at_start = ctx.position.is_none_or(|p| p.rel_seq == 1);
+    if let Some(n) = seqovl.filter(|_| tcp && at_start)
         && let Some((_, _, first)) = segments.first_mut()
     {
         let decoy = fake_payload(&FakeOpts::default(), &l7, payload, action_seed(ctx.seed, usize::MAX));
