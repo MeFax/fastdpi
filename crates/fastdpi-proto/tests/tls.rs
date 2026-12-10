@@ -417,7 +417,9 @@ fn a_hello_may_start_in_a_tiny_segment() {
 
 /// Right after the first hello, only a TLS 1.3 client's second hello (the
 /// answer to a HelloRetryRequest) is taken for one: a TLS 1.2 client's
-/// encrypted Finished that starts like a hello is not.
+/// encrypted Finished that starts like a hello is not, and neither is less
+/// than the hello's first 6 bytes (a lone 0x16 would hold the connection
+/// for nothing).
 #[test]
 fn a_second_hello_has_the_header_of_a_tls_1_3_hello() {
     for hello in [TLS_EDGE_YOUTUBE, TLS_CHROME_DISCORD] {
@@ -425,7 +427,11 @@ fn a_second_hello_has_the_header_of_a_tls_1_3_hello() {
             let payload = [CCS.repeat(records).as_slice(), hello].concat();
             let at = 6 * records;
             for len in 1..=hello.len() {
-                assert_eq!(second_client_hello_start(&payload[..at + len]), Some(at), "{len} bytes");
+                let expected = (len >= 6).then_some(at);
+                assert_eq!(second_client_hello_start(&payload[..at + len]), expected, "{len} bytes");
+                if len < 6 {
+                    assert_eq!(client_hello_start(&payload[..at + len]), Some(at), "a first hello may start so");
+                }
             }
         }
     }

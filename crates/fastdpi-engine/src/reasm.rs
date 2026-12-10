@@ -36,12 +36,13 @@
 //! a request (an upload of one). Only a retransmission of the first
 //! segment, a second ClientHello right after the first (the answer to a TLS
 //! 1.3 HelloRetryRequest, possibly behind a 6-byte ChangeCipherSpec record,
-//! and with the header of a TLS 1.3 hello: a TLS 1.2 client resuming a
-//! session sends its encrypted Finished there, see
-//! [`fastdpi_proto::tls::second_client_hello_start`]), a new HTTP request
-//! on a keep-alive connection exactly where the one before ends, or a hello
-//! before the connection's first flight or far past what it sent (the port
-//! was reused) start a new flight.
+//! and with the whole header of a TLS 1.3 hello: a TLS 1.2 client resuming
+//! a session sends its encrypted Finished there, see
+//! [`fastdpi_proto::tls::second_client_hello_start`]; once per connection,
+//! so that a connection cannot be held again after every timeout), a new
+//! HTTP request on a keep-alive connection exactly where the one before
+//! ends, or a hello before the connection's first flight or far past what
+//! it sent (the port was reused) start a new flight.
 //!
 //! **Requests.** Of an HTTP connection, the bytes from a flight on are read
 //! as the client sends them ([`RequestFraming`]): where each request head
@@ -368,12 +369,14 @@ struct Count {
     packets: u32,
     /// Bytes from `origin` to the end of the furthest segment seen.
     reach: usize,
+    /// A second ClientHello started a flight: a connection has no third.
+    second_hello: bool,
 }
 
 impl Count {
     /// A connection whose first data segment starts at `seq`.
     fn new(seq: u32) -> Self {
-        Count { origin: seq, packets: 0, reach: 0 }
+        Count { origin: seq, packets: 0, reach: 0, second_hello: false }
     }
 
     fn position(&self, seq: u32, packet: u32) -> FlowPosition {
@@ -539,9 +542,12 @@ impl Flights {
                     (Kind::Http, Kind::Http) => done.request_starts_at(seg.seq),
                     // Only a TLS 1.3 client's answer to a HelloRetryRequest:
                     // a TLS 1.2 client's encrypted Finished can look like a
-                    // hello there, but has no hello's header.
+                    // hello there, but has no hello's header. There is one
+                    // such answer: a connection that sends a hello's start
+                    // again after every timeout is not held again each time.
                     (Kind::Tls, Kind::Tls) => {
-                        (off == done.len || off == done.len + CHANGE_CIPHER_SPEC_LEN)
+                        !before.second_hello
+                            && (off == done.len || off == done.len + CHANGE_CIPHER_SPEC_LEN)
                             && fastdpi_proto::tls::second_client_hello_start(seg.payload).is_some()
                     }
                     _ => false,
@@ -556,6 +562,7 @@ impl Flights {
                     // have gone out already, in a segment that carried the
                     // flight before too.
                     count = before;
+                    count.second_hello |= kind == Kind::Tls;
                     again = before.repeats(seg.seq);
                 } else {
                     // A new connection on the same ports: what went out

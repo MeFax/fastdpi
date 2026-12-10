@@ -122,7 +122,11 @@ them) goes out first, unchanged, in a segment of its own, and the strategy
 is planned on the hello alone: positions count from the hello's first
 byte, not from the segment's, and fakes stand in for the hello at its own
 sequence number. A hello cut over several segments behind its record is
-held and put together the same way.
+held and put together the same way. A connection gets one such second
+hello, and only when its first segment carries the hello's whole 6-byte
+header: unlike a first hello, a few bytes that might start one are not
+held, so no connection can keep itself held by sending them again after
+every timeout.
 
 ## Actions
 

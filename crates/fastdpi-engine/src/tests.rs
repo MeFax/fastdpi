@@ -1013,6 +1013,49 @@ fn a_second_hello_right_after_the_first_is_a_new_flight() {
     assert_eq!(pipeline.counters.snapshot().reassembled, 2);
 }
 
+/// A connection gets one second hello, and only one with a hello's header:
+/// a single byte 0x16 after the first hello, sent again after each timeout,
+/// used to be held every time, so that a connection kept a slot of the
+/// table for as long as it liked.
+#[test]
+fn a_connection_gets_one_second_hello() {
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let mut now = Instant::now();
+    let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    let _ = run(&pipeline, &segs[0], now);
+    let _ = run(&pipeline, &segs[1], now);
+    for seq in 1000 + 1829..1000 + 1829 + 4 {
+        let byte = segments(&[0x16], &[], seq, SERVER);
+        assert!(matches!(run(&pipeline, &byte[0], now), Action::Reinject), "seq {seq}: no hello's header");
+        assert_eq!(pipeline.flights.held(), 0);
+        now += HOLD_TIMEOUT;
+        pipeline.expire(now, &mut |_| {});
+    }
+    // A hello's header right after the first hello is held as a second
+    // hello, once: the same again after the timeout is not.
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    let _ = run(&pipeline, &segs[0], now);
+    let _ = run(&pipeline, &segs[1], now);
+    let header = &TLS_EDGE_YOUTUBE[..6];
+    assert!(matches!(run(&pipeline, &segments(header, &[], 1000 + 1829, SERVER)[0], now), Action::Hold));
+    now += HOLD_TIMEOUT;
+    assert_eq!(pipeline.expire(now, &mut |_| {}), 1);
+    for seq in (1000 + 1829 + 6..).step_by(6).take(4) {
+        assert!(matches!(run(&pipeline, &segments(header, &[], seq, SERVER)[0], now), Action::Reinject));
+        assert_eq!(pipeline.flights.held(), 0);
+    }
+
+    // A whole second hello is desynced; a third one right after it is not.
+    let pipeline = pipeline_with(youtube("fake split(1)"), None);
+    for (i, desynced) in [(0u32, 1), (1, 2), (2, 2)] {
+        let segs = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000 + 1829 * i, SERVER);
+        let first = run(&pipeline, &segs[0], now);
+        let _ = run(&pipeline, &segs[1], now);
+        assert_eq!(matches!(first, Action::Hold), i < 2, "hello {i}");
+        assert_eq!(pipeline.counters.snapshot().desynced, desynced, "hello {i}");
+    }
+}
+
 /// The ChangeCipherSpec record a TLS 1.3 client in middlebox compatibility
 /// mode sends before its second hello.
 const CCS: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
