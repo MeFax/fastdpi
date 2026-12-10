@@ -1,5 +1,5 @@
 //! Network interface lookups (IP Helper `GetIfEntry2`, `GetIpForwardTable2`,
-//! `GetAdaptersAddresses`).
+//! `GetIpNetTable2`, `GetAdaptersAddresses`).
 
 use std::net::IpAddr;
 
@@ -29,11 +29,47 @@ pub fn is_tunnel(if_index: u32) -> Option<bool> {
     imp::if_type(if_index).map(is_tunnel_type)
 }
 
-/// The next hops of the default routes (`0.0.0.0/0`, `::/0`) through the
-/// interface with index `if_index`: its gateways, such as the home router.
-/// None when the routing table cannot be read, and on other platforms.
-pub fn default_gateways(if_index: u32) -> Option<Vec<IpAddr>> {
-    imp::default_gateways(if_index)
+/// The way out of a network through one interface: the routers the
+/// routing and neighbor tables name for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gateways {
+    /// The next hops of its default routes (`0.0.0.0/0`, `::/0`), such as
+    /// the home router at 192.168.1.1.
+    pub default_routes: Vec<IpAddr>,
+    /// Its IPv6 link-local neighbors marked as routers: they sent a Router
+    /// Advertisement, or a Neighbor Advertisement with the router flag. A
+    /// home router without IPv6 from the ISP still announces itself at
+    /// `fe80::1` (often as the DNS server) with no IPv6 default route.
+    pub link_local_routers: Vec<IpAddr>,
+}
+
+impl Gateways {
+    /// Whether `ip` is the gateway of this network: the next hop of one of
+    /// its default routes or, when it has a default route at all, one of its
+    /// link-local IPv6 routers. A link-local router of a network without a
+    /// default route leads nowhere and is not its gateway.
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.default_routes.contains(&ip)
+            || (!self.default_routes.is_empty()
+                && matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+                && self.link_local_routers.contains(&ip))
+    }
+}
+
+/// The gateways of the interface with index `if_index` (see [`Gateways`]).
+/// A tunnel adapter (see [`is_tunnel`]) has no link-local routers here. None
+/// when the routing table cannot be read, and on other platforms.
+pub fn gateways(if_index: u32) -> Option<Gateways> {
+    let default_routes = imp::default_gateways(if_index)?;
+    let link_local_routers = if default_routes.is_empty() || is_tunnel(if_index) != Some(false) {
+        Vec::new()
+    } else {
+        // A neighbor table that cannot be read names no router: the default
+        // routes still count.
+        imp::link_local_routers(if_index).unwrap_or_default()
+    };
+    Some(Gateways { default_routes, link_local_routers })
 }
 
 /// A network adapter that is up, with the DNS servers Windows asks through
@@ -62,8 +98,8 @@ mod imp {
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses,
-        GetIfEntry2, GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
-        MIB_IPFORWARD_TABLE2,
+        GetIfEntry2, GetIpForwardTable2, GetIpNetTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+        MIB_IPFORWARD_TABLE2, MIB_IPNET_ROW2, MIB_IPNET_TABLE2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::{
@@ -105,6 +141,34 @@ mod imp {
         // SAFETY: `table` came from GetIpForwardTable2 and is freed once.
         unsafe { FreeMibTable(table.cast()) };
         Some(gateways)
+    }
+
+    /// `IsRouter`, the first bit of MIB_IPNET_ROW2's flags (netioapi.h).
+    const NEIGHBOR_IS_ROUTER: u8 = 1;
+
+    /// The IPv6 link-local neighbors of the interface that are routers.
+    pub(super) fn link_local_routers(if_index: u32) -> Option<Vec<IpAddr>> {
+        let mut table: *mut MIB_IPNET_TABLE2 = std::ptr::null_mut();
+        // SAFETY: on success `table` points to a table the call allocated,
+        // freed below with FreeMibTable.
+        if unsafe { GetIpNetTable2(AF_INET6, &mut table) } != NO_ERROR || table.is_null() {
+            return None;
+        }
+        // SAFETY: the table holds NumEntries rows from `Table` on.
+        let rows = unsafe {
+            let count = (*table).NumEntries as usize;
+            std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IPNET_ROW2>(), count)
+        };
+        let routers = rows
+            .iter()
+            // SAFETY: both members of the union are the same byte.
+            .filter(|row| row.InterfaceIndex == if_index && unsafe { row.Anonymous.Flags } & NEIGHBOR_IS_ROUTER != 0)
+            .filter_map(|row| inet_address(&row.Address))
+            .filter(|ip| matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+            .collect();
+        // SAFETY: `table` came from GetIpNetTable2 and is freed once.
+        unsafe { FreeMibTable(table.cast()) };
+        Some(routers)
     }
 
     /// The address of a SOCKADDR_INET.
@@ -224,6 +288,10 @@ mod imp {
         None
     }
 
+    pub(super) fn link_local_routers(_if_index: u32) -> Option<Vec<IpAddr>> {
+        None
+    }
+
     pub(super) fn adapters() -> Vec<Adapter> {
         Vec::new()
     }
@@ -254,12 +322,42 @@ mod tests {
     #[cfg(windows)]
     fn gateways_and_adapters_can_be_read() {
         // No default route goes through the loopback pseudo-interface.
-        assert_eq!(default_gateways(1), Some(vec![]));
-        assert_eq!(default_gateways(u32::MAX), Some(vec![]));
+        assert_eq!(gateways(1), Some(Gateways::default()));
+        assert_eq!(gateways(u32::MAX), Some(Gateways::default()));
         for adapter in adapters() {
             assert_ne!(adapter.index, 0, "{adapter:?}");
-            let gateways = default_gateways(adapter.index).unwrap();
-            assert!(gateways.iter().all(|ip| !ip.is_unspecified()), "{gateways:?}");
+            let gateways = gateways(adapter.index).unwrap();
+            assert!(gateways.default_routes.iter().all(|ip| !ip.is_unspecified()), "{gateways:?}");
+            let link_local = |ip: &IpAddr| matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local());
+            assert!(gateways.link_local_routers.iter().all(link_local), "{gateways:?}");
+            if gateways.default_routes.is_empty() || is_tunnel_type(adapter.if_type) {
+                assert!(gateways.link_local_routers.is_empty(), "{adapter:?}: {gateways:?}");
+            }
         }
+    }
+
+    #[test]
+    fn link_local_routers_are_gateways_of_a_network_with_a_way_out() {
+        let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<IpAddr>>();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        // A home router without IPv6 from the ISP: an IPv4 default route,
+        // and fe80::1 announcing itself with no IPv6 default route.
+        let home = Gateways { default_routes: ips(&["192.168.1.1"]), link_local_routers: ips(&["fe80::1"]) };
+        for gateway in ["192.168.1.1", "::ffff:192.168.1.1", "fe80::1"] {
+            assert!(home.contains(ip(gateway)), "{gateway}");
+        }
+        // A Pi-hole or another host on the link: not a router.
+        for other in ["fe80::2", "192.168.1.2", "fd00::1", "fe80::1:1"] {
+            assert!(!home.contains(ip(other)), "{other}");
+        }
+        // An IPv6 default route names its gateway itself.
+        let v6 = Gateways { default_routes: ips(&["fe80::1"]), link_local_routers: vec![] };
+        assert!(v6.contains(ip("fe80::1")) && !v6.contains(ip("fe80::2")));
+        // A network without a default route has no gateway.
+        let isolated = Gateways { default_routes: vec![], link_local_routers: ips(&["fe80::1"]) };
+        assert!(!isolated.contains(ip("fe80::1")));
+        // Only link-local routers count: a unique-local address is not one.
+        let ula = Gateways { default_routes: ips(&["192.168.1.1"]), link_local_routers: ips(&["fd00::1"]) };
+        assert!(!ula.contains(ip("fd00::1")));
     }
 }

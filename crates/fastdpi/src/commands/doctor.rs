@@ -4,7 +4,7 @@ use crate::client::Client;
 use crate::ctx::Ctx;
 use crate::ui::{self, Tone};
 use fastdpi_config::{DnsConfig, DnsMode, GeneralConfig, PrivateResolvers};
-use fastdpi_engine::dns::scope::private_resolver;
+use fastdpi_engine::dns::scope::{Gateways, private_resolver};
 use fastdpi_engine::{EngineState, EngineStatus};
 use serde::Serialize;
 use std::net::{IpAddr, SocketAddr};
@@ -323,15 +323,15 @@ fn engine_finding(pid: u32, status: &EngineStatus) -> Finding {
 struct SystemResolver {
     adapter: String,
     server: IpAddr,
-    /// The adapter's default gateways; None when they cannot be looked up.
-    gateways: Option<Vec<IpAddr>>,
+    /// The adapter's gateways; None when they cannot be looked up.
+    gateways: Option<Gateways>,
     tunnel: bool,
 }
 
 fn system_resolvers() -> Vec<SystemResolver> {
     let mut out = Vec::new();
     for adapter in fastdpi_sys::netif::adapters() {
-        let gateways = fastdpi_sys::netif::default_gateways(adapter.index);
+        let gateways = fastdpi_sys::netif::gateways(adapter.index);
         let tunnel = fastdpi_sys::netif::is_tunnel_type(adapter.if_type);
         for server in adapter.dns_servers {
             out.push(SystemResolver { adapter: adapter.name.clone(), server, gateways: gateways.clone(), tunnel });
@@ -342,7 +342,7 @@ fn system_resolvers() -> Vec<SystemResolver> {
 
 /// With `private-resolvers = "gateway"`, the redirect of profile `name`
 /// leaves queries to a private resolver that is not the gateway of its
-/// network alone: right for a company DNS server or a Pi-hole, but a second
+/// network ([`Gateways::contains`]) alone: right for a company DNS server or a Pi-hole, but a second
 /// router that only passes them on to the ISP keeps getting hijacked
 /// answers. IPv6 resolvers count only with `v6`, while IPv6 queries are
 /// redirected. None when the profile does not redirect DNS that way.
@@ -358,7 +358,7 @@ fn private_resolvers_finding(name: &str, dns: &DnsConfig, v6: bool, resolvers: &
         let alone = redirected_family
             && !(r.tunnel && dns.exclude_tunnels)
             && private_resolver(r.server)
-            && !gateways.contains(&r.server)
+            && !gateways.contains(r.server)
             && !excluded.iter().any(|range| range.contains(r.server));
         let entry = format!("{} ({})", r.server, r.adapter);
         if alone && !left.contains(&entry) {
@@ -415,7 +415,7 @@ fn ipv6_resolvers_finding(
     let excluded = dns.servers();
     let mut left: Vec<String> = Vec::new();
     for r in resolvers {
-        let routed = r.gateways.as_ref().is_some_and(|gateways| gateways.iter().any(IpAddr::is_ipv6));
+        let routed = r.gateways.as_ref().is_some_and(|gateways| gateways.default_routes.iter().any(IpAddr::is_ipv6));
         let asked = r.server.is_ipv6()
             && routed
             && !(r.tunnel && dns.exclude_tunnels)
@@ -625,7 +625,10 @@ mod tests {
         let resolver = |adapter: &str, server: &str, gateways: Option<&[&str]>, tunnel: bool| SystemResolver {
             adapter: adapter.into(),
             server: ip(server),
-            gateways: gateways.map(|list| list.iter().map(|g| ip(g)).collect()),
+            gateways: gateways.map(|list| Gateways {
+                default_routes: list.iter().map(|g| ip(g)).collect(),
+                link_local_routers: vec![],
+            }),
             tunnel,
         };
         let home = [
@@ -636,13 +639,35 @@ mod tests {
             resolver("WireGuard", "10.64.0.1", Some(&[]), true),
             resolver("Unknown", "10.1.1.1", None, false),
         ];
+        // A home router without IPv6 from the ISP: no IPv6 default route,
+        // but it announces itself at fe80::1, the adapter's IPv6 DNS server.
+        let no_v6_route = |server: &str| SystemResolver {
+            adapter: "Ethernet".into(),
+            server: ip(server),
+            gateways: Some(Gateways {
+                default_routes: vec![ip("192.168.1.1")],
+                link_local_routers: vec![ip("fe80::1")],
+            }),
+            tunnel: false,
+        };
+        let mut home = home.to_vec();
+        home.extend([no_v6_route("192.168.1.1"), no_v6_route("fe80::1")]);
         let mut dns = DnsConfig { mode: DnsMode::Redirect, ..DnsConfig::default() };
         for v6 in [false, true] {
             let ok = private_resolvers_finding("turkey", &dns, v6, &home).unwrap();
             assert_eq!(ok.level, Level::Ok, "{ok:?}");
+            assert_eq!(
+                ok.detail,
+                "profile 'turkey' redirects queries to the system's resolvers (public, or the network's gateway)"
+            );
         }
+        // Another host on that link, such as a Pi-hole, is not its gateway.
+        let mut pihole = home.clone();
+        pihole.push(no_v6_route("fe80::2"));
+        let warn = private_resolvers_finding("turkey", &dns, true, &pihole).unwrap();
+        assert!(warn.detail.contains("leaves queries to fe80::2 (Ethernet) alone"), "{warn:?}");
 
-        let mut office = home.to_vec();
+        let mut office = home.clone();
         office.push(resolver("Ethernet", "10.0.0.5", Some(&["10.0.0.1"]), false));
         office.push(resolver("Ethernet", "10.0.0.5", Some(&["10.0.0.1"]), false));
         office.push(resolver("Ethernet", "fd00::53", Some(&["fe80::1"]), false));
@@ -675,7 +700,10 @@ mod tests {
         let resolver = |adapter: &str, server: &str, gateways: Option<&[&str]>, tunnel: bool| SystemResolver {
             adapter: adapter.into(),
             server: ip(server),
-            gateways: gateways.map(|list| list.iter().map(|g| ip(g)).collect()),
+            gateways: gateways.map(|list| Gateways {
+                default_routes: list.iter().map(|g| ip(g)).collect(),
+                link_local_routers: vec![],
+            }),
             tunnel,
         };
         let dual_stack = [

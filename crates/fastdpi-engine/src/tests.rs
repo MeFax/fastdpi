@@ -576,9 +576,10 @@ fn dns_queries_the_redirect_leaves_alone_are_counted() {
     let pipeline = pipeline_with(p.clone(), None);
     // Interface 7 is a tunnel adapter; interface 2's gateway is the router
     // at 192.168.1.1.
-    let scope = Scope::from_config(&p.dns)
-        .with_tunnel_probe(|if_idx| Some(if_idx == 7))
-        .with_gateway_probe(|if_idx| Some(if if_idx == 2 { vec!["192.168.1.1".parse().unwrap()] } else { vec![] }));
+    let scope = Scope::from_config(&p.dns).with_tunnel_probe(|if_idx| Some(if_idx == 7)).with_gateway_probe(|if_idx| {
+        let default_routes = if if_idx == 2 { vec!["192.168.1.1".parse().unwrap()] } else { vec![] };
+        Some(crate::dns::scope::Gateways { default_routes, link_local_routers: vec![] })
+    });
     let dns = DnsRedirector::new(p.dns.upstream, None, Duration::from_secs(10)).with_scope(scope);
     pipeline.dns.store(Some(Arc::new(dns)));
     let now = Instant::now();

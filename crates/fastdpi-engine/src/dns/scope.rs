@@ -14,17 +14,22 @@
 //! * names under `dns.exclude-suffixes`, queries to `dns.exclude-servers`,
 //!   and with `dns.exclude-tunnels` queries routed into a tunnel adapter;
 //! * queries to a resolver at a private address ([`private_resolver`])
-//!   that is not the default gateway of the interface the query leaves
-//!   through (`dns.private-resolvers = "gateway"`, the default).
+//!   that is not the gateway of the interface the query leaves through
+//!   ([`Gateways::contains`]; `dns.private-resolvers = "gateway"`, the
+//!   default).
 //!
 //! A home router at 192.168.1.1 or fe80::1 is the gateway: it forwards
 //! queries to the ISP's resolver, which is the one that hijacks answers, so
-//! queries to it are redirected. Another private resolver, such as a
-//! company's DNS server on the office LAN or a Pi-hole, answers names of its
-//! own (`intranet.company.com`) or filters on purpose, and keeps its queries.
+//! queries to it are redirected. That holds for fe80::1 also when the router
+//! gives no IPv6 default route (the ISP gives no IPv6) but announces itself
+//! as a router on a network whose default route it is. Another private
+//! resolver, such as a company's DNS server on the office LAN or a Pi-hole,
+//! answers names of its own (`intranet.company.com`) or filters on purpose,
+//! and keeps its queries.
 
 use fastdpi_config::{DnsConfig, IpRange, PrivateResolvers};
 use fastdpi_proto::dns::{CLASS_IN, DnsQuestion, OPCODE_QUERY};
+pub use fastdpi_sys::netif::Gateways;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt;
@@ -136,8 +141,8 @@ impl fmt::Display for Skip {
 
 /// Looks an interface index up: Some(true) for a tunnel.
 pub type TunnelProbe = fn(u32) -> Option<bool>;
-/// Looks an interface index up: the next hops of its default routes.
-pub type GatewayProbe = fn(u32) -> Option<Vec<IpAddr>>;
+/// Looks an interface index up: its default routes and link-local routers.
+pub type GatewayProbe = fn(u32) -> Option<Gateways>;
 
 /// A resolver at an address of the local network: RFC 1918, IPv4
 /// link-local, unique-local (`fc00::/7`) or IPv6 link-local. Loopback is
@@ -157,7 +162,7 @@ pub struct Scope {
     tunnels: Option<Interfaces<bool>>,
     private: PrivateResolvers,
     /// With `private` [`PrivateResolvers::Gateway`].
-    gateways: Option<Interfaces<Vec<IpAddr>>>,
+    gateways: Option<Interfaces<Gateways>>,
 }
 
 /// What a probe said about each interface, for [`INTERFACE_TTL`].
@@ -185,12 +190,12 @@ impl Default for Scope {
 impl Scope {
     /// The built-in rules and the profile's exclusions; tunnels are told
     /// apart with [`fastdpi_sys::netif::is_tunnel`], gateways looked up
-    /// with [`fastdpi_sys::netif::default_gateways`].
+    /// with [`fastdpi_sys::netif::gateways`].
     pub fn from_config(dns: &DnsConfig) -> Self {
         let scope = Scope { suffixes: dns.suffixes(), servers: dns.servers(), ..Scope::default() };
         let scope = if dns.exclude_tunnels { scope.with_tunnel_probe(fastdpi_sys::netif::is_tunnel) } else { scope };
         match dns.private_resolvers {
-            PrivateResolvers::Gateway => scope.with_gateway_probe(fastdpi_sys::netif::default_gateways),
+            PrivateResolvers::Gateway => scope.with_gateway_probe(fastdpi_sys::netif::gateways),
             other => scope.with_private_resolvers(other),
         }
     }
@@ -203,8 +208,8 @@ impl Scope {
     }
 
     /// Redirects queries to a private resolver only when it is a gateway
-    /// `probe` finds for the interface the query leaves through
-    /// ([`PrivateResolvers::Gateway`]).
+    /// of the interface the query leaves through, as `probe` finds them
+    /// ([`PrivateResolvers::Gateway`], [`Gateways::contains`]).
     pub fn with_gateway_probe(mut self, probe: GatewayProbe) -> Self {
         self.private = PrivateResolvers::Gateway;
         self.gateways = Some(Interfaces::new(probe));
@@ -269,7 +274,7 @@ impl Scope {
         match (self.private, &self.gateways) {
             (PrivateResolvers::Never, _) => true,
             (PrivateResolvers::Gateway, Some(gateways)) => {
-                gateways.get(if_idx, now).is_some_and(|gateways| !gateways.contains(&server))
+                gateways.get(if_idx, now).is_some_and(|gateways| !gateways.contains(server))
             }
             _ => false,
         }
@@ -499,16 +504,24 @@ mod tests {
         assert_eq!(ask(&scope, "88.e.f.ip6.arpa"), None, "a nibble is one digit");
     }
 
-    /// Interface 2 is a home network behind the router at [`ROUTER`] (and
-    /// `fe80::1`), 3 an office network whose gateway is 10.0.0.1, 4 one
-    /// without a default route; 0 cannot be looked up.
-    fn gateways(if_idx: u32) -> Option<Vec<IpAddr>> {
+    /// Interface 2 is a home network behind the router at [`ROUTER`],
+    /// which announces itself at `fe80::1` too but gives no IPv6 default
+    /// route; 5 one whose IPv6 default route goes through `fe80::1`; 3 an
+    /// office network whose gateway is 10.0.0.1; 6 one without a default
+    /// route where `fe80::1` still announces itself; 4 one without a default
+    /// route or router; 0 cannot be looked up.
+    fn gateways(if_idx: u32) -> Option<Gateways> {
         let ips = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect();
+        let of = |default_routes: &[&str], routers: &[&str]| {
+            Some(Gateways { default_routes: ips(default_routes), link_local_routers: ips(routers) })
+        };
         match if_idx {
             0 => None,
-            2 => Some(ips(&[ROUTER, "fe80::1"])),
-            3 => Some(ips(&["10.0.0.1"])),
-            _ => Some(vec![]),
+            2 => of(&[ROUTER], &["fe80::1"]),
+            3 => of(&["10.0.0.1"], &[]),
+            5 => of(&[ROUTER, "fe80::1"], &["fe80::1"]),
+            6 => of(&[], &["fe80::1"]),
+            _ => of(&[], &[]),
         }
     }
 
@@ -527,12 +540,15 @@ mod tests {
         let scope = scope_of(&config(|d| d.exclude_tunnels = false));
         let now = Instant::now();
         let on = |server: &str, if_idx: u32| ask_on(&scope, &query, server, if_idx, now);
-        // The home router forwards to the ISP's (hijacking) resolver.
-        for (server, if_idx) in [(ROUTER, 2), ("fe80::1", 2), ("::ffff:192.168.1.1", 2), ("10.0.0.1", 3)] {
+        // The home router forwards to the ISP's (hijacking) resolver, at
+        // its link-local address too, IPv6 default route or not.
+        let home = [(ROUTER, 2), ("fe80::1", 2), ("::ffff:192.168.1.1", 2), ("10.0.0.1", 3), ("fe80::1", 5)];
+        for (server, if_idx) in home {
             assert_eq!(on(server, if_idx), None, "{server} on {if_idx}");
         }
-        // A company DNS server, a Pi-hole, a router that is not this
-        // network's gateway: they answer names of their own.
+        // A company DNS server, a Pi-hole (at a link-local address of its
+        // own, too), a router that is not this network's gateway, one on a
+        // network without a default route: they answer names of their own.
         let lan = [
             ("10.0.0.5", 3),
             ("192.168.1.2", 2),
@@ -540,6 +556,10 @@ mod tests {
             ("169.254.1.1", 2),
             ("fd00::53", 2),
             ("fe80::2", 2),
+            ("fe80::2", 5),
+            ("fe80::1", 3),
+            ("fe80::1", 4),
+            ("fe80::1", 6),
             (ROUTER, 3),
             ("10.0.0.1", 2),
             (ROUTER, 4),
@@ -571,11 +591,11 @@ mod tests {
         };
         let (all, none) = (with(PrivateResolvers::All), with(PrivateResolvers::Never));
         for scope in [&all, &Scope::default()] {
-            for (server, if_idx) in lan.into_iter().chain([(ROUTER, 2)]) {
+            for (server, if_idx) in lan.into_iter().chain(home) {
                 assert_eq!(ask_on(scope, &query, server, if_idx, now), None, "{server} on {if_idx}");
             }
         }
-        for (server, if_idx) in lan.into_iter().chain([(ROUTER, 2), ("fe80::1", 2)]) {
+        for (server, if_idx) in lan.into_iter().chain(home) {
             assert_eq!(ask_on(&none, &query, server, if_idx, now), Some(Skip::PrivateServer), "{server}");
         }
         assert_eq!(ask_on(&none, &query, "8.8.8.8", 2, now), None);
@@ -583,7 +603,7 @@ mod tests {
 
     static GATEWAY_PROBES: AtomicUsize = AtomicUsize::new(0);
 
-    fn counted_gateways(if_idx: u32) -> Option<Vec<IpAddr>> {
+    fn counted_gateways(if_idx: u32) -> Option<Gateways> {
         GATEWAY_PROBES.fetch_add(1, Ordering::Relaxed);
         gateways(if_idx)
     }

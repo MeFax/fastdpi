@@ -610,8 +610,10 @@ pub enum DohFallback {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum PrivateResolvers {
-    /// Only those to the default gateway of the interface the query leaves
-    /// through: a home router, which passes them on to the ISP's resolver.
+    /// Only those to the gateway of the interface the query leaves through
+    /// (a default route's next hop, or an IPv6 link-local router of an
+    /// interface with a default route): a home router, which passes them on
+    /// to the ISP's resolver.
     /// Any other private resolver (a company DNS server, Pi-hole) answers
     /// names of its own and keeps its queries.
     #[default]
