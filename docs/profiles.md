@@ -474,6 +474,22 @@ nothing. Whenever IPv6 redirection is off, IPv6 queries pass untouched to
 the server the system asked, so a machine without IPv6 Internet access does
 not wait for lost answers.
 
+No built-in profile but `turkey` sets `upstream-v6`: `universal` and the
+others redirect IPv4 queries only. On a dual-stack line Windows also asks
+its resolvers over IPv6 (the router's `fe80::1`, or the ISP's own IPv6
+resolver), and those queries reach the ISP unredirected, where their
+answers can be hijacked like any other. `fastdpi doctor` warns (`dns ipv6`)
+when the profile `fastdpi on` starts redirects DNS without `upstream-v6`
+while this machine has a route to the IPv6 Internet and an adapter with an
+IPv6 default route has an IPv6 DNS server. To redirect them too, set an
+IPv6 resolver on a port other than 53 in your own profile, such as the
+`turkey` profile's:
+
+```toml
+[dns]
+upstream-v6 = "[2a02:6b8::feed:ff]:1253"   # Yandex
+```
+
 A query is redirected only when its source address can reach the
 upstream. Windows asks a link-local resolver (a router's `fe80::1`, learnt
 from router advertisements) from its own link-local address, and a

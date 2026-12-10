@@ -221,7 +221,11 @@ pub fn run_checks(ctx: &Ctx) -> Vec<Finding> {
         // As the engine decides it: IPv6 queries are redirected only while
         // this machine has a route to the IPv6 upstream.
         let v6 = profile.dns.upstream_v6.is_some_and(fastdpi_engine::dns::route_exists);
-        findings.extend(private_resolvers_finding(&started, &profile.dns, v6, &system_resolvers()));
+        let resolvers = system_resolvers();
+        findings.extend(private_resolvers_finding(&started, &profile.dns, v6, &resolvers));
+        // Looks the route up only; nothing is sent.
+        let global_v6 = profile.dns.upstream_v6.is_none() && fastdpi_engine::dns::route_exists(example_upstream_v6());
+        findings.extend(ipv6_resolvers_finding(&started, &profile.dns, global_v6, &resolvers));
         findings.push(dns_upstream_finding(&started, &profile.dns, DNS_PROBE_TIMEOUT));
     }
 
@@ -358,6 +362,62 @@ fn private_resolvers_finding(name: &str, dns: &DnsConfig, v6: bool, resolvers: &
                  router, a mesh node), set [dns] private-resolvers = \"all\" in your own profile",
             ),
         )
+    })
+}
+
+/// The IPv6 resolver the `turkey` profile redirects to (Yandex, on a port
+/// other than 53), suggested for `upstream-v6`.
+const EXAMPLE_UPSTREAM_V6: &str = "[2a02:6b8::feed:ff]:1253";
+
+fn example_upstream_v6() -> SocketAddr {
+    EXAMPLE_UPSTREAM_V6.parse().expect("literal")
+}
+
+/// Without `upstream-v6`, the redirect of profile `name` leaves every IPv6
+/// query alone. On a dual-stack line Windows also asks its IPv6 resolvers,
+/// and those queries reach the ISP's network unredirected, where their
+/// answers can be hijacked. Warns when `global_v6` (this machine has a
+/// route to the IPv6 Internet from a global address) and one of the
+/// system's resolvers is an IPv6 address on an adapter with an IPv6
+/// default route. None otherwise.
+fn ipv6_resolvers_finding(
+    name: &str,
+    dns: &DnsConfig,
+    global_v6: bool,
+    resolvers: &[SystemResolver],
+) -> Option<Finding> {
+    if dns.mode != DnsMode::Redirect || dns.upstream_v6.is_some() || !global_v6 {
+        return None;
+    }
+    let excluded = dns.servers();
+    let mut left: Vec<String> = Vec::new();
+    for r in resolvers {
+        let routed = r.gateways.as_ref().is_some_and(|gateways| gateways.iter().any(IpAddr::is_ipv6));
+        let asked = r.server.is_ipv6()
+            && routed
+            && !(r.tunnel && dns.exclude_tunnels)
+            && !excluded.iter().any(|range| range.contains(r.server));
+        let entry = format!("{} ({})", r.server, r.adapter);
+        if asked && !left.contains(&entry) {
+            left.push(entry);
+        }
+    }
+    if left.is_empty() {
+        return None;
+    }
+    Some(Finding {
+        check: "dns ipv6",
+        level: Level::Warn,
+        detail: format!(
+            "profile '{name}' has no [dns] upstream-v6, so queries Windows sends over IPv6 to {} are not \
+             redirected: the ISP can hijack their answers",
+            left.join(", ")
+        ),
+        hint: Some(format!(
+            "set an IPv6 resolver on a port other than 53 in your own profile, e.g. [dns] upstream-v6 = \
+             \"{EXAMPLE_UPSTREAM_V6}\" (Yandex, as in the turkey profile); `fastdpi doctor` then checks that it \
+             answers"
+        )),
     })
 }
 
@@ -576,6 +636,48 @@ mod tests {
             assert!(private_resolvers_finding("turkey", &other, true, &office).is_none());
         }
         assert!(private_resolvers_finding("default", &DnsConfig::default(), true, &office).is_none());
+    }
+
+    #[test]
+    fn ipv6_resolvers_left_alone_are_reported() {
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        let resolver = |adapter: &str, server: &str, gateways: Option<&[&str]>, tunnel: bool| SystemResolver {
+            adapter: adapter.into(),
+            server: ip(server),
+            gateways: gateways.map(|list| list.iter().map(|g| ip(g)).collect()),
+            tunnel,
+        };
+        let dual_stack = [
+            resolver("Wi-Fi", "192.168.1.1", Some(&["192.168.1.1", "fe80::1"]), false),
+            resolver("Wi-Fi", "fe80::1", Some(&["192.168.1.1", "fe80::1"]), false),
+            resolver("Wi-Fi", "2001:db8::53", Some(&["192.168.1.1", "fe80::1"]), false),
+            resolver("Wi-Fi", "2001:db8::53", Some(&["192.168.1.1", "fe80::1"]), false),
+            resolver("Ethernet", "fd00::53", Some(&["10.0.0.1"]), false),
+            resolver("Unknown", "2001:db8::1", None, false),
+            resolver("WireGuard", "fd00:64::1", Some(&["fe80::64"]), true),
+        ];
+        let mut dns = DnsConfig { mode: DnsMode::Redirect, ..DnsConfig::default() };
+        let warn = ipv6_resolvers_finding("universal", &dns, true, &dual_stack).unwrap();
+        assert_eq!((warn.check, warn.level), ("dns ipv6", Level::Warn));
+        // Only adapters with an IPv6 default route; a tunnel's resolver is
+        // left alone anyway.
+        assert!(warn.detail.contains("to fe80::1 (Wi-Fi), 2001:db8::53 (Wi-Fi) are not redirected"), "{warn:?}");
+        let hint = warn.hint.unwrap();
+        assert!(hint.contains("upstream-v6 = \"[2a02:6b8::feed:ff]:1253\""), "{hint}");
+        let turkey = fastdpi_config::builtin::get("turkey").unwrap();
+        assert!(turkey.contains(&format!("upstream-v6 = \"{EXAMPLE_UPSTREAM_V6}\"")), "the turkey profile's");
+
+        // No global IPv6 route, no IPv6 resolver on a routed adapter, an
+        // IPv6 upstream, or no redirect: nothing to say.
+        assert!(ipv6_resolvers_finding("universal", &dns, false, &dual_stack).is_none());
+        assert!(ipv6_resolvers_finding("universal", &dns, true, &dual_stack[..1]).is_none());
+        assert!(ipv6_resolvers_finding("universal", &dns, true, &dual_stack[4..]).is_none());
+        dns.exclude_servers = vec!["fe80::/10".into(), "2001:db8::/32".into()];
+        assert!(ipv6_resolvers_finding("universal", &dns, true, &dual_stack).is_none());
+        dns.exclude_servers.clear();
+        dns.upstream_v6 = Some(example_upstream_v6());
+        assert!(ipv6_resolvers_finding("turkey", &dns, true, &dual_stack).is_none());
+        assert!(ipv6_resolvers_finding("default", &DnsConfig::default(), true, &dual_stack).is_none());
     }
 
     /// A UDP socket on the loopback that answers every DNS query with
