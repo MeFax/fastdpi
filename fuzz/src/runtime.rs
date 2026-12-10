@@ -1425,7 +1425,9 @@ fn load_profiles() -> &'static [fastdpi_config::Profile] {
 /// planned packet with real data has valid checksums; every byte the client
 /// sent on a connection, and every QUIC datagram, goes out in such a packet
 /// unless something of the connection was dropped on purpose; a redirected
-/// DNS query or a restored answer is the same message with valid checksums.
+/// DNS query or a restored answer is the same message with valid checksums;
+/// a segment the engine holds marks its connection urgent, so that under
+/// overload its next segments do not pass a full worker queue unprocessed.
 pub fn engine_pipeline(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let header = PipelineHeader::arbitrary(&mut u).unwrap_or_default();
@@ -1660,7 +1662,14 @@ pub fn engine_pipeline(data: &[u8]) {
                 connections.iter_mut().filter(|c| (c.client, c.server) == flow).for_each(|c| c.dropped = true);
                 quic_flows.iter_mut().filter(|f| (f.client, f.server) == flow).for_each(|f| f.dropped = true);
             }
-            fuzzing::Action::Hold => {}
+            fuzzing::Action::Hold => {
+                // While its flight is held, the connection's segments never
+                // pass a full worker queue unprocessed: they would overtake
+                // the held ones.
+                if packet.tcp().is_some() {
+                    assert!(pipeline.urgent(packet.as_bytes(), true, now), "a held flow is not urgent under overload");
+                }
+            }
             fuzzing::Action::Emit(sent) => {
                 let (out, built) = resolve(sent, &packet);
                 deliver(&out, &built, &mut connections, &mut quic_flows);

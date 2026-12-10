@@ -382,6 +382,12 @@ impl Pipeline {
         self.0.counters.snapshot()
     }
 
+    /// Whether the runtime processes `bytes` even when its worker's queue
+    /// is full (`Pipeline::urgent`).
+    pub fn urgent(&self, bytes: &[u8], outbound: bool, now: Instant) -> bool {
+        self.0.urgent(bytes, outbound, now)
+    }
+
     /// Events from now on (lossy past `capacity`).
     pub fn subscribe(&self, capacity: usize) -> crossbeam_channel::Receiver<crate::EngineEvent> {
         self.0.events.subscribe(capacity)

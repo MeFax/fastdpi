@@ -252,14 +252,27 @@ impl Pipeline {
         }
     }
 
-    /// Whether `bytes`, a packet sent (`outbound`) or received, is one the
-    /// DNS redirect would take ([`DnsRedirector::handles`]): a query that
-    /// must not reach the system's resolver unredirected, or an answer from
-    /// the upstream. Cheap and safe from any thread.
-    pub(crate) fn dns_handles(&self, bytes: &[u8], outbound: bool, now: Instant) -> bool {
-        let dns = self.dns.load();
-        let Some(dns) = dns.as_ref() else { return false };
-        fastdpi_packet::parse(bytes).is_ok_and(|info| dns.handles(&info, outbound, now))
+    /// Whether `bytes`, a packet sent (`outbound`) or received, must not
+    /// pass unprocessed when its worker is behind. Cheap and safe from any
+    /// thread. Those are:
+    ///
+    /// * a packet the DNS redirect would take ([`DnsRedirector::handles`]):
+    ///   a query that must not reach the system's resolver unredirected, or
+    ///   an answer from the upstream;
+    /// * a client's TCP segment with data of a connection whose first
+    ///   flight is held, or whose bytes went out edited
+    ///   ([`Flights::pending`]): passed on, it would overtake the held
+    ///   segments, or carry edited bytes in their original version.
+    pub(crate) fn urgent(&self, bytes: &[u8], outbound: bool, now: Instant) -> bool {
+        let Ok(info) = fastdpi_packet::parse(bytes) else { return false };
+        if self.dns.load().as_ref().is_some_and(|dns| dns.handles(&info, outbound, now)) {
+            return true;
+        }
+        outbound
+            && info.is_tcp()
+            && !info.is_fragment
+            && info.payload_len > 0
+            && self.flights.pending(&FlowKey::from_info(&info, true))
     }
 
     /// Inbound: SYN-ACKs (auto-TTL), replies from the DNS upstream, and

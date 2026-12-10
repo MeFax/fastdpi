@@ -624,6 +624,14 @@ impl Flights {
         self.shard(&key).lock().add_patch(key, patch, now);
     }
 
+    /// Whether the connection of `key` has a flight held, or bytes that
+    /// went out edited: its segments must go through [`Flights::step`], in
+    /// order, never around it.
+    pub(crate) fn pending(&self, key: &FlowKey) -> bool {
+        let shard = self.shard(key).lock();
+        shard.holds.contains_key(key) || shard.patches.contains_key(key)
+    }
+
     /// The earliest deadline of a held flight.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.shards.iter().filter_map(|s| s.lock().holds.values().map(|h| h.deadline).min()).min()

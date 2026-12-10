@@ -125,9 +125,11 @@ impl<T> Dispatcher<T> {
 
     /// Packets of a full queue for which `urgent` (bytes, outbound, now)
     /// holds come back as [`Dispatch::Urgent`] rather than
-    /// [`Dispatch::Full`]: a DNS query the redirect would take, passed on
-    /// unchanged, reaches the resolver that hijacks answers, and the
-    /// client keeps the hijacked answer until its cache expires.
+    /// [`Dispatch::Full`] (see [`Pipeline::urgent`]): a DNS query the
+    /// redirect would take, passed on unchanged, reaches the resolver that
+    /// hijacks answers, and the client keeps the hijacked answer until its
+    /// cache expires; a segment of a connection with a held flight or
+    /// edited bytes would overtake the one, or undo the other.
     pub(crate) fn with_urgent(mut self, urgent: impl Fn(&[u8], bool, Instant) -> bool + Send + 'static) -> Self {
         self.urgent = Some(Box::new(urgent));
         self
@@ -354,7 +356,7 @@ impl Inner {
         }
         let pipeline = self.pipeline.clone();
         let dispatcher = Dispatcher::new(self.router.clone(), queues)
-            .with_urgent(move |bytes, outbound, now| pipeline.dns_handles(bytes, outbound, now));
+            .with_urgent(move |bytes, outbound, now| pipeline.urgent(bytes, outbound, now));
         spawn("fastdpi-receiver".into(), Box::new(move |inner| inner.receiver_loop(dispatcher)));
         spawn("fastdpi-holds".into(), Box::new(Inner::hold_loop));
         spawn("fastdpi-sniffer".into(), Box::new(Inner::sniffer_loop));
@@ -629,9 +631,12 @@ impl Inner {
     /// is full is sent on unchanged, as if the engine were off for it, and
     /// counted. A flood of one flow (or of flows that share a worker) then
     /// costs those flows their bypass, not every other flow its packets.
-    /// Only DNS packets the redirect takes are processed here instead
-    /// ([`Pipeline::dns_handles`]): cheap, and a query that escaped to the
-    /// system's resolver could cache a hijacked answer.
+    /// Only packets that must not pass unprocessed are processed here
+    /// instead ([`Pipeline::urgent`]): DNS packets the redirect takes (a
+    /// query that escaped to the system's resolver could cache a hijacked
+    /// answer), and segments of a connection whose first flight is held or
+    /// whose bytes went out edited (they would overtake the held segments,
+    /// or send edited bytes in their original version).
     fn receiver_loop(self: Arc<Self>, mut dispatcher: Dispatcher<Job>) {
         let mut buf = vec![0u8; fastdpi_windivert::MAX_PACKET];
         while let Some(handles) = self.wait_for_handles() {
@@ -644,9 +649,11 @@ impl Inner {
                         match dispatcher.dispatch(&buf[..n], addr.outbound(), job, counters, Instant::now()) {
                             Dispatch::Queued => {}
                             Dispatch::Full(job) => self.send(&job.handles.divert, &job.bytes, &job.addr),
-                            // A DNS packet the redirect takes, while its
-                            // worker is behind; or that worker died: do
-                            // its work here rather than pass or lose it.
+                            // A packet that must not pass unprocessed
+                            // while its worker is behind (a DNS packet the
+                            // redirect takes, a segment of a held or
+                            // edited flight); or that worker died: do its
+                            // work here rather than pass or lose it.
                             Dispatch::Urgent(job) | Dispatch::Gone(job) => {
                                 self.handle_packet(&job.handles.divert, &job.bytes, job.addr)
                             }

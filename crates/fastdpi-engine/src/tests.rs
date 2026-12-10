@@ -2612,7 +2612,7 @@ fn a_full_worker_queue_still_redirects_dns() {
     let (queues, _jobs): (Vec<_>, Vec<_>) = (0..1).map(|_| crossbeam_channel::bounded::<u32>(1)).unzip();
     let urgent = pipeline.clone();
     let mut dispatcher = Dispatcher::new(router, queues)
-        .with_urgent(move |bytes: &[u8], outbound: bool, now: Instant| urgent.dns_handles(bytes, outbound, now));
+        .with_urgent(move |bytes: &[u8], outbound: bool, now: Instant| urgent.urgent(bytes, outbound, now));
     let counters = Counters::default();
     let now = Instant::now();
     let flood = flow_packet(40000);
@@ -2647,6 +2647,56 @@ fn a_full_worker_queue_still_redirects_dns() {
     pipeline.dns.store(None);
     assert_eq!(dispatcher.dispatch(query.as_bytes(), true, 9, &counters, now), Dispatch::Full(9));
     assert_eq!(counters.snapshot().queue_full, 6, "only what passed unprocessed");
+}
+
+/// Under overload a segment of a flow whose first flight is held, or whose
+/// bytes went out edited, is not passed on unprocessed either: it would
+/// overtake the held segments, or carry edited bytes in their original
+/// version (the server's stream would mix both). It comes back to be
+/// processed on the spot, like a DNS query the redirect takes; the
+/// segments of other flows still pass unchanged.
+#[test]
+fn a_full_worker_queue_keeps_held_and_edited_flows_in_order() {
+    let mut p = youtube("fake(fooling=badseq) split(1)");
+    p.targets.domains = vec!["blocked.test".into()];
+    p.http.strategy = "hostspace split(host+1)".into();
+    let pipeline = Arc::new(pipeline_with(p, None));
+    let router = Arc::new(Router::new(1));
+    let (queues, _jobs): (Vec<_>, Vec<_>) = (0..1).map(|_| crossbeam_channel::bounded::<u32>(1)).unzip();
+    let urgent = pipeline.clone();
+    let mut dispatcher = Dispatcher::new(router, queues)
+        .with_urgent(move |bytes: &[u8], outbound: bool, now: Instant| urgent.urgent(bytes, outbound, now));
+    let counters = Counters::default();
+    let now = Instant::now();
+    let flood = flow_packet(40000);
+    assert_eq!(dispatcher.dispatch(flood.as_bytes(), true, 1, &counters, now), Dispatch::Queued);
+
+    // A hello whose first segment is held: the second one is processed
+    // here and completes the flight, in order.
+    let hello = segments(TLS_EDGE_YOUTUBE, &[MSS], 1000, SERVER);
+    assert!(matches!(run(&pipeline, &hello[0], now), Action::Hold));
+    assert_eq!(dispatcher.dispatch(hello[1].as_bytes(), true, 2, &counters, now), Dispatch::Urgent(2));
+    let packets = sends(run(&pipeline, &hello[1], now), &hello[1]);
+    assert_eq!(stream_of(&packets, &combined(TLS_EDGE_YOUTUBE, 1000, SERVER)), TLS_EDGE_YOUTUBE);
+    // Done: the connection's later data passes again.
+    let data = segments(b"application data", &[], 1000 + TLS_EDGE_YOUTUBE.len() as u32, SERVER);
+    assert_eq!(dispatcher.dispatch(data[0].as_bytes(), true, 3, &counters, now), Dispatch::Full(3));
+
+    // A request whose Host went out edited: its bytes sent again are
+    // processed here, and rewritten as they went out.
+    let request = segments(EDITED, &[], 3000, HTTP_SERVER);
+    assert!(matches!(run(&pipeline, &request[0], now), Action::Emit { .. }));
+    assert_eq!(dispatcher.dispatch(request[0].as_bytes(), true, 4, &counters, now), Dispatch::Urgent(4));
+    let edited = b"GET / HTTP/1.1\r\nHost:blocked.test \r\nAccept: */*\r\n\r\n";
+    carries(&sends(run(&pipeline, &request[0], now), &request[0]), edited, 3000, "sent again");
+
+    // Neither the server's packets of those flows, nor other flows.
+    let reply = from_server(&hello[0], 77, TcpFlags::ACK, b"data");
+    for (job, (packet, outbound)) in [(&reply, false), (&flood, true)].into_iter().enumerate() {
+        let job = 5 + job as u32;
+        assert_eq!(dispatcher.dispatch(packet.as_bytes(), outbound, job, &counters, now), Dispatch::Full(job));
+    }
+    assert_eq!(counters.snapshot().queue_full, 3, "only what passed unprocessed");
 }
 
 /// A ServerHello record echoing `session` (RFC 8448's, with that
