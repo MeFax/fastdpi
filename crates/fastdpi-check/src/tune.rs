@@ -21,7 +21,10 @@
 //! (the given domains that already work, and [`CONTROL_HOSTS`] unless
 //! replaced), and is refused when it breaks any of them: the next
 //! candidate gets its chance. An MD5-only fake broke 11 of 49 such sites
-//! in the field tests (docs/field-tests.md).
+//! in the field tests (docs/field-tests.md). A control site breaks a
+//! candidate when most of its probes fail ([`CONTROL_PROBES`], or
+//! `attempts` when more): one that fails now and then (a timeout of
+//! `outlook.live.com`) must not refuse every candidate.
 
 use crate::{CheckOptions, ProbeOutcome, Resolution, dns, probe, verdict};
 use fastdpi_policy::ServerOs;
@@ -33,6 +36,11 @@ use std::time::Duration;
 /// served from different networks, and two (Office and Outlook) that the
 /// MD5-only fake broke in the field tests, as it breaks Windows servers.
 pub const CONTROL_HOSTS: [&str; 4] = ["www.wikipedia.org", "www.cloudflare.com", "www.office.com", "outlook.live.com"];
+
+/// Probes of each control site per candidate, at least: a majority of
+/// them failing breaks the candidate, so a single transient failure does
+/// not (see the module docs).
+pub const CONTROL_PROBES: u32 = 3;
 
 /// Applies strategies for the duration of a tuning run.
 pub trait BypassController {
@@ -142,8 +150,9 @@ pub struct CandidateResult {
     pub successes: u32,
     pub total: u32,
     pub avg_latency_ms: Option<u64>,
-    /// Control sites that work without bypass and failed with this
-    /// candidate: it is refused even when it unblocked every domain.
+    /// Control sites that work without bypass and failed most of their
+    /// probes with this candidate: it is refused even when it unblocked
+    /// every domain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broke: Vec<String>,
 }
@@ -329,24 +338,35 @@ pub(crate) fn tune_with(
                     }
                 }
             }
-            // It unblocks every domain: it must not break what works.
+            // It unblocks every domain: it must not break what works. A
+            // majority of a site's probes decides, and the probing stops
+            // once it has.
             let mut broke = Vec::new();
             if successes == total_per_candidate {
+                let probes = attempts.max(CONTROL_PROBES);
                 'controls: for (domain, ip) in &controls {
-                    for _ in 0..attempts {
+                    let (mut ok, mut failed) = (0, 0);
+                    loop {
                         let outcome = probe(*ip, domain);
-                        let failed = !outcome.is_ok();
+                        if outcome.is_ok() {
+                            ok += 1;
+                        } else {
+                            failed += 1;
+                        }
                         progress(TuneProgress::ControlProbe {
                             strategy: strategy.clone(),
                             domain: domain.clone(),
                             outcome,
                         });
-                        if failed {
+                        if 2 * failed > probes {
                             broke.push(domain.clone());
                             if opts.stop_at_first {
                                 break 'controls;
                             }
-                            continue 'controls;
+                            break;
+                        }
+                        if 2 * ok >= probes {
+                            break;
                         }
                     }
                 }
@@ -651,5 +671,63 @@ mod tests {
         assert_eq!(report.best.as_deref(), Some(MD5_ONLY));
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         assert!(report.warnings[0].contains("blocked.test"), "{:?}", report.warnings);
+    }
+
+    /// Tunes `blocked.test`, which any candidate unblocks, with the control
+    /// site `flaky.test`: it works without bypass, and `control` says
+    /// whether each of its probes with a candidate applied works.
+    fn run_flaky(opts: &TuneOptions, control: &[bool]) -> (TuneReport, Vec<TuneProgress>) {
+        let mut opts = opts.clone();
+        opts.domains = vec!["blocked.test".into()];
+        opts.controls = Some(vec!["flaky.test".into()]);
+        let mut seen = HashMap::<String, usize>::new();
+        let mut resolve = |_: &str| Some(IpAddr::from([192, 0, 2, 1]));
+        let mut probe = |_: IpAddr, domain: &str| {
+            let n = seen.entry(domain.to_string()).or_default();
+            *n += 1;
+            // The first probe of each site is its baseline.
+            let ok = match domain {
+                "flaky.test" => *n == 1 || control[*n - 2],
+                _ => *n > 1,
+            };
+            if ok { ProbeOutcome::Ok { latency_ms: 10, detail: "TLSv1.3".into() } } else { ProbeOutcome::Timeout }
+        };
+        let mut events = Vec::new();
+        let report = tune_with(&mut Recorder::default(), &opts, &mut |e| events.push(e), &mut resolve, &mut probe);
+        (report, events)
+    }
+
+    /// A control site that fails now and then (`outlook.live.com` timing
+    /// out) refuses a candidate only when most of its probes fail, and it
+    /// gets three of them even with one attempt per domain.
+    #[test]
+    fn a_flaky_control_site_breaks_a_candidate_only_when_most_probes_fail() {
+        let mut opts = options(&["split(1)"], true);
+        opts.attempts = 1;
+        // The control probes, whether it breaks, and the probes it takes.
+        let cases: [(&[bool], bool, usize); 5] = [
+            (&[false, true, true], false, 3),
+            (&[true, false, true], false, 3),
+            (&[true, true], false, 2),
+            (&[false, false], true, 2),
+            (&[true, false, false], true, 3),
+        ];
+        for (control, broken, probes) in cases {
+            let (report, events) = run_flaky(&opts, control);
+            assert_eq!(report.controls, ["flaky.test"]);
+            assert_eq!(report.best.is_none(), broken, "{control:?}");
+            let expected: &[&str] = if broken { &["flaky.test"] } else { &[] };
+            assert_eq!(report.results[0].broke, expected, "{control:?}");
+            let controls = events.iter().filter(|e| matches!(e, TuneProgress::ControlProbe { .. })).count();
+            assert_eq!(controls, probes, "{control:?}");
+        }
+
+        // More attempts, more probes: three failures of five break it.
+        let mut opts = options(&["split(1)"], false);
+        opts.attempts = 5;
+        for (control, broken) in [(&[false, true, false, true, true][..], false), (&[false, true, false, false], true)]
+        {
+            assert_eq!(run_flaky(&opts, control).0.best.is_none(), broken, "{control:?}");
+        }
     }
 }

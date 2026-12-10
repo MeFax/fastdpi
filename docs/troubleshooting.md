@@ -181,13 +181,16 @@ window would leave it off until `fastdpi on`.
    about 16 KB) or is reset fails. HTTP probes use the block-page rules of
    `check`.
 4. **Control sites.** A candidate that unblocks every domain is also tried
-   on sites that work without bypass, `--attempts` times each: the given
+   on sites that work without bypass: the given
    domains that already work, then `www.wikipedia.org`,
    `www.cloudflare.com`, `www.office.com` and `outlook.live.com` (or the
    `--control` ones), each checked without bypass first (shown as
    `(control)` below the baseline) and used only if it works then. A
-   candidate that makes any of them fail is refused (`refused: breaks
-   ...`) and the next one is tried: the domains being tuned may need the
+   candidate that makes any of them fail most of its probes is refused
+   (`refused: breaks ...`) and the next one is tried. Each site gets
+   `--attempts` probes but at least 3, and probing stops once a majority
+   decides: 2 of 3 failing break the candidate, while a single timeout of
+   a flaky site does not. The domains being tuned may need the
    strategy, but it may go into a chain far more sites use (with
    `--base universal`, every site), and the candidates are otherwise only
    tried on the sites that need them. In the field tests an MD5-only fake
